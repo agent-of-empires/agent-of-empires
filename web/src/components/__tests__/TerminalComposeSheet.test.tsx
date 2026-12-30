@@ -389,14 +389,24 @@ describe("TerminalComposeSheet", () => {
     ["failed", { ok: false, code: "speech_changed", message: "No answer." }, "Please run"],
     ["cancelled", "Cancel dictation", "Please"],
     ["minimized", MINIMIZE, "Please run"],
+    ["beside another", { ok: true, text: "run clippy" }, "Please run clippy"],
   ] as const)("a tapped notification waits for the dictation to end: %s", async (key, end, draft) => {
+    const other = key === "beside another" ? Promise.withResolvers<SpeechText>() : null;
+    if (other) {
+      const first = renderSheet("other");
+      first.onClose.mockImplementation(first.unmount);
+      const opened = { levels: [], stop: () => () => other.promise, cancel: () => {} };
+      vi.mocked(startRecorder).mockResolvedValueOnce(opened);
+      fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+    }
     const final = Promise.withResolvers<SpeechText>();
     const transcribe = vi.fn(() => final.promise);
     vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
       onDraft("run");
       return { levels: [], stop: () => transcribe, cancel: () => {} };
     });
-    const { onClose, type, unmount } = renderSheet(key);
+    const { onClose, type, unmount } = renderSheet(key, true, !other);
     onClose.mockImplementation(unmount);
     const went = vi.fn(() => expect(closeModals()).toBe(true));
     renderHook(() => usePhoneAppLinks(went));
@@ -410,6 +420,11 @@ describe("TerminalComposeSheet", () => {
     const stop = await screen.findByRole("button", { name: "Stop dictating" });
     if (key === "finishing") fireEvent.click(stop);
     await tap();
+    if (other) {
+      other.resolve({ ok: true, text: "and push" });
+      await vi.waitFor(() => expect(getComposeDraft("other")).toBe("and push"));
+      await act(() => new Promise((done) => setTimeout(done)));
+    }
     expect(went).not.toHaveBeenCalled();
 
     if (typeof end === "string") fireEvent.click(screen.getByRole("button", { name: end }));

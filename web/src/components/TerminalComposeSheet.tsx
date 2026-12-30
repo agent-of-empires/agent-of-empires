@@ -122,6 +122,8 @@ export function TerminalComposeSheet({
   const hold = useEffectEvent((event: Event) => {
     if (!["listening", "finishing"].includes(dictation.current())) return;
     event.preventDefault();
+    // One sheet at a time: `detail` asks again, and the next one holds it then.
+    event.stopImmediatePropagation();
     going.current = (event as CustomEvent<() => void>).detail;
     dictation.stop();
   });

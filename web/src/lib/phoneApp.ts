@@ -64,10 +64,10 @@ export function usePhoneAppLinks(open: (path: string) => void): void {
       if (path !== currentPath() && hasOtherUnsavedChanges()) return;
       event.preventDefault();
       // The app gets its answer first: a question about a file edit would hold it up.
-      setTimeout(() => {
-        const go = () => show(path);
-        if (window.dispatchEvent(new CustomEvent(BEFORE_GOING, { cancelable: true, detail: go }))) go();
-      });
+      const go = () => {
+        if (window.dispatchEvent(new CustomEvent(BEFORE_GOING, { cancelable: true, detail: go }))) show(path);
+      };
+      setTimeout(go);
     };
     window.addEventListener("aoe-app-open", onOpen);
     return () => window.removeEventListener("aoe-app-open", onOpen);
