@@ -1641,6 +1641,7 @@ pub async fn create_session(
     .await;
     let wait_ready = query.wait.as_deref() == Some("ready");
     let prompt_origin = crate::server::api::prompt_origin(&headers);
+    crate::tmux::theme_background::follow_client(prompt_origin);
     create_session_with(
         state,
         local_owner,

@@ -71,7 +71,7 @@ color_mode = "truecolor"  # truecolor | palette (TUI only)
 | `color_mode` | `"truecolor"` | TUI only. `palette` downsamples to xterm-256 for transports that mangle 24-bit RGB (e.g. some `mosh` setups). The web dashboard always renders truecolor. |
 | `idle_decay_minutes` | `0` | TUI only. Minutes a freshly idle session keeps its highlight and breathing icon. 0 turns it off. |
 
-Agents that ask their terminal for light or dark follow the theme. For Claude Code, choose **Auto (match terminal)** in `/theme`. Agents that are already running switch with tmux 3.6 or later. When the dashboard and the TUI have different themes, a session follows the one it was last used in. While a terminal is attached to the session, that terminal's own background counts. AoE does this through tmux's `window-style`, and leaves it alone if you set your own.
+Agents that ask their terminal for light or dark follow the theme. For Claude Code, choose **Auto (match terminal)** in `/theme`. When the dashboard and the TUI have different themes, a session follows the one it was last used in. With tmux 3.6 or later, running agents switch too, and while a terminal is attached they follow that terminal's background. With older tmux, an agent keeps what it saw when it started. To turn this off, put `set -g window-style default` in your `tmux.conf`; a style of your own there is kept as well.
 
 Custom themes are TOML files in `<app_dir>/themes/`, listed in the picker under their filename stem. Run `aoe theme dir` for the active directory; see [File Locations](#file-locations) for Linux and macOS resolution.
 

@@ -610,10 +610,6 @@ pub(super) async fn status_poll_loop_observed(
                 pane_metadata.as_ref().ok(),
             );
             let sample_ms = sample_started.elapsed().as_millis() as u64;
-            let ids: Vec<&str> = loaded.instances.iter().map(|row| row.id.as_str()).collect();
-            if pane_metadata.is_ok() {
-                crate::tmux::theme_background::sync(&ids);
-            }
             (
                 loaded,
                 metadata,
@@ -719,6 +715,14 @@ pub(super) async fn status_poll_loop_observed(
                     }
                 }
             }
+            let ids: Vec<String> = {
+                let instances = state.instances.read().await;
+                instances.iter().map(|row| row.id.clone()).collect()
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::tmux::theme_background::sync(&ids);
+            })
+            .await;
         }
     }
 }

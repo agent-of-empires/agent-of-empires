@@ -1470,8 +1470,14 @@ describe("fetchProfileAgents", () => {
   });
 });
 
-describe("createSession errors", () => {
+describe("createSession", () => {
   const body = { path: "/repo", tool: "claude" } as CreateSessionRequest;
+
+  it("names the dashboard, whose theme the session starts with", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ id: "s1" }));
+    await api.createSession(body);
+    expect(lastCall().init?.headers).toMatchObject({ "X-Aoe-Prompt-Origin": "dashboard" });
+  });
 
   it.each([
     [

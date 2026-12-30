@@ -1,10 +1,14 @@
 //! Gives the tmux windows aoe owns the background of aoe's theme, so tmux can answer an agent
 //! that asks its terminal for light or dark, and tell it of a change (tmux 3.6 and later).
 
+use std::cell::LazyCell;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use super::session::InputPane;
+use super::TmuxCommandDeadline;
 use crate::daemon::live::LiveOwnerKind as View;
+use crate::daemon::PromptOrigin;
 use crate::session::config::user_sets_window_style;
 use crate::session::Config;
 use crate::theme::ThemeAppearance;
@@ -16,9 +20,13 @@ const SOURCE_OPTION: &str = "@aoe_theme_source";
 const PAINTED: &str = "#{==:#{window-style},#{@aoe_theme_style}}";
 /// tmux's default or aoe's own style. Any other is the user's and stays.
 const OURS: &str = "#{&&:#{==:#{window-active-style},default},#{||:#{==:#{window-style},default},#{==:#{window-style},#{@aoe_theme_style}}}}";
-const ATTACHED: &str = "#{?session_grouped,#{session_group_attached},#{session_attached}}";
+/// A color can wait for the next poll, so a tmux that hangs is not waited for.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(2);
+/// tmux refuses a command over 16 KiB. A window's update stays under 1 KiB.
+const WINDOWS_PER_COMMAND: usize = 12;
 
-/// Whether the Web was the last view to take over a window. New sessions start with its theme.
+/// Whether the Web asked for the last new session or took over a window since. New sessions start
+/// with its theme.
 static LAST_VIEW_IS_WEB: AtomicBool = AtomicBool::new(false);
 
 fn last_view() -> View {
@@ -26,6 +34,15 @@ fn last_view() -> View {
         View::Web
     } else {
         View::Tui
+    }
+}
+
+/// Start the session `client` asks for with the theme that client shows.
+pub fn follow_client(client: PromptOrigin) {
+    match client {
+        PromptOrigin::Dashboard => LAST_VIEW_IS_WEB.store(true, Ordering::Relaxed),
+        PromptOrigin::Tui | PromptOrigin::Cli => LAST_VIEW_IS_WEB.store(false, Ordering::Relaxed),
+        _ => {}
     }
 }
 
@@ -135,7 +152,7 @@ fn if_shell(target: &str, condition: &str, commands: &str) -> [String; 6] {
 
 struct Window<'a> {
     id: &'a str,
-    /// A terminal shows the session directly.
+    /// A terminal shows it directly, maybe linked into a session of the user.
     attached: bool,
     ours: bool,
     painted: bool,
@@ -167,8 +184,13 @@ impl<'a> Window<'a> {
     }
 
     /// The tmux command that brings this window up to date, if it isn't. `user_style` is whether
-    /// the user styles all windows.
-    fn update(&self, config: &Config, user_style: bool) -> Option<[String; 6]> {
+    /// tmux has a style of the user for all windows, `user_config` whether their config sets one.
+    fn update(
+        &self,
+        config: &Config,
+        user_style: bool,
+        user_config: &LazyCell<bool>,
+    ) -> Option<[String; 6]> {
         let current = self.source.as_ref().filter(|_| self.painted);
         let clear = || current.map(|_| clear_args(self.id));
         if user_style || !self.ours {
@@ -189,7 +211,7 @@ impl<'a> Window<'a> {
         if settled {
             return None;
         }
-        if user_sets_window_style() {
+        if **user_config {
             return clear();
         }
         if held != Some(view) {
@@ -204,7 +226,7 @@ impl<'a> Window<'a> {
             // Another shade is not worth a redraw of the agent.
             if_shell(self.id, PAINTED, &follow)
         } else {
-            let detached = format!("#{{&&:{OURS},#{{==:{ATTACHED},0}}}}");
+            let detached = format!("#{{&&:{OURS},#{{==:#{{window_active_clients}},0}}}}");
             if_shell(self.id, &detached, &paint(self.id, &style, &source))
         })
     }
@@ -212,15 +234,16 @@ impl<'a> Window<'a> {
 
 /// Bring the windows of `session_ids`, the Home terminals and the page terminals up to date with
 /// the theme, the view that holds each one, and any terminal attached to it.
-pub fn sync(session_ids: &[&str]) {
+pub fn sync(session_ids: &[impl AsRef<str>]) {
     let format = format!(
-        "#{{window_id}}|{ATTACHED}|{OURS}|{PAINTED}|#{{@aoe_size_owner}}|#{{@aoe_size_owner_hb}}|#{{session_name}}|#{{{SOURCE_OPTION}}}"
+        "#{{window_id}}|#{{window_active_clients}}|{OURS}|{PAINTED}|#{{@aoe_size_owner}}|#{{@aoe_size_owner_hb}}|#{{session_name}}|#{{{SOURCE_OPTION}}}"
     );
     let mut scan = super::tmux_query_command();
     scan.args(["show-options", "-gwv", "window-style", ";"])
         .args(["show-options", "-gwv", "window-active-style", ";"])
         .args(["list-windows", "-a", "-F", &format]);
-    let output = match super::run_tmux_command_with_timeout(&mut scan) {
+    let deadline = TmuxCommandDeadline::until(Instant::now() + SYNC_TIMEOUT);
+    let output = match deadline.run(&mut scan) {
         Ok(output) if output.status.success() => output,
         _ => return,
     };
@@ -238,26 +261,36 @@ pub fn sync(session_ids: &[&str]) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut lines = stdout.lines();
     let user_style = [lines.next(), lines.next()] != [Some("default"); 2];
-    let mut args = Vec::new();
-    for window in lines.filter_map(|line| Window::parse(line, now_ms)) {
-        let name = window.session;
-        if !shared.iter().any(|prefix| name.starts_with(prefix))
-            && !session_ids.iter().any(|id| super::is_owned_name(name, id))
-        {
-            continue;
+    let user_config: LazyCell<bool> = LazyCell::new(user_sets_window_style);
+    let updates: Vec<_> = lines
+        .filter_map(|line| Window::parse(line, now_ms))
+        .filter(|window| {
+            let name = window.session;
+            shared.iter().any(|prefix| name.starts_with(prefix))
+                || session_ids
+                    .iter()
+                    .any(|id| super::is_owned_name(name, id.as_ref()))
+        })
+        .filter_map(|window| window.update(&config, user_style, &user_config))
+        .collect();
+    let run = |updates: &[[String; 6]]| {
+        let args = updates.join(&";".to_owned());
+        match deadline.run(super::tmux_command().args(args)) {
+            Ok(output) if output.status.success() => None,
+            Ok(output) => Some(String::from_utf8_lossy(&output.stderr).into_owned()),
+            Err(error) => Some(error.to_string()),
         }
-        if let Some(command) = window.update(&config, user_style) {
-            if !args.is_empty() {
-                args.push(";".to_owned());
-            }
-            args.extend(command);
+    };
+    let error = updates
+        .chunks(WINDOWS_PER_COMMAND)
+        .filter_map(run)
+        .reduce(|first, _| first);
+    // Every poll tries again, so only the first failure in a row is worth a line.
+    static FAILED: AtomicBool = AtomicBool::new(false);
+    if !FAILED.swap(error.is_some(), Ordering::Relaxed) {
+        if let Some(error) = error {
+            tracing::warn!(target: "tmux.theme", %error, "could not set the theme background");
         }
-    }
-    if args.is_empty() {
-        return;
-    }
-    if let Err(error) = super::run_tmux_command_with_timeout(super::tmux_command().args(&args)) {
-        tracing::debug!(target: "tmux.theme", %error, "could not set the theme background");
     }
 }
 
@@ -331,6 +364,44 @@ mod tests {
         assert!(session.steal_size_owner("tui-1-1"));
         assert!(!session.claim_size_owner("live-2", SIZE_OWNER_TTL));
         assert_eq!(synced(&window), style_of("light"), "the Web only looks");
+    }
+
+    /// tmux refuses the updates of this many windows in one command.
+    #[test]
+    #[serial_test::serial]
+    fn sixty_windows_follow_the_theme() {
+        require_tmux!();
+        let _home = zinc_home();
+        let session = start();
+        let mut args = Vec::new();
+        for _ in 1..60 {
+            args.extend(["new-window", "-d", "-t", session.name(), "sleep 60", ";"]);
+        }
+        tmux(&args);
+        sync(&[ID]);
+        let format = "#{window-style}";
+        let output = tmux_command()
+            .args(["list-windows", "-t", session.name(), "-F", format])
+            .output()
+            .unwrap();
+        let styles = String::from_utf8(output.stdout).unwrap();
+        let zinc = style_of("zinc");
+        assert_eq!(styles.lines().filter(|style| *style == zinc).count(), 60);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_new_session_starts_with_the_theme_of_the_client_that_asked() {
+        require_tmux!();
+        let _home = zinc_home();
+        set_themes("zinc", "light");
+        for (client, theme) in [
+            (PromptOrigin::Dashboard, "light"),
+            (PromptOrigin::Tui, "zinc"),
+        ] {
+            follow_client(client);
+            assert_eq!(window_style(&start()), style_of(theme));
+        }
     }
 
     #[test]

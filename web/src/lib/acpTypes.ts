@@ -1142,6 +1142,9 @@ export interface ActivityRow {
 
 export type PromptOrigin = "dashboard" | "tui" | "cli" | "mcp" | "plugin" | "aoe" | "history" | "unknown";
 
+/** Names the dashboard to the Daemon: the origin of a prompt, and whose theme a new session starts with. */
+export const PROMPT_ORIGIN_HEADERS = { "X-Aoe-Prompt-Origin": "dashboard" };
+
 /** Wire mirror of the Rust `TranscriptRow` (src/acp/transcript.rs). */
 export interface TranscriptRow {
   id: string;
