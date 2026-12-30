@@ -256,11 +256,6 @@ function notifyQueueClears(): void {
   for (const listener of queueClearListeners) listener();
 }
 
-/** A caller waiting on queued prompts learns which rows the user removed or cleared. Only a
- *  confirmed removal is reported: a drain also takes the row away, and its transcript echo
- *  follows. */
-const queueDropListeners = new Map<string, Set<(promptIds: ReadonlySet<string>) => void>>();
-
 /** A refused prompt's JSON `message`, else its body text. */
 function refusalText(body: string): string {
   try {
@@ -270,20 +265,6 @@ function refusalText(body: string): string {
     // A plain-text body.
   }
   return body.slice(0, 200);
-}
-
-export function subscribeQueueDrops(sessionId: string, listener: (promptIds: ReadonlySet<string>) => void): () => void {
-  const listeners = queueDropListeners.get(sessionId) ?? new Set<(promptIds: ReadonlySet<string>) => void>();
-  queueDropListeners.set(sessionId, listeners.add(listener));
-  return () => {
-    listeners.delete(listener);
-    if (!listeners.size && queueDropListeners.get(sessionId) === listeners) queueDropListeners.delete(sessionId);
-  };
-}
-
-function notifyQueueDrop(sessionId: string, promptIds: Iterable<string>): void {
-  const dropped = new Set(promptIds);
-  for (const listener of queueDropListeners.get(sessionId) ?? []) listener(dropped);
 }
 
 function admissionOrder(sessionId: string): QueueAdmissionOrder {
@@ -431,7 +412,6 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[], refre
     // Drop stale server rows before re-listing, but keep paused local drafts.
     flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue", ids, keepPending: true }));
     finish();
-    notifyQueueDrop(sessionId, ids);
   };
   const clear = { ids, deferred, state: "pending" as QueueClearState, allowAdmission, resume };
   order.clear = clear;
@@ -473,7 +453,6 @@ function startQueueClear(sessionId: string, visibleIds: readonly string[], refre
         }
         flushSync(() => dispatchQueueAction(sessionId, { kind: "clear_queue", ids }));
         finish();
-        notifyQueueDrop(sessionId, ids);
       } else {
         releasePause?.();
         deferLocal(false);
@@ -608,7 +587,6 @@ async function postQueuedRow(
       void settled.then((late) => {
         if (late !== "removed") return;
         drop();
-        notifyQueueDrop(sessionId, [row.id]);
       });
       return "unresolved";
     }
@@ -1173,9 +1151,9 @@ export function useAcpSession(
     [sessionId, lastActivityRef],
   );
 
-  // Reports what the submission did, including the prompt id the daemon files the row under,
-  // so a caller that has to follow this one send (voice mode) can find its turn; refused when
-  // nothing was submitted, with the sender's reason when there is one.
+  // Reports what the submission did, including the prompt id the daemon files the row under, so
+  // AcpRuntime can restore or label an unsent prompt's row; refused when nothing was submitted,
+  // with the sender's reason when there is one.
   const sendPrompt = useCallback(
     async (text: string, attachments?: PromptAttachmentInput[]): Promise<PromptSendOutcome> => {
       if (!sessionId) return { kind: "refused", message: null };
@@ -1414,17 +1392,11 @@ export function useAcpSession(
       const held = row?.held;
       if (!held) dispatch({ kind: "dequeue_prompt", id });
       if (!sessionId) return;
-      if (queueAdmissionOrder.get(sessionId)?.waiting.delete(id)) {
-        notifyQueueDrop(sessionId, [id]);
-        return;
-      }
+      if (queueAdmissionOrder.get(sessionId)?.waiting.delete(id)) return;
       markQueuedRemoved(sessionId, [id]);
       bumpQueueMutations();
       const settle = (result: "removed" | "gone") => {
-        if (result === "removed") {
-          queuePosts.get(sessionId)?.taken.add(id);
-          notifyQueueDrop(sessionId, [id]);
-        }
+        if (result === "removed") queuePosts.get(sessionId)?.taken.add(id);
         dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id });
       };
       const remove = async () => {

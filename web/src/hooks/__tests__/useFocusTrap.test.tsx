@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 
-import { useFocusTrap } from "../useFocusTrap";
+import { closeModals, useFocusTrap } from "../useFocusTrap";
 
 afterEach(cleanup);
 
@@ -48,4 +48,20 @@ describe("useFocusTrap", () => {
       expect(tab()).toBe(false);
     }
   });
+});
+
+it("closes modals from the top down, and leaves one that refuses, and those under it, after a single Escape", () => {
+  const pressed: string[] = [];
+  const Closing = ({ name, refuses }: { name: string; refuses?: boolean }) => {
+    const [open, setOpen] = useState(true);
+    const onKeyDown = () => {
+      pressed.push(name);
+      if (!refuses) setOpen(false);
+    };
+    return open && <div role="dialog" aria-modal="true" aria-label={name} onKeyDown={onKeyDown} />;
+  };
+  render([<Closing key="a" name="under" />, <Closing key="b" name="busy" refuses />, <Closing key="c" name="top" />]);
+  expect(closeModals()).toBe(false);
+  expect(pressed).toEqual(["top", "busy"]);
+  expect(screen.getAllByRole("dialog").map((el) => el.getAttribute("aria-label"))).toEqual(["under", "busy"]);
 });

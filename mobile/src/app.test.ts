@@ -4,6 +4,7 @@ import { test } from "node:test";
 import vm from "node:vm";
 import {
   bridgeScript,
+  goScript,
   hideInstallCardScript,
   readMessage,
   renameScript,
@@ -13,18 +14,24 @@ import {
   writingScript,
 } from "./bridge.ts";
 import { keyboardState, type KeyboardState } from "./keyboard.ts";
-import { linkTarget, windowTarget } from "./links.ts";
+import { leadsTo, linkTarget, windowTarget } from "./links.ts";
+import { openingView } from "./opening.ts";
 import { parseServer, readStoredServers, serverList, type Server } from "./servers.ts";
 import { readScan } from "./scan.ts";
 import { countWaiting } from "./sessions.ts";
 import { PAGE_COLORS, readStoredLooks, type Look } from "./theme.ts";
-import { loadAgain } from "./unsaved.ts";
+import { loadAgain, Questions } from "./unsaved.ts";
 import { wayBack } from "./wayBack.ts";
 
 const HOME = { origin: "https://mini.example.ts.net", name: "mini" };
 const LIGHT = {
   light: true,
-  colors: Object.fromEntries(Object.keys(PAGE_COLORS).map((name) => [name, "#faf9f5"])),
+  colors: Object.fromEntries(
+    Object.keys(PAGE_COLORS).map((name) => [
+      name,
+      /surface|raised|sheet|field|line|onBrand/.test(name) ? "#faf9f5" : "#1f1e1b",
+    ]),
+  ),
 } as Look;
 
 test("a printed link adds a server, and its token is not part of what is stored", () => {
@@ -223,22 +230,25 @@ function page(answer: (path: string) => Promise<Response>, html = dashboard("../
     }
     observe() {}
   }
-  let parsed = () => {};
+  const parsed: (() => void)[] = [];
   const document = {
     documentElement: { dataset: { themeAppearance: "light" } },
-    addEventListener: (_: string, listener: () => void) => (parsed = listener),
+    createElement: () => ({}),
+    head: { append: () => {} },
+    addEventListener: (_: string, listener: () => void) => parsed.push(listener),
     querySelector: (selector: string) => (html.includes(selector.replace(/^script\[|\]$/g, "")) ? {} : null),
   };
   // A dashboard from before the newest names of colors.
   const getComputedStyle = () => ({
-    getPropertyValue: (name: string) => (/brand-hover|waiting-text/.test(name) ? "" : " #faf9f5"),
+    getPropertyValue: (name: string) =>
+      /brand-hover|waiting-text/.test(name) ? "" : /surface|on-brand/.test(name) ? " #faf9f5" : " #1f1e1b",
   });
   const context = vm.createContext({
-    ...{ window, document, getComputedStyle, MutationObserver, Event, URL },
+    ...{ window, document, getComputedStyle, MutationObserver, Event, CustomEvent, URL },
     location: new URL(HOME.origin),
   });
-  vm.runInContext(bridgeScript("k", HOME.name), context);
-  parsed();
+  vm.runInContext(bridgeScript("k", HOME.name, null), context);
+  parsed.forEach((listener) => listener());
   const first = sent.splice(0).map((text) => readMessage(text, "k"));
   return {
     sent,
@@ -372,7 +382,6 @@ test("a list from before signing out changes nothing any more", async () => {
 const TWO = '{"sessions":[{"status":"Waiting"},{"status":"Error"}]}';
 
 test("what the dashboard says it shows counts, and nothing the bridge could guess", async () => {
-  assert.ok(dashboard("App.tsx").includes("usePhoneAppPageState(!!signedOut);"));
   const { app, heard, ask, list, login, kinds } = slowPage();
   app.pageIs("connected");
   assert.equal(kinds(), "", "connecting until there is a list");
@@ -449,17 +458,36 @@ test("in an older dashboard an answer that is no list means unreachable, unless 
 
 test("the dashboard's own switcher opens the app's list, every time it is tapped", () => {
   const { sent, first, renamed, app, context } = page(async () => new Response());
-  assert.deepEqual(first, [{ kind: "connecting" }, { kind: "switcher", shown: false }, { kind: "look", look: LIGHT }]);
+  assert.deepEqual(first, [{ kind: "connecting" }, { kind: "look", look: LIGHT }]);
   app.hasSwitcher();
   app.openServers();
   app.openServers();
   assert.deepEqual(
     sent.map((text) => readMessage(text, "k")),
-    [{ kind: "switcher", shown: true }, { kind: "open-servers" }, { kind: "open-servers" }],
+    [{ kind: "switcher" }, { kind: "open-servers" }, { kind: "open-servers" }],
   );
   const name = '"; alert(1); "';
   vm.runInContext(renameScript(name), context);
   assert.deepEqual(renamed, [`aoe-app-renamed ${name}`]);
+});
+
+test("the app's own row waits until a page's own button or its sign-in is known", () => {
+  const row = { opening: false, row: true, cover: false };
+  const cover = { opening: true, row: false, cover: true };
+  const shown = (...[shell, state, had = true, late = false]: Partial<Parameters<typeof openingView>>) =>
+    openingView(shell, state, had, late);
+  for (const state of [undefined, "connecting", "ready"] as const) assert.deepEqual(shown("started", state), cover);
+  assert.deepEqual(shown("switcher", "ready"), { opening: false, row: false, cover: false });
+  assert.deepEqual(shown("started", "sign-in"), row);
+  assert.deepEqual(shown("switcher", "sign-in"), row);
+  assert.deepEqual(shown("other", "unreachable"), row);
+  assert.deepEqual(shown("started", "ready", false), row, "an older dashboard has no button");
+  // A slow one can be left for another server, and what its page has to say is not covered for long.
+  assert.deepEqual(shown("loading", "connecting", true, true), { opening: true, row: true, cover: true });
+  assert.deepEqual(shown("started", "connecting", true, true), { opening: true, row: true, cover: false });
+
+  const proxy = page(async () => new Response(), "<title>Sign in</title>").first;
+  assert.deepEqual(proxy.at(-1), { kind: "other" }, "a page that is no dashboard is not waited for");
 });
 
 /** Follows a web view through documents of a server. `null` is one that runs no script. */
@@ -547,7 +575,7 @@ test("a page that goes on after Back says again what it is", async () => {
   heard.pageshow!({ persisted: true });
   assert.deepEqual(
     sent.map((text) => readMessage(text, "k")),
-    [{ kind: "connecting" }, { kind: "switcher", shown: true }, { kind: "sessions", waiting: 1 }],
+    [{ kind: "connecting" }, { kind: "switcher" }, { kind: "sessions", waiting: 1 }],
   );
 });
 
@@ -560,11 +588,19 @@ test("a sign-in link reaches the page's address without being part of the reques
 
 test("the dashboard's card about notifications in Safari counts as dismissed", () => {
   const stored = new Map<string, string>();
-  const localStorage = { setItem: (key: string, value: string) => stored.set(key, value) };
+  const localStorage = { getItem: () => null, setItem: (key: string, value: string) => stored.set(key, value) };
   vm.runInNewContext(hideInstallCardScript, { localStorage });
   const card = readFileSync(new URL("../../web/src/components/InstallBanner.tsx", import.meta.url), "utf8");
   const key = /INSTALL_BANNER_DISMISSED_KEY = "(.+)"/.exec(card)?.[1];
-  assert.deepEqual([...stored], [[key, "1"]]);
+  assert.equal(stored.get(key!), "1");
+});
+
+test("a page whose address leads to another site is known by that site", () => {
+  assert.equal(leadsTo("https://auth.example.com/login?next=/", HOME.origin), "auth.example.com");
+  assert.equal(leadsTo(HOME.origin.replace("https:", "http:"), HOME.origin), new URL(HOME.origin).host);
+  for (const url of [`${HOME.origin}/login`, "about:blank", "mailto:a@example.com", "not an address"]) {
+    assert.equal(leadsTo(url, HOME.origin), null, url);
+  }
 });
 
 test("only a keyboard that covers the page counts, not every one iOS reports as shown", () => {
@@ -584,9 +620,44 @@ test("a page is asked whether something is not saved, and stores its drafts then
     if (dirty) event.preventDefault();
   };
   for (dirty of [false, true]) {
-    vm.runInContext(unsavedScript, context);
-    assert.deepEqual(readMessage(sent.pop()!, "k"), { kind: "unsaved", unsaved: dirty });
+    vm.runInContext(unsavedScript(7), context);
+    assert.deepEqual(readMessage(sent.pop()!, "k"), { kind: "unsaved", id: 7, unsaved: dirty });
   }
+});
+
+test("a page goes to a notification itself, or says what loading it would lose", () => {
+  const { sent, context } = page(async () => new Response());
+  const link = `${HOME.origin}/session/s-1`;
+  for (const [takes, dirty, answer] of [
+    [true, true, { kind: "went", id: 7 }],
+    [false, true, { kind: "unsaved", id: 7, unsaved: true }],
+    [false, false, { kind: "unsaved", id: 7, unsaved: false }],
+  ] as const) {
+    context.window.dispatchEvent = (event: Event) => {
+      const mine = event.type === "aoe-app-open";
+      if (mine) assert.equal((event as CustomEvent).detail, link);
+      if (mine ? takes : dirty) event.preventDefault();
+      return !event.defaultPrevented;
+    };
+    vm.runInContext(goScript(link, 7), context);
+    assert.deepEqual(
+      sent.splice(0).map((said) => readMessage(said, "k")),
+      [answer],
+    );
+  }
+});
+
+test("an answer that comes too late, or from a page that is gone, settles no later question", async () => {
+  const page = new Questions<string>();
+  assert.equal(await page.ask(1, "silence", () => {}), "silence");
+  let second = 0;
+  const later = page.ask(100, "silence", (id) => (second = id));
+  page.answered(second - 1, "nothing unsaved");
+  page.answered(second, "unsaved");
+  assert.equal(await later, "unsaved");
+  const last = page.ask(100, "silence", () => {});
+  page.end("gone");
+  assert.equal(await last, "gone");
 });
 
 test("a page with something unsaved loads again only after a yes", async () => {

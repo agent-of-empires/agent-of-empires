@@ -504,6 +504,7 @@ Capabilities gate plugin resource access and host interactions. They are prompte
 | `speech.input` | Letting the user dictate into a page, through the user's Speech server (`api_version >= 74`). The page gets the text, never the sound. For ease of use the approval is all it needs: while it is open it can record without asking again or a press. The dashboard draws each recording over the page, with Stop. See [Dictation](#dictation). |
 | `suggestions.read` | Reading suggested-session providers, items, prefs, presets, mappings, links and registered project origins for the served profile, through `suggestions.get`, `suggestions.projects` and `suggestions.prepare` (`api_version >= 75`). See [Suggestions host API](#suggestions-host-api-api_version--75). |
 | `suggestions.write` | Acting on suggested sessions for the served profile: dismiss, restore, source switches, prefs, presets, mappings, auto start, refresh, checks run, provider fix, and starting a Session from an item (`api_version >= 75`). A consumer UI plugin needs this capability, not `session.create`. See [Suggestions host API](#suggestions-host-api-api_version--75). |
+| `search.provide` | Answering the command palette's search for one of its pages (`api_version >= 75`). The plugin gets what the user types there. See [Search in the command palette](#search-in-the-command-palette). |
 
 A capability this host version does not recognize is rejected, not granted.
 
@@ -1284,6 +1285,7 @@ id = "my_pane"
 | `files` | string | no | Page only; requires `api_version >= 63`. Plugin-relative folder whose scripts, styles, images and fonts the page may load. See [Page files](#page-files). |
 | `web_images` | bool | no | Page only; requires `api_version >= 64`. The page may load `https:` images while its plugin is featured. See [Web images](#web-images). |
 | `deep_link` | bool | no | Page only; requires `api_version >= 20`. Opts the page in to receive the `?link=` value of its dashboard URL. See [Deep links](#deep-links). |
+| `search` | string | no | Page only; requires `api_version >= 75`, `deep_link = true` and the `search.provide` capability. The [`provider_calls`](#provider-calls-api_version--30) name that answers a search in the command palette. See [Search in the command palette](#search-in-the-command-palette). |
 | `placement` | string | no | Page only. `"header"` (default) or `"sidebar"`, which requires `api_version >= 41`. Where the page is listed, and how the open page is framed. See [Pages](#pages). |
 | `split_view` | bool | no | Page only; requires `api_version >= 43`. On a wide screen, `openSession` shows the session in a pane below the page or beside it, as the viewer chooses, until the viewer closes it. See [Page bridge](#page-bridge). |
 | `visible_when` | string | no | Page only; requires `api_version >= 50`. The key of one of this plugin's `bool` settings. While it is off, the dashboard leaves the page out of its lists. See [Pages](#pages). |
@@ -1314,6 +1316,12 @@ id = "my_pane"
 The program runs on the host as the user, without a sandbox, in its own tmux session, starting in the user's home folder. `POST /api/plugins/{id}/pages/{page_id}/terminal` starts it, or returns the one already running: there is one per page, and it is not an aoe session. With `"restart": true` in the body it ends a running one first. It keeps running when nobody looks at it and through a plugin update, so a program that holds unsent text decides itself when to start its new version. A view started while an update lands can run the new program with the old arguments once, so a new version must still accept them. It is stopped when the plugin is turned off, loses its approval or is removed, or when an update drops the page's `terminal`.
 
 The terminal app lists such a page in a row of its own above the sessions, marked ⊞, with the page's `title` and, as in the dashboard, the `aoe.count` it pushed. `visible_when` hides the row too. Enter or a click opens the view in the preview and sends it the keys, Tab attaches to it full-screen, and the row's menu also opens the page in the browser or restarts the program. Selecting the row starts nothing. A plugin that needs approval keeps a dim row, and the row says "stopped" once the program ended or the worker used up its restarts.
+
+#### Links to a terminal view
+
+When the user opens a [search result](#search-in-the-command-palette) in the terminal view of a page with `deep_link = true`, the host opens the view and then sends the worker the request `plugin.page.terminal_link` (from `api_version` 75 on) with `{ "page_id", "link" }`. An open that fails sends nothing. Answer `{}` within 2 seconds; the start of a worker counts too. Answer `{}` also for a link you don't know, and let the program show its start page. Without an answer, or with an error, the view stays open and the user is asked to choose the result again if it doesn't show. Later versions can read fields of the answer and add params, so ignore params you don't know.
+
+The program does not get the link itself. It asks the worker for it, for example with a [provider call](#provider-calls-api_version--30) of the plugin's own, through `aoe plugin call`. Let it ask when it starts and again while it runs: it can start before the link is there, and does not start again for the next one. In the worker, keep the newest link until a program has it, and at most for a minute, so that a later open without a link doesn't show it.
 
 ### Pages
 
@@ -1431,7 +1439,7 @@ The dashboard pushes `{ "aoeBridge": 1, "event", "data" }` messages, with no `id
 - `context`, after `ready`, and again whenever `readOnly`, `cityhall`, `pageUpdated` or `speech` changes while the page is open (for example once the dashboard learns the server is writable): `{ "readOnly", "cityhall", "pageUpdated", "pluginId", "pageId", "bridgeVersion", "link", "webLinks", "webImages", "inputBridge", "headerTabs", "inlineMedia", "workerRequests", "speech" }`. `pageUpdated` is `true` once another version of the page's file is installed, see [Page updates](#page-updates); older hosts omit it. `link` is the page's [deep link](#deep-links) value, or `null`; hosts without deep links omit it. `webLinks` is `true` when the page's own [web links](#web-links) open, `webImages` when it may load [web images](#web-images), `inputBridge` `true` when the host accepts the input hints above, `headerTabs` when it accepts `header.tabs`, `inlineMedia` when the page may play `data:` and `blob:` video and audio, `workerRequests` when it accepts `request`, which a read-only or CityHall dashboard still refuses, and `speech` when the page can [dictate](#dictation) now; older hosts omit them.
 - `theme`, after `ready` and on every theme change: `{ "appearance": "dark" | "light", "cssVars": { "--name": "value" } }`, the dashboard's resolved CSS variables.
 - `selection`, after `ready` and whenever either field changes: `{ "sessionId", "splitView" }`. `sessionId` is the session in the split pane, or `null`. `splitView` is `true` while `openSession` would show the session in the pane, and `false` when it navigates instead: the window is too narrow, or the page does not declare `split_view`. With a `null` `sessionId` the page has its full size, which is how it starts and what the viewer gets back by closing the pane, so open a session when the viewer asks for one, not on hearing `true`. It does not say whether the pane is below or beside. An older host omits `splitView`; there the pane also stays open without a session, and `openSession` fills it only while the viewer has the header's Split view toggle on.
-- `link`, whenever the deep link changes while the page is open: `{ "link" }`, the new value or `null`.
+- `link`, whenever the deep link changes while the page is open, and each time the user opens the same one again: `{ "link" }`, the value or `null`.
 - `blur`, when a drawer gesture should drop the page keyboard: `{}`. The bridge script blurs the active element.
 - `tab`, when the user picks one of the page's [header tabs](#header-tabs), the selected one included: `{ "id" }`.
 - `speech`, at each change of the page's recording: see [Dictation](#dictation).
@@ -1537,6 +1545,48 @@ A page with `deep_link = true` can be opened on one item: `/plugins/{id}/{page_i
 The value is opaque to the host and chosen by the plugin, for example an item id. Treat it as untrusted input: look the item up yourself, and show the plain page for an unknown value. It never grants anything, and the dashboard's login is unchanged: a user who is not signed in sees the sign-in screen at the same URL, then the page.
 
 With `api_version >= 20`, `ui.notify` takes an optional `link: { "page", "value" }` naming one of the plugin's own pages with `deep_link = true`; the host builds the URL above, so clicking the toast in the web dashboard opens the page on that item. With a `tone` of `danger` or `warn` the web dashboard shows the message in its error bar instead, with an **Open** button. The TUI shows it without a link. A page that is undeclared or lacks `deep_link`, or a malformed value, is rejected with `invalid_params`. For a message sent outside aoe, use the absolute URL on the dashboard's own origin.
+
+### Search in the command palette
+
+With `api_version >= 75` a page can answer what the user types in the command palette, in the web dashboard and the terminal app. Name the provider call on the page:
+
+```toml
+capabilities = ["runtime.worker", "search.provide"]
+
+[[provider_calls]]
+name = "notes.find"
+
+[[ui]]
+slot = "page"
+id = "notes"
+title = "Notes"
+entry = "page/index.html"
+deep_link = true
+search = "notes.find"
+```
+
+From two characters on, and 200 ms after the last key, the host calls `provider.notes.find` with `{ "page_id", "query", "limit" }`. `query` is trimmed and 2 to 200 characters long, `limit` is 1 to 50. Ignore params you don't know: later versions can add some. The host waits at most 2 seconds and reads at most 128 KiB, or less where the call declares less; it drops a longer answer as a whole. A question must change nothing, and neither side should log its text. Nothing is asked while `visible_when` hides the page, in a dashboard window that shows one session only, in CityHall mode, or with `--read-only`, which runs no plugin workers.
+
+A second question can come before the first is answered. When the user types on, the host drops the answer to the older text and doesn't tell the worker. A question can also come from another window, so a newer one alone doesn't make the older one useless.
+
+The worker answers `{ "results", "total"? }`, best result first:
+
+| Field of a result | Rule |
+| --- | --- |
+| `title` | Required, 200 characters. |
+| `link` | Required. The page's `?link=` value, see [Deep links](#deep-links). |
+| `detail` | The second line, 300 characters. Put the matching place near its start. |
+| `meta` | Short facts at the end of the second line, 80 characters. |
+| `status` | `{ "text", "tone"?, "icon"? }`: 24 characters, one of `neutral`, `info`, `success`, `warn`, `danger`, and a lucide icon name. Without a known icon the tone gets a sign of its own. |
+| `at` | An RFC 3339 time. The palette shows the age after the status. |
+
+An empty `results` list means that nothing fits. Without a list, or with an error, a late answer or one that is too long, the user sees that the page gave no answer. The host ignores fields it doesn't know. All text is plain. The host cuts what is too long, leaves out a result without a title or a valid link, and marks the typed words itself, whatever their case and accents.
+
+`total` is how many there are in all. The palette shows the first three results and, on request, the others of the same answer, so never more than `limit`; it doesn't ask for more, but says how many there are. The heading of the results has the page's title and the plugin's id. Commands and sessions that fit well stand above them and looser matches below; several plugins stand in the order of their ids. Don't rely on the order, it can change.
+
+When the worker starts again, as after an update, the palette opens none of its results any more and asks the new one for the same text.
+
+Choosing a result opens the page with its `link`. In the terminal app, a page with a [terminal view](#terminal-view) opens there and [gets the link from its worker](#links-to-a-terminal-view). A page without a terminal view opens in the browser.
 
 ### Phone notifications
 
