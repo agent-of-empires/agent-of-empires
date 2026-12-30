@@ -164,7 +164,6 @@ export function ContentSplit({
                   role: "dialog",
                   "aria-modal": true,
                   "aria-label": "Panels",
-                  "data-pane-sheet": true,
                   tabIndex: -1,
                   "data-testid": "right-dock-sheet",
                 }

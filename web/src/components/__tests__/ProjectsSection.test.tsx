@@ -74,8 +74,9 @@ describe("ProjectsSection", () => {
     expect(h.onCreateSession).toHaveBeenCalledWith("/work/alpha");
   });
 
-  it("disables project row actions for read-only viewers", () => {
+  it("hides add and disables create for read-only viewers", () => {
     const h = renderSection({ readOnly: true });
+    expect(screen.queryByTestId("sidebar-projects-add")).toBeNull();
     expect(screen.getByTestId("sidebar-project-row").getAttribute("aria-keyshortcuts")).toBeNull();
     fireEvent.click(screen.getByTitle("New session in alpha"));
     expect(h.onCreateSession).not.toHaveBeenCalled();

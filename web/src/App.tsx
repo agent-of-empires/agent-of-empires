@@ -168,7 +168,7 @@ import { reportFeatureUse, type FeatureUse } from "./lib/featureUse";
 import { autoResumeSettingsHref } from "./lib/autoResumeSettingsHref";
 import { agentDefaultsHref } from "./lib/agentModelDefault";
 import { getClientCapabilities } from "./lib/clientCapabilities";
-import { onDaemonChanged, useServerDown } from "./lib/connectionState";
+import { onDaemonChanged } from "./lib/connectionState";
 import { createAboutRequests } from "./lib/aboutRequests";
 import { ABOUT_RETRY_DELAYS_MS, fetchAboutOnce, fetchAboutRetrying } from "./lib/serverAbout";
 import { normalizeProjectPathKey } from "./lib/registeredProjects";
@@ -622,9 +622,6 @@ const SWITCH_VIEW_SURFACES_RETRIES = 2;
 
 const noop = (): void => {};
 
-/** Whether a dialog covering the page is on screen. A pane's sheet leaves the rest usable and keeps its draft. */
-const dialogShown = () => shownModals().some((modal) => !modal.hasAttribute("data-pane-sheet"));
-
 // "snooze" opens the picker, counted when a duration is picked; trash and restore are core.
 const SESSION_STATE_FEATURE: Partial<Record<SessionStateAction, FeatureUse>> = {
   pin: "pin_toggle",
@@ -878,8 +875,6 @@ function AppContent({
   // client; the capability flags gate the terminal/diff panes, project
   // management, the wizard, and settings from one place. See #7.
   const caps = useMemo(() => getClientCapabilities(serverAbout), [serverAbout]);
-  const serverDown = useServerDown();
-  const canChangeProjects = caps.canManageProjects && !caps.readOnly && !serverDown;
 
   const sidebar = useSidebarModel({
     workspaces,
@@ -1169,12 +1164,6 @@ function AppContent({
   const tips = useTips();
   const { close: closeTips } = tips;
   const [showPalette, setShowPalette] = useState(false);
-  // Read before the palette mounts: a dialog already up keeps its draft, so the palette offers no second form.
-  const [dialogUnderPalette, setDialogUnderPalette] = useState(false);
-  const openPalette = useCallback(() => {
-    setDialogUnderPalette(dialogShown());
-    setShowPalette(true);
-  }, []);
   // Warm the palette chunk 2 s after mount so the first shortcut press opens it at once.
   useEffect(() => {
     const id = window.setTimeout(() => void loadCommandPalette().catch(() => {}), 2000);
@@ -2199,29 +2188,9 @@ function AppContent({
 
   const [projectForm, setProjectForm] = useState<{ editProject: ProjectInfo | null; profile: string } | null>(null);
   const handleAddProject = useCallback(() => {
-    if (dialogShown()) return;
     const profile = requireProjectProfile();
-    if (!profile) return;
-    // Flushed, so the sheet hands focus back before the form mounts, and the launcher then takes it for the form to
-    // return to.
-    if (rightSheetOpen) {
-      const launcher = document.activeElement;
-      flushSync(() => setDockCollapsed("right", true));
-      if (launcher instanceof HTMLElement) launcher.focus();
-    }
-    setProjectForm((current) => current ?? { editProject: null, profile });
-  }, [requireProjectProfile, rightSheetOpen, setDockCollapsed]);
-  const addProject = canChangeProjects ? handleAddProject : undefined;
-  let projectSaveBlocked: string | undefined;
-  if (serverDown) {
-    projectSaveBlocked = "Disconnected. Your changes stay here, and you can save once the dashboard reconnects.";
-  } else if (!canChangeProjects) {
-    projectSaveBlocked = "This dashboard can no longer change projects, so this can't be saved.";
-  } else if (!projectsReady) {
-    projectSaveBlocked = "Saving is paused until the project list loads. Your changes stay here.";
-  } else if (projectForm && projectForm.profile !== projectProfile) {
-    projectSaveBlocked = `The dashboard is now on another profile. Your changes stay here, and you can save once it is back on "${projectForm.profile}".`;
-  }
+    if (profile) setProjectForm({ editProject: null, profile });
+  }, [requireProjectProfile]);
   const handleEditProject = useCallback(
     (project: ProjectInfo) => {
       const profile = requireProjectProfile();
@@ -2745,8 +2714,7 @@ function AppContent({
         onSettings: () => (showSettings ? handleCloseSettings() : handleOpenSettings()),
         onPalette: () => {
           setPaletteQuery("");
-          if (showPalette) setShowPalette(false);
-          else openPalette();
+          setShowPalette((p) => !p);
         },
         onToggleSidebar: focusMode ? noop : () => setSidebarOpen((o) => !o),
         onToggleRightPanel: () => toggleRightDock(),
@@ -2776,7 +2744,6 @@ function AppContent({
         handleNewScratch,
         handleFocusSidebar,
         focusMode,
-        openPalette,
       ],
     ),
     // New session and scratch wait for the read-only answer, so a key before it would be dropped.
@@ -2949,7 +2916,6 @@ function AppContent({
     readOnly: caps.readOnly,
     onNewSession: handleNewSession,
     onNewScratch: handleNewScratch,
-    onAddProject: dialogUnderPalette ? undefined : addProject,
     onSelectSession: handleSelectSession,
     onSessionStateAction: handleSessionStateAction,
     onToggleDiff: toggleDiff,
@@ -3733,7 +3699,7 @@ function AppContent({
       activeWorkspace={activeWorkspace}
       activeSession={activeSession ?? null}
       onToggleSidebar={handleToggleSidebar}
-      onOpenPalette={openPalette}
+      onOpenPalette={() => setShowPalette(true)}
       terminal={
         pageTerminals
           ? { open: homeTerminal.shown, onToggle: () => homeTerminal.toggle(), buttonRef: homeTerminal.toggleRef }
@@ -3879,7 +3845,7 @@ function AppContent({
                     }}
                     onRefresh={refreshSessions}
                     onCreateSession={handleCreateSession}
-                    onOpenPalette={openPalette}
+                    onOpenPalette={() => setShowPalette(true)}
                     onPinProject={projectsReady ? handlePinProject : undefined}
                     onUnpinProject={projectsReady ? handleUnpinProject : undefined}
                     onEditProjectSettings={handleEditProjectSettings}
@@ -3893,7 +3859,7 @@ function AppContent({
                       // CityHall gets no plugin entries.
                       (caps.cityhall || pluginPages !== null)
                     }
-                    onAddProject={addProject}
+                    onAddProject={handleAddProject}
                     onEditProject={handleEditProject}
                     onRemoveProject={handleRemoveProject}
                     onSettings={handleOpenSettings}
@@ -4067,7 +4033,6 @@ function AppContent({
                 <ProjectFormModal
                   initial={projectForm.editProject}
                   profile={projectForm.profile}
-                  blocked={projectSaveBlocked}
                   onClose={() => setProjectForm(null)}
                   onSaved={() => refreshProjects()}
                 />

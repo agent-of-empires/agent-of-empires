@@ -17,8 +17,6 @@ export function tabStops(root: HTMLElement): HTMLElement[] {
   return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
     (el) =>
       el.tabIndex >= 0 &&
-      // Also true under a disabled fieldset, which the selector cannot see.
-      !el.matches(":disabled") &&
       !el.closest("[hidden], [inert]") &&
       (el.checkVisibility?.({ visibilityProperty: true }) ?? true) &&
       !(el instanceof HTMLInputElement && el.type === "radio" && !radioStop(el, root)),

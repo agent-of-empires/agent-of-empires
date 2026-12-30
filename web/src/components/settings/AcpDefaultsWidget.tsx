@@ -142,7 +142,7 @@ function AgentDefaultsCard({
         <span className="flex items-baseline gap-1.5">
           {agent.lifecycle?.state === "deprecated" && (
             <span
-              className="font-mono text-[11px] md:text-meta text-status-warning-text"
+              className="font-mono text-[11px] md:text-meta text-status-warning"
               data-testid={`acp-defaults-deprecated-${agent.name}`}
             >
               deprecated

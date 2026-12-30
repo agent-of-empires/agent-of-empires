@@ -103,7 +103,7 @@ export function ConfirmCreateDialog({
     <Dialog
       id={`${id}-dialog`}
       title={title}
-      titleClassName="text-status-warning-text"
+      titleClassName="text-status-warning"
       rootRef={dialogRef}
       rootTabIndex={-1}
       noBareShortcuts

@@ -1,5 +1,5 @@
-import { useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
-import { shownModals, useFocusTrap } from "../hooks/useFocusTrap";
+import { useEffect, useId, useRef, useState } from "react";
+import { useFocusTrap } from "../hooks/useFocusTrap";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type { AgentInfo, McpAccessChoice, ProjectInfo } from "../lib/types";
 import { createProject, fetchAgents, fetchSettings, projectTarget, updateProject } from "../lib/api";
@@ -21,8 +21,6 @@ interface Props {
   onClose: () => void;
   /** Refresh the registry before closing after a commit. */
   onSaved: () => void | Promise<void>;
-  /** Why nothing can be saved right now. The draft stays. */
-  blocked?: string;
 }
 
 const fieldClass = INPUT;
@@ -49,14 +47,7 @@ const SCOPE_LABEL = { global: "Global (all profiles)", profile: "Profile-only" }
 
 const asBool = (v: unknown): boolean | undefined => (typeof v === "boolean" ? v : undefined);
 
-export function ProjectFormModal({ initial, profile, onClose, onSaved, blocked }: Props) {
-  const dialogRef = useRef<HTMLDivElement>(null);
-  useFocusTrap(() => dialogRef.current, { restoreFocus: true });
-  useLayoutEffect(() => {
-    // Move focus into the dialog without bringing up the software keyboard.
-    if (!hasFinePointer()) dialogRef.current?.focus();
-  }, []);
-  const pathId = useId();
+export function ProjectFormModal({ initial, profile, onClose, onSaved }: Props) {
   const isEdit = initial != null;
   const [path, setPath] = useState(initial?.path ?? "");
   const [name, setName] = useState(initial?.name ?? "");
@@ -130,25 +121,6 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved, blocked }
   const dialogRef = useRef<HTMLDivElement>(null);
   // Closing hands focus back to whatever opened the form.
   useFocusTrap(() => dialogRef.current, { restoreFocus: true });
-
-  const onEscape = useEffectEvent((e: KeyboardEvent) => {
-    if (e.key !== "Escape" || e.isComposing) return;
-    // A dialog or an open list above the form takes Escape itself.
-    if (shownModals().at(-1) !== dialogRef.current) return;
-    if (
-      e.target instanceof Element &&
-      e.target.closest('[data-owns-escape="open"], [aria-expanded="true"][data-owns-escape]')
-    )
-      return;
-    // Kept from the app's shortcut, which would close what is behind the form.
-    e.stopPropagation();
-    if (!e.repeat) close();
-  });
-  useEffect(() => {
-    // On window, so this runs before the app's capture listener on document.
-    window.addEventListener("keydown", onEscape, true);
-    return () => window.removeEventListener("keydown", onEscape, true);
-  }, []);
 
   const handleSubmit = async () => {
     if (isEdit) {
@@ -224,26 +196,19 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved, blocked }
       rootRef={dialogRef}
       title={isEdit ? `Edit project '${initial.name}'` : "Add project"}
       describedBy={false}
-      rootRef={dialogRef}
-      rootTabIndex={-1}
       panelClassName="md:w-[32rem] md:max-h-[90vh]"
       onDismiss={close}
       footer={
         <>
           {isEdit && <span className="mr-auto text-sm text-text-secondary">Scope: {SCOPE_LABEL[scope]}</span>}
           <CancelButton onClick={close} disabled={submitting} />
-          <ConfirmButton onClick={handleSubmit} disabled={(!isEdit && !path.trim()) || submitting || !!blocked}>
+          <ConfirmButton onClick={handleSubmit} disabled={(!isEdit && !path.trim()) || submitting}>
             {isEdit ? (submitting ? "Saving…" : "Save") : submitting ? "Adding…" : "Add"}
           </ConfirmButton>
         </>
       }
     >
       <div className="flex flex-col gap-6">
-        {blocked && (
-          <p role="status" className="text-[15px] md:text-sm text-status-warning-text">
-            {blocked}
-          </p>
-        )}
         {error && (
           <div className="rounded-lg bg-status-error/10 p-3">
             <p className="text-[15px] md:text-sm text-status-error">{error}</p>
@@ -252,12 +217,9 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved, blocked }
 
         <div className={GROUP}>
           <div className={FIELD}>
-            <label htmlFor={pathId} className={labelClass}>
-              Path
-            </label>
+            <label className={labelClass}>Path</label>
             {isEdit ? (
               <input
-                id={pathId}
                 type="text"
                 value={path}
                 disabled
@@ -268,7 +230,6 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved, blocked }
               <>
                 <div className="flex gap-2">
                   <input
-                    id={pathId}
                     type="text"
                     autoFocus={hasFinePointer()}
                     value={path}
@@ -477,12 +438,7 @@ export function ProjectFormModal({ initial, profile, onClose, onSaved, blocked }
           onChange={setPluginDraft}
         />
 
-        {/* These save as they are clicked, so they stop with the Save button. */}
-        {isEdit && (
-          <fieldset disabled={!!blocked} className="min-w-0">
-            <McpToggles scope={{ layer: "project", project: initial.path, profile }} />
-          </fieldset>
-        )}
+        {isEdit && <McpToggles scope={{ layer: "project", project: initial.path, profile }} />}
       </div>
     </Dialog>
   );

@@ -3,7 +3,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { useProjects } from "../useProjects";
-import { noteDaemonChanged } from "../../lib/connectionState";
 
 afterEach(() => {
   cleanup();
@@ -46,34 +45,6 @@ describe("served project registry", () => {
     });
     expect(result.current.profile).toBe("renamed");
     expect(result.current.projects.map((p) => p.path)).toEqual(["/renamed"]);
-  });
-
-  it("retries a read that failed after the daemon changed", async () => {
-    vi.useFakeTimers();
-    let fail = false;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) =>
-        url === "/api/about"
-          ? new Response(JSON.stringify({ profile: "alpha" }), { status: fail ? 503 : 200 })
-          : new Response("[]", { status: 200 }),
-      ),
-    );
-    const { result } = renderHook(() => useProjects());
-    await act(() => vi.advanceTimersByTimeAsync(0));
-    expect(result.current.ready).toBe(true);
-
-    fail = true;
-    await act(async () => {
-      noteDaemonChanged();
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(result.current.ready).toBe(false);
-
-    fail = false;
-    await act(() => vi.advanceTimersByTimeAsync(5000));
-    expect(result.current.ready).toBe(true);
-    vi.useRealTimers();
   });
 
   it("rejects superseded profile reads and retains an acknowledged registry until the profile changes", async () => {

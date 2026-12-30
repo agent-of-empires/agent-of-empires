@@ -263,25 +263,6 @@ describe("ProjectFormModal", () => {
         />,
       );
 
-    it("leaves Escape to a list entry being typed", async () => {
-      mockSchema.mockResolvedValue([{ ...field, widget: { kind: "list" } }]);
-      const onClose = vi.fn();
-      render(
-        <ProjectFormModal
-          profile="served"
-          initial={{ name: "extra", path: "/repo/extra", scope: "global", pinned: false }}
-          onClose={onClose}
-          onSaved={() => {}}
-        />,
-      );
-      fireEvent.click(await screen.findByRole("button", { name: "+ Add" }));
-      const entry = document.activeElement!;
-      expect(entry.tagName).toBe("INPUT");
-      fireEvent.keyDown(entry, { key: "Escape" });
-      expect(entry.isConnected).toBe(false);
-      expect(onClose).not.toHaveBeenCalled();
-    });
-
     it.each(["global", "profile"] as const)(
       "PATCHes a changed %s project value at the HTTP boundary",
       async (scope) => {

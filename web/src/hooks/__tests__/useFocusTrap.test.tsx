@@ -23,9 +23,6 @@ function Modal() {
       <button>last</button>
       <input type="radio" name="unpicked" aria-label="unpicked first" />
       <input type="radio" name="unpicked" aria-label="unpicked second" />
-      <fieldset disabled>
-        <button>disabled by its fieldset</button>
-      </fieldset>
     </div>
   );
 }

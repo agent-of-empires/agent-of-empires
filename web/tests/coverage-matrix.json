@@ -1104,8 +1104,7 @@
         "tests/plugin-settings.spec.ts",
         "tests/plugins-installed.spec.ts",
         "src/components/settings/__tests__/PluginsSettings.test.tsx",
-        "src/components/settings/installedPlugins.test.ts",
-        "tests/warning-pills.spec.ts"
+        "src/components/settings/installedPlugins.test.ts"
       ],
       "components": [
         "web/src/App.tsx",
@@ -2261,8 +2260,7 @@
         "src/components/session-wizard/__tests__/CreateFailureBox.test.tsx",
         "src/components/__tests__/Toasts.test.tsx",
         "src/hooks/__tests__/useWizardReopen.test.tsx",
-        "src/components/__tests__/DialogLoading.test.tsx",
-        "tests/warning-pills.spec.ts"
+        "src/components/__tests__/DialogLoading.test.tsx"
       ],
       "components": [
         "web/src/components/DirectoryBrowser.tsx",
@@ -5580,7 +5578,7 @@
       "id": "acp.compaction-reminder-banner",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/acp/CompactionReminderBanner.test.tsx", "tests/needs-you-colours.spec.ts"],
+      "specs": ["src/components/acp/CompactionReminderBanner.test.tsx"],
       "components": ["web/src/components/acp/CompactionReminderBanner.tsx"]
     },
     {
@@ -6254,7 +6252,7 @@
       "id": "story.projects-add",
       "kind": "live-playwright",
       "risk": "medium",
-      "specs": ["tests/live/acp-stories/projects.spec.ts", "tests/sidebar-view.spec.ts", "tests/focus-mode.spec.ts"],
+      "specs": ["tests/live/acp-stories/projects.spec.ts", "tests/sidebar-view.spec.ts"],
       "components": ["web/src/components/ProjectsSection.tsx", "web/src/components/ProjectFormModal.tsx"]
     },
     {

@@ -175,7 +175,6 @@ export function TerminalComposeSheet({
         role="dialog"
         aria-modal="true"
         aria-label={`Compose a message to ${title}`}
-        data-pane-sheet
         onKeyDown={onKeyDown}
         className={`relative flex flex-col gap-2 px-3 pb-3 ${SHEET}`}
       >

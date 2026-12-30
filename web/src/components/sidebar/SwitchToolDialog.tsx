@@ -141,7 +141,7 @@ export function SwitchToolDialog({
               <label
                 key={a.name}
                 className={`${picked === a.name ? CHOICE_SELECTED : CHOICE} flex items-center gap-2 ${
-                  current ? "cursor-not-allowed" : "cursor-pointer"
+                  current ? "cursor-not-allowed opacity-60" : "cursor-pointer"
                 }`}
               >
                 <input
@@ -151,16 +151,15 @@ export function SwitchToolDialog({
                   data-testid={`switch-tool-option-${a.name}`}
                   checked={picked === a.name}
                   disabled={current || busy}
-                  className={current ? "opacity-60" : undefined}
                   onChange={() => setPicked(a.name)}
                 />
-                <span className={current ? "opacity-60" : undefined}>{a.display_name}</span>
+                <span>{a.display_name}</span>
                 {a.lifecycle?.state === "deprecated" && (
-                  <span className="text-status-warning-text" data-testid={`switch-tool-deprecated-${a.name}`}>
+                  <span className="text-status-warning" data-testid={`switch-tool-deprecated-${a.name}`}>
                     (deprecated)
                   </span>
                 )}
-                {current && <span className="text-text-secondary opacity-60">(current)</span>}
+                {current && <span className="text-text-secondary">(current)</span>}
               </label>
             );
           })}

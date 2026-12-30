@@ -47,12 +47,12 @@ describe("SystemHealthStrip", () => {
 
     const cases: Array<[SystemHealth["status"], string]> = [
       ["ok", "text-status-running"],
-      ["warn", "text-status-warning-text"],
+      ["warn", "text-status-warning"],
       ["critical", "text-status-error"],
     ];
     for (const [status, expected] of cases) {
       const { unmount } = render(<Strip health={health({ status })} />);
-      expect(screen.getByText(/^Mem /).classList.contains(expected)).toBe(true);
+      expect(screen.getByText(/^Mem /).className).toContain(expected);
       unmount();
     }
 

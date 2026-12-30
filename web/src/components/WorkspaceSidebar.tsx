@@ -120,7 +120,7 @@ interface Props {
   projects?: ProjectInfo[];
   /** Sessions, Projects and plugin entries are all there, so a saved filter can be checked against them. */
   listsLoaded?: boolean;
-  onAddProject?: () => void;
+  onAddProject: () => void;
   onEditProject: (project: ProjectInfo) => void;
   onRemoveProject: (group: RepoGroup) => void;
   onSettings: () => void;
@@ -482,7 +482,6 @@ export function WorkspaceSidebar(props: Props) {
               onNewGroup={() => setNewGroupOpen(true)}
               newGroupDisabled={offline}
               newGroupLocked={!!readOnly}
-              onAddProject={props.onAddProject}
               // Gated as the Projects section's + is.
               onAddProject={(props.canManageProjects ?? true) && !readOnly && !offline ? props.onAddProject : undefined}
               pluginSorts={pluginSorts}
@@ -740,7 +739,7 @@ export function WorkspaceSidebar(props: Props) {
             // takes the focus first, and the palette's input then takes it over with the keyboard already up.
             <input
               ref={searchPrimerRef}
-              data-focus-primer="sidebar-search-pill"
+              data-focus-primer
               aria-hidden="true"
               tabIndex={-1}
               className="md:hidden fixed top-0 left-0 w-px h-px opacity-0 pointer-events-none text-[16px]"

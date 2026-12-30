@@ -45,28 +45,6 @@ test("a picked file opens as a tab beside the Agent, which keeps it until closed
   await expect(page.locator('[data-term="agent"]').first()).toBeVisible();
 });
 
-test("adding a project closes the dock sheet and keeps the picked file", async ({ page }) => {
-  await page.route(/\/api\/projects(?:\?.*)?$/, (route) =>
-    route.fulfill({ json: [{ path: "/tmp/saved", name: "saved", scope: "global" }] }),
-  );
-  await page.setViewportSize({ width: 1000, height: 720 });
-  await openDiffSession(page);
-  await openDiffFile(page, "example.ts");
-  await page.getByTestId("right-dock-toggle").click();
-  const sheet = page.getByRole("dialog", { name: "Panels" });
-  await expect(sheet).toBeVisible();
-
-  const plus = page.getByTestId("sidebar-projects-add");
-  await plus.click();
-  const form = page.getByRole("dialog", { name: "Add project" });
-  await expect(form.getByRole("textbox", { name: "Path" })).toBeFocused();
-  await expect(sheet).toHaveCount(0);
-  await page.keyboard.press("Escape");
-  await expect(form).toHaveCount(0);
-  await expect(page.getByTestId("main-view-tab-file")).toHaveAttribute("aria-selected", "true");
-  await expect(plus).toBeFocused();
-});
-
 test("between md and 1100px the dock is a sheet that Escape and the backdrop close", async ({ page }) => {
   await page.setViewportSize({ width: 1000, height: 720 });
   await openDiffSession(page);

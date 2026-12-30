@@ -2,12 +2,11 @@
 // payloads, poll adoption and the order arithmetic are unit-tested in src/hooks/__tests__/useSidebarModel.test.tsx;
 // these cover the browser-only parts: dragging and polling.
 
-import { test, expect, pressShortcut, waitForResponseBody } from "./helpers/mockedTest";
+import { test, expect } from "./helpers/mockedTest";
 import type { Page } from "@playwright/test";
 import { installSidebarMocks, workspaceId, type MockSessionInput } from "./helpers/sidebarMocks";
-import { dragRow, openMobileSidebar, readVisibleSessionTitles } from "./helpers/sidebar";
+import { dragRow, readVisibleSessionTitles } from "./helpers/sidebar";
 import { sessionResponse } from "./helpers/sessions";
-import { iPhone13 } from "./helpers/viewports";
 
 const TOGGLE = "[data-testid='sidebar-view-toggle']";
 const WRAPPERS = "[aria-roledescription='Press and hold to reorder']";
@@ -210,13 +209,6 @@ test.describe("shared sidebar view (#5896)", () => {
         await expect(newGroup).toHaveAccessibleDescription(reason);
       }
       expect(handle.viewPatches).toEqual([]);
-      await expect(menu.getByRole("menuitem", { name: "+ Add project…" })).toHaveCount(0);
-      await page.keyboard.press("Escape");
-      await expect(menu).toHaveCount(0);
-      await pressShortcut(page, "ControlOrMeta+k");
-      const palette = page.getByRole("dialog", { name: "Command palette" });
-      await expect(palette.getByRole("option", { name: "Go to dashboard" })).toBeVisible();
-      await expect(palette.getByRole("option", { name: "Add project", exact: true })).toHaveCount(0);
     });
   }
 
@@ -244,175 +236,25 @@ test.describe("shared sidebar view (#5896)", () => {
   });
 });
 
-test("registers the first project from the palette, with the same form available under New group", async ({ page }) => {
 test("the first Project is added from List options, which gets focus back", async ({ page }) => {
   const project = { path: "/tmp/repo", name: "repo", scope: "global" };
   let registered = false;
   await page.route(/\/api\/projects(?:\?.*)?$/, (route) => {
     if (route.request().method() === "GET") return route.fulfill({ json: registered ? [project] : [] });
-    expect(route.request().postDataJSON()).toMatchObject({ path: project.path, scope: "global", profile: "default" });
     registered = true;
     return route.fulfill({ status: 201, json: project });
   });
   await open(page, { sessions: [] });
-  await waitForResponseBody(page, "/api/projects");
   const section = page.getByTestId("sidebar-projects-section");
   await expect(section).toHaveCount(0);
 
   const toggle = page.locator(TOGGLE);
-  await toggle.press("Enter");
-  const menu = page.getByRole("menu", { name: "List options" });
-  await menu.getByRole("menuitem", { name: "+ New group…" }).press("ArrowDown");
-  await expect(menu.getByRole("menuitem", { name: "+ Add project…" })).toBeFocused();
-  await page.keyboard.press("Enter");
   await toggle.click();
   await page.getByRole("menuitem", { name: "+ Add project…" }).click();
   const dialog = page.getByRole("dialog", { name: "Add project" });
-  const path = dialog.getByRole("textbox", { name: "Path" });
-  await expect(path).toBeFocused();
-  await expect(menu).toHaveCount(0);
-  await dialog.getByRole("button", { name: "Cancel" }).click();
-  await expect(toggle).toBeFocused();
-
-  await pressShortcut(page, "ControlOrMeta+k");
-  const palette = page.getByRole("dialog", { name: "Command palette" });
-  const actions = palette.getByRole("group", { name: "Actions", exact: true });
-  const add = actions.getByRole("option", { name: "Add project", exact: true });
-  await expect(add).toBeVisible();
-  const titles = await actions.getByRole("option").allTextContents();
-  expect(titles[titles.findIndex((title) => title.startsWith("New scratch session")) + 1]).toBe("Add project");
-  const search = palette.getByRole("combobox");
-  await expect(search).toBeFocused();
-  await search.fill("add project");
-  await expect(add).toHaveAttribute("aria-selected", "true");
-  await search.press("Enter");
-  await expect(palette).toHaveCount(0);
-  await expect(path).toBeFocused();
-  await path.fill(project.path);
   await dialog.getByRole("textbox", { name: "Path" }).fill(project.path);
   await dialog.getByRole("button", { name: "Add", exact: true }).click();
-  await expect(dialog).toHaveCount(0);
   await expect(toggle).toBeFocused();
-  await expect(section.getByTestId("sidebar-projects-add")).toBeVisible();
   await section.getByTestId("sidebar-projects-toggle").click();
   await expect(section.getByTestId("sidebar-project-row")).toContainText(project.name);
-});
-
-test("the palette cannot replace an open project edit draft", async ({ page }) => {
-  await page.route(/\/api\/projects(?:\?.*)?$/, (route) =>
-    route.fulfill({ json: [{ path: "/tmp/saved", name: "saved", scope: "global" }] }),
-  );
-  await open(page, { sessions: [] });
-  await page.getByTestId("sidebar-projects-toggle").click();
-  await page.getByTestId("sidebar-project-row").click({ button: "right" });
-  await page.getByTestId("sidebar-project-context-menu-edit").click();
-  const edit = page.getByRole("dialog", { name: "Edit project 'saved'" });
-  await edit.getByRole("button", { name: "More options for new sessions in this project" }).click();
-  const branch = edit.getByPlaceholder("Global default, then the repo's");
-  await branch.fill("draft-branch");
-
-  await pressShortcut(page, "ControlOrMeta+k");
-  const palette = page.getByRole("dialog", { name: "Command palette" });
-  await expect(palette.getByRole("combobox")).toBeFocused();
-  await expect(palette.getByRole("option", { name: "Add project", exact: true })).toHaveCount(0);
-  await page.keyboard.press("Escape");
-  await expect(palette).toHaveCount(0);
-  await expect(branch).toHaveValue("draft-branch");
-});
-
-test("the palette leaves project registration out over another dialog's draft", async ({ page }) => {
-  await open(page);
-  await page.locator(TOGGLE).click();
-  await page.getByRole("menuitem", { name: "+ New group…" }).click();
-  await expect(page.getByTestId("new-group-name")).toBeFocused();
-  await pressShortcut(page, "ControlOrMeta+k");
-  const palette = page.getByRole("dialog", { name: "Command palette" });
-  await expect(palette.getByRole("combobox")).toBeFocused();
-  await expect(palette.getByRole("option", { name: "Add project", exact: true })).toHaveCount(0);
-});
-
-test("an open project draft outlives a disconnect and a profile switch, and saves only when both are back", async ({
-  page,
-}) => {
-  let profile = "default";
-  let epoch = "mock-runtime";
-  let down = false;
-  await open(page, { sessions: [] });
-  // Registered after the sidebar mocks, whose own answers they replace.
-  await page.route("**/api/about", (route) => route.fulfill({ json: { read_only: false, profile } }));
-  await page.route(/\/api\/sessions(?:\?.*)?$/, (route) =>
-    down
-      ? route.fulfill({ status: 503, json: { error: "offline" } })
-      : route.fulfill({
-          headers: { "aoe-runtime-epoch": epoch, "aoe-runtime-revision": "1" },
-          json: { sessions: [], workspace_ordering: [] },
-        }),
-  );
-  await page.locator(TOGGLE).click();
-  await page.getByRole("menuitem", { name: "+ Add project…" }).click();
-  const form = page.getByRole("dialog", { name: "Add project" });
-  const path = form.getByRole("textbox", { name: "Path" });
-  const save = form.getByRole("button", { name: "Add", exact: true });
-  await path.fill("/tmp/draft");
-  await expect(save).toBeEnabled();
-
-  down = true;
-  await expect(form.getByRole("status")).toContainText("Disconnected", { timeout: 10_000 });
-  await expect(save).toBeDisabled();
-
-  [down, profile, epoch] = [false, "other", "second"];
-  await expect(form.getByRole("status")).toContainText('back on "default"', { timeout: 10_000 });
-  await expect(save).toBeDisabled();
-
-  [profile, epoch] = ["default", "third"];
-  await expect(save).toBeEnabled({ timeout: 10_000 });
-  await expect(path).toHaveValue("/tmp/draft");
-});
-
-test.describe("on a phone", () => {
-  test.use(iPhone13);
-
-  test("adding a project from the drawer focuses the dialog, not a text field", async ({ page }) => {
-    await installSidebarMocks(page, { sessions });
-    await page.goto("/");
-    await openMobileSidebar(page);
-    const toggle = page.locator(TOGGLE);
-    await toggle.tap();
-    await page.getByRole("menuitem", { name: "+ Add project…" }).tap();
-    const dialog = page.getByRole("dialog", { name: "Add project" });
-    await expect(dialog).toBeFocused();
-    await dialog.getByRole("button", { name: "Cancel" }).tap();
-    await expect(toggle).toBeFocused();
-
-    const search = page.getByTestId("sidebar-search-pill");
-    await search.tap();
-    await page.getByRole("option", { name: "Add project", exact: true }).tap();
-    await expect(dialog).toBeFocused();
-    await dialog.getByRole("button", { name: "Cancel" }).tap();
-    await expect(search).toBeFocused();
-  });
-});
-
-test("losing the daemon hides project registration in the open palette and the sidebar", async ({ page }) => {
-  await page.route(/\/api\/projects(?:\?.*)?$/, (route) =>
-    route.fulfill({ json: [{ path: "/tmp/saved", name: "saved", scope: "global" }] }),
-  );
-  await open(page, { sessions: [] });
-  const plus = page.getByTestId("sidebar-projects-add");
-  await expect(plus).toBeVisible();
-  await pressShortcut(page, "ControlOrMeta+k");
-  const palette = page.getByRole("dialog", { name: "Command palette" });
-  const add = palette.getByRole("option", { name: "Add project", exact: true });
-  await expect(add).toBeVisible();
-  await page.route(/\/api\/sessions(?:\?.*)?$/, (route) => route.fulfill({ status: 503, json: { error: "offline" } }));
-  await expect(page.getByText("Daemon unreachable. Reconnecting…")).toBeVisible({ timeout: 10_000 });
-  await expect(palette).toBeVisible();
-  await expect(add).toHaveCount(0);
-  await page.keyboard.press("Escape");
-  await expect(palette).toHaveCount(0);
-  await expect(plus).toHaveCount(0);
-  await page.locator(TOGGLE).click();
-  const menu = page.getByRole("menu", { name: "List options" });
-  await expect(menu).toBeVisible();
-  await expect(menu.getByRole("menuitem", { name: "+ Add project…" })).toHaveCount(0);
 });

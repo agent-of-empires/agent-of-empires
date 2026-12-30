@@ -36,20 +36,6 @@ describe("CommandPalette", () => {
     expect(perform).toHaveBeenCalledOnce();
   });
 
-  it("falls back to the view when the control a focus primer names is gone", () => {
-    const primer = document.body.appendChild(document.createElement("button"));
-    primer.dataset.focusPrimer = "gone";
-    const view = document.body.appendChild(document.createElement("div"));
-    view.dataset.focusFallback = "transcript";
-    view.tabIndex = -1;
-    primer.focus();
-    const { rerender } = open([action()]);
-    rerender(<CommandPalette open={false} onClose={() => {}} actions={[]} />);
-    expect(document.activeElement).toBe(view);
-    primer.remove();
-    view.remove();
-  });
-
   it("closes when the backdrop is clicked", () => {
     const onClose = vi.fn();
     open([action()], { onClose });

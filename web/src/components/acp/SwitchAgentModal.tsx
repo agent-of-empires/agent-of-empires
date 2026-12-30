@@ -227,7 +227,7 @@ export function SwitchAgentModal({
                 <li key={a.name}>
                   <label
                     className={`${selected === a.name ? CHOICE_SELECTED : CHOICE} flex items-start gap-3 ${
-                      isCurrent ? "cursor-not-allowed" : "cursor-pointer"
+                      isCurrent ? "cursor-not-allowed opacity-60" : "cursor-pointer"
                     }`}
                   >
                     <input
@@ -238,20 +238,20 @@ export function SwitchAgentModal({
                       onChange={() => {
                         if (!isCurrent) setSelected(a.name);
                       }}
-                      className={`mt-0.5 disabled:cursor-not-allowed ${isCurrent ? "opacity-60" : ""}`}
+                      className="mt-0.5 disabled:cursor-not-allowed"
                       disabled={submitting || isCurrent}
                     />
                     <span className="flex-1">
                       <span className="block text-[15px] md:text-sm">
-                        <span className={isCurrent ? "opacity-60" : undefined}>{agentName(a.name)}</span>
+                        {agentName(a.name)}
                         {isCurrent && (
-                          <span className="ml-2 text-xs md:text-meta text-text-muted opacity-60">
+                          <span className="ml-2 text-xs md:text-meta text-text-muted">
                             {rateLimited ? "current · limit reached" : "(current)"}
                           </span>
                         )}
                         {a.lifecycle?.state === "deprecated" && (
                           <span
-                            className="ml-2 text-xs md:text-meta text-status-warning-text"
+                            className="ml-2 text-xs md:text-meta text-status-warning"
                             data-testid={`switch-agent-deprecated-${a.name}`}
                           >
                             (deprecated)
@@ -259,9 +259,7 @@ export function SwitchAgentModal({
                         )}
                       </span>
                       {a.description !== agentName(a.name) && (
-                        <span className={`block text-meta text-text-secondary ${isCurrent ? "opacity-60" : ""}`}>
-                          {a.description}
-                        </span>
+                        <span className="block text-meta text-text-secondary">{a.description}</span>
                       )}
                     </span>
                   </label>
