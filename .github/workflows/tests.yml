@@ -600,6 +600,10 @@ jobs:
         timeout-minutes: 8
         with:
           node-version: '22'
+      - name: Install ACP shim deps
+        if: github.event_name != 'pull_request'
+        working-directory: acp-worker/test-shim
+        run: npm ci
       - name: Machine (GitHub-hosted)
         if: runner.environment == 'github-hosted'
         run: sysctl machdep.cpu.brand_string hw.ncpu hw.memsize
@@ -624,6 +628,19 @@ jobs:
         run: cargo nextest run --test integration -E 'test(cli_read_daemon::) | test(storage_concurrency::) | test(plugin_install::) | test(migration_pipeline::) | test(update_command::)' --no-fail-fast
       - name: Cargo test (macOS, acp live-daemon e2e)
         run: cargo nextest run --test e2e --no-tests=fail --no-capture -E 'test(acp_)'
+      - name: Cargo test (macOS, ACP integration)
+        if: github.event_name != 'pull_request'
+        run: cargo nextest run --test integration --no-tests=fail --no-fail-fast -E 'test(acp_)'
+      - name: Cargo test (macOS, lifecycle smoke)
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          terms=(new_session:: tool_sessions:: serve_lock:: autostart:: live_send archive_restore:: stop_confirm:: cli_c_locale_plain_output_survives_session_lifecycle)
+          for term in "${terms[@]}"; do
+            cargo test --test e2e -- --list "$term" | grep ': test$' >/dev/null \
+              || { echo "::error::no e2e tests match '$term'"; exit 1; }
+          done
+          cargo test --test e2e -- --test-threads=3 "${terms[@]}"
       # A login shell that a test leaves behind keeps one of the Mac's 511 terminals
       # until a restart.
       - name: End shells the tests left (self-hosted Mac)

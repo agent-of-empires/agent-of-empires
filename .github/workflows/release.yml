@@ -35,6 +35,8 @@ jobs:
     # dispatch) until njbrake approves in the Actions UI. The whole pipeline
     # waits here, so no build compute or release publish runs without sign-off.
     environment: release
+    outputs:
+      sha: ${{ steps.revision.outputs.sha }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -43,6 +45,10 @@ jobs:
           # softprops/action-gh-release using its own GITHUB_TOKEN. Skip the
           # default credential-persistence to shrink the token surface.
           persist-credentials: false
+
+      - name: Resolve release commit
+        id: revision
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Validate version matches tag
         run: |
@@ -87,8 +93,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/deny-advisories.yml
     with:
-      # RELEASE_REF; `env` is not available to a reusable workflow call.
-      ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
+      ref: ${{ needs.validate.outputs.sha }}
 
   build:
     needs: validate
@@ -97,13 +102,20 @@ jobs:
     uses: ./.github/workflows/build-binaries.yml
     with:
       self-hosted-mac: true
-      # RELEASE_REF; `env` is not available to a reusable workflow call.
-      ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
+      ref: ${{ needs.validate.outputs.sha }}
+
+  platform-tests:
+    needs: validate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/platform-tests.yml
+    with:
+      ref: ${{ needs.validate.outputs.sha }}
 
   release:
     name: Create Release
-    needs: [build, deny-advisories]
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.deny-advisories.result != 'failure' }}
+    needs: [build, deny-advisories, platform-tests]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.platform-tests.result == 'success' && needs.deny-advisories.result != 'failure' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
