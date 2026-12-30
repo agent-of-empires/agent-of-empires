@@ -467,6 +467,9 @@ async function handleRequest(msg) {
             },
           }
         : { ...INITIALIZE_RESULT, agentInfo: resolveAgentInfo() };
+      if (script.mcpCapabilities) {
+        result.agentCapabilities = { ...result.agentCapabilities, mcpCapabilities: script.mcpCapabilities };
+      }
       if (STEERING_ENABLED) {
         result._meta = { steering: { supported: true } };
       }
@@ -551,6 +554,9 @@ async function handleRequest(msg) {
         return;
       }
       const sessionId = params?.sessionId ?? makeSessionId();
+      if (method === "session/new") {
+        fakeDebug(`session/new sessionId=${sessionId} mcpServers=${JSON.stringify(params?.mcpServers ?? [])}`);
+      }
       // FAKE_ACP_COMMANDS: emit available_commands_update after session/new.
       const commandsJson = process.env.FAKE_ACP_COMMANDS;
       if (commandsJson) {

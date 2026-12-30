@@ -100,9 +100,6 @@ impl HomeView {
             sort_restore: None,
             sort_changes: 0,
             repository_order: Vec::new(),
-            observed_workspace_ordering: crate::session::load_workspace_ordering()
-                .map(|ordering| ordering.order)
-                .unwrap_or_default(),
             session_feed_reload_retry_at: None,
             session_feed_failed_cursor: None,
             canonical_metadata_lag: None,

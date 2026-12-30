@@ -82,25 +82,6 @@ fn main() -> Result<()> {
             .unwrap_or_default();
         return agent_of_empires::tui::run_vt_pipe(sock).map_err(Into::into);
     }
-    if helper == Some("__smart-rename") {
-        let mut args = argv[2..].iter();
-        let mut next = args.next().and_then(|value| value.to_str());
-        let force = next == Some("--force");
-        if force {
-            next = args.next().and_then(|value| value.to_str());
-        }
-        let profile = next.unwrap_or_default();
-        let session_id = args
-            .next()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default();
-        let _ = tokio::runtime::Runtime::new()?.block_on(
-            agent_of_empires::session::smart_rename::run_smart_rename_now(
-                profile, session_id, force,
-            ),
-        );
-        return Ok(());
-    }
 
     let mut cli = match Cli::try_parse_from(&argv) {
         Ok(cli) => cli,
