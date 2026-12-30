@@ -15,6 +15,7 @@ import {
   Archive,
   ArchiveRestore,
   Copy,
+  ExternalLink,
   FileDiff,
   FolderTree,
   Pin,
@@ -73,6 +74,8 @@ import { SCRATCH_GROUP_ID } from "./hooks/useRepoGroups";
 import { useSendFailures } from "./hooks/app/useSendFailures";
 import { useSidebarModel } from "./hooks/app/useSidebarModel";
 import { PluginUiProvider, usePluginPages, usePluginUiEntries } from "./lib/pluginUiContext";
+import { pluginLinkProps } from "./components/plugin/slotPayload";
+import { recordLinkLabel, sessionRecordLinks } from "./lib/pluginUi";
 import { buildPluginPageActions, buildPluginSearchGroups, pluginPagePath } from "./lib/pluginPages";
 import type { SidebarGroup } from "./lib/sidebarGroups";
 import { useProjects } from "./hooks/useProjects";
@@ -2869,6 +2872,10 @@ function AppContent({
           void writeClipboard(branch).then((ok) => (ok ? reportInfo("Branch copied") : reportError("Couldn't copy"))),
       });
     }
+    // The links the row menu lists for this Session, which a phone would otherwise reach only from its title.
+    for (const link of sessionRecordLinks(pluginUiEntries, s.id)) {
+      items.push({ id: link.key, label: recordLinkLabel(link), icon: ExternalLink, ...pluginLinkProps(link.url) });
+    }
     if (sessionActionEligible("switchView", s) || (deviceSurface.canChoose && !s.structured_view_off)) {
       // A pane (terminal runtime) waits for the surfaces read before offering, so a pending read
       // does not label a device-local switch as a runtime conversion.
@@ -2929,6 +2936,7 @@ function AppContent({
     deviceSurface.read,
     surface,
     handleSwitchView,
+    pluginUiEntries,
   ]);
 
   const commandActions = useCommandActions({

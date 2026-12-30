@@ -322,6 +322,8 @@ pub const AGENT_DISPLAY_NAME_MAX: usize = 40;
 pub const AGENT_PROFILE_LIST_MAX: usize = 32;
 pub const AGENT_PROFILE_STRING_MAX: usize = 128;
 pub const AGENT_PROFILE_REGEX_MAX: usize = 256;
+/// Bytes a profile regex may compile to.
+pub const AGENT_PROFILE_REGEX_SIZE_MAX: usize = 1 << 20;
 pub const AGENT_FREE_TEXT_LABELS_MAX: usize = 8;
 pub const AGENT_FREE_TEXT_SELECTED_MAX: usize = 4;
 pub const AGENT_MCP_TITLE_SEPARATOR_MAX: usize = 4;
@@ -380,6 +382,50 @@ pub struct AgentProfileDeclaration {
     pub sign_in: Option<AgentSignInDeclaration>,
     /// Hints shown for a startup error whose message contains `match`, ignoring case.
     pub startup_error_hints: Vec<AgentStartupErrorHint>,
+    /// The banner dropped from a terminal capture before auto-naming. Requires API 75. Left out
+    /// when unset, since an older Client refuses a preview with a field it does not know.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_banner: Option<AgentStartupBannerDeclaration>,
+}
+
+/// An agent's startup banner, as regexes matched ignoring case.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentStartupBannerDeclaration {
+    /// Nothing is dropped unless the captured text matches this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<String>,
+    /// Leading lines that match any of these are dropped.
+    pub lines: Vec<String>,
+}
+
+/// The compiled patterns of a startup banner.
+pub struct StartupBannerMatcher {
+    pub gate: Option<regex::Regex>,
+    pub lines: regex::RegexSet,
+}
+
+impl AgentStartupBannerDeclaration {
+    /// The compiled patterns, or the name of the field that does not compile.
+    pub fn matcher(&self) -> Result<StartupBannerMatcher, &'static str> {
+        let gate = self
+            .gate
+            .as_deref()
+            .map(|gate| {
+                regex::RegexBuilder::new(gate)
+                    .case_insensitive(true)
+                    .size_limit(AGENT_PROFILE_REGEX_SIZE_MAX)
+                    .build()
+            })
+            .transpose()
+            .map_err(|_| "gate")?;
+        let lines = regex::RegexSetBuilder::new(&self.lines)
+            .case_insensitive(true)
+            .size_limit(AGENT_PROFILE_REGEX_SIZE_MAX)
+            .build()
+            .map_err(|_| "lines")?;
+        Ok(StartupBannerMatcher { gate, lines })
+    }
 }
 
 /// How a user signs an agent in.
