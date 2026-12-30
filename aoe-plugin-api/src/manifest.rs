@@ -1587,12 +1587,22 @@ fn validate_agent_profile(
         );
         if lines_ok && gate_ok {
             if let Err(field) = banner.matcher() {
+                let invalid = banner
+                    .gate
+                    .iter()
+                    .chain(&banner.lines)
+                    .find_map(|pattern| Some((pattern, regex::Regex::new(pattern).err()?)));
+                let problem = match invalid {
+                    Some((pattern, error)) => {
+                        let error = error.to_string();
+                        let reason = error.lines().last().unwrap_or_default();
+                        format!("has an invalid pattern `{pattern}`: {reason}")
+                    }
+                    None => "must compile within 1 MiB".to_string(),
+                };
                 check(
                     false,
-                    format!(
-                        "agent_integrations[{i}].profile.startup_banner.{field} must compile \
-                         within 1 MiB"
-                    ),
+                    format!("agent_integrations[{i}].profile.startup_banner.{field} {problem}"),
                 );
             }
         }

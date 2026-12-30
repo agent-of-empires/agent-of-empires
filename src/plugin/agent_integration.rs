@@ -6751,7 +6751,7 @@ switches = ["--verbose", "--session"]
             let context = format!("case {index} {tool}");
             assert_eq!(resolved.source, source, "{context}");
             assert_eq!(resolved.profile.subagent_tool_names, names, "{context}");
-            let wire = to_wire(&resolved.profile, false);
+            let wire = to_wire(&resolved.profile);
             assert_eq!(wire.subagent_tool_names, names, "{context}");
         }
     }
@@ -6817,15 +6817,13 @@ switches = ["--verbose", "--session"]
             .is_empty());
 
         // The wire profile every endpoint serves goes through the same names.
-        let probes = crate::json_probe::Memo::default();
         let wire = |session: &crate::session::config::SessionConfig| {
-            crate::acp::agent_profiles::wire_for(
+            crate::acp::agent_profiles::to_wire(&client_profile(
                 registry.clone(),
                 &agents,
                 "fresh",
                 session,
-                &probes,
-            )
+            ))
         };
         assert!(wire(&session).subagent_tool_names.is_empty());
         assert!(wire(&session).free_text_options.is_none());

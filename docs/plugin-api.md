@@ -217,11 +217,11 @@ The dashboard runs `memory_path_regex` only over a path of at most 1024 characte
 
 A custom agent the user configures with the same name as a plugin's tool shadows that tool, so the plugin's profile does not apply to it.
 
-The declaration sets the client profile's presentation fields. One it omits takes the neutral default, not a value from the host's profile for that agent: lists are empty, flags are off, and an omitted or empty `mcp_prefixes` is `["mcp__"]`. A plugin that replaces a bundled fallback such as Claude therefore restates every presentation field it needs. `startup_banner` is the exception: a profile without it keeps the host's banner for that agent. Separately, the execution fields and the fullscreen probe come from the profile the daemon executes the session with, described below.
+The declaration sets the client profile's presentation fields. One it omits takes the neutral default, not a value from the host's profile for that agent: lists are empty, flags are off, and an omitted or empty `mcp_prefixes` is `["mcp__"]`. A plugin that replaces a bundled fallback such as Claude therefore restates every presentation field it needs. `startup_banner` is the exception: a profile without it keeps the host's banner for that agent. Separately, the execution fields come from the profile the daemon executes the session with, described below.
 
 The presentation fields only change the payload the web dashboard and TUI receive (`startup_banner` is not in it), and a profile never makes an agent reviewed.
 
-Lists hold at most 32 unique, nonempty, printable strings of at most 128 bytes; `memory_path_regex` is at most 256 bytes. The agent key, native config agent, MCP handling, silent-orphan grace floor, background job reporting and fullscreen probe are daemon-only and not declarable.
+Lists hold at most 32 unique, nonempty, printable strings of at most 128 bytes; `memory_path_regex` is at most 256 bytes. The agent key, native config agent, MCP handling, silent-orphan grace floor and background job reporting are daemon-only and not declarable.
 
 #### Help fields (API 74)
 
