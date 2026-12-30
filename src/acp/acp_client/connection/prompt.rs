@@ -986,34 +986,41 @@ impl Session {
     pub(super) async fn request_cancel(
         &self,
         scope: &Option<NativeRequestContext>,
-        turn: u64,
+        epoch: u64,
+        submitted_turn: Option<TurnIdentity>,
     ) -> AcpResult<(Instant, bool)> {
-        current_effect_wait(
-            scope.as_ref(),
-            self.control.is_some(),
-            &self.shared.connection_state,
-            || {
-                self.shared.terminal_claim.with_current_epoch(turn, || {
-                    let mut current = self.shared.cancel_deadline.lock().unwrap();
-                    match current.as_ref() {
-                        Some(grace) if grace.turn == turn => Some((grace.deadline, false)),
-                        Some(_) => None,
-                        None => {
-                            let deadline = Instant::now() + CANCEL_ESCALATION_GRACE;
-                            *current = Some(crate::acp::acp_client::CancelGrace {
-                                deadline,
-                                turn,
-                                scope: scope.clone(),
-                            });
-                            Some((deadline, true))
-                        }
+        let arm = || {
+            self.shared.terminal_claim.with_current_epoch(epoch, || {
+                if submitted_turn.is_some_and(|turn| self.shared.turns.current() != Some(turn)) {
+                    return None;
+                }
+                let mut current = self.shared.cancel_deadline.lock().unwrap();
+                match current.as_ref() {
+                    Some(grace) if grace.turn == epoch => Some((grace.deadline, false)),
+                    Some(_) => None,
+                    None => {
+                        let deadline = Instant::now() + CANCEL_ESCALATION_GRACE;
+                        *current = Some(crate::acp::acp_client::CancelGrace {
+                            deadline,
+                            turn: epoch,
+                            scope: scope.clone(),
+                        });
+                        Some((deadline, true))
                     }
-                })
-            },
-        )
-        .await?
-        .flatten()
-        .ok_or_else(|| acp_internal_error("NotIssued: cancellation turn was superseded".into()))
+                }
+            })
+        };
+        let native = self.control.is_some();
+        let state = &self.shared.connection_state;
+        let armed = if submitted_turn.is_some() {
+            super::command_loop::submitted_stop_effect_wait(scope.as_ref(), native, state, arm)
+                .await
+        } else {
+            current_effect_wait(scope.as_ref(), native, state, arm).await
+        };
+        armed?
+            .flatten()
+            .ok_or_else(|| acp_internal_error("NotIssued: cancellation turn was superseded".into()))
     }
 
     async fn reject_busy(
@@ -1106,10 +1113,15 @@ impl Session {
                     }
                     return Ok(Flow::Continue);
                 }
-                // An untargeted Cancel can certify the actor's exact turn at submission.
-                let local_stop = respond_to.is_some()
-                    && expect.is_none_or(|expected| expected == turn.identity)
+                // The initial intent was already matched to this prompt before this branch.
+                let local_stop = expect.is_none_or(|expected| expected == turn.identity)
                     && self.shared.turns.current() == Some(turn.identity);
+                if expect.is_some() && !local_stop {
+                    if let Some(reply) = respond_to {
+                        let _ = reply.send(Ok(CancelOutcome::Stale));
+                    }
+                    return Ok(Flow::Continue);
+                }
                 if let Some(outcome) = self.shared.turns.begin_cancel(expect).refusal() {
                     if let Some(reply) = respond_to {
                         let _ = reply.send(Ok(outcome));
@@ -1124,25 +1136,35 @@ impl Session {
                         }
                         return Ok(Flow::Continue);
                     }
-                }
-                let (deadline, newly_armed) =
-                    match self.request_cancel(&scope, turn.terminal_epoch).await {
-                        Ok(armed) => armed,
-                        Err(error) => {
-                            if !turn.flags.cancelling {
-                                self.shared.turns.release_cancel(Some(turn.identity));
-                            }
-                            if let Some(reply) = respond_to {
-                                let outcome = if expect.is_some() {
-                                    Ok(CancelOutcome::Requested)
-                                } else {
-                                    Err(control_write_failed(&error))
-                                };
-                                let _ = reply.send(outcome);
-                            }
-                            return Ok(Flow::Continue);
+                    #[cfg(any(test, debug_assertions))]
+                    {
+                        let gate = self.shared.state.cancel_after_send.lock().unwrap().take();
+                        if let Some((entered, release)) = gate {
+                            let _ = entered.send(());
+                            let _ = release.await;
                         }
-                    };
+                    }
+                }
+                let (deadline, newly_armed) = match self
+                    .request_cancel(&scope, turn.terminal_epoch, expect)
+                    .await
+                {
+                    Ok(armed) => armed,
+                    Err(error) => {
+                        if !turn.flags.cancelling {
+                            self.shared.turns.release_cancel(Some(turn.identity));
+                        }
+                        if let Some(reply) = respond_to {
+                            let outcome = if expect.is_some() {
+                                Ok(CancelOutcome::Requested)
+                            } else {
+                                Err(control_write_failed(&error))
+                            };
+                            let _ = reply.send(outcome);
+                        }
+                        return Ok(Flow::Continue);
+                    }
+                };
                 if expect.is_none() {
                     if let Err(error) = self.send_cancel(scope.clone()).await {
                         // Do not escalate a Cancel that never entered the transport.
@@ -1408,7 +1430,10 @@ impl Session {
         }
 
         turn.flags.prompt_orphaned = true;
-        let Ok((deadline, _)) = self.request_cancel(&turn.scope, turn.terminal_epoch).await else {
+        let Ok((deadline, _)) = self
+            .request_cancel(&turn.scope, turn.terminal_epoch, None)
+            .await
+        else {
             turn.flags.prompt_orphaned = false;
             return Flow::Continue;
         };

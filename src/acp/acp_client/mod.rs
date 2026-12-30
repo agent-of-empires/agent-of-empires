@@ -223,6 +223,8 @@ pub struct SessionState {
     #[cfg(any(test, debug_assertions))]
     pub cancel_send_gate: Arc<tokio::sync::RwLock<()>>,
     #[cfg(any(test, debug_assertions))]
+    pub cancel_after_send: std::sync::Mutex<Option<test_helpers::SdkTestGate>>,
+    #[cfg(any(test, debug_assertions))]
     pub terminal_settle_gate: Arc<tokio::sync::RwLock<()>>,
     #[cfg(any(test, debug_assertions))]
     pub terminal_before_clear: std::sync::Mutex<Option<test_helpers::SdkTestGate>>,
@@ -290,6 +292,8 @@ impl Default for SessionState {
             tool_presentations: std::sync::OnceLock::new(),
             #[cfg(any(test, debug_assertions))]
             cancel_send_gate: Arc::default(),
+            #[cfg(any(test, debug_assertions))]
+            cancel_after_send: Default::default(),
             #[cfg(any(test, debug_assertions))]
             terminal_settle_gate: Arc::default(),
             #[cfg(any(test, debug_assertions))]

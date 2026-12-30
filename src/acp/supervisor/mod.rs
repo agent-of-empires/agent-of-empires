@@ -1428,6 +1428,34 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.lifecycle).current_lease(session_id)
     }
 
+    /// The exact pending launch may hold queue entries, not deliver Native input.
+    pub fn pending_queue_start_phase(
+        &self,
+        row: &crate::session::Instance,
+        attempt: &crate::acp::establishment::EstablishmentAttempt,
+    ) -> Option<crate::acp::runner_lifecycle::WorkerPhase> {
+        use crate::acp::runner_lifecycle::WorkerPhase;
+
+        let lifecycle = lock_recover(&self.lifecycle);
+        let lease = lifecycle.current_lease(&row.id)?;
+        if lease.cancellation().is_cancelled()
+            || attempt.producer != Some(lease.producer_id())
+            || attempt.generation != row.lifecycle_generation
+            || !lease.admission().is_some_and(|admission| {
+                admission.generation == attempt.generation
+                    && admission.establishment.as_deref() == Some(attempt)
+            })
+        {
+            return None;
+        }
+        let phase = lifecycle.phase(&row.id);
+        match phase {
+            WorkerPhase::Resuming => Some(phase),
+            WorkerPhase::Running if lease.spawned_runner().is_some() => Some(phase),
+            _ => None,
+        }
+    }
+
     /// The running epoch, for a caller that must stop only that epoch.
     pub fn running_lease(&self, session_id: &str) -> Option<Lease> {
         lock_recover(&self.lifecycle)

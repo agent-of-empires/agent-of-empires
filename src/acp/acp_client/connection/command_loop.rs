@@ -133,12 +133,36 @@ pub(super) async fn current_effect_wait<T>(
     state: &super::ConnectionState,
     effect: impl FnOnce() -> T,
 ) -> Result<T, agent_client_protocol::Error> {
+    wait_for_effect_authority(context, native, state, false, effect).await
+}
+
+pub(super) async fn submitted_stop_effect_wait<T>(
+    context: Option<&NativeRequestContext>,
+    native: bool,
+    state: &super::ConnectionState,
+    effect: impl FnOnce() -> T,
+) -> Result<T, agent_client_protocol::Error> {
+    wait_for_effect_authority(context, native, state, true, effect).await
+}
+
+async fn wait_for_effect_authority<T>(
+    context: Option<&NativeRequestContext>,
+    native: bool,
+    state: &super::ConnectionState,
+    submitted_stop: bool,
+    effect: impl FnOnce() -> T,
+) -> Result<T, agent_client_protocol::Error> {
     let Some(context) = context else {
         return current_effect(&None, native, effect);
     };
     let mut deadline = None;
     loop {
-        let until = match context.try_effect_guard() {
+        let guard = if submitted_stop {
+            context.try_turn_continuation_guard()
+        } else {
+            context.try_effect_guard()
+        };
+        let until = match guard {
             Ok(_guard) => return Ok(effect()),
             Err(error) => {
                 if !error.is::<crate::process::worker_registry::RegistryBusy>() {
@@ -848,7 +872,7 @@ impl Session {
                     let turn = shared.terminal_claim.current_turn();
                     let mut grace = None;
                     if adopted && expect.is_none() {
-                        match self.request_cancel(&scope, turn).await {
+                        match self.request_cancel(&scope, turn, None).await {
                             Ok(armed) => grace = Some(armed),
                             Err(_) => continue,
                         }
@@ -859,7 +883,7 @@ impl Session {
                         continue;
                     }
                     if adopted && expect.is_some() && shared.turns.current() == claimed {
-                        grace = self.request_cancel(&scope, turn).await.ok();
+                        grace = self.request_cancel(&scope, turn, None).await.ok();
                     }
                     if let Some((deadline, newly_armed)) = grace {
                         if newly_armed {

@@ -1135,7 +1135,10 @@ async fn live_first_start_admits_prompt_intent_for_its_unissued_attempt() {
                         0,
                         Some(route.clone()),
                         None,
-                        true,
+                        crate::acp::control_cache::PromptWakeEvidence {
+                            known: true,
+                            constructing: None,
+                        },
                     ) {
                         Ok(result) => break result,
                         Err(wait) => assert!(wait.settle().await),
@@ -1256,6 +1259,7 @@ async fn active_turn_can_be_cancelled_and_force_stopped_after_tool_pane_generati
 #[tokio::test]
 #[serial_test::serial]
 async fn local_cancel_grace_escalates_after_tool_pane_generation_change() {
+    use crate::acp::acp_client::CancelOutcome;
     use crate::acp::establishment::{
         AcpEstablishment, EstablishmentDispatch, EstablishmentRefusal, EstablishmentTarget,
     };
@@ -1263,7 +1267,8 @@ async fn local_cancel_grace_escalates_after_tool_pane_generation_change() {
     use crate::process::worker_registry::RegistryBusy;
     use crate::session::Storage;
 
-    with_managed(|scope| {
+    for named in [false, true] {
+        with_managed(|scope| {
         Box::pin(async move {
             let mut runner = Runner::new(scope).await;
             let original = runner.start("cancel ignored across pane closure").await;
@@ -1271,12 +1276,30 @@ async fn local_cancel_grace_escalates_after_tool_pane_generation_change() {
             let actual = runner.actual();
             let turn = actual.turns().current().unwrap();
             let start = runner.events.len();
-            let sent = runner.cancel().await;
-            runner
-                .event_since(start, |event| {
-                    matches!(event, Event::CancelRequested { .. })
-                })
-                .await;
+            let (sent, generation) = if named {
+                let (gate, release, entered) = scope.gate();
+                *state.cancel_after_send.lock().unwrap() = Some(gate);
+                let supervisor = scope.state.acp_supervisor.clone();
+                let id = runner.client.id.clone();
+                let cancel = tokio::spawn(async move {
+                    supervisor.cancel_prompt(&id, Some(turn)).await.unwrap()
+                });
+                bounded(entered).await.unwrap();
+                let sent = runner.observe_cancel().await;
+                assert!(state.cancel_deadline.lock().unwrap().is_none());
+                let generation = runner.advance_tool_pane_generation(scope).await;
+                assert!(release.release());
+                assert_eq!(bounded(cancel).await.unwrap(), CancelOutcome::Requested);
+                (sent, generation)
+            } else {
+                let sent = runner.cancel().await;
+                runner
+                    .event_since(start, |event| {
+                        matches!(event, Event::CancelRequested { .. })
+                    })
+                    .await;
+                (sent, runner.advance_tool_pane_generation(scope).await)
+            };
             let grace = armed(&state).await;
             let accepted = grace.scope.as_ref().unwrap();
             assert_eq!(accepted.scope, sent);
@@ -1284,7 +1307,6 @@ async fn local_cancel_grace_escalates_after_tool_pane_generation_change() {
             assert_ne!(accepted.correlation(), original.scope.correlation());
             assert_eq!(grace.turn, state.terminal_claim.current_turn());
 
-            let generation = runner.advance_tool_pane_generation(scope).await;
             assert!(generation > original.origin.generation);
             runner.barrier().await;
             bounded(async {
@@ -1319,7 +1341,10 @@ async fn local_cancel_grace_escalates_after_tool_pane_generation_change() {
                 )
                 .unwrap()
                 .state;
-            assert!(durable.turn_active && durable.cancelling);
+            assert!(durable.turn_active);
+            if !named {
+                assert!(durable.cancelling);
+            }
 
             let sid = runner.sid.clone();
             let (report_load, loaded) = oneshot::channel();
@@ -1496,9 +1521,10 @@ async fn local_cancel_grace_escalates_after_tool_pane_generation_change() {
                 ],
             );
             assert_eq!(replacement_peer.requests(), ["initialize", "session/load"]);
+            })
         })
-    })
-    .await;
+        .await;
+    }
 }
 
 #[tokio::test]

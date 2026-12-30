@@ -4837,6 +4837,7 @@ impl SessionService {
         let sid = id.to_owned();
         let captured_identity = identity.clone();
         let captured_current = current.clone();
+        let supervisor = Arc::clone(&self.acp_supervisor);
         let result = tokio::task::spawn_blocking(move || {
             cache.native_projection(
                 &sid,
@@ -4844,7 +4845,13 @@ impl SessionService {
                 control_seq,
                 captured_identity,
                 captured_current,
-                prompt_wake_eligible,
+                crate::acp::control_cache::PromptWakeEvidence {
+                    known: prompt_wake_eligible,
+                    constructing: Some(&|row, attempt| {
+                        supervisor.pending_queue_start_phase(row, attempt)
+                            == Some(crate::acp::runner_lifecycle::WorkerPhase::Resuming)
+                    }),
+                },
             )
         })
         .await;
@@ -5691,20 +5698,9 @@ impl SessionService {
         row: &Instance,
         attempt: &crate::acp::establishment::EstablishmentAttempt,
     ) -> bool {
-        let Some(lease) = self.acp_supervisor.current_lease(&row.id) else {
-            return false;
-        };
-        // A constructor may hold queue entries before birth. An installed actor
-        // that still lacks proof must at least own the physical runner.
-        !lease.cancellation().is_cancelled()
-            && (self.acp_supervisor.running_lease(&row.id).is_none()
-                || lease.spawned_runner().is_some())
-            && attempt.producer == Some(lease.producer_id())
-            && attempt.generation == row.lifecycle_generation
-            && lease
-                .admission()
-                .and_then(|admission| admission.establishment)
-                .is_some_and(|admitted| admitted.as_ref() == attempt)
+        self.acp_supervisor
+            .pending_queue_start_phase(row, attempt)
+            .is_some()
     }
 
     fn can_queue_for_selection(&self, row: &Instance, storage: &crate::session::Storage) -> bool {

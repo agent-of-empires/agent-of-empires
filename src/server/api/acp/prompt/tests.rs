@@ -514,6 +514,222 @@ async fn initial_host_intent_obeys_applied_and_stop_before_native_issue() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn first_message_stop_keeps_its_exact_prompt_after_a_pane_closes() {
+    use crate::acp::event_sender::EventScope;
+    use crate::acp::protocol::AcpPromptObservation;
+    use serde_json::json;
+
+    crate::server::managed::with_managed(|scope| {
+        Box::pin(async move {
+            let mut live = PendingInitialSession::new(scope, "issued-first-stop").await;
+            let id = live.client.id.clone();
+            let store = live.state.acp_event_store.clone();
+            let prefix = store.highest_seq(&id).unwrap();
+            live.submit(0, "original first message").await;
+            let intent = live.client.initial_prompt_identity().unwrap();
+            live.release_new().await;
+            let prompt = live.next_request("session/prompt").await;
+            assert_eq!(prompt["params"]["sessionId"], live.sid);
+            assert_eq!(prompt["params"]["prompt"][0]["text"], "original first message");
+            let actual = live.client.actual();
+            let owner = actual.connected_runner().unwrap();
+            let original = store
+                .replay_from(&id, prefix)
+                .unwrap()
+                .into_iter()
+                .find(|stored| matches!(stored.event.as_ref(), Event::ThinkingStarted))
+                .expect("causal journal admission precedes the first Native prompt");
+            let prompt_correlation = original.metadata.operation.unwrap().correlation;
+            assert_eq!(original.metadata.native_origin.unwrap().owner, Some(owner));
+
+            assert_eq!(live.cancel(Some(uuid::Uuid::new_v4())).await, StatusCode::CONFLICT);
+            assert_eq!(live.cancel(Some(intent)).await, StatusCode::ACCEPTED);
+            let cancel = live.next_request("session/cancel").await;
+            assert_eq!(cancel["params"]["sessionId"], live.sid);
+            let state = actual.test_session_state();
+            let grace = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(grace) = state.cancel_deadline.lock().unwrap().clone() {
+                        break grace;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("Cancel arms the first prompt's grace");
+            let stop = grace.scope.as_ref().unwrap();
+            assert_ne!(stop.correlation(), Some(prompt_correlation));
+
+            let mut row = live.state.instances.read().await.iter().find(|row| row.id == id).unwrap().clone();
+            let storage = crate::session::Storage::open_reference(&row.source_profile).unwrap();
+            let generation = {
+                let _guard = storage.acquire_instance_lifecycle_lock(&id).unwrap();
+                row.advance_auxiliary_generation_in(&storage).unwrap()
+            };
+            *live.state.instances.write().await.iter_mut().find(|row| row.id == id).unwrap() = row.clone();
+            let sid = live.sid.clone();
+            let (config, replacement_peer) = scope.native_peer(
+                row.project_path.into(), "claude", "claude", move |request| {
+                    let result = match request["method"].as_str().unwrap() {
+                        "initialize" => json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
+                        "session/load" => {
+                            assert_eq!(request["params"]["sessionId"], sid);
+                            json!({})
+                        }
+                        method => panic!("unexpected successor Native method: {method}"),
+                    };
+                    Some(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+                },
+            );
+            let events = scope.bind_external_launch(&id, config);
+            tokio::time::pause();
+            let now = tokio::time::Instant::now();
+            assert!(now < grace.deadline);
+            tokio::time::advance(grace.deadline - now).await;
+            tokio::time::resume();
+            live.wait_stopped("agent_unresponsive").await;
+
+            let history = store.replay_from(&id, prefix).unwrap();
+            let mut terminals = history.iter().filter(|stored|
+                matches!(stored.event.as_ref(), Event::Stopped { reason, .. } if reason == "agent_unresponsive"));
+            let terminal = terminals.next().unwrap();
+            assert!(terminals.next().is_none());
+            assert_eq!(terminal.metadata.scope, EventScope::OperationCurrent);
+            assert_eq!(terminal.metadata.stopped_prompt, Some(prompt_correlation));
+            let operation = terminal.metadata.operation.unwrap();
+            assert_eq!(Some(operation.correlation), stop.correlation());
+            assert_eq!(operation.outcome, None);
+            let origin = terminal.metadata.native_origin.unwrap();
+            assert_eq!(origin.generation, generation);
+            assert_eq!(origin.owner, Some(owner));
+            assert!(matches!(terminal.metadata.prompt_observation, Some(AcpPromptObservation::Written { .. })));
+
+            let replacement = scope.observe_external_resume(id, events).await;
+            replacement.ready().await;
+            let receipt = scope.observe_crash_replacement(&live.client, &replacement).await;
+            assert_eq!(receipt.session_id(), Some(live.sid.as_str()));
+            assert_eq!(live.native.requests(), ["initialize", "session/new", "session/prompt", "session/cancel"]);
+            assert_eq!(replacement_peer.requests(), ["initialize", "session/load"]);
+            replacement.shutdown().await.unwrap();
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn constructor_setup_admits_send_to_the_queue_but_not_to_native() {
+    use crate::acp::establishment::{AcpEstablishment, EstablishmentDispatch};
+    use serde_json::json;
+
+    crate::server::managed::with_managed(|scope| {
+        Box::pin(async move {
+            let project = scope.tempdir();
+            let (gate, release, entered) = scope.gate();
+            scope.configure_sdk(crate::acp::acp_client::SdkTestOptions {
+                initialize_response_application: Some(gate),
+                ..Default::default()
+            });
+            let (observed, mut requests) = tokio::sync::mpsc::unbounded_channel();
+            let (config, peer) =
+                scope.native_peer(project.path().into(), "gemini", "gemini", move |request| {
+                    let result = match request["method"].as_str().unwrap() {
+                        "initialize" => json!({"protocolVersion":1,"agentCapabilities":{}}),
+                        "session/new" => json!({"sessionId":"setup-native"}),
+                        "session/prompt" => {
+                            observed.send(request.clone()).unwrap();
+                            json!({"stopReason":"end_turn"})
+                        }
+                        method => panic!("unexpected Native request during setup: {method}"),
+                    };
+                    Some(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+                });
+            let (id, events) = scope
+                .create_observed(config, "first-start-before-install")
+                .await;
+            tokio::time::timeout(Duration::from_secs(10), entered)
+                .await
+                .unwrap()
+                .unwrap();
+            let state = scope.state.clone();
+            assert!(state
+                .acp_supervisor
+                .current_native_availability(&id)
+                .await
+                .is_none());
+            let lease = state.acp_supervisor.current_lease(&id).unwrap();
+            let storage = crate::session::Storage::open_unwatched("test").unwrap();
+            let load_row = || {
+                storage
+                    .load_instances_complete()
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.id == id)
+                    .unwrap()
+            };
+            let row = load_row();
+            assert!(matches!(
+                row.acp_establishment.as_ref(),
+                Some(AcpEstablishment::Pending {
+                    attempt, dispatch: Some(EstablishmentDispatch::Unissued)
+                }) if attempt.producer == Some(lease.producer_id())
+            ));
+            crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+            let service = &state.session_service;
+            let projection = service.native_control_projection(&id, None, 0).await;
+            assert!(projection.prompt_wake_eligible);
+            assert!(!projection.ready && projection.host_prompt_intent.is_none());
+            assert!(projection.unavailable.is_none());
+
+            let response = tokio::time::timeout(
+                Duration::from_secs(10),
+                acp_prompt(
+                    State(state.clone()),
+                    Path(id.clone()),
+                    axum::http::HeaderMap::new(),
+                    prompt_req("send while setup is held"),
+                ),
+            )
+            .await
+            .expect("queue admission does not wait for Initialize")
+            .into_response();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let payload = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let payload: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            let queued = load_row().queued_prompts;
+            assert_eq!(queued.len(), 1);
+            assert_eq!(payload["queued_id"].as_str(), Some(queued[0].id.as_str()));
+            assert_eq!(queued[0].text, "send while setup is held");
+            assert_eq!(peer.requests(), ["initialize"]);
+
+            assert!(release.release());
+            let live = scope.observe_external_resume(id.clone(), events).await;
+            live.ready().await;
+            service.drain_queued_prompts_once(&id).await;
+            let prompt = tokio::time::timeout(Duration::from_secs(10), requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(prompt["params"]["sessionId"], "setup-native");
+            assert_eq!(
+                prompt["params"]["prompt"][0]["text"],
+                "send while setup is held"
+            );
+            assert!(load_row().queued_prompts.is_empty());
+            assert_eq!(
+                peer.requests(),
+                ["initialize", "session/new", "session/prompt"]
+            );
+            live.stop_and_forget().await;
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn initial_host_admission_waits_without_retargeting() {
     use crate::acp::establishment::AcpEstablishment;
     use crate::server::managed::with_managed;
@@ -3089,7 +3305,10 @@ async fn current_owned_native_receipt_needs_no_historical_ready_and_refreshes_be
                             row.lifecycle_generation,
                         )),
                         Some(carried.clone()),
-                        false,
+                        crate::acp::control_cache::PromptWakeEvidence {
+                            known: false,
+                            constructing: None,
+                        },
                     ) {
                         Ok((projection, _expected)) => {
                             assert!(!projection.ready, "latched loss cannot become Ready");

@@ -17,6 +17,14 @@ use anyhow::Result;
 /// replays after a checkpoint without writing a new one.
 pub const CHECKPOINT_INTERVAL: u64 = 1000;
 
+type QueueConstructorCheck<'a> = dyn Fn(&crate::session::Instance, &crate::acp::establishment::EstablishmentAttempt) -> bool
+    + 'a;
+
+pub struct PromptWakeEvidence<'a> {
+    pub known: bool,
+    pub constructing: Option<&'a QueueConstructorCheck<'a>>,
+}
+
 /// A session's folded control state and how far it has been folded.
 #[derive(Debug, Clone)]
 pub struct ControlFold {
@@ -861,7 +869,7 @@ impl ControlStateCache {
         mut control_seq: u64,
         identity: Option<(String, crate::time::Timestamp, u64)>,
         current: Option<crate::acp::state::CurrentNativeAvailability>,
-        known_prompt_wake_eligible: bool,
+        wake: PromptWakeEvidence<'_>,
     ) -> Result<
         (
             crate::acp::state::NativeAvailabilityProjection,
@@ -915,7 +923,8 @@ impl ControlStateCache {
                 prepared_retry,
                 retry_same,
                 blocked,
-                admitted_first_start,
+                constructing_first_start,
+                installed_first_start,
             ),
         ) = match scope.fence.lock_observation_project(
             |row, storage| {
@@ -944,21 +953,30 @@ impl ControlStateCache {
                 } else {
                     false
                 };
-                let admitted_first_start = prepared_retry
-                    && selected
+                let first_start = (prepared_retry
                     && row.ensure_startable().is_ok()
                     && row.terminal_handoff.is_none()
-                    && !row.is_idle_dormant()
-                    && row.pending_acp_first_start().is_some_and(|attempt| {
-                        current.as_ref().is_some_and(|current| {
-                            !current.lease.cancellation().is_cancelled()
+                    && !row.is_idle_dormant())
+                .then(|| row.pending_acp_first_start())
+                .flatten();
+                let (constructing_first_start, installed_first_start) =
+                    match (first_start, current.as_ref()) {
+                        (Some(attempt), None) => (
+                            wake.constructing.is_some_and(|check| check(row, attempt)),
+                            false,
+                        ),
+                        (Some(attempt), Some(current)) => (
+                            false,
+                            selected
+                                && !current.lease.cancellation().is_cancelled()
                                 && attempt.producer == Some(current.lease.producer_id())
                                 && current.lease.admission().is_some_and(|admission| {
                                     admission.generation == attempt.generation
                                         && admission.establishment.as_deref() == Some(attempt)
-                                })
-                        })
-                    });
+                                }),
+                        ),
+                        _ => (false, false),
+                    };
                 let retry_same = expected.is_some()
                     && !stale
                     && self.retry_same_load(row, storage, current.as_ref());
@@ -969,7 +987,8 @@ impl ControlStateCache {
                     prepared_retry,
                     retry_same,
                     blocked,
-                    admitted_first_start,
+                    constructing_first_start,
+                    installed_first_start,
                 ))
             },
             true,
@@ -1037,14 +1056,13 @@ impl ControlStateCache {
         );
         projection.prepared_retry = prepared_retry;
         projection.retry_same = retry_same;
-        // A recoverable unissued attempt can still belong to a live first
-        // start. Only its qualified actor can override the retry-only gate;
-        // the cached wake hint alone can outlive that actor.
+        // An unissued retry can hold input only when its exact first launch is live.
         let wake_eligible = !blocked
             && if prepared_retry {
-                admitted_first_start && projection.prompt_wake_eligible
+                constructing_first_start
+                    || (installed_first_start && projection.prompt_wake_eligible)
             } else {
-                projection.prompt_wake_eligible || known_prompt_wake_eligible
+                projection.prompt_wake_eligible || wake.known
             };
         projection = projection.with_prompt_wake_eligibility(wake_eligible);
         projection.control_failure = failed_control
@@ -1408,7 +1426,17 @@ mod tests {
                 .unwrap();
 
             let (projection, revision) = cache
-                .native_projection(&id, None, 0, Some(route), None, true)
+                .native_projection(
+                    &id,
+                    None,
+                    0,
+                    Some(route),
+                    None,
+                    PromptWakeEvidence {
+                        known: true,
+                        constructing: None,
+                    },
+                )
                 .unwrap();
             assert!(revision.is_some());
             assert!(
