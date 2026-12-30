@@ -56,7 +56,13 @@ const RUNTIME_ROUTING_KEYS: &[&str] = &[
 /// Also read by a runtime client, but kept out of the routing snapshot: that one is persisted
 /// and reaches containers, where a host proxy would redirect the agent's own traffic.
 const RUNTIME_CLIENT_ONLY_KEYS: &[&str] = &[
+    "DOCKER_API_VERSION",
+    "DOCKER_CUSTOM_HEADERS",
     "PODMAN_CONNECTIONS_CONF",
+    "STORAGE_DRIVER",
+    "STORAGE_OPTS",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
     "CONTAINER_PROXY",
     "HTTP_PROXY",
     "http_proxy",

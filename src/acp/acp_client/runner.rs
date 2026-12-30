@@ -729,7 +729,7 @@ mod tests {
         let _env = EnvGuard::set(&[
             ("CONTAINER_HOST", "unix:///second/podman.sock"),
             ("DOCKER_HOST", "tcp://ambient:2375"),
-            ("PODMAN_CONNECTIONS_CONF", "connections.json"),
+            ("DOCKER_API_VERSION", "1.41"),
             ("HTTP_PROXY", "http://proxy:3128"),
             ("no_proxy", "localhost"),
         ]);
@@ -743,14 +743,14 @@ mod tests {
         let mut cmd = std::process::Command::new("/bin/sh");
         cmd.env_clear().args([
             "-c",
-            "printf '%s\\n' \"$CONTAINER_HOST\" \"$DOCKER_HOST\" \"$PODMAN_CONNECTIONS_CONF\" \"$HTTP_PROXY\" \"$no_proxy\"",
+            "printf '%s\\n' \"$CONTAINER_HOST\" \"$DOCKER_HOST\" \"$DOCKER_API_VERSION\" \"$HTTP_PROXY\" \"$no_proxy\"",
         ]);
         apply_sandbox_runner_env(&mut cmd, &sandbox);
         let out = cmd.output().unwrap();
         assert!(out.status.success());
         assert_eq!(
             String::from_utf8(out.stdout).unwrap(),
-            "unix:///second/podman.sock\ntcp://configured:2375\nconnections.json\nhttp://proxy:3128\nlocalhost\n"
+            "unix:///second/podman.sock\ntcp://configured:2375\n1.41\nhttp://proxy:3128\nlocalhost\n"
         );
     }
 

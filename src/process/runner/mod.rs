@@ -80,8 +80,6 @@ pub struct AcpRunnerArgs {
     /// The agent argv is a container runtime client. It runs from the runner's directory,
     /// the Daemon's, as `create` does, so relative paths in its environment mean the same;
     /// `-w` places the agent inside the container.
-    ///
-    /// Once that directory is removed it runs from `cwd`: podman refuses a removed one.
     #[arg(long)]
     pub sandboxed: bool,
     #[arg(long)]
@@ -607,8 +605,12 @@ fn spawn_agent(
     for a in argv {
         cmd.arg(a);
     }
-    if !args.sandboxed || !std::env::current_dir().is_ok_and(|dir| dir.is_dir()) {
+    if !args.sandboxed {
         cmd.current_dir(&args.cwd);
+    } else if !std::env::current_dir().is_ok_and(|dir| dir.is_dir()) {
+        // podman refuses a removed directory. Not `cwd`: a relative config path must never
+        // resolve to a file the sandboxed agent can write.
+        cmd.current_dir("/");
     }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -760,17 +762,24 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_sandboxed_client_runs_from_the_runners_directory_even_once_removed() {
-        const NAME: &str = "process::runner::tests::a_sandboxed_client_runs_from_the_runners_directory_even_once_removed";
+    async fn a_sandboxed_client_follows_the_runners_directory_until_it_is_removed() {
         const CHILD: &str = "AOE_TEST_RUNNER_DIR";
         // Changing directory is process-wide, so it happens in a copy of this test binary.
         if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", NAME, "--nocapture"])
+            let name = format!(
+                "{}::a_sandboxed_client_follows_the_runners_directory_until_it_is_removed",
+                module_path!().split_once("::").unwrap().1
+            );
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name])
                 .env(CHILD, "1")
-                .status()
+                .output()
                 .unwrap();
-            assert!(status.success());
+            let report = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && report.contains("1 passed"),
+                "{report}"
+            );
             return;
         }
         let daemon = tempfile::tempdir().unwrap();
@@ -796,11 +805,11 @@ mod tests {
         assert!(run("test -e engine.sock").wait().await.unwrap().success());
         std::fs::remove_file("engine.sock").unwrap();
         std::fs::remove_dir(daemon.path()).unwrap();
-        let in_project = format!(
-            "test \"$(pwd -P)\" = '{}'",
-            project.path().canonicalize().unwrap().display()
-        );
-        assert!(run(&in_project).wait().await.unwrap().success());
+        assert!(run("test \"$(pwd -P)\" = /")
+            .wait()
+            .await
+            .unwrap()
+            .success());
     }
 
     #[derive(clap::Parser)]

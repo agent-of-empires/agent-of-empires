@@ -4,7 +4,7 @@ A sandboxed session runs its agent in a private container with the project mount
 
 Docker is the default. Podman and Apple Container are alternatives.
 
-Structured view reaches the runtime the way the Daemon does: from the Daemon's directory, with its address and proxy variables such as `DOCKER_HOST`, `DOCKER_CONTEXT`, `CONTAINER_HOST` and `HTTP_PROXY`. These select the host runtime; they are not automatically exported into the container.
+Structured view reaches the runtime the way the Daemon does: from the Daemon's directory, with the variables its CLI reads, such as `DOCKER_HOST`, `DOCKER_CONTEXT`, `CONTAINER_HOST` and `HTTP_PROXY`. This adds none of them to the container. Separately, local Podman copies the Daemon's proxy variables into each container it creates unless `containers.conf` sets `http_proxy = false`. `docker exec` does not send its stream through `HTTP_PROXY`, so a Docker engine reachable only through a proxy cannot run a Session.
 
 ## Creating one
 
