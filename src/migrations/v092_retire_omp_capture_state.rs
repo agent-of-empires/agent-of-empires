@@ -55,10 +55,18 @@ fn migrate_file(path: &Path) -> Result<()> {
     let directory = path.parent().context("sessions file has no parent")?;
     let _lock =
         crate::session::acquire_storage_flock(directory, crate::session::STORAGE_LOCK_FILENAME)?;
-    let super::sessions_file::SessionList::Rows(_, mut rows) =
-        super::sessions_file::read_rows(path, "v092")
-    else {
+    // Not `read_rows`: it skips a file that cannot be read now, whose rows would then never be
+    // cleaned.
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    if bytes.trim_ascii().is_empty() {
         return Ok(());
+    }
+    let mut rows: Vec<Value> = match serde_json::from_slice(&bytes) {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(target: "migrations.v092", path = %path.display(), %error, "Preserved an invalid session list; repair it and run aoe migrate");
+            return Ok(());
+        }
     };
     let mut stripped = 0;
     for row in rows.iter_mut().filter_map(Value::as_object_mut) {
@@ -253,6 +261,44 @@ mod tests {
             assert_eq!(std::fs::read(&journal)?, after);
             let backups = crate::session::migration_backups(&journal)?;
             assert_eq!(backups.len(), usize::from(before != after));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn aoe_migrate_reports_a_damaged_journal_and_cleans_a_repaired_one() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let app = crate::session::get_app_dir()?;
+        crate::tmux::tool_retirement::initialize(&app)?;
+        let current = crate::migrations::current_schema_version().to_string();
+        std::fs::write(app.join(".schema_version"), current)?;
+        let journal = app.join(crate::session::purge_owners::FILE_NAME);
+        std::fs::write(&journal, "{")?;
+        assert!(crate::migrations::run_migrations_announced(None).is_err());
+        assert_eq!(std::fs::read(&journal)?, b"{");
+
+        let row = Instance::new("omp", "/tmp/repo");
+        std::fs::write(&journal, purge_journal(&row, 3, json!({"Omp": metadata()})))?;
+        // Scope recovery comes after the cleanup and may still refuse the unresolved runner.
+        let _ = crate::migrations::run_migrations_announced(None);
+        let clean = purge_journal(&row, 3, Value::Null);
+        assert_eq!(std::fs::read_to_string(&journal)?, clean);
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_list_that_cannot_be_read_is_retried_but_a_damaged_one_is_kept() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("sessions.json");
+        std::fs::create_dir(&path)?;
+        assert!(migrate_file(&path).is_err());
+        std::fs::remove_dir(&path)?;
+        for damaged in [b"{".as_slice(), b"\xff"] {
+            std::fs::write(&path, damaged)?;
+            migrate_file(&path)?;
+            assert_eq!(std::fs::read(&path)?, damaged);
         }
         Ok(())
     }
