@@ -1684,7 +1684,23 @@ pub async fn attach_session_project(
                 AttachError::SandboxUnreachable(reason) => {
                     api_error_with_code_header(ApiErrorCode::SandboxUnreachable, reason.clone())
                 }
-                AttachError::Unconfirmed => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                AttachError::Unconfirmed {
+                    loss: Some(loss),
+                    recovery,
+                } => {
+                    let mut message = format!(
+                        "AoE could not confirm the result of the project attachment. {loss}. \
+                         Check the session and its folders before trying again."
+                    );
+                    if let Some(recovery) = recovery.as_ref().filter(|_| local) {
+                        message.push('\n');
+                        message.push_str(recovery);
+                    }
+                    api_error_with_code_header(ApiErrorCode::OutcomeUnconfirmed, message)
+                }
+                AttachError::Unconfirmed { loss: None, .. } => {
+                    StatusCode::SERVICE_UNAVAILABLE.into_response()
+                }
                 AttachError::TurnInFlight if strict => {
                     attach_project_refusal(ApiErrorCode::SessionRunning)
                 }

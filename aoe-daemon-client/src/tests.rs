@@ -182,6 +182,7 @@ fn error_body_policy_exposes_hook_failures_only_to_local_owner() {
     for code in [
         ApiErrorCode::AttachProjectRefused,
         ApiErrorCode::AttachBranchExists,
+        ApiErrorCode::OutcomeUnconfirmed,
     ] {
         assert!(unix.should_read_error_body(Some(code)));
         assert!(!bearer.should_read_error_body(Some(code)));
@@ -209,9 +210,27 @@ fn maintenance_refusals_explain_the_operation_without_a_remote_body() {
 #[test]
 fn unconfirmed_outcome_does_not_claim_a_commit() {
     let code = ApiErrorCode::OutcomeUnconfirmed;
-    let message = daemon_status_message(code.status(), Some(code), "");
-    assert!(message.contains("unconfirmed"));
+    for body in [
+        "",
+        "PRIVATE_ATTACH_DIAGNOSTIC",
+        r#"{"diagnostics":"PRIVATE_ATTACH_DIAGNOSTIC"}"#,
+    ] {
+        let message = daemon_status_message(code.status(), Some(code), body);
+        assert_eq!(
+            message,
+            "The outcome is unconfirmed. Check canonical state before retrying."
+        );
+    }
+    let public = "Attachment outcome unconfirmed. The session's sandbox container was removed; files outside mounted folders were lost.";
+    let body = serde_json::json!({
+        "message": public,
+        "diagnostics": "PRIVATE_ATTACH_DIAGNOSTIC",
+    })
+    .to_string();
+    let message = daemon_status_message(code.status(), Some(code), &body);
+    assert_eq!(message, public);
     assert!(!message.contains("committed"));
+    assert!(!message.contains("PRIVATE_ATTACH_DIAGNOSTIC"));
 }
 
 #[test]

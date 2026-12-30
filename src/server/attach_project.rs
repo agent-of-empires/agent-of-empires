@@ -27,7 +27,12 @@ pub(crate) enum WorkerOutcome {
 pub(crate) enum AttachError {
     NotFound,
     Refused(crate::daemon::ApiErrorCode),
-    Unconfirmed,
+    Unconfirmed {
+        /// A confirmed container removal, safe to show any client.
+        loss: Option<String>,
+        /// Where to inspect an unrecovered checkout. Names host paths.
+        recovery: Option<String>,
+    },
     /// A turn is in flight.
     TurnInFlight,
     /// `sandbox.required` refuses the restart, or the global config could not be read.
@@ -48,7 +53,7 @@ impl std::fmt::Display for AttachError {
             AttachError::ContainerRemovalRequired(reason)
             | AttachError::SandboxUnreachable(reason)
             | AttachError::ContainerLeaveRequired(reason) => f.write_str(reason),
-            AttachError::Unconfirmed => f.write_str("attachment outcome unconfirmed"),
+            AttachError::Unconfirmed { .. } => write!(f, "attachment outcome unconfirmed"),
             AttachError::TurnInFlight => write!(
                 f,
                 "the agent is mid-turn; wait for it to finish or cancel the turn, \
@@ -198,7 +203,7 @@ pub(crate) async fn attach_project(
             .map_err(|error| {
                 let error = anyhow::anyhow!("could not stop the current worker: {error}");
                 if strict {
-                    unconfirmed(id, &error)
+                    unconfirmed(id, &error, None)
                 } else {
                     AttachError::Rejected(error)
                 }
@@ -227,7 +232,7 @@ pub(crate) async fn attach_project(
         .await
         .map_err(|error| {
             if strict {
-                unconfirmed(id, &error)
+                unconfirmed(id, &error, None)
             } else {
                 AttachError::Rejected(error)
             }
@@ -293,23 +298,27 @@ pub(crate) async fn attach_project(
                     .downcast_ref::<crate::session::attach_project::PinnedContainerRemoved>()
                     .map(ToString::to_string)
             };
-            if let Some(lost) = lost {
+            if let Some(lost) = &lost {
                 // A client that is not strict shows only the outermost context.
                 let context = if strict {
-                    lost
+                    lost.clone()
                 } else {
                     format!("{error}. {lost}")
                 };
                 error = error.context(context);
             }
             if error.is::<AttachMetadataUnconfirmed>() {
-                return Err(unconfirmed(id, &error));
+                return Err(unconfirmed(id, &error, lost));
+            }
+            if error.is::<AttachPrimaryRecoveryRequired>() && lost.is_some() {
+                return Err(unconfirmed(id, &error, lost));
             }
             if error.is::<AttachPrimaryRecoveryRequired>() || error.is::<AttachPrimaryRecovered>() {
                 return Err(AttachError::Rejected(error));
             }
             // Only restore a rejected/precommit conversion. A durable write
             // whose canonical adoption failed must not be 'undone' on disk.
+            let mut recovered = false;
             if !error.is::<crate::session::SessionCommitApplied>()
                 && !error.is::<crate::session::NativeStoreUnavailable>()
                 && !error.is::<AttachRollbackIncomplete>()
@@ -323,7 +332,8 @@ pub(crate) async fn attach_project(
                     original_path,
                 )
                 .await;
-                let undone = warnings.is_empty()
+                recovered = warnings.is_empty();
+                let undone = recovered
                     && (error.is::<AttachRolledBack>()
                         || error.is::<AttachReplanRefused>()
                         || error.is::<AttachRefusedWithRetainedPaths>());
@@ -334,13 +344,14 @@ pub(crate) async fn attach_project(
                 if strict && undone {
                     return Err(AttachError::Rejected(error));
                 }
-                if !warnings.is_empty() && !strict {
+                if !recovered && !strict && lost.is_none() {
                     return Err(AttachError::Rejected(error.context(format!(
                         "restoring the previous session after the failed attachment also failed: {}", warnings.join("; ")))));
                 }
             }
-            return Err(if strict {
-                unconfirmed(id, &error)
+            // Without a full recovery, only this response carries a loss to every client.
+            return Err(if strict || lost.is_some() && !recovered {
+                unconfirmed(id, &error, lost)
             } else {
                 AttachError::Rejected(error)
             });
@@ -419,9 +430,12 @@ pub(crate) async fn recover_pending_moves(state: &Arc<AppState>) {
     }
 }
 
-fn unconfirmed(id: &str, error: &anyhow::Error) -> AttachError {
+fn unconfirmed(id: &str, error: &anyhow::Error, loss: Option<String>) -> AttachError {
     tracing::warn!(target: "session.attach", session = %id, error = %format_args!("{error:#}"), "attachment outcome unconfirmed");
-    AttachError::Unconfirmed
+    let recovery = error
+        .downcast_ref::<AttachPrimaryRecoveryRequired>()
+        .map(ToString::to_string);
+    AttachError::Unconfirmed { loss, recovery }
 }
 
 /// Include queued worker events before deciding whether attachment is safe.

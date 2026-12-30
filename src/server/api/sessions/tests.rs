@@ -10290,6 +10290,147 @@ async fn composed_tied_rename_validates_target_before_git_and_publishes_actual_p
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn an_unconfirmed_attach_keeps_the_confirmed_container_loss() -> anyhow::Result<()> {
+    use crate::server::principal::Principal;
+    // The CLI names the profile it expects; the dashboard does not.
+    for (expected_profile, principal) in [
+        (Some("default"), Principal::LocalPeer { uid: 1000 }),
+        (None, Principal::TokenHolder),
+    ] {
+        assert_attach_keeps_the_loss(expected_profile, principal, false).await?;
+    }
+    Ok(())
+}
+
+/// Both containers go, then neither the commit nor the checkout recovery can be stored.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn an_unrecovered_checkout_keeps_the_confirmed_container_loss() -> anyhow::Result<()> {
+    use crate::server::principal::Principal;
+    for principal in [Principal::LocalPeer { uid: 1000 }, Principal::TokenHolder] {
+        // The injected failures are thread-local and fire once, and the attach runs on
+        // blocking threads: every principal needs its own.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .on_thread_start(
+                crate::session::attach_project::test_support::fail_next_portable_attachment_commit,
+            )
+            .build()?
+            .block_on(assert_attach_keeps_the_loss(None, principal, true))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn assert_attach_keeps_the_loss(
+    expected_profile: Option<&str>,
+    principal: crate::server::principal::Principal,
+    move_checkout: bool,
+) -> anyhow::Result<()> {
+    use crate::session::test_support::{
+        container_file_names, container_files_runtime, fake_sandbox_pin,
+    };
+    let _home = crate::session::test_support::isolate_app_dir();
+    let root = tempfile::tempdir()?;
+    let (main, _) = crate::git::test_support::init_repo();
+    let (added, _) = crate::git::test_support::init_repo();
+    let storage = Storage::new_unwatched("default")?;
+    let profile = storage.sessions_path().parent().unwrap();
+    let saved_profile = profile.with_extension("saved");
+    let refusal = if move_checkout {
+        ":".to_owned()
+    } else {
+        format!(
+            "mv '{}' '{}'; : > '{}'; exit 1",
+            profile.display(),
+            saved_profile.display(),
+            profile.display()
+        )
+    };
+    let (_, pinned) = container_files_runtime(&root.path().join("pinned"), ":");
+    let (_path, configured) = container_files_runtime(root.path(), &refusal);
+    let mut row = Instance::new("Partial removal", main.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.status = Status::Stopped;
+    row.view = crate::session::View::Structured;
+    let name = crate::containers::DockerContainer::generate_name(&row.id);
+    row.sandbox_info = Some(serde_json::from_value(serde_json::json!({
+        "enabled": true, "image": "fixture", "container_name": name,
+    }))?);
+    let (mut pin, _) = fake_sandbox_pin(root.path(), &name, 0, "");
+    pin.runtime.program = root.path().join("pinned/runtime-bin/docker");
+    row.sandbox_pin = Some(pin);
+    std::fs::write(pinned.join(&name), "false")?;
+    std::fs::write(configured.join(&name), "false")?;
+    if move_checkout {
+        let checkout = root.path().join("checkout");
+        crate::git::GitWorktree::new(main.path().into())?
+            .create_worktree("feature", &checkout, true, None)?;
+        row.project_path = checkout.display().to_string();
+        row.worktree_info = Some(worktree("feature", main.path().display().to_string(), None));
+    }
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+    let response = attach_session_project(
+        State(state.clone()),
+        Path(row.id),
+        Some(axum::Extension(principal)),
+        Ok(Json(AttachProjectBody {
+            project: added.path().display().to_string(),
+            attach_existing_branch: false,
+            expected_profile: expected_profile.map(Into::into),
+            remove_container: true,
+            leave_container: false,
+        })),
+    )
+    .await
+    .into_response();
+    let response = assert_response_status(
+        response,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "partial removal and failed recovery",
+    )
+    .await;
+    assert_eq!(
+        response.headers()[crate::daemon::ERROR_CODE_HEADER],
+        "outcome_unconfirmed"
+    );
+    let body = start_response_json(response).await;
+    let message = body["message"].as_str().unwrap();
+    assert!(container_file_names(&pinned).is_empty());
+    if move_checkout {
+        assert!(message.contains("had already been removed"), "{body}");
+        // Host paths are for the local owner only.
+        assert_eq!(
+            message.contains("inspect the primary checkout"),
+            principal.is_local_peer(),
+            "{body}"
+        );
+        assert!(container_file_names(&configured).is_empty());
+        assert!(storage.load()?[0].pending_attach_move.is_some());
+        return Ok(());
+    }
+    assert!(
+        message.contains("has been removed, with the files"),
+        "{body}"
+    );
+    assert_ne!(
+        *state.canonical_health.read().await,
+        crate::daemon::RuntimeHealth::Healthy
+    );
+    assert_eq!(container_file_names(&configured), [name.as_str()]);
+    std::fs::remove_file(profile)?;
+    std::fs::rename(saved_profile, profile)?;
+    assert!(storage.load()?[0].sandbox_pin.is_none());
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn attach_receipt_preserves_added_repo_metadata_and_complete_peer_publication(

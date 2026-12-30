@@ -2111,7 +2111,7 @@ Move the folder of a worktree that is not tied to the session name to `name`; `r
 
 ## POST /api/sessions/{id}/projects
 
-Add `project` to a session; `attach_existing_branch: true` accepts a branch that already exists there. When the change restarts a session that has a sandbox container, the answer is `409` with `AoE-Error-Code: container_removal_required`. Repeat the request with `remove_container: true` to go on: the next start creates a new container, and what the old one holds outside its mounts is lost.
+Add `project` to a session; `attach_existing_branch: true` accepts a branch that already exists there. When the change restarts a session that has a sandbox container, the answer is `409` with `AoE-Error-Code: container_removal_required`. Repeat the request with `remove_container: true` to go on: the next start creates a new container, and what the old one holds outside its mounts is lost. If a container was removed and AoE then cannot confirm the result, the answer is `503` with `AoE-Error-Code: outcome_unconfirmed`, and the `message` names that loss.
 
 These three routes answer `409` with `AoE-Error-Code: container_leave_required`, and change nothing, while the runtime the session's container was built on does not answer. The `message` says that AoE cannot stop the container, that going on loses the session the files it wrote outside its mounted folders, and that a container that still runs can keep changing the session's folder. Repeat the request with `leave_container: true` to go on: the container is left there, AoE forgets it, and the result's warnings say so.
 

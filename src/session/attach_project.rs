@@ -2473,6 +2473,13 @@ pub mod test_support {
         }
     }
 
+    /// On this thread, place checkouts portably and fail the next attachment commit, so that
+    /// neither the commit nor the recovery of the moved checkout can be stored.
+    pub fn fail_next_portable_attachment_commit() {
+        CHECKOUT_RENAME_ERROR.set(Some(libc::EINVAL));
+        FAIL_PORTABLE_ATTACHMENT_COMMIT.set(true);
+    }
+
     /// A saved session whose pending attachment finds neither of its two paths as it left them.
     pub fn prepare_unverifiable_attachment(root: &Path) -> Instance {
         let _fallback = PortablePlacement::new();
