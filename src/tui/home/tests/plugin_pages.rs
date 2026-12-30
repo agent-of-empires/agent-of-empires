@@ -83,6 +83,16 @@ fn a_row_opens_in_the_browser_or_leads_to_the_approval() {
     let opened = recorded_opens(|| env.view.open_plugin_page_in_browser());
     let url = "http://127.0.0.1:8080/plugins/acme.desks/desks?token=secret";
     assert_eq!(opened, [url]);
+    // A search result of a page without a terminal view.
+    let page = crate::tui::dialogs::SearchPage {
+        plugin_id: "acme.notes".into(),
+        id: "notes".into(),
+        title: "Notes".into(),
+        worker: None,
+    };
+    let opened = recorded_opens(|| env.view.open_page_link(&page, "n.1"));
+    let url = "http://127.0.0.1:8080/plugins/acme.notes/notes?token=secret&link=n.1";
+    assert_eq!(opened, [url]);
     select_row(&mut env, "Board");
     env.view.handle_key(key(KeyCode::Enter), None);
     assert!(env.view.plugin_manager_dialog.is_some());
@@ -193,13 +203,21 @@ fn open_desks(env: &mut TestEnv, pane: &TmuxTestSession) {
 }
 
 fn open_row(env: &mut TestEnv, title: &str, intent: PageIntent, pane: &TmuxTestSession) {
-    select_row(env, title);
-    let (answer, result) = tokio::sync::oneshot::channel();
-    let view = PreparedTerminal {
+    open_row_with(env, title, intent, prepared(pane));
+}
+
+fn prepared(pane: &TmuxTestSession) -> PreparedTerminal {
+    PreparedTerminal {
         tmux_name: pane.name().to_owned(),
         recovery: None,
         input_pane: crate::plugin::page_terminal::input_pane(pane.name()),
-    };
+        link_refused: false,
+    }
+}
+
+fn open_row_with(env: &mut TestEnv, title: &str, intent: PageIntent, view: PreparedTerminal) {
+    select_row(env, title);
+    let (answer, result) = tokio::sync::oneshot::channel();
     assert!(answer.send(Ok(view)).is_ok());
     env.view.pending_plugin_page = Some(PendingPluginPage {
         key: PageKey::of(env.view.plugin_page_at_cursor().unwrap()),
@@ -211,6 +229,46 @@ fn open_row(env: &mut TestEnv, title: &str, intent: PageIntent, pane: &TmuxTestS
             result,
         },
     });
+}
+
+#[test]
+#[serial]
+fn a_click_into_the_view_keeps_the_message_that_its_plugin_did_not_take_the_link() {
+    require_tmux!();
+    let pane = running_program();
+    for intent in [PageIntent::Live, PageIntent::Focus] {
+        let mut env = env_with_rows();
+        env.view.refresh_projection_presentation();
+        let view = PreparedTerminal {
+            link_refused: true,
+            ..prepared(&pane)
+        };
+        open_row_with(&mut env, "Desks", intent, view);
+        assert!(env.view.take_plugin_page().is_some());
+        let said = env.view.info_dialog.as_ref().map(|dialog| dialog.title());
+        assert_eq!(said, Some("Result not confirmed"));
+    }
+}
+
+/// A key can come right after the news, so no tick may be needed.
+#[test]
+#[serial]
+fn the_palette_hears_of_a_new_worker_with_the_news_of_it() {
+    let mut env = create_test_env_with_sessions(1);
+    let open = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+    env.view.handle_key(open, None);
+    for worker in ["1", "2"] {
+        env.view.plugin_ui.snapshot = serde_json::from_value(serde_json::json!({
+            "entries": [],
+            "notifications": [],
+            "pages": [{ "plugin_id": "acme.notes", "id": "notes", "title": "Notes",
+                        "search": true, "search_worker": worker }]
+        }))
+        .unwrap();
+        assert!(env.view.apply_plugin_ui_updates());
+        let palette = env.view.command_palette.as_ref().unwrap();
+        assert_eq!(palette.search_pages()[0].worker.as_deref(), Some(worker));
+    }
 }
 
 #[test]
@@ -407,7 +465,8 @@ async fn restart_and_a_click_ask_for_no_more_than_they_may() {
     let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
     let open = axum::routing::post(
         |axum::Json(body): axum::Json<PluginPageTerminalBody>| async move {
-            sent.send((body.restart, body.only_if_running)).unwrap();
+            let request = (body.restart, body.only_if_running, body.link);
+            sent.send(request).unwrap();
         },
     );
     let app = axum::Router::new().route("/api/plugins/{id}/pages/{page}/terminal", open);
@@ -424,12 +483,12 @@ async fn restart_and_a_click_ask_for_no_more_than_they_may() {
     assert!(env.view.confirm_dialog.is_none());
     let wait = std::time::Duration::from_secs(10);
     let restart = tokio::time::timeout(wait, requests.recv()).await;
-    assert_eq!(restart.unwrap(), Some((false, false)));
+    assert_eq!(restart.unwrap(), Some((false, false, None)));
 
     env.view.cancel_native_attachment();
     assert!(env.view.activate_plugin_page(PageIntent::Focus));
     let click = tokio::time::timeout(wait, requests.recv()).await;
-    assert_eq!(click.unwrap(), Some((false, true)));
+    assert_eq!(click.unwrap(), Some((false, true, None)));
 
     // Opening the row while the click's answer is out waits for it, then may start the program.
     assert!(env.view.activate_plugin_page(PageIntent::Live));
@@ -442,7 +501,18 @@ async fn restart_and_a_click_ask_for_no_more_than_they_may() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     });
-    assert_eq!(opened.await.unwrap(), (false, false));
+    assert_eq!(opened.await.unwrap(), (false, false, None));
+
+    // A search result of the same page asks again, with where to go.
+    let page = crate::tui::dialogs::SearchPage {
+        plugin_id: "acme.desks".into(),
+        id: "desks".into(),
+        title: "Desks".into(),
+        worker: None,
+    };
+    env.view.open_page_link(&page, "a.1");
+    let linked = tokio::time::timeout(wait, requests.recv()).await;
+    assert_eq!(linked.unwrap(), Some((false, false, Some("a.1".into()))));
     server.abort();
 }
 
@@ -473,6 +543,7 @@ async fn what_was_typed_after_a_click_reaches_only_the_program_that_ran_then() {
                 tmux_name: pane.name().to_owned(),
                 recovery: None,
                 input_pane: Some(input_pane),
+                link_refused: false,
             });
             assert!(answer.send(opened.ok_or("ended".to_owned())).is_ok());
             view.pending_plugin_page

@@ -875,9 +875,11 @@ fn ui_views(ui: &[UiContribution]) -> Vec<UiView> {
 /// What approving a capability allows, where its name does not say so. `CapabilityList` in the web dashboard says the
 /// same.
 pub fn capability_note(id: &str) -> Option<&'static str> {
-    (id == "speech.input").then_some(
-        "While one of its pages is open, it can start your microphone without a press. The sound goes to your Speech server; the plugin gets the text.",
-    )
+    match id {
+        "speech.input" => Some("While one of its pages is open, it can start your microphone without a press. The sound goes to your Speech server; the plugin gets the text."),
+        "search.provide" => Some("It gets everything you type in the search (Ctrl+K), also when you look for a Session or a command, and its results show there."),
+        _ => None,
+    }
 }
 
 /// The command a page's terminal view runs, quoted so that its arguments can be told apart.
@@ -4816,6 +4818,7 @@ mod tests {
             files: None,
             web_images: false,
             deep_link: false,
+            search: None,
             placement: None,
             split_view: false,
             visible_when: None,
@@ -4947,10 +4950,11 @@ mod tests {
         install(&input, true, false).await.unwrap();
         let refused = open(id, "board", None, false, true);
         assert!(matches!(refused, Err(OpenError::NotRunning(_))));
-        let (name, created, _) = open(id, "board", None, false, false).unwrap();
-        assert!(created, "the refusal started nothing");
+        let opened = open(id, "board", None, false, false).unwrap();
+        let name = opened.tmux_session;
+        assert!(opened.created, "the refusal started nothing");
         let _session = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
-        assert!(!open(id, "board", None, false, true).unwrap().1);
+        assert!(!open(id, "board", None, false, true).unwrap().created);
 
         write_manifest("2.0.0");
         let fingerprint = match preview_update(id, true).await.unwrap() {
