@@ -34,7 +34,12 @@ import type {
   SuggestionPresetEntry,
   SuggestionsSnapshot,
 } from "./types";
-import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
+import {
+  PROMPT_ORIGIN_HEADERS,
+  type AcpAttachment,
+  type ConfigOptionDescriptor,
+  type PromptAttachmentInput,
+} from "./acpTypes";
 import type { FreeTextOptions } from "./agentProfile";
 import type { LivePaneControl } from "./liveControl";
 import { homeShellClosed, homeShellPane, rememberHomeShell } from "./homeShells";
@@ -1125,6 +1130,11 @@ export interface PluginAgentLaunch {
     selector_flags?: string[];
     hook_disabling?: string[];
     hook_disabling_unless?: { option: string; contains: string }[];
+  };
+  startup_turns?: {
+    value_options?: string[];
+    optional_value_options?: string[];
+    switches?: string[];
   };
   fork?: { args: string };
   yolo?: PluginAgentYolo;
@@ -2608,7 +2618,7 @@ export async function enqueueServerPrompt(
         name: a.name,
       })),
     },
-    { "X-Aoe-Prompt-Origin": "dashboard" },
+    PROMPT_ORIGIN_HEADERS,
   );
   request.signal = signal;
   return queueWrite<ServerQueuedPrompt | { id: string; delivered?: true; cleared?: true; delivery_unknown?: true }>(
@@ -3251,7 +3261,7 @@ export async function createSession(body: CreateSessionRequest): Promise<{
   failure?: CreateFailure;
 }> {
   try {
-    const res = await fetch("/api/sessions", jsonInit("POST", body));
+    const res = await fetch("/api/sessions", jsonInit("POST", body, PROMPT_ORIGIN_HEADERS));
     if (res.status === 409 && res.headers.get("aoe-error-code") === "creation_trust_changed") {
       return {
         ok: false,

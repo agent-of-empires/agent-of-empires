@@ -121,10 +121,10 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
           </p>
         )}
         {url?.protocol === "http:" && (
-          <p className="text-xs md:text-meta text-status-warning">This link is not encrypted (http).</p>
+          <p className="text-xs md:text-meta text-status-warning-text">This link is not encrypted (http).</p>
         )}
         {remote && (
-          <p className="text-xs md:text-meta text-status-warning">
+          <p className="text-xs md:text-meta text-status-warning-text">
             This opens in your browser here. If the agent runs on another machine, sign-in that returns to localhost may
             not complete.
           </p>

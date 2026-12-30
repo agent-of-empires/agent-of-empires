@@ -5560,6 +5560,7 @@ mod tests {
             idempotency_key: None,
             profile: "default".to_string(),
             created_by_plugin: None,
+            created_from: Default::default(),
             plugin_create_idempotency: None,
             suggestion: None,
             pending_initial_turn: None,

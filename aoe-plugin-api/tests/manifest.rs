@@ -199,6 +199,44 @@ fn store_transcript_needs_api_75_and_one_shape() {
 }
 
 #[test]
+fn startup_turns_need_api_75_and_disjoint_option_lists() {
+    let body = |tables: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.launch.startup_turns]\n{tables}\n"
+        )
+    };
+    let valid = "value_options = [\"--model\"]\noptional_value_options = [\"--resume\"]\nswitches = [\"--yolo\"]";
+    let manifest = parse(75, &body(valid));
+    let turns = manifest.agent_integrations[0]
+        .launch
+        .as_ref()
+        .unwrap()
+        .startup_turns
+        .as_ref()
+        .unwrap();
+    assert_eq!(turns.value_options, ["--model"]);
+    assert_eq!(turns.optional_value_options, ["--resume"]);
+    assert_eq!(turns.switches, ["--yolo"]);
+    let overlap = "value_options = [\"--model\"]\nswitches = [\"--model\"]";
+    for (api, tables, expected) in [
+        (74, valid, "launch.startup_turns requires api_version >= 75"),
+        (75, overlap, "declares an option in more than one list"),
+        (
+            75,
+            "switches = [\"--bad option\"]",
+            "startup_turns.switches",
+        ),
+    ] {
+        let errors = invalid(api, &body(tables));
+        assert!(
+            errors.iter().any(|e| e.contains(expected)),
+            "{expected}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn preassign_capture_needs_api_62_flag_pair_and_extension_sidecar() {
     let body = |resume: &str, backend: &str| {
         format!(
@@ -2287,7 +2325,7 @@ fn acp_declaration_rejects_bad_fields() {
         ("command = \"bin/proxy\"", "command = \"\"", "proxy.command"),
         ("protocol_version = 2", "protocol_version = 3", "protocol_version"),
         ("primitive_schema_version = 3", "primitive_schema_version = 0", "primitive_schema_version"),
-        ("primitive_schema_version = 3", "primitive_schema_version = 5", "primitive_schema_version"),
+        ("primitive_schema_version = 3", "primitive_schema_version = 6", "primitive_schema_version"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \"^1.2.3\"", "upstream_pin"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \">=1.2\"", "upstream_pin"),
         ("package_dir = \"adapter\"", "package_dir = \"../adapter\"", "package_dir"),

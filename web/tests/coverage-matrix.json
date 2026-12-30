@@ -1803,6 +1803,14 @@
       "notes": "Deferred-operation tests cover an enable that settles after every consumer unmounted and remounted, and refresh registration POSTs (one or two overlapping) that must not land after disable."
     },
     {
+      "id": "notifications.phone-app",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": ["tests/phone-app-notifications.spec.ts", "src/hooks/usePushSubscription.test.ts"],
+      "components": ["web/src/lib/pushDevice.ts", "web/src/components/NotificationSettings.tsx"],
+      "notes": "A pretend phone app: turning notifications on, the test message and turning them off use the app's address and keys on a plain http page without service worker or Push API. A refused permission makes no keys, and keys the server rejects are forgotten, but not while the server may still send."
+    },
+    {
       "id": "notifications.install-banner",
       "kind": "vitest",
       "risk": "medium",
@@ -6265,7 +6273,7 @@
       "id": "story.projects-add",
       "kind": "live-playwright",
       "risk": "medium",
-      "specs": ["tests/live/acp-stories/projects.spec.ts"],
+      "specs": ["tests/live/acp-stories/projects.spec.ts", "tests/sidebar-view.spec.ts"],
       "components": ["web/src/components/ProjectsSection.tsx", "web/src/components/ProjectFormModal.tsx"]
     },
     {

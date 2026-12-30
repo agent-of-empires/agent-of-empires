@@ -205,6 +205,19 @@ export interface ElicitationQuestion {
   minimum?: number | null;
   maximum?: number | null;
   default?: AnswerValue | null;
+  /** Field key of the question this free-text box is the "Other" answer of. */
+  other_for?: string | null;
+}
+
+/** The non-blank text typed in `question`'s "Other" box. */
+export function otherText(
+  question: ElicitationQuestion,
+  questions: ElicitationQuestion[],
+  answerOf: (fieldKey: string) => AnswerValue | undefined,
+): string | undefined {
+  const other = questions.find((q) => q.other_for === question.field_key);
+  const text = other && answerOf(other.field_key);
+  return typeof text === "string" ? text.trim() || undefined : undefined;
 }
 
 /** Mirror of `Elicitation` in src/acp/elicitations.rs. */
@@ -291,12 +304,14 @@ export function summarizeAnswers(elicitation: Elicitation, answers: Record<strin
   if (elicitation.mode === "url") return [];
   const out: ElicitationAnswer[] = [];
   for (const question of elicitation.questions) {
+    if (question.other_for != null) continue;
     const value = answers[question.field_key];
-    if (value === undefined) continue;
-    out.push({
-      question: question.title || question.field_key,
-      answer: renderAnswerValue(question, value),
-    });
+    const parts = [
+      value === undefined ? undefined : renderAnswerValue(question, value),
+      otherText(question, elicitation.questions, (key) => answers[key]),
+    ].filter((part) => part !== undefined);
+    if (parts.length === 0) continue;
+    out.push({ question: question.title || question.field_key, answer: parts.join(", ") });
   }
   return out;
 }
@@ -387,6 +402,7 @@ export type AcpEvent =
         completed_at?: string;
         /** Synchronous launch of an async sub-agent whose real work never reports back on this stream. */
         async_subagent?: boolean;
+        output_redacted?: boolean;
       };
     }
   | {
@@ -1131,6 +1147,8 @@ export interface ActivityRow {
   output?: ToolOutputBlock[];
   elicitationAnswers?: ElicitationAnswer[];
   asyncSubagent?: boolean;
+  /** The agent withheld this call's output; `text` says so. */
+  outputRedacted?: boolean;
   /** A `message` row that opens a new agent message, so its text starts a new paragraph. */
   messageStart?: boolean;
   /** On rows of a Turn no prompt opened: the seq that opened it. */
@@ -1141,6 +1159,9 @@ export interface ActivityRow {
 }
 
 export type PromptOrigin = "dashboard" | "tui" | "cli" | "mcp" | "plugin" | "aoe" | "history" | "unknown";
+
+/** Names the dashboard to the Daemon: the origin of a prompt, and whose theme a new session starts with. */
+export const PROMPT_ORIGIN_HEADERS = { "X-Aoe-Prompt-Origin": "dashboard" };
 
 /** Wire mirror of the Rust `TranscriptRow` (src/acp/transcript.rs). */
 export interface TranscriptRow {
@@ -1166,6 +1187,7 @@ export interface TranscriptRow {
   };
   elicitation_answers?: ElicitationAnswer[];
   async_subagent?: boolean;
+  output_redacted?: boolean;
   message_start?: boolean;
   unprompted_turn?: number;
   imported?: boolean;
@@ -1261,6 +1283,7 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
       ? { elicitationAnswers: row.elicitation_answers }
       : {}),
     ...(row.async_subagent ? { asyncSubagent: true } : {}),
+    ...(row.output_redacted ? { outputRedacted: true } : {}),
     ...(row.message_start ? { messageStart: true } : {}),
     ...(row.unprompted_turn !== undefined ? { unpromptedTurn: row.unprompted_turn } : {}),
     ...(row.imported ? { imported: true } : {}),
