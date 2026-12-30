@@ -55,8 +55,9 @@ jobs:
           version="$(sed -nE 's/^RUN npm install -g opencode-ai@([0-9.]+)$/\1/p' docker/Dockerfile)"
           test -n "$version"
           prefix="$RUNNER_TEMP/contract-clis"
+          # Fixed test prerequisites; upstream releases belong in the advisory job.
           npm install --prefix "$prefix" --no-audit --no-fund \
-            @anthropic-ai/claude-code @openai/codex "opencode-ai@$version"
+            @anthropic-ai/claude-code@2.1.358 @openai/codex@0.180.0 "opencode-ai@$version"
           echo "$prefix/node_modules/.bin" >> "$GITHUB_PATH"
           echo "AOE_TEST_OPENCODE_BIN=$prefix/node_modules/.bin/opencode" >> "$GITHUB_ENV"
       - name: Check pinned contracts
