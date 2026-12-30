@@ -118,4 +118,38 @@ test.describe("mobile conversation chrome collapse", () => {
     await expect(menu).toBeHidden();
     await expect(draft).toHaveValue(text);
   });
+
+  test.describe("while the conversation's code loads", () => {
+    // A service worker would fetch the held chunk past page.route.
+    test.use({ serviceWorkers: "block" });
+
+    test("a ⋯ menu opened early ends above the composer once it shows", async ({ page }) => {
+      const mock = await mockAcpSession(page, { title: "story-menu-late" });
+      const { promise: loading, resolve: load } = Promise.withResolvers<void>();
+      await page.route("**/assets/StructuredView-*.js", async (route) => {
+        await loading;
+        await route.fallback();
+      });
+      await openStructuredSession(page, mock);
+      await page.locator("header").getByRole("button", { name: "More options" }).click();
+      const menu = page.getByRole("menu");
+      await expect(menu).toBeVisible();
+      const composer = page.locator("[data-composer-bar]");
+      await expect(composer).toHaveCount(0);
+      // The next session poll would hand the menu new items and measure it again.
+      await page.route(
+        (url) => url.pathname === "/api/sessions",
+        () => {},
+      );
+
+      load();
+      await expect(composer).toBeVisible();
+      await expect
+        .poll(async () => {
+          const [box, bar] = [(await menu.boundingBox())!, (await composer.boundingBox())!];
+          return box.y + box.height - bar.y;
+        })
+        .toBeLessThanOrEqual(0);
+    });
+  });
 });
