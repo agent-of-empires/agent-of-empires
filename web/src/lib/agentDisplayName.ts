@@ -18,10 +18,14 @@ export function setAgentNames(agents: AgentInfo[]) {
 function load() {
   if (requested) return;
   requested = true;
-  fetchAgents().then((agents) => {
-    if (agents) setAgentNames(agents);
-    requested = !!agents?.length;
-  });
+  fetchAgents()
+    .then((agents) => {
+      if (agents) setAgentNames(agents);
+      requested = !!agents?.length;
+    })
+    .catch(() => {
+      requested = false;
+    });
 }
 
 function subscribe(listener: () => void) {
