@@ -47,7 +47,34 @@ pub async fn acp_files(
     }
 }
 
-/// Relative file paths under `root`, skipping dotfiles and build/VCS dirs.
+struct GitIgnore {
+    repo: git2::Repository,
+    root_prefix: PathBuf,
+}
+
+impl GitIgnore {
+    fn open(root: &std::path::Path) -> Option<Self> {
+        let repo = git2::Repository::discover(root).ok()?;
+        let workdir = repo.workdir()?;
+        let canon_workdir = std::fs::canonicalize(workdir).ok()?;
+        let canon_root = std::fs::canonicalize(root).ok()?;
+        let root_prefix = canon_root.strip_prefix(&canon_workdir).ok()?.to_path_buf();
+        Some(Self { repo, root_prefix })
+    }
+
+    fn is_ignored(&self, rel: &std::path::Path) -> bool {
+        if self.root_prefix.as_os_str().is_empty() {
+            self.repo.is_path_ignored(rel).unwrap_or(false)
+        } else {
+            self.repo
+                .is_path_ignored(self.root_prefix.join(rel))
+                .unwrap_or(false)
+        }
+    }
+}
+
+/// Relative file paths under `root`, skipping dotfiles, build/VCS dirs, and
+/// Git-ignored entries when `root` is inside a Git repository.
 /// Entries are walked in name order so the capped subset is deterministic.
 fn list_files(root: &std::path::Path, cap: usize) -> std::io::Result<(Vec<String>, bool)> {
     const SKIP_DIRS: &[&str] = &[
@@ -63,6 +90,7 @@ fn list_files(root: &std::path::Path, cap: usize) -> std::io::Result<(Vec<String
         ".idea",
         ".vscode",
     ];
+    let git_ignore = GitIgnore::open(root);
     let mut out: Vec<String> = Vec::new();
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
     let mut truncated = false;
@@ -86,15 +114,19 @@ fn list_files(root: &std::path::Path, cap: usize) -> std::io::Result<(Vec<String
                 continue;
             };
             let path = entry.path();
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            if git_ignore.as_ref().is_some_and(|gi| gi.is_ignored(rel)) {
+                continue;
+            }
             if ft.is_dir() {
                 stack.push(path);
             } else if ft.is_file() {
-                if let Ok(rel) = path.strip_prefix(root) {
-                    out.push(rel.to_string_lossy().to_string());
-                    if out.len() >= cap {
-                        truncated = true;
-                        break;
-                    }
+                out.push(rel.to_string_lossy().to_string());
+                if out.len() >= cap {
+                    truncated = true;
+                    break;
                 }
             }
         }
@@ -842,6 +874,30 @@ mod tests {
         assert_eq!(
             list_files(root, 2).unwrap(),
             (vec!["a.rs".into(), "b.rs".into()], true)
+        );
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        let repo_root = repo_dir.path();
+        git2::Repository::init(repo_root).unwrap();
+        std::fs::write(repo_root.join(".gitignore"), "*.log\ngenerated/\n").unwrap();
+        std::fs::write(repo_root.join("a.log"), "").unwrap();
+        std::fs::write(repo_root.join("b.log"), "").unwrap();
+        std::fs::create_dir(repo_root.join("generated")).unwrap();
+        std::fs::write(repo_root.join("generated").join("blob.rs"), "").unwrap();
+        std::fs::create_dir(repo_root.join("sub")).unwrap();
+        std::fs::write(repo_root.join("sub").join(".gitignore"), "local.tmp\n").unwrap();
+        std::fs::write(repo_root.join("sub").join("local.tmp"), "").unwrap();
+        std::fs::write(repo_root.join("sub").join("nested.log"), "").unwrap();
+        std::fs::write(repo_root.join("sub").join("keep.rs"), "").unwrap();
+        std::fs::write(repo_root.join("src.rs"), "").unwrap();
+
+        assert_eq!(
+            list_files(repo_root, 3).unwrap(),
+            (vec!["src.rs".into(), "sub/keep.rs".into()], false)
+        );
+        assert_eq!(
+            list_files(&repo_root.join("sub"), 3).unwrap(),
+            (vec!["keep.rs".into()], false)
         );
     }
 
