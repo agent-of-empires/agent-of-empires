@@ -634,19 +634,7 @@ impl DeclaredAgent {
             }
             definition.native_store = fallback.native_store;
             definition.argv_grammar = fallback.argv_grammar();
-            // Inherit session support (resume and capture) from the fallback when the
-            // plugin does not declare its own. The fallback covers pre-pinned releases
-            // like plugin-opencode 0.2.1 whose extension writes the sidecar but whose
-            // manifest does not yet declare [agent_integrations.launch.capture].
-            match definition.session_support {
-                None => definition.session_support = fallback.session_support,
-                Some(mut support) => {
-                    if support.capture.is_none() {
-                        support.capture = fallback.session_support.and_then(|s| s.capture);
-                        definition.session_support = Some(support);
-                    }
-                }
-            }
+
         } else {
             definition.native_store = None;
         }

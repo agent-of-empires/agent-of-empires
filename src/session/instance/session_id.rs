@@ -78,12 +78,13 @@ pub(super) fn session_selector(
 
 impl Instance {
     /// Explicit intents win; default intent keeps a stored id unless its backend rotated.
+    /// Returns the id, resume status and whether the native API created a fresh id.
     #[cfg(test)]
     fn acquire_session_id(
         &mut self,
         execution: Option<&super::execution::NativeExecution>,
         launch_context: &super::execution::AgentLaunchContext<'_>,
-    ) -> (Option<String>, bool) {
+    ) -> (Option<String>, bool, bool) {
         let file_watch = crate::file_watch::FileWatchService::noop();
         self.acquire_session_id_in(
             CaptureStorage::Profiles(&file_watch),
@@ -96,20 +97,68 @@ impl Instance {
         &mut self,
         stores: CaptureStorage<'_>,
         execution: Option<&super::execution::NativeExecution>,
-        _launch_context: &super::execution::AgentLaunchContext<'_>,
-    ) -> (Option<String>, bool) {
+        launch_context: &super::execution::AgentLaunchContext<'_>,
+    ) -> (Option<String>, bool, bool) {
+        let backend = execution.map_or_else(
+            || self.default_selector_backend(),
+            |execution| execution.agent.capture_backend(),
+        );
+        let preassign = backend == Some(crate::agents::SessionCaptureBackend::OpenCode)
+            && execution.map_or_else(
+                || self.opencode_preassign_enabled(),
+                |execution| execution.opencode_preassign,
+            );
         let pin_pi = execution.map_or_else(
             || self.pi_session_id_pinnable(),
             |execution| execution.pi_pinnable,
         );
 
-        self.acquire_session_id_with_in(stores, execution, &|_| {
-            pin_pi.then(crate::session::capture::generate_session_uuid)
-        })
+        let native_created = std::cell::Cell::new(false);
+        let result = self.acquire_session_id_with_in(stores, execution, &|path| {
+            if pin_pi {
+                return Some(crate::session::capture::generate_session_uuid());
+            }
+            if !preassign {
+                return None;
+            }
+            let snapshot = launch_context.host_command?;
+            let mut command = std::process::Command::new(snapshot.get_program());
+            command.env_clear().envs(
+                snapshot
+                    .get_envs()
+                    .filter_map(|(key, value)| value.map(|value| (key, value))),
+            );
+            command.current_dir(snapshot.get_current_dir()?);
+            let cwd = execution.map_or(Some(path), |execution| execution.inputs.cwd.to_str())?;
+            let sid = crate::session::capture::preassign_opencode_session_id(
+                cwd,
+                command,
+                launch_context.generation(),
+            );
+            native_created.set(sid.is_some());
+            sid
+        });
+        if native_created.get() {
+            if let (Some(execution), Some(sid)) = (execution, result.0.as_ref()) {
+                self.set_agent_conversation(
+                    Some(sid.clone()),
+                    Some(ConversationBinding {
+                        session_id: sid.clone(),
+                        execution: Some(execution.binding.clone()),
+                        provenance: ConversationProvenance::Observed,
+                        transcript_path: None,
+                    }),
+                    None,
+                );
+            }
+        }
+        (result.0, result.1, native_created.get())
     }
 
-    /// Session-id acquisition with the Pi fresh-id seam injected, so tests can
-    /// drive the fresh-launch arms without an installed pi.
+    /// Session-id acquisition with the pre-mint step injected as a seam, so
+    /// tests can drive the fresh-launch arms without a real opencode binary,
+    /// network, or installed pi. Production wraps this with the live preassign
+    /// helper and the Pi pin.
     #[cfg(test)]
     pub(super) fn acquire_session_id_with(
         &mut self,
@@ -318,7 +367,8 @@ impl Instance {
         }
         match backend {
             crate::agents::SessionCaptureBackend::Claude => Some(generate_session_uuid()),
-            crate::agents::SessionCaptureBackend::Pi => mint_fresh_id(&self.project_path),
+            crate::agents::SessionCaptureBackend::OpenCode
+            | crate::agents::SessionCaptureBackend::Pi => mint_fresh_id(&self.project_path),
             _ if execution.is_some_and(|execution| {
                 execution.agent.capture_spec().is_some_and(|capture| {
                     capture.preassigns_in(execution.inputs.container.is_some())
@@ -329,6 +379,29 @@ impl Instance {
             }
             _ => None,
         }
+    }
+
+    /// Preassignment requires a directly mirrorable host OpenCode launch.
+    fn opencode_preassign_enabled(&self) -> bool {
+        if self.is_sandboxed()
+            || !crate::session::config::profile_config::resolve_config_or_warn(
+                &self.effective_profile(),
+            )
+            .session
+            .opencode_preassign_session_id
+        {
+            return false;
+        }
+        self.opencode_launch_mirrorable_by_ambient_serve()
+    }
+
+    /// Whether the ephemeral `opencode serve` used for preassignment runs the
+    /// same binary as the real launch. The caller passes the resolved launch
+    /// environment to both processes so their data-store routing also matches.
+    fn opencode_launch_mirrorable_by_ambient_serve(&self) -> bool {
+        self.resolved_agent().is_some_and(|agent| {
+            agent.name == "opencode" && self.launch_invokes_resolved_agent_directly(agent)
+        })
     }
 
     /// Attest the store-minted child after the server is reaped, before adoption.
@@ -413,8 +486,8 @@ impl Instance {
                     && execution.inputs.container.is_none()
                     && execution
                         .agent
-                        .with_definition(|agent| self.launch_invokes_resolved_agent_directly(agent))
-                        .unwrap_or(false)
+                        .builtin()
+                        .is_some_and(|agent| self.launch_invokes_resolved_agent_directly(agent))
             }
             None => false,
         }
@@ -976,7 +1049,7 @@ impl Instance {
         // Read before acquisition: a Use intent marks an id the user pinned
         // rather than one AoE minted or captured.
         let explicitly_pinned = matches!(self.resume_intent, ResumeIntent::Use(_));
-        let (mut session_id, is_existing) =
+        let (mut session_id, is_existing, native_created) =
             self.acquire_session_id_in(stores, execution, launch_context);
 
         if let Some(path) = execution.and_then(|execution| execution.pi_transcript_path.as_ref()) {
@@ -1062,9 +1135,14 @@ impl Instance {
             && agent.is_some_and(|agent| {
                 agent.name == "opencode" && self.managed_user_argv(agent).is_ok()
             })
-            && matches!(self.resume_intent, ResumeIntent::Default)
+            && (native_created || matches!(self.resume_intent, ResumeIntent::Default))
         {
-            match launch_context.generation() {
+            let generation = if native_created {
+                crate::agents::AgentGeneration::Current
+            } else {
+                launch_context.generation()
+            };
+            match generation {
                 crate::agents::AgentGeneration::Current => cmd.push_str(" --standalone"),
                 crate::agents::AgentGeneration::Legacy => {},
                 crate::agents::AgentGeneration::Unknown => anyhow::bail!(
@@ -1175,7 +1253,7 @@ mod tests {
             let mut inst = tool_instance(tool, "/tmp/x");
             inst.agent_session_id = stored.map(str::to_string);
             inst.resume_intent = intent;
-            let (sid, existing) = inst.acquire_session_id(
+            let (sid, existing, _) = inst.acquire_session_id(
                 None,
                 &super::execution::AgentLaunchContext::host(
                     inst.default_selector_agent(),
@@ -1257,7 +1335,7 @@ mod tests {
     #[test]
     fn fresh_claude_launch_mints_a_stable_pinned_id() {
         let mut inst = tool_instance("claude", "/tmp/test");
-        let (first, first_existing) = inst.acquire_session_id(
+        let (first, first_existing, _) = inst.acquire_session_id(
             None,
             &super::execution::AgentLaunchContext::host(
                 inst.default_selector_agent(),
@@ -1269,7 +1347,7 @@ mod tests {
         assert!(first.is_some() && !first_existing);
         assert_eq!(inst.agent_session_id, first);
         // With no transcript on disk the same id stays fresh-pinned.
-        let (sid, existing) = inst.acquire_session_id(
+        let (sid, existing, _) = inst.acquire_session_id(
             None,
             &super::execution::AgentLaunchContext::host(
                 inst.default_selector_agent(),
@@ -1989,7 +2067,7 @@ mod tests {
                         )]
                     })
                     .unwrap_or_default();
-                let (sid, existing) = inst.acquire_session_id(
+                let (sid, existing, _) = inst.acquire_session_id(
                     None,
                     &super::execution::AgentLaunchContext::host(
                         inst.default_selector_agent(),

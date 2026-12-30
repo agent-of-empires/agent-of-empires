@@ -1,4 +1,5 @@
-//! OpenCode store forking through a short-lived `opencode serve`.
+//! OpenCode session id preassignment and forking through a short-lived
+//! `opencode serve`.
 
 use std::future::Future;
 use std::io::{BufRead, BufReader};
@@ -9,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use uuid::Uuid;
+
+use crate::agents::AgentGeneration;
 
 /// Bounds the wait for the serve address and then the readiness probe, each on
 /// its own (boot measured at ~1.8s).
@@ -85,6 +88,37 @@ impl ServeClient {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// Creates the session the launch will own. Only the current generation
+    /// exposes this route; the caller has already refused the other one.
+    async fn create_session(&self, id: &str, project_path: &str) -> Result<()> {
+        let body = serde_json::json!({
+            "id": id,
+            "location": { "directory": project_path },
+        });
+        let resp = self
+            .client
+            .post(format!("{}/api/session", self.base))
+            .json(&body)
+            .send()
+            .await
+            .context("opencode preassign POST /api/session failed")?;
+        if !resp.status().is_success() {
+            anyhow::bail!("opencode preassign POST returned {}", resp.status());
+        }
+        let created: serde_json::Value = resp
+            .json()
+            .await
+            .context("opencode preassign response was not JSON")?;
+        let created_id = created
+            .get("data")
+            .and_then(|d| d.get("id"))
+            .and_then(|v| v.as_str());
+        if created_id != Some(id) {
+            anyhow::bail!("opencode assigned {created_id:?}, expected {id}");
+        }
+        Ok(())
     }
 
     /// Asks the store for a child of `parent_id`. The id it returns replaces the
@@ -190,6 +224,45 @@ fn with_serve<T: Send + 'static>(
     });
     guard.finish()?;
     result
+}
+
+/// Creates the OpenCode session up front under the launch's own `environment`
+/// so both processes select the same store. Any failure leaves it unowned.
+pub(crate) fn preassign_opencode_session_id(
+    project_path: &str,
+    command: std::process::Command,
+    generation: AgentGeneration,
+) -> Option<String> {
+    // 1.16.0 has no create route under `/api`, but 1.18.29 does. An unreadable
+    // help establishes nothing about either. Answering before the server is
+    // spawned is the point: the alternative is booting one and waiting out its
+    // readiness to learn there was nothing to send.
+    match generation {
+        AgentGeneration::Legacy => {
+            tracing::warn!(target: "session.capture",
+                "opencode 1.x may or may not have a session-create route under /api, so its session id cannot be preassigned");
+            return None;
+        }
+        AgentGeneration::Unknown => {
+            tracing::warn!(target: "session.capture",
+                "opencode --help did not answer, so its generation cannot be established; \
+                 its session id is not preassigned");
+            return None;
+        }
+        AgentGeneration::Current => {}
+    }
+    let id = format!("ses_{}", Uuid::new_v4().simple());
+    let owned_path = project_path.to_owned();
+    let served_path = owned_path.clone();
+    with_serve(&owned_path, command, OPENCODE_SERVE_TERMINATION_GRACE, move |client| {
+        let id = id.clone();
+        Box::pin(async move { client.create_session(&id, &served_path).await.map(|()| id) })
+    })
+    .map_err(|e| {
+        tracing::warn!(target: "session.capture", error = %e, "opencode session preassignment failed");
+    })
+    .ok()
+    .and_then(super::validated_session_id)
 }
 
 /// Forks `parent_id` in the store the launch selects and returns the child the

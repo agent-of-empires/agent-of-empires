@@ -1658,6 +1658,7 @@ mod tests {
             target_session_id: None,
             resolved_target_session_id: None,
             pi_pinnable: false,
+            opencode_preassign: false,
             opencode_schema: None,
             store_override: None,
         }
@@ -3435,7 +3436,7 @@ preassign = true
         std::fs::write(
             config,
             format!(
-                "environment=[\"OPENCODE_DB={}\"]\n[session]\n",
+                "environment=[\"OPENCODE_DB={}\"]\n[session]\nopencode_preassign_session_id=false\n",
                 database.display()
             ),
         )
@@ -3919,7 +3920,7 @@ else:
                 format!("FORK_RECORD={}", record.display()),
                 format!("FORK_COUNT={}", forks.display()),
             ];
-            std::fs::write(config, format!("environment={}\n[session]\nagent_hooks=false\nsmart_rename=false\nname_agent_session=false\n", serde_json::to_string(&environment).unwrap())).unwrap();
+            std::fs::write(config, format!("environment={}\n[session]\nagent_hooks=false\nsmart_rename=false\nname_agent_session=false\nopencode_preassign_session_id=false\n", serde_json::to_string(&environment).unwrap())).unwrap();
             let mut instance = tool_instance("opencode", project.to_str().unwrap());
             instance.source_profile = profile.into();
             let parent = instance.asserted_resume_binding(PARENT, None).unwrap();

@@ -172,19 +172,21 @@ impl Instance {
         };
         match capture.backend {
             crate::agents::SessionCaptureBackend::Pi => self.pi_extension_launched,
-            crate::agents::SessionCaptureBackend::Omp => false,
+            crate::agents::SessionCaptureBackend::OpenCode
+            | crate::agents::SessionCaptureBackend::Omp => false,
             _ if context == crate::agents::SessionCaptureContext::ManagedExclusiveStore => true,
             _ => self.identity_publisher_launched,
         }
     }
 
     pub fn supports_session_poller(&self) -> bool {
-        let Some((capture, _context)) = self.source_session_support() else {
+        let Some((capture, context)) = self.source_session_support() else {
             return false;
         };
         match capture.backend {
+            crate::agents::SessionCaptureBackend::OpenCode => false,
             crate::agents::SessionCaptureBackend::Pi => self.uses_pi_session_sidecar(),
-            _ => true,
+            _ => context != crate::agents::SessionCaptureContext::Preassigned,
         }
     }
 
@@ -351,6 +353,7 @@ impl Instance {
                 crate::agents::SessionCaptureBackend::Claude
                 | crate::agents::SessionCaptureBackend::ExtensionSidecar
                 | crate::agents::SessionCaptureBackend::HookSidecar => true,
+                crate::agents::SessionCaptureBackend::OpenCode => false,
             };
         if !eligible {
             return Ok(PollerStart::NotApplicable);
@@ -583,6 +586,7 @@ impl Instance {
             crate::agents::SessionCaptureBackend::Claude
             | crate::agents::SessionCaptureBackend::ExtensionSidecar
             | crate::agents::SessionCaptureBackend::HookSidecar
+            | crate::agents::SessionCaptureBackend::OpenCode
             | crate::agents::SessionCaptureBackend::Pi
             | crate::agents::SessionCaptureBackend::Omp => return Ok(PollerStart::NotApplicable),
         };

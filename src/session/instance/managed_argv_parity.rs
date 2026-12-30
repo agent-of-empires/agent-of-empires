@@ -44,7 +44,8 @@ mod legacy {
 
     fn managed_argument_policy(agent: &AgentDef<'_>) -> ManagedArgumentPolicy {
         use crate::agents::SessionCaptureBackend::{
-            Claude, Codex, ExtensionSidecar, Gemini, Hermes, HookSidecar, Kimi, Omp, Pi, PrimeAgent,
+            Claude, Codex, ExtensionSidecar, Gemini, Hermes, HookSidecar, Kimi, Omp, OpenCode, Pi,
+            PrimeAgent,
         };
         let backend = agent
             .session_support
@@ -54,6 +55,7 @@ mod legacy {
             Some(Omp) => Some(ManagedArgumentPolicy::Omp),
             Some(Pi) => Some(ManagedArgumentPolicy::Pi),
             Some(PrimeAgent) => Some(ManagedArgumentPolicy::Prime),
+            Some(OpenCode) => Some(ManagedArgumentPolicy::OpenCode),
             Some(Codex) => Some(ManagedArgumentPolicy::Codex),
             Some(Claude) => Some(ManagedArgumentPolicy::Claude),
             Some(Gemini | HookSidecar | Hermes | Kimi) => Some(ManagedArgumentPolicy::Generic),

@@ -513,13 +513,6 @@ impl NativeAgent {
         }
     }
 
-    pub(super) fn with_definition<R>(&self, use_agent: impl FnOnce(&AgentDef) -> R) -> Option<R> {
-        match self {
-            Self::Builtin(agent) => Some(use_agent(agent)),
-            Self::Declared(agent) => agent.with_definition(use_agent),
-        }
-    }
-
     pub(super) fn capture_spec(&self) -> Option<crate::agents::SessionCaptureSpec> {
         match self {
             Self::Builtin(agent) => agent.session_support.and_then(|support| support.capture),
@@ -552,6 +545,7 @@ pub(super) struct NativeExecution {
     pub(super) target_session_id: Option<String>,
     pub(super) resolved_target_session_id: Option<String>,
     pub(super) pi_pinnable: bool,
+    pub(super) opencode_preassign: bool,
     pub(super) opencode_schema: Option<OpenCodeSessionSchema>,
     /// A recorded store outranks the store a new session would use here, as
     /// `(launch, new_session, source)`. The launch reports it once.
@@ -2943,6 +2937,10 @@ impl Instance {
         let pi_pinnable = agent.name == "pi"
             && inputs.runs_host_path_binary("pi", &program)
             && crate::agents::pi_supports_session_id_flag();
+        let opencode_preassign = agent.name == "opencode"
+            && inputs.container.is_none()
+            && config.session.opencode_preassign_session_id
+            && direct_capture;
         let mut execution = NativeExecution {
             agent: identity,
             binding: ExecutionBinding {
@@ -2978,6 +2976,7 @@ impl Instance {
             target_session_id,
             resolved_target_session_id,
             pi_pinnable,
+            opencode_preassign,
             opencode_schema: None,
             store_override,
         };
@@ -4165,6 +4164,7 @@ mod tests {
             target_session_id: None,
             resolved_target_session_id: None,
             pi_pinnable: false,
+            opencode_preassign: false,
             opencode_schema: Some(OpenCodeSessionSchema::Session),
             store_override: None,
         };
@@ -4513,6 +4513,7 @@ preassign = true
             target_session_id: None,
             resolved_target_session_id: None,
             pi_pinnable: false,
+            opencode_preassign: false,
             opencode_schema: None,
             store_override: None,
         }

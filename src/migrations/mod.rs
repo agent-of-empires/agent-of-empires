@@ -103,7 +103,6 @@ mod v088_suggestion_link_displaced;
 mod v089_push_login_ids;
 mod v090_drop_event_sequence_index;
 mod v091_mcp_drift_stores;
-mod v092_retire_opencode_preassign;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -138,7 +137,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 92;
+const CURRENT_VERSION: u32 = 91;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -428,11 +427,6 @@ const MIGRATIONS: &[Migration] = &[
         v090_drop_event_sequence_index::run,
     ),
     (91, "mcp_drift_stores", v091_mcp_drift_stores::run),
-    (
-        92,
-        "retire_opencode_preassign",
-        v092_retire_opencode_preassign::run,
-    ),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install

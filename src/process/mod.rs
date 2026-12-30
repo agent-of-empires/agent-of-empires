@@ -625,6 +625,7 @@ pub fn exec_post_login_opencode_yolo() -> anyhow::Result<()> {
         eprintln!("{tool} has no declared approval mechanism; YOLO was not applied");
         return Err(platform::exec_command(&mut command).into());
     };
+    command.args(&payload.argv[program_at + 1..]);
     let legacy_help_flag = yolo
         .legacy_help_flag()
         .unwrap_or(crate::agents::LEGACY_GENERATION_MARKER);
@@ -634,7 +635,6 @@ pub fn exec_post_login_opencode_yolo() -> anyhow::Result<()> {
         }
         _ => crate::agents::AgentGeneration::Current,
     };
-    command.args(&payload.argv[program_at + 1..]);
     fn resolve(
         yolo: &AgentYoloDeclaration,
         generation: crate::agents::AgentGeneration,

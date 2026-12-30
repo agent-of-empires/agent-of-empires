@@ -341,14 +341,6 @@ fn setting_notice_text(notice: &crate::session::config::SettingNotice) -> Option
     use crate::session::config::settings_schema::{
         descriptor, settings_page, tui_page_for_descriptor, WidgetKind,
     };
-    if notice.key == crate::session::config::SettingNotice::OPENCODE_PREASSIGN {
-        return Some(format!(
-            "{} was removed in {}. Session capture requires the OpenCode integration plugin \
-             and its publishing extension; install and approve them by following the plugin's \
-             setup instructions.",
-            notice.key, notice.version
-        ));
-    }
     if notice.key == crate::session::config::SettingNotice::SESSION_OPENING {
         // Two rows of 80 columns is all a notice gets.
         return Some(format!(

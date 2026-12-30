@@ -43,7 +43,7 @@ pub(crate) use gemini::{
 pub(crate) use hermes::hermes_poll_fn_sandboxed_store;
 pub(crate) use kimi::{kimi_poll_fn_sandboxed_store, selected_index_record, KIMI_INDEX_MAX_BYTES};
 pub use omp::*;
-pub(crate) use opencode::fork_opencode_session_id;
+pub(crate) use opencode::{fork_opencode_session_id, preassign_opencode_session_id};
 pub(crate) use pi::{
     extract_pi_header_fields, find_pi_transcript, pi_sidecar_poll_fn, read_pi_session_observation,
 };

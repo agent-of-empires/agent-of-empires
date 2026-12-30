@@ -2333,12 +2333,14 @@ fn validate_agent_declaration(
             check(!alias.is_empty() && alias.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_') && alias != &integration.tool && !launch.aliases[..j].contains(alias), format!("agent_integrations[{i}].launch.aliases[{j}] must be a unique lowercase agent id"));
         }
         if let Some(flag) = &launch.oneshot_flag {
+            let ends_with_dash = flag.starts_with('-');
             // Some CLIs spell one-shot mode as a subcommand, such as `opencode run`.
+            let bare_subcommand = declaration_word_ok(flag) && !ends_with_dash;
             check(
                 declaration_flag_ok(flag)
-                    || (declaration_word_ok(flag) && !flag.starts_with('-')),
+                    || (bare_subcommand && api_version >= 75),
                 format!(
-                    "agent_integrations[{i}].launch.oneshot_flag must be one shell-safe flag or subcommand"
+                    "agent_integrations[{i}].launch.oneshot_flag must be one shell-safe flag, or from api_version 75 a bare subcommand"
                 ),
             );
         }
