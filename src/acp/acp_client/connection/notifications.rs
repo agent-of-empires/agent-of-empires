@@ -1211,12 +1211,19 @@ mod tests {
     use agent_client_protocol::v1::schema::{ContentChunk, SessionNotification, TextContent};
 
     fn echo_shared(prompt_in_flight: bool) -> (Shared, mpsc::Receiver<Event>) {
+        shared_for(&crate::acp::agent_profiles::CLAUDE, prompt_in_flight)
+    }
+
+    fn shared_for(
+        profile: &'static AgentProfile,
+        prompt_in_flight: bool,
+    ) -> (Shared, mpsc::Receiver<Event>) {
         let (event_tx, event_rx) = mpsc::channel(8);
         let (lifecycle_tx, _lifecycle_rx) = mpsc::channel(8);
         let shared = Shared::new(
             event_tx,
             "s-echo".to_string(),
-            &crate::acp::agent_profiles::CLAUDE,
+            profile,
             lifecycle_tx,
             Arc::new(SessionState::default()),
             Arc::new(AtomicBool::new(prompt_in_flight)),
@@ -1290,6 +1297,41 @@ mod tests {
             }
         }
         store.awaits_background_wake("s", 0)
+    }
+
+    /// An imported history's `running` report that the ordering gate holds past the load
+    /// installs no job hold.
+    #[tokio::test]
+    async fn a_report_held_past_a_load_installs_no_job_hold() {
+        use serde_json::json;
+        let (shared, _event_rx) = shared_for(&crate::acp::agent_profiles::OMP, false);
+        let report = |meta: serde_json::Value| {
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "_meta": meta,
+                "rawOutput": {"details": {"async": {"state": "running", "jobId": "j"}}}})
+        };
+        let send = |update: serde_json::Value| {
+            let admitted = Admitted {
+                notification: SessionNotification::new(
+                    "native",
+                    serde_json::from_value::<SessionUpdate>(update).unwrap(),
+                ),
+                from_child: false,
+                announced: false,
+                delegation: None,
+            };
+            shared.handle_notification(admitted, true)
+        };
+        shared.aoe.set_loading_history(true);
+        send(report(
+            json!({"aoe": {"v": 4, "key": "k", "after_adapter_sequence": 1}}),
+        ))
+        .await;
+        shared.aoe.set_loading_history(false);
+        // Adapter frame 1 releases the held report.
+        send(json!({"sessionUpdate": "usage_update", "used": 1, "size": 2})).await;
+        assert!(!shared.background_jobs.running());
+        send(report(json!(null))).await;
+        assert!(shared.background_jobs.running(), "a live report holds");
     }
 
     /// A proxy that claims `rate_limit` replaces core's Claude meta reading; either way the
