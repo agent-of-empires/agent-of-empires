@@ -1172,6 +1172,7 @@ impl App {
                                 let _ = self.home.clear_preview_selection();
                                 self.execute_action(action, terminal)?;
                                 self.drain_pending_view_actions(terminal).await?;
+                                self.draw(terminal)?;
                                 if let Some(session_id) =
                                     self.pending_structured_view_open.take()
                                 {
@@ -1344,6 +1345,7 @@ impl App {
                             if let Some(action) = click_action {
                                 self.execute_action(action, terminal)?;
                                 self.drain_pending_view_actions(terminal).await?;
+                                self.draw(terminal)?;
                                 if let Some(session_id) = self.pending_structured_view_open.take() {
                                     self.open_structured_view(&session_id).await?;
                                 }
@@ -1352,6 +1354,7 @@ impl App {
                             if let Some(action) = self.home.pending_dialog_click_action.take() {
                                 self.execute_action(action, terminal)?;
                                 self.drain_pending_view_actions(terminal).await?;
+                                self.draw(terminal)?;
                                 if let Some(session_id) = self.pending_smart_rename.take() {
                                     self.perform_smart_rename(&session_id);
                                 }
@@ -5200,6 +5203,42 @@ mod tests {
 
     /// A landing mount for another row replaces the mounted preview; the
     /// outgoing composer text must survive as that row's draft.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sidebar_mouse_double_click_open_path_draws_confirmation_prompt() {
+        let (mut app, _guard, id) = app_on_a_structured_row();
+        let (url, _posts, server) = mock_terminal_daemon(serde_json::json!({
+            "context": "starts_fresh",
+            "reason": "conversation_not_bound",
+            "agent": "claude",
+            "container": null
+        }))
+        .await;
+        let _env = crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_URL", url.as_str())])
+            .and_unset(&["AOE_DAEMON_TOKEN", "AOE_DAEMON_PASSPHRASE"]);
+        let backend =
+            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
+        };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
+
+        app.home.selected_session = Some(id.clone());
+        let _ = app.draw(&mut terminal);
+
+        let action = Action::OpenStructuredView(id.clone());
+        app.execute_action(action, &mut terminal).unwrap();
+        app.drain_pending_view_actions(&mut terminal).await.unwrap();
+        app.draw(&mut terminal).unwrap();
+
+        assert_eq!(
+            app.home.confirm_dialog.as_ref().map(|d| d.action()),
+            Some("switch_view"),
+            "sidebar double click open path draws confirmation dialog immediately"
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn a_replacing_mount_parks_the_outgoing_previews_draft() {
