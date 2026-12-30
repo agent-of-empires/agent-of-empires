@@ -4,7 +4,7 @@ A sandboxed session runs its agent in a private container with the project mount
 
 Docker is the default. Podman and Apple Container are alternatives.
 
-Structured view reaches the runtime the way the Daemon does: from the Daemon's directory, with the variables its CLI reads, such as `DOCKER_HOST`, `DOCKER_CONTEXT`, `CONTAINER_HOST` and `HTTP_PROXY`. This adds none of them to the container. Separately, local Podman copies the Daemon's proxy variables into each container it creates unless `containers.conf` sets `http_proxy = false`. `docker exec` does not send its stream through `HTTP_PROXY`, so a Docker engine reachable only through a proxy cannot run a Session.
+Structured view reaches the runtime the way the Daemon does: from the Daemon's directory, with its runtime routing and client credentials. Session and provider environment values apply only inside the container, even when named `DOCKER_HOST` or `DOCKER_CUSTOM_HEADERS`; they cannot change the host runtime client's address or authentication. Separately, local Podman copies the Daemon's proxy variables into each container it creates unless `containers.conf` sets `http_proxy = false`. `docker exec` does not send its stream through `HTTP_PROXY`, so a Docker engine reachable only through a proxy cannot run a Session.
 
 ## Creating one
 
@@ -146,7 +146,7 @@ or confirmed absent. A failed container removal retains them for retry.
 
 ## Environment Variables
 
-Each `environment` entry is a bare `KEY` (pass the host value through) or `KEY=VALUE`. A value starting with `$` reads a host variable (`$$` escapes a literal `$`), so secrets can live in your shell profile rather than in `config.toml`; an unset variable is skipped. Keys must match `[A-Za-z_][A-Za-z0-9_]*`; anything else is dropped with a warning. A `KEY=VALUE` literal reaches only the container, through an env-file, so it cannot contain a newline.
+Each `environment` entry is a bare `KEY` (pass the host value through) or `KEY=VALUE`. A value starting with `$` reads a host variable (`$$` escapes a literal `$`), so secrets can live in your shell profile rather than in `config.toml`; an unset variable is skipped. Keys must match `[A-Za-z_][A-Za-z0-9_]*`; anything else is dropped with a warning. A `KEY=VALUE` literal reaches only the container, through an env-file, so it cannot contain a newline. In structured view, all container environment values use this protected env-file, including inherited provider credentials. A value containing a newline, carriage return or NUL refuses the launch with the variable's name, never its value.
 
 ```toml
 [sandbox]

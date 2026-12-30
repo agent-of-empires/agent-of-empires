@@ -493,8 +493,7 @@ pub(super) fn prime_runtime_for_spawn(
         let mut probe = transport.command(&[]);
         probe
             .args(&argv.docker_args[..argv.exec_prefix_len])
-            .args(["sh", "-c", &script])
-            .envs(argv.inherit_env.iter().map(|(key, value)| (key, value)));
+            .args(["sh", "-c", &script]);
         if let Some(file) = &argv.target_env {
             file.attach(&mut probe)
                 .map_err(|e| AcpError::Spawn(e.to_string()))?;

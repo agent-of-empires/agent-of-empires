@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use super::errors::AcpError;
 use super::spawn::{
     adapter_default_env_pairs, allowlisted_env_pairs, allowlisted_env_pairs_for,
-    is_host_only_path_env, request_env_denyreason, SpawnConfig,
+    host_environment_denyreason, is_host_only_path_env, request_env_denyreason, SpawnConfig,
 };
 
 /// Sandbox handles a connection task needs to route ACP fs/* and
@@ -132,13 +132,12 @@ pub(crate) fn known_container_workdir(sandbox: &SandboxInfo) -> Option<String> {
     })
 }
 
-/// `docker_binary` is `argv[0]` (docker/podman). Export `inherit_env` so the
-/// `-e KEY` flags in `docker_args` forward those values into the container.
+/// `docker_binary` is `argv[0]` (docker/podman). Container environment values
+/// travel only through the protected descriptor, never the runtime client's environment.
 pub(super) struct SandboxArgv {
     pub(super) docker_binary: String,
     pub(super) docker_args: Vec<String>,
     pub(super) exec_prefix_len: usize,
-    pub(super) inherit_env: Vec<(String, String)>,
     /// Attach to whatever launches `docker_args`, which name it as an env-file.
     pub(super) target_env: Option<crate::containers::container_interface::TargetEnvFile>,
 }
@@ -152,7 +151,7 @@ pub(super) fn build_sandbox_docker_argv(
     sandbox: &SandboxInfo,
     container_workdir: &str,
 ) -> Result<SandboxArgv, AcpError> {
-    use crate::containers::container_interface::{docker_env_args, TargetEnvFile};
+    use crate::containers::container_interface::{docker_env_args, EnvEntry, TargetEnvFile};
 
     let runtime = crate::containers::get_container_runtime();
     let docker_binary = runtime.base.binary.to_string();
@@ -162,6 +161,16 @@ pub(super) fn build_sandbox_docker_argv(
         crate::session::environment::resolved_sandbox_config(profile_for_env, &config.config_path);
     let mut env_entries =
         crate::session::environment::collect_environment(&sandbox_config, sandbox);
+    // Inheritance describes the value's source, not its destination. Even an
+    // inherited engine-looking key belongs only to the container here.
+    for entry in &mut env_entries {
+        if let EnvEntry::Inherit { key, value } = entry {
+            *entry = EnvEntry::Literal {
+                key: std::mem::take(key),
+                value: std::mem::take(value),
+            };
+        }
+    }
     // Bind-mounted at the fixed container path by build_container_config;
     // export it so the agent writes viewable artifacts there (#2587).
     env_entries.push(crate::containers::EnvEntry::Literal {
@@ -178,18 +187,15 @@ pub(super) fn build_sandbox_docker_argv(
     // First claim wins, so the sandbox config below outranks both auth sources.
     let mut seen_keys: std::collections::HashSet<String> =
         env_entries.iter().map(|e| e.key().to_string()).collect();
-    let environment = docker_env_args(&env_entries);
+    let mut environment = docker_env_args(&env_entries);
     docker_args.extend(environment.argv);
-    let target_env = TargetEnvFile::create(&environment.target_env)
-        .map_err(|error| AcpError::Spawn(error.to_string()))?;
-    let mut inherit_env: Vec<(String, String)> = environment.inherit;
 
     // The request's auth payload (`provider_env`) is claimed ahead of the
     // per-adapter allowlist (#3238), mirroring the non-sandboxed paths where
     // `provider_env` is applied last and so wins a shared key. Denied keys and
     // host-only paths (which name nothing inside the container) never cross.
-    // docker forwards only a name handed to it via `-e`, so the value is set on
-    // the runner via `inherit_env` and the key alone goes in the argv.
+    // Every forwarded value joins the protected container env-file instead of
+    // becoming an override on the host's runtime client.
     for ClaimedEnv {
         key,
         value,
@@ -202,9 +208,7 @@ pub(super) fn build_sandbox_docker_argv(
         config.spec.host_only_env(),
     ) {
         if forwards {
-            docker_args.push("-e".into());
-            docker_args.push(key.clone());
-            inherit_env.push((key, value));
+            environment.target_env.push((key, value));
         } else {
             // Only a key the sandbox env did not already claim is really
             // dropped: `docker_env_args` already forwarded a claimed one.
@@ -217,13 +221,30 @@ pub(super) fn build_sandbox_docker_argv(
         }
     }
 
-    // Minted MCP credentials: the key alone goes in the argv, which other local users can
-    // read, and the value reaches docker through the runner's environment.
-    for (key, value) in &config.mcp_credentials {
-        docker_args.push("-e".into());
-        docker_args.push(key.clone());
-        inherit_env.push((key.clone(), value.clone()));
+    // These trusted adapter overrides used to ride ACP_AGENT_ENV. In a sandbox
+    // they must target the container, not the runtime process. Preserve their
+    // last-wins order: operator environment, provider selection, then minted MCP.
+    for (key, value) in config
+        .host_environment
+        .iter()
+        .chain(&config.provider_routing)
+    {
+        if let Some(reason) = host_environment_denyreason(key) {
+            tracing::warn!(
+                target: "acp",
+                key = %key,
+                reason,
+                "rejecting configured host environment key",
+            );
+            continue;
+        }
+        environment.target_env.push((key.clone(), value.clone()));
     }
+    environment
+        .target_env
+        .extend((&config.mcp_credentials).into_iter().cloned());
+    let target_env = TargetEnvFile::create(&environment.target_env)
+        .map_err(|error| AcpError::Spawn(error.to_string()))?;
 
     docker_args.push(
         sandbox
@@ -242,7 +263,6 @@ pub(super) fn build_sandbox_docker_argv(
         docker_binary,
         docker_args,
         exec_prefix_len,
-        inherit_env,
         target_env,
     })
 }
@@ -468,33 +488,21 @@ mod tests {
         assert_delivered_by_env_file(&argv, "MY_LITERAL", "hello");
     }
 
-    /// `-e KEY` names the credential, the value rides `inherit_env`, and the
-    /// secret never appears in argv.
-    fn assert_named_without_value(argv: &SandboxArgv, key: &str, value: &str) {
-        assert!(
-            argv.docker_args
-                .windows(2)
-                .any(|w| w[0] == "-e" && w[1] == key),
-            "{key} must be named with `-e KEY`, got {:?}",
-            argv.docker_args
-        );
-        assert!(
-            !argv
-                .docker_args
-                .iter()
-                .any(|a| a.starts_with(&format!("{key}="))),
-            "{key} must not appear as `KEY=VALUE` in argv"
-        );
-        assert_eq!(
-            argv.inherit_env
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.as_str()),
-            Some(value),
-        );
+    /// Read only the protected descriptor, with no inherited process environment.
+    fn env_file_contents(argv: &SandboxArgv) -> String {
+        let mut reader = std::process::Command::new("/bin/cat");
+        reader.env_clear().arg("/dev/fd/9");
+        argv.target_env
+            .as_ref()
+            .expect("env-file attached")
+            .attach(&mut reader)
+            .unwrap();
+        let output = reader.output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
     }
 
-    /// The value is read back through the descriptor a real launch inherits.
+    /// The effective value is read back through the descriptor a real launch inherits.
     fn assert_delivered_by_env_file(argv: &SandboxArgv, key: &str, value: &str) {
         let env_file = argv
             .docker_args
@@ -504,19 +512,14 @@ mod tests {
         assert_eq!(argv.docker_args[env_file + 1], "/dev/fd/9");
         assert!(env_file + 1 < argv.exec_prefix_len);
         assert!(!argv.docker_args.iter().any(|a| a.contains(key)), "{key}");
-        assert!(!argv.inherit_env.iter().any(|(k, _)| k == key), "{key}");
-
-        let mut reader = std::process::Command::new("cat");
-        reader.arg("/dev/fd/9");
-        argv.target_env
-            .as_ref()
-            .expect("env-file attached")
-            .attach(&mut reader)
-            .unwrap();
-        let output = String::from_utf8(reader.output().unwrap().stdout).unwrap();
-        assert!(
-            output.lines().any(|l| l == format!("{key}={value}")),
-            "{output}"
+        let output = env_file_contents(argv);
+        assert_eq!(
+            output.lines().rev().find_map(|line| {
+                let (name, value) = line.split_once('=')?;
+                (name == key).then_some(value)
+            }),
+            Some(value),
+            "{key}"
         );
     }
 
@@ -527,14 +530,16 @@ mod tests {
                     .docker_args
                     .iter()
                     .any(|a| a.starts_with(&format!("{key}=")))
-                && !argv.inherit_env.iter().any(|(k, _)| k == key),
+                && !env_file_contents(argv)
+                    .lines()
+                    .any(|line| line.split_once('=').is_some_and(|(name, _)| name == key)),
             "{key} must not cross the container boundary, got {:?}",
             argv.docker_args
         );
     }
 
-    /// Minted MCP credentials cross as `-e KEY` with the value on the runner's environment,
-    /// never in the `docker exec` argv, which other local users can read.
+    /// Minted MCP credentials cross only through the protected container env-file,
+    /// never in the runtime environment or the `docker exec` argv.
     #[test]
     fn build_sandbox_docker_argv_keeps_mcp_credentials_off_the_argv() {
         let tmp = tempfile::tempdir().unwrap();
@@ -556,11 +561,7 @@ mod tests {
         let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj").unwrap();
 
         for (key, value) in &config.mcp_credentials {
-            assert_named_without_value(&argv, key, value);
-            assert!(
-                argv.inherit_env.contains(&(key.clone(), value.clone())),
-                "{key}"
-            );
+            assert_delivered_by_env_file(&argv, key, value);
             assert!(
                 argv.docker_args.iter().all(|a| !a.contains(value.as_str())),
                 "the value must not appear anywhere in argv: {:?}",
@@ -606,7 +607,7 @@ mod tests {
 
         // The value-typed allowlist entry crosses, so the assertions below
         // cannot pass on a function that forwards nothing at all.
-        assert_named_without_value(&argv, "OPENAI_API_KEY", "sk-openai");
+        assert_delivered_by_env_file(&argv, "OPENAI_API_KEY", "sk-openai");
         for key in HOST_ONLY {
             assert_absent(&argv, key);
         }
@@ -637,8 +638,8 @@ mod tests {
 
         let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj").unwrap();
 
-        assert_named_without_value(&argv, "ZZ_TOKEN", "tok");
-        assert_named_without_value(&argv, "ZZ_REGION", "eu");
+        assert_delivered_by_env_file(&argv, "ZZ_TOKEN", "tok");
+        assert_delivered_by_env_file(&argv, "ZZ_REGION", "eu");
         assert_absent(&argv, "ZZ_HOME");
         assert_absent(&argv, "CLAUDE_CODE_THINKING_DISPLAY");
         assert!(
@@ -669,11 +670,10 @@ mod tests {
 
         let argv = build_sandbox_docker_argv(&config, &info, "/workspace/proj").unwrap();
 
-        let values: Vec<&str> = argv
-            .inherit_env
-            .iter()
-            .filter(|(k, _)| k == "ANTHROPIC_API_KEY")
-            .map(|(_, v)| v.as_str())
+        let contents = env_file_contents(&argv);
+        let values: Vec<&str> = contents
+            .lines()
+            .filter_map(|line| line.strip_prefix("ANTHROPIC_API_KEY="))
             .collect();
         assert_eq!(
             values,
@@ -681,7 +681,182 @@ mod tests {
             "the request credential must win and be forwarded exactly once"
         );
         // Never as `-e KEY=VALUE`, which would leak the secret into argv.
-        assert_named_without_value(&argv, "ANTHROPIC_API_KEY", "sk-session-request");
+        assert_delivered_by_env_file(&argv, "ANTHROPIC_API_KEY", "sk-session-request");
+    }
+
+    /// All sources claim container values without changing the engine client's
+    /// environment, including values inherited from hooks or a named host key.
+    #[test]
+    #[serial_test::serial]
+    fn build_sandbox_docker_argv_keeps_all_target_sources_in_the_env_file() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("DOCKER_HOST", "FAKE_ALLOWLIST_ENGINE"),
+            (
+                "DOCKER_CUSTOM_HEADERS",
+                "FAKE_ALLOWLIST_HEADER=FAKE_ALLOWLIST_TOKEN",
+            ),
+            ("DOCKER_CONTEXT", "FAKE_ALLOWLIST_CONTEXT"),
+            ("FAKE_REQUEST_WINS", "FAKE_ALLOWLIST_VALUE"),
+            ("FAKE_ALLOWLIST_WINS", "FAKE_ALLOWLIST_VALUE"),
+            ("FAKE_CONFIG_WINS", "FAKE_ALLOWLIST_VALUE"),
+            ("FAKE_EMPTY_WINS", "FAKE_ALLOWLIST_VALUE"),
+        ]);
+        let mut info = sandbox("aoe-sandbox-fake-custody", Some("/workspace/fake"));
+        info.provider = Some("api".into());
+        info.extra_env = Some(vec![
+            "DOCKER_HOST".into(),
+            "FAKE_CONFIG_WINS=FAKE_CONFIG_VALUE".into(),
+            "FAKE_EMPTY_WINS=".into(),
+            "AOE_PLUGIN_MCP_CRED_01=FAKE_CONFIG_MCP".into(),
+            "CLAUDE_CODE_USE_BEDROCK=FAKE_CONFIG_PROVIDER".into(),
+        ]);
+        info.before_start_env = vec![(
+            "DOCKER_CUSTOM_HEADERS".into(),
+            "FAKE_HOOK_HEADER=FAKE_HOOK_TOKEN".into(),
+        )];
+        let mut config = sandbox_config(home.path(), &info);
+        config.spec.env_allowlist = Some(
+            [
+                "DOCKER_HOST",
+                "DOCKER_CUSTOM_HEADERS",
+                "DOCKER_CONTEXT",
+                "FAKE_REQUEST_WINS",
+                "FAKE_ALLOWLIST_WINS",
+                "FAKE_CONFIG_WINS",
+                "FAKE_EMPTY_WINS",
+            ]
+            .map(str::to_string)
+            .into(),
+        );
+        config.spec.plugin_env = Some(aoe_plugin_api::agent_integration::AcpEnv {
+            allowlist: Vec::new(),
+            host_only: Vec::new(),
+            defaults: [
+                ("DOCKER_HOST", "FAKE_DEFAULT_ENGINE"),
+                ("DOCKER_CUSTOM_HEADERS", "FAKE_DEFAULT_HEADERS"),
+                ("FAKE_CONFIG_WINS", "FAKE_DEFAULT_VALUE"),
+                ("FAKE_EMPTY_WINS", "FAKE_DEFAULT_VALUE"),
+                ("FAKE_REQUEST_WINS", "FAKE_DEFAULT_VALUE"),
+                ("FAKE_ALLOWLIST_WINS", "FAKE_DEFAULT_VALUE"),
+                ("FAKE_DEFAULT_ONLY", "FAKE_DEFAULT_VALUE"),
+            ]
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .into(),
+        });
+        config.provider_env = [
+            ("DOCKER_HOST", "FAKE_REQUEST_ENGINE"),
+            ("DOCKER_CUSTOM_HEADERS", "FAKE_REQUEST_HEADERS"),
+            ("DOCKER_CONTEXT", "FAKE_REQUEST_CONTEXT"),
+            ("FAKE_CONFIG_WINS", "FAKE_REQUEST_VALUE"),
+            ("FAKE_EMPTY_WINS", "FAKE_REQUEST_VALUE"),
+            ("FAKE_REQUEST_WINS", "FAKE_REQUEST_VALUE"),
+            ("FAKE_OPERATOR_WINS", "FAKE_REQUEST_VALUE"),
+            ("AOE_PLUGIN_MCP_CRED_01", "FAKE_REQUEST_MCP"),
+        ]
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .into();
+        config.host_environment = vec![
+            ("FAKE_OPERATOR_WINS".into(), "FAKE_OPERATOR_VALUE".into()),
+            ("AOE_PLUGIN_MCP_CRED_01".into(), "FAKE_OPERATOR_MCP".into()),
+            (
+                "CLAUDE_CODE_USE_BEDROCK".into(),
+                "FAKE_OPERATOR_PROVIDER".into(),
+            ),
+        ];
+        config.provider_routing =
+            crate::session::environment::provider_override_env("bedrock").unwrap();
+        config.mcp_credentials =
+            vec![("AOE_PLUGIN_MCP_CRED_01".into(), "FAKE_MINTED_MCP".into())].into();
+
+        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/fake").unwrap();
+        for (key, value) in [
+            ("DOCKER_HOST", "FAKE_ALLOWLIST_ENGINE"),
+            ("DOCKER_CUSTOM_HEADERS", "FAKE_HOOK_HEADER=FAKE_HOOK_TOKEN"),
+            ("DOCKER_CONTEXT", "FAKE_REQUEST_CONTEXT"),
+            ("FAKE_CONFIG_WINS", "FAKE_CONFIG_VALUE"),
+            ("FAKE_OPERATOR_WINS", "FAKE_OPERATOR_VALUE"),
+            ("FAKE_EMPTY_WINS", ""),
+            ("FAKE_REQUEST_WINS", "FAKE_REQUEST_VALUE"),
+            ("FAKE_ALLOWLIST_WINS", "FAKE_ALLOWLIST_VALUE"),
+            ("FAKE_DEFAULT_ONLY", "FAKE_DEFAULT_VALUE"),
+            ("CLAUDE_CODE_USE_BEDROCK", "1"),
+            ("CLAUDE_CODE_USE_VERTEX", ""),
+            ("AOE_PLUGIN_MCP_CRED_01", "FAKE_MINTED_MCP"),
+        ] {
+            assert_delivered_by_env_file(&argv, key, value);
+        }
+        let contents = env_file_contents(&argv);
+        assert!(!contents.contains("FAKE_CONFIG_WINS=FAKE_REQUEST_VALUE"));
+        assert!(!contents.contains("FAKE_EMPTY_WINS=FAKE_REQUEST_VALUE"));
+        assert!(contents.ends_with("AOE_PLUGIN_MCP_CRED_01=FAKE_MINTED_MCP\n"));
+        assert!(!argv
+            .docker_args
+            .iter()
+            .any(|arg| arg == "-e" || arg.contains("FAKE_")));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn build_sandbox_docker_argv_delivers_provider_looking_keys_verbatim() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let mut info = sandbox("aoe-sandbox-fake-provider", Some("/workspace/fake"));
+        info.provider = Some("api".into());
+        let mut config = sandbox_config(home.path(), &info);
+        config.spec.env_allowlist = Some(Vec::new());
+        config.provider_env = [
+            "DOCKER_HOST",
+            "DOCKER_CONTEXT",
+            "DOCKER_CONFIG",
+            "DOCKER_CUSTOM_HEADERS",
+            "CONTAINER_HOST",
+            "PODMAN_CONNECTIONS_CONF",
+            "SSL_CERT_FILE",
+            "HTTP_PROXY",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            crate::process::runner::ACP_AGENT_ENV,
+        ]
+        .map(|key| {
+            (
+                key.to_string(),
+                format!("FAKE_{key}_VALUE=with spaces and ünicode"),
+            )
+        })
+        .into();
+        let argv = build_sandbox_docker_argv(&config, &info, "/workspace/fake").unwrap();
+        for (key, value) in &config.provider_env {
+            assert_delivered_by_env_file(&argv, key, value);
+            assert!(!argv
+                .docker_args
+                .iter()
+                .any(|arg| arg.contains(value.as_str())));
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn build_sandbox_docker_argv_refuses_unrepresentable_values_without_echoing_them() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let mut info = sandbox("aoe-sandbox-fake-invalid", Some("/workspace/fake"));
+        info.provider = Some("api".into());
+        let mut config = sandbox_config(home.path(), &info);
+        config.spec.env_allowlist = Some(Vec::new());
+        for value in [
+            "FAKE_SECRET\nFAKE_SUFFIX",
+            "FAKE_SECRET\rFAKE_SUFFIX",
+            "FAKE_SECRET\0FAKE_SUFFIX",
+        ] {
+            config.provider_env = vec![("FAKE_PROVIDER_KEY".into(), value.into())];
+            let error = match build_sandbox_docker_argv(&config, &info, "/workspace/fake") {
+                Ok(_) => panic!("an unrepresentable target value must refuse the launch"),
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains("FAKE_PROVIDER_KEY"));
+            assert!(error.contains("cannot be represented in an env-file"));
+            assert!(!error.contains("FAKE_SECRET"));
+            assert!(!error.contains("FAKE_SUFFIX"));
+        }
     }
 
     #[test]
@@ -699,6 +874,6 @@ mod tests {
 
         assert_absent(&argv, "CODEX_HOME");
         assert_absent(&argv, "AWS_CONFIG_FILE");
-        assert_named_without_value(&argv, "ANTHROPIC_API_KEY", "sk-request");
+        assert_delivered_by_env_file(&argv, "ANTHROPIC_API_KEY", "sk-request");
     }
 }
