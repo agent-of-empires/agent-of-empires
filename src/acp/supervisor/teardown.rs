@@ -37,6 +37,9 @@ struct StopPolicy {
     /// A restart's own stop leaves the prompts it carries alone.
     keeps_carried: bool,
     initiator: Option<String>,
+    /// Set for an MCP reload: whether the replacement must keep the conversation, written only
+    /// once the stop is admitted, and the revision the decision rests on.
+    reload_hold: Option<(bool, super::McpRevision)>,
 }
 
 /// Grace after SIGTERM before SIGKILL, and after SIGKILL before parking the teardown.
@@ -724,6 +727,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 terminal: StopTerminal::Publish,
                 keeps_carried,
                 initiator: None,
+                reload_hold: None,
             },
         )
         .await
@@ -756,6 +760,33 @@ impl<S: BroadcastSink> Supervisor<S> {
         }
         self.shutdown_with_reason(session_id, "idle_auto_stop", false, None, observed)
             .await
+    }
+
+    /// Stop the observed epoch of an idle worker that is about to be relaunched, unless the MCP
+    /// settings changed since `compared`.
+    pub async fn shutdown_for_reload(
+        &self,
+        session_id: &str,
+        observed: Observed<'_>,
+        keep_conversation: bool,
+        compared: super::McpRevision,
+    ) -> Result<(), SupervisorError> {
+        let policy = StopPolicy {
+            cancel_pending: true,
+            terminal: StopTerminal::Publish,
+            keeps_carried: false,
+            initiator: None,
+            reload_hold: Some((keep_conversation, compared)),
+        };
+        self.shutdown_with_reason_and_pending_cancellation(
+            session_id,
+            "restart_pending",
+            false,
+            None,
+            Some(observed),
+            policy,
+        )
+        .await
     }
 
     /// Stop the observed epoch of a worker whose turn ended on a usage limit;
@@ -824,6 +855,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 terminal: StopTerminal::Publish,
                 keeps_carried: false,
                 initiator: None,
+                reload_hold: None,
             },
         )
         .await
@@ -854,6 +886,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 terminal,
                 keeps_carried: true,
                 initiator: None,
+                reload_hold: None,
             },
         )
         .await
@@ -878,6 +911,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 terminal: StopTerminal::Publish,
                 keeps_carried: false,
                 initiator,
+                reload_hold: None,
             },
         )
         .await
@@ -990,6 +1024,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 terminal: StopTerminal::Publish,
                 keeps_carried: false,
                 initiator: None,
+                reload_hold: None,
             },
         )
         .await
@@ -1009,6 +1044,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             terminal,
             keeps_carried,
             initiator,
+            reload_hold,
         } = policy;
         // A real stop owns the Stopped of prompts a restart is still carrying.
         // The winner claims it on the debt (a Handoff debt keeps its own) under
@@ -1114,6 +1150,14 @@ impl<S: BroadcastSink> Supervisor<S> {
         let mut workers = self.workers.lock().await;
         let (decision, _driver) = {
             let mut lifecycle = lock_recover(&self.lifecycle);
+            // Held until the stop has begun, so a restore cannot land in between.
+            let _no_mcp_write = match reload_hold {
+                Some((_, compared)) => Some(
+                    self.hold_mcp_writes(compared)
+                        .ok_or_else(|| SupervisorError::Superseded(session_id.into()))?,
+                ),
+                None => None,
+            };
             // Worker events take their seq under this lock, so one the drain took either moved
             // the counter or still keeps it busy.
             if observed.is_some_and(|observed| {
@@ -1159,6 +1203,20 @@ impl<S: BroadcastSink> Supervisor<S> {
                         return Err(SupervisorError::TeardownPending(session_id.into()));
                     }
                 }
+            }
+            // A launch the user asks for lifts the hold, and only starts after this stop.
+            if let Some((keep, _)) = reload_hold {
+                #[cfg(test)]
+                if let Some(hook) = self.reload_admission_hook.lock().unwrap().take() {
+                    hook();
+                }
+                crate::acp::mcp_stamp::McpStamp::hold_reload(session_id, keep).map_err(
+                    |error| {
+                        SupervisorError::Acp(crate::acp::acp_client::AcpError::Spawn(format!(
+                            "{error:#}"
+                        )))
+                    },
+                )?;
             }
             let decision = lifecycle.begin_stop_with_initiator(
                 session_id,
@@ -2213,6 +2271,50 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), detach)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn no_mcp_change_lands_between_a_reloads_check_and_its_stop() {
+        for plugins in [false, true] {
+            let (_home, _temp) = isolate_home();
+            let (sink, _store, _frames, _db) = channel_sink();
+            let supervisor = Arc::new(Supervisor::new(sink));
+            supervisor.test_insert_worker("s").await;
+            let lease = supervisor.running_lease("s").unwrap();
+            let observed = Observed {
+                lease: &lease,
+                admissions: lease.admissions(),
+                latest_seq: supervisor.settled_seq("s"),
+            };
+            let (begun, change_begun) = std::sync::mpsc::channel();
+            let (spawned, changes) = std::sync::mpsc::channel();
+            let writer = supervisor.clone();
+            *supervisor.reload_admission_hook.lock().unwrap() = Some(Box::new(move || {
+                let (trying, tried) = std::sync::mpsc::channel();
+                let change = std::thread::spawn(move || {
+                    trying.send(()).unwrap();
+                    if plugins {
+                        let _registry = crate::plugin::install_test_registry(Vec::new());
+                        let _ = begun.send(());
+                    } else {
+                        let _write = writer.mcp_write();
+                        let _ = begun.send(());
+                    }
+                });
+                spawned.send(change).unwrap();
+                tried.recv().unwrap();
+                let started = change_begun.recv_timeout(Duration::from_millis(100));
+                assert!(started.is_err(), "a change landed inside the admission");
+            }));
+
+            let compared = supervisor.mcp_revision();
+            supervisor
+                .shutdown_for_reload("s", observed, true, compared)
+                .await
+                .unwrap();
+            changes.recv().unwrap().join().unwrap();
+        }
     }
 
     struct CompletionAppendFailure {

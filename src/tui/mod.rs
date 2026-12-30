@@ -26,6 +26,7 @@ pub(crate) mod responsive;
 pub(crate) mod rich_text;
 mod sandbox_login_poller;
 mod session_feed;
+pub(crate) mod session_state;
 pub mod settings;
 pub(crate) mod structured_view;
 mod suggestions;

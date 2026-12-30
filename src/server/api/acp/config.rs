@@ -309,6 +309,7 @@ mod tests {
                 idle: now,
                 rate_limit: now,
                 terminal_repair: now,
+                ..Default::default()
             };
             crate::server::acp_reconciler::reconcile_acp_workers(
                 state,

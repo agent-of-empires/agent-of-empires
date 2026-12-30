@@ -37,17 +37,31 @@ export function useAssetFailed(url: string | null | undefined): [boolean, () => 
   return [failed, () => setFailed(true)];
 }
 
+/** A tone as text; neutral has none of its own. */
+export function toneText(tone: PluginUiTone | undefined): string | undefined {
+  switch (tone) {
+    case "info":
+      return "text-status-unread-text";
+    case "success":
+      return "text-status-running";
+    case "warn":
+      return "text-status-waiting-text";
+    case "danger":
+      return "text-status-error-text";
+  }
+}
+
 /** `undefined` or unknown tones fall back to neutral. */
 export function toneClasses(tone: PluginUiTone | undefined): string {
   switch (tone) {
     case "info":
-      return "bg-status-unread/15 text-status-unread-text";
+      return `bg-status-unread/15 ${toneText(tone)}`;
     case "success":
-      return "bg-status-running/15 text-status-running";
+      return `bg-status-running/15 ${toneText(tone)}`;
     case "warn":
-      return "bg-status-waiting/15 text-status-waiting-text";
+      return `bg-status-waiting/15 ${toneText(tone)}`;
     case "danger":
-      return "bg-status-error/15 text-status-error-text";
+      return `bg-status-error/15 ${toneText(tone)}`;
     default:
       // Text takes the secondary role: the raw idle hue is not contrast-lifted.
       return "bg-status-idle/15 text-text-secondary";

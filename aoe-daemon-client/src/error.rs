@@ -32,6 +32,8 @@ pub enum ApiErrorCode {
     /// No installed plugin declares the page or its terminal view.
     PluginTerminalNotFound,
     PluginTerminalFailed,
+    /// The page takes no links, or not this one.
+    PluginLinkInvalid,
     /// No running worker for a plugin command's plugin.
     NoWorker,
     /// No active plugin command matches the requested id.
@@ -60,6 +62,8 @@ pub enum ApiErrorCode {
     LifecycleSuperseded,
     /// A conditional mutation no longer identifies its selected target.
     StaleTarget,
+    /// A Group move's Sessions are not the ones the client named, or changed before it committed.
+    GroupMembershipChanged,
     /// An exact ACP stop committed but the Worker retirement is not yet proven.
     AcpWorkerRetirementPending,
     /// The caller selected its target under a profile the Daemon does not serve.
@@ -250,6 +254,7 @@ impl ApiErrorCode {
             Self::PluginInactive => "plugin_inactive",
             Self::PluginTerminalNotFound => "plugin_terminal_not_found",
             Self::PluginTerminalFailed => "terminal_failed",
+            Self::PluginLinkInvalid => "invalid_link",
             Self::NoWorker => "no_worker",
             Self::UnknownCommand => "unknown_command",
             Self::PluginCliUnsupported => "plugin_cli_unsupported",
@@ -269,6 +274,7 @@ impl ApiErrorCode {
             Self::TrashIncomplete => "trash_incomplete",
             Self::LifecycleSuperseded => "lifecycle_superseded",
             Self::StaleTarget => "stale_target",
+            Self::GroupMembershipChanged => "group_membership_changed",
             Self::AcpWorkerRetirementPending => "acp_worker_retirement_pending",
             Self::ProfileMismatch => "profile_mismatch",
             Self::PendingTargetGone => "pending_target_gone",
@@ -417,6 +423,7 @@ impl ApiErrorCode {
             | Self::TrashIncomplete
             | Self::LifecycleSuperseded
             | Self::StaleTarget
+            | Self::GroupMembershipChanged
             | Self::AcpWorkerRetirementPending
             | Self::ProfileMismatch
             | Self::RuntimeEpochMismatch
@@ -522,6 +529,7 @@ impl ApiErrorCode {
             | Self::McpServerNotOwned
             | Self::McpProjectRequired
             | Self::McpLoginInvalid
+            | Self::PluginLinkInvalid
             | Self::SpeechAddressRefused
             | Self::AmbiguousSession
             | Self::SurfaceUnavailable => StatusCode::BAD_REQUEST,
@@ -617,6 +625,7 @@ impl ApiErrorCode {
             b"plugin_inactive" => Self::PluginInactive,
             b"plugin_terminal_not_found" => Self::PluginTerminalNotFound,
             b"terminal_failed" => Self::PluginTerminalFailed,
+            b"invalid_link" => Self::PluginLinkInvalid,
             b"no_worker" => Self::NoWorker,
             b"unknown_command" => Self::UnknownCommand,
             b"plugin_cli_unsupported" => Self::PluginCliUnsupported,
@@ -636,6 +645,7 @@ impl ApiErrorCode {
             b"trash_incomplete" => Self::TrashIncomplete,
             b"lifecycle_superseded" => Self::LifecycleSuperseded,
             b"stale_target" => Self::StaleTarget,
+            b"group_membership_changed" => Self::GroupMembershipChanged,
             b"acp_worker_retirement_pending" => Self::AcpWorkerRetirementPending,
             b"profile_mismatch" => Self::ProfileMismatch,
             b"pending_target_gone" if resolving_pending_target => Self::PendingTargetGone,
@@ -1187,6 +1197,7 @@ mod tests {
             PluginInactive,
             PluginTerminalNotFound,
             PluginTerminalFailed,
+            PluginLinkInvalid,
             NoWorker,
             UnknownCommand,
             PluginCliUnsupported,
@@ -1206,6 +1217,7 @@ mod tests {
             TrashIncomplete,
             LifecycleSuperseded,
             StaleTarget,
+            GroupMembershipChanged,
             ProfileMismatch,
             PendingTargetGone,
             ApprovalRefused,

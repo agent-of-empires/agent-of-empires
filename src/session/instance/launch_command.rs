@@ -1234,7 +1234,7 @@ impl Instance {
             let mut handoff_prior = None;
             let (execution, unpinned) = self.resolve_launch_routing().map_err(refuse)?;
             if let Some(execution) = execution.as_ref() {
-                handoff_prior = self.hand_off_prime_fork_parent(execution)?;
+                handoff_prior = self.hand_off_fork_parent(execution)?;
                 if validate_target {
                     self.validate_conversation_target(
                         &execution.binding,

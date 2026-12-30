@@ -221,27 +221,38 @@ pub async fn resolve_mcp_conflict(
     }
 
     let (agent, winner_label, server) = (body.agent.clone(), body.winner.clone(), name.clone());
+    let writing = state.acp_supervisor.mcp_write();
     let result = state
         .blocking_on_served_profile(move |profile| {
-            // Re-resolve the current conflicts and find the one for `name`; the
-            // fingerprint guard in resolve_conflict rejects a stale resolution.
-            let Some(path) = served_store_path(profile, &body.agent, &body.store)? else {
-                return Ok(mcp_state::ResolveStatus::Stale);
+            let result = (|| {
+                // Re-resolve the current conflicts and find the one for `name`; the
+                // fingerprint guard in resolve_conflict rejects a stale resolution.
+                let Some(path) = served_store_path(profile, &body.agent, &body.store)? else {
+                    return Ok(mcp_state::ResolveStatus::Stale);
+                };
+                let read = mcp_model::read_native_at(&body.agent, path, None)?;
+                // The path can change between the check above and this read.
+                if read.store != body.store {
+                    return Ok(mcp_state::ResolveStatus::Stale);
+                }
+                let reconcile = mcp_state::reconcile_agent(&body.agent, &read)?;
+                let Some(conflict) = reconcile
+                    .conflicts
+                    .into_iter()
+                    .find(|c| c.current.name == name)
+                else {
+                    return Ok(mcp_state::ResolveStatus::Stale);
+                };
+                mcp_state::resolve_conflict(&conflict, winner, &body.fingerprint)
+            })();
+            let stored = match &result {
+                Ok(status) => matches!(status, mcp_state::ResolveStatus::Applied),
+                Err(e) => promoted(e),
             };
-            let read = mcp_model::read_native_at(&body.agent, path, None)?;
-            // The path can change between the check above and this read.
-            if read.store != body.store {
-                return Ok(mcp_state::ResolveStatus::Stale);
+            if !stored {
+                writing.stored_nothing();
             }
-            let reconcile = mcp_state::reconcile_agent(&body.agent, &read)?;
-            let Some(conflict) = reconcile
-                .conflicts
-                .into_iter()
-                .find(|c| c.current.name == name)
-            else {
-                return Ok(mcp_state::ResolveStatus::Stale);
-            };
-            mcp_state::resolve_conflict(&conflict, winner, &body.fingerprint)
+            result
         })
         .await;
 
@@ -254,6 +265,13 @@ pub async fn resolve_mcp_conflict(
         Ok(Err(e)) => refusal_or_internal(e),
         Err(_) => internal_error(),
     }
+}
+
+/// The global write landed although the request failed.
+fn promoted(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<mcp_state::ChoiceNotRecorded>()
+        .is_some()
 }
 
 #[derive(Debug, Deserialize)]
@@ -275,22 +293,33 @@ pub async fn keep_mcp_server(
         return bad_body();
     };
     let (agent, server) = (body.agent.clone(), name.clone());
+    let writing = state.acp_supervisor.mcp_write();
     let result = state
         .blocking_on_served_profile(move |profile| {
-            let Some(path) = served_store_path(profile, &body.agent, &body.store)? else {
-                return Ok(None);
+            let result = (|| {
+                let Some(path) = served_store_path(profile, &body.agent, &body.store)? else {
+                    return Ok(None);
+                };
+                // A list with this row can't be current while the native file is broken, and the
+                // path can change between the check above and this read.
+                let Ok(read) = mcp_model::read_native_at(&body.agent, path, None) else {
+                    return Ok(None);
+                };
+                // Keeping a server added back since the list was shown would promote the old
+                // definition over the new one.
+                if read.store != body.store || mcp_state::is_added_back(&read, &name) {
+                    return Ok(None);
+                }
+                mcp_state::keep_removed(&body.agent, &body.store, &name).map(Some)
+            })();
+            let stored = match &result {
+                Ok(kept) => *kept == Some(true),
+                Err(e) => promoted(e),
             };
-            // A list with this row can't be current while the native file is broken, and the
-            // path can change between the check above and this read.
-            let Ok(read) = mcp_model::read_native_at(&body.agent, path, None) else {
-                return Ok(None);
-            };
-            // Keeping a server added back since the list was shown would promote the old
-            // definition over the new one.
-            if read.store != body.store || mcp_state::is_added_back(&read, &name) {
-                return Ok(None);
+            if !stored {
+                writing.stored_nothing();
             }
-            mcp_state::keep_removed(&body.agent, &body.store, &name).map(Some)
+            result
         })
         .await;
     match result {
@@ -327,12 +356,19 @@ pub async fn drop_mcp_server(
         return bad_body();
     };
     let (agent, server) = (body.agent.clone(), name.clone());
+    let writing = state.acp_supervisor.mcp_write();
     let result = state
         .blocking_on_served_profile(move |profile| {
-            if served_store_path(profile, &body.agent, &body.store)?.is_none() {
-                return Ok::<_, anyhow::Error>(None);
+            let result = (|| {
+                if served_store_path(profile, &body.agent, &body.store)?.is_none() {
+                    return Ok::<_, anyhow::Error>(None);
+                }
+                mcp_state::forget_native(&body.agent, &body.store, &name).map(Some)
+            })();
+            if !matches!(result, Ok(Some(()))) {
+                writing.stored_nothing();
             }
-            mcp_state::forget_native(&body.agent, &body.store, &name).map(Some)
+            result
         })
         .await;
     match result {
@@ -385,18 +421,23 @@ fn redacted_global(server: ProjectMcpServer) -> serde_json::Value {
 }
 
 /// Runs a blocking global write, mapping a miss to read-only when another layer owns the name.
-async fn run_write<R: Send + 'static>(
+pub(crate) async fn run_write<R: Send + 'static>(
     state: &AppState,
     write: impl FnOnce() -> Result<R, McpWriteError> + Send + 'static,
 ) -> Result<R, McpWriteError> {
+    let writing = state.acp_supervisor.mcp_write();
     state
         .blocking_on_served_profile(move |profile| {
-            write().map_err(|e| {
+            let result = write().map_err(|e| {
                 let agent = resolve_agent(profile, None);
                 let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
                 let profile_opt = (!profile.is_empty()).then_some(profile);
                 mcp_overrides::classify_missing(e, &agent, profile_opt, &cwd)
-            })
+            });
+            if result.is_err() {
+                writing.stored_nothing();
+            }
+            result
         })
         .await
         .unwrap_or_else(|e| Err(McpWriteError::Io(e.into())))
@@ -582,7 +623,7 @@ async fn toggle_scope(
     if let Some(id) = query.session {
         let (
             profile,
-            tool,
+            session_agent,
             project_path,
             launch_cwd,
             repo_config,
@@ -598,7 +639,10 @@ async fn toggle_scope(
                 .ok_or_else(session_not_found)?;
             (
                 non_empty(inst.source_profile.clone()),
-                inst.tool.clone(),
+                inst.agent_name
+                    .clone()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| inst.tool.clone()),
                 (!inst.scratch).then(|| std::path::PathBuf::from(inst.project_registry_path())),
                 (!inst.scratch).then(|| std::path::PathBuf::from(&inst.project_path)),
                 (!inst.scratch).then(|| inst.repo_config_path().to_path_buf()),
@@ -608,7 +652,7 @@ async fn toggle_scope(
                 std::path::PathBuf::from(&inst.project_path),
             )
         };
-        let agent = query.agent.unwrap_or(tool);
+        let agent = query.agent.unwrap_or(session_agent);
         return tokio::task::spawn_blocking(move || ToggleScope {
             toggles: mcp_toggle::load_toggle_layers(
                 &session_toggles,
@@ -789,16 +833,22 @@ async fn write_profile_toggle(
     enabled: Option<bool>,
 ) -> axum::response::Response {
     let namespace = state.profile_namespace.clone().read_owned().await;
+    let writing = state.acp_supervisor.mcp_write();
     let result = tokio::task::spawn_blocking(move || {
         let _namespace = namespace;
-        require_listed_profile(&profile)?;
-        crate::session::update_profile_config(&profile, |config| {
-            set_profile_toggle(&mut config.overrides, key, enabled)
-        })
-        .map_err(|e| {
-            tracing::warn!(target: "http.api", %profile, error = %e, "profile MCP toggle write failed");
-            internal_error()
-        })
+        let result = require_listed_profile(&profile).and_then(|()| {
+            crate::session::update_profile_config(&profile, |config| {
+                set_profile_toggle(&mut config.overrides, key, enabled)
+            })
+            .map_err(|e| {
+                tracing::warn!(target: "http.api", %profile, error = %e, "profile MCP toggle write failed");
+                internal_error()
+            })
+        });
+        if result.is_err() {
+            writing.stored_nothing();
+        }
+        result
     })
     .await;
     match result {
@@ -808,9 +858,20 @@ async fn write_profile_toggle(
     }
 }
 
-async fn write_global_toggle(key: String, enabled: Option<bool>) -> axum::response::Response {
+async fn write_global_toggle(
+    state: &AppState,
+    key: String,
+    enabled: Option<bool>,
+) -> axum::response::Response {
+    let writing = state.acp_supervisor.mcp_write();
     let result = tokio::task::spawn_blocking(move || {
-        crate::session::update_config(|config| set_toggle(&mut config.mcp.toggles, key, enabled))
+        let result = crate::session::update_config(|config| {
+            set_toggle(&mut config.mcp.toggles, key, enabled)
+        });
+        if result.is_err() {
+            writing.stored_nothing();
+        }
+        result
     })
     .await;
     match result {
@@ -872,7 +933,7 @@ pub async fn put_mcp_toggle(
     }
     let logged_key = key.clone();
     let response = match target {
-        McpToggleTarget::Global => write_global_toggle(key, enabled).await,
+        McpToggleTarget::Global => write_global_toggle(&state, key, enabled).await,
         McpToggleTarget::Profile => {
             let Some(profile) = profile else {
                 return scope_required("profile");
@@ -923,7 +984,7 @@ mod tests {
         body: Value,
     }
 
-    async fn call(app: &axum::Router, method: Method, uri: &str, body: Value) -> Reply {
+    fn request(method: Method, uri: &str, body: Value) -> Request<Body> {
         let mut request = Request::builder()
             .method(method)
             .uri(uri)
@@ -936,7 +997,15 @@ mod tests {
                 uid: nix::unistd::geteuid().as_raw(),
             },
         ));
-        let response = app.clone().oneshot(request).await.unwrap();
+        request
+    }
+
+    async fn call(app: &axum::Router, method: Method, uri: &str, body: Value) -> Reply {
+        let response = app
+            .clone()
+            .oneshot(request(method, uri, body))
+            .await
+            .unwrap();
         let status = response.status();
         let code = response
             .headers()
@@ -1165,9 +1234,11 @@ mod tests {
     async fn a_session_override_beats_the_global_default_for_that_session_only() {
         let f = fixture().await;
         let session = format!("?session={}", f.session);
+        f.state.acp_supervisor.take_mcp_changed();
 
         let reply = put(&f.app, "global", json!({"key": "docs", "enabled": false})).await;
         assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+        assert!(f.state.acp_supervisor.take_mcp_changed());
         assert_eq!(decision(&row(&f.app, "", "docs").await), (false, "global"));
         assert_eq!(
             decision(&row(&f.app, &session, "docs").await),
@@ -1455,5 +1526,38 @@ mod tests {
             .mcp
             .toggles
             .is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_write_whose_client_disconnects_still_signals() {
+        use crate::server::state::{ServedProfilePause, SERVED_PROFILE_PAUSE};
+
+        let f = fixture().await;
+        f.state.acp_supervisor.take_mcp_changed();
+        let stale =
+            json!({"agent": "claude", "store": "x", "winner": "aoe", "fingerprint": "gone"});
+        let rejected = call(&f.app, Method::POST, "/api/mcp/servers/x/resolve", stale).await;
+        assert_eq!(rejected.status, StatusCode::CONFLICT);
+        assert!(!f.state.acp_supervisor.take_mcp_changed());
+        let (stops_tx, mut stops) = tokio::sync::mpsc::unbounded_channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        *SERVED_PROFILE_PAUSE.lock().unwrap() = Some(ServedProfilePause {
+            profile: f.state.served_profile().to_string(),
+            stops: stops_tx,
+            resume: paused,
+        });
+        f.state.acp_supervisor.take_mcp_changed();
+        let body = json!({"name": "late", "transport": "stdio", "command": "l"});
+        let write = request(Method::POST, "/api/mcp/servers", body);
+        let client = tokio::spawn(f.app.clone().oneshot(write));
+        let started = tokio::time::timeout(std::time::Duration::from_secs(30), stops.recv());
+        started.await.expect("the write never started").unwrap();
+        client.abort();
+        assert!(client.await.unwrap_err().is_cancelled());
+        assert!(!f.state.acp_supervisor.take_mcp_changed());
+        drop(resume);
+        f.state.runtime.work.drain().await;
+        assert!(f.state.acp_supervisor.take_mcp_changed());
     }
 }
