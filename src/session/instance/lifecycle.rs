@@ -406,6 +406,8 @@ impl Instance {
             import_pending,
             fork_pending,
             agent_name,
+            agent_switch_undo,
+            terminal_rebind_pending,
         );
         restore_group!(command);
         restore_group!(extra_args);
@@ -431,6 +433,7 @@ impl Instance {
             self.tool.clone_from(&before.tool);
             self.detect_as.clone_from(&before.detect_as);
             self.agent_name.clone_from(&before.agent_name);
+            self.agent_switch_undo.clone_from(&before.agent_switch_undo);
             self.account_pinned = before.account_pinned;
             self.prior_tool_session_ids
                 .clone_from(&before.prior_tool_session_ids);
@@ -1028,11 +1031,13 @@ mod tests {
             plugin: "aoe.capture".into(),
             command: "claude".into(),
         });
+        before.agent_switch_undo = Some(Default::default());
         let admitted = Instance::new("pinned", "/tmp");
         let mut row = admitted.clone();
         assert!(row.restore_refused_restart_fields(&before, &admitted, Status::Starting));
         assert_eq!(row.unwritten_pin, before.unwritten_pin);
         assert_eq!(row.launch_declaration, before.launch_declaration);
+        assert_eq!(row.agent_switch_undo, before.agent_switch_undo);
 
         // A failed copy gets its account back although a capture holds the group.
         let mut admitted = admitted;
@@ -1042,6 +1047,7 @@ mod tests {
         assert!(row.restore_failed_carry_fields(&before, &admitted));
         assert_eq!(row.tool, before.tool);
         assert_eq!(row.agent_session_id.as_deref(), Some("captured"));
+        assert_eq!(row.agent_switch_undo, before.agent_switch_undo);
     }
 
     #[test]

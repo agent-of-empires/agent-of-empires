@@ -532,6 +532,70 @@
         "transcript_path": "string"
       },
       "agent_session_id": "string",
+      "agent_switch_undo": {
+        "acp_effort": "string",
+        "acp_mode_id": "string",
+        "acp_model_config": {
+          "k": "string"
+        },
+        "acp_session_id": "string",
+        "agent": "string",
+        "agent_model": "string",
+        "agent_name": "string",
+        "agent_session_binding": {
+          "execution": {
+            "agent": "string",
+            "configuration": [
+              {
+                "filesystem": "string",
+                "path": "string"
+              }
+            ],
+            "cwd": "string",
+            "cwd_filesystem": "string",
+            "exported_default_store": "boolean",
+            "filesystem": "string",
+            "stores": [
+              "string"
+            ]
+          },
+          "provenance": "string",
+          "session_id": "string",
+          "transcript_path": "string"
+        },
+        "agent_session_id": "string",
+        "fork_pending": "string",
+        "import_pending": "boolean",
+        "pi_session_path": "string",
+        "resume_binding": {
+          "execution": {
+            "agent": "string",
+            "configuration": [
+              {
+                "filesystem": "string",
+                "path": "string"
+              }
+            ],
+            "cwd": "string",
+            "cwd_filesystem": "string",
+            "exported_default_store": "boolean",
+            "filesystem": "string",
+            "stores": [
+              "string"
+            ]
+          },
+          "provenance": "string",
+          "session_id": "string",
+          "transcript_path": "string"
+        },
+        "resume_intent": {
+          "kind": "string",
+          "value": {
+            "from": "string"
+          }
+        },
+        "terminal_rebind_pending": "boolean"
+      },
       "archived_at": "string",
       "base_branch_override": "string",
       "callback_url": "string",
@@ -974,6 +1038,7 @@
       "prior_tool_session_ids": {
         "claude": {
           "acp_session_id": "string",
+          "agent_name": "string",
           "agent_session_binding": {
             "execution": {
               "agent": "string",
@@ -996,7 +1061,8 @@
             "transcript_path": "string"
           },
           "agent_session_id": "string",
-          "pi_session_path": "string"
+          "pi_session_path": "string",
+          "terminal_rebind_pending": "boolean"
         }
       },
       "project_path": "string",

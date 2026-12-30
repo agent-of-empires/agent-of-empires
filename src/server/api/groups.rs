@@ -259,6 +259,15 @@ pub async fn move_group(
     for id in &ids {
         instance_guards.push(state.instance_lock(id).await.lock_owned().await);
     }
+    // A failed switch restores the row in the profile it launched from. Under the instance
+    // locks, a switch claimed after this reads the moved row.
+    if target.is_some()
+        && ids
+            .iter()
+            .any(|id| state.acp_supervisor.agent_switch_in_progress(id))
+    {
+        return super::switch_in_progress_response();
+    }
     let cityhall = state.cityhall_mode;
     let committed = tokio::task::spawn_blocking(move || -> Result<()> {
         let _identity = crate::session::acquire_session_identity_lock()?;

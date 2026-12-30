@@ -1,5 +1,6 @@
 //! Worker spawn, shutdown, and agent switching.
 
+use crate::session::AgentSwitchUndo;
 use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -189,6 +190,10 @@ pub async fn spawn_acp(
         }))).into_response();
     }
 
+    // Before the Stop is consumed; this also answers while the switch's target holds the lease.
+    if state.acp_supervisor.agent_switch_refuses_launches(&id) {
+        return supervisor_error_response("spawn failed", &SupervisorError::SwitchInProgress(id));
+    }
     let origin = retry_origin(&instance);
     let instance =
         match crate::server::api::sessions::resume_structured_stop(&state, instance).await {
@@ -440,11 +445,7 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
     {
         Ok(restart) => restart,
         Err(crate::acp::supervisor::RestartClaimConflict::Switch) => {
-            return (
-                StatusCode::CONFLICT,
-                "switch_in_progress: an agent switch is already in progress for this session",
-            )
-                .into_response();
+            return crate::server::api::switch_in_progress_response();
         }
         Err(crate::acp::supervisor::RestartClaimConflict::Restart) => {
             return (
@@ -1366,7 +1367,10 @@ async fn check_switch_target(
         )
             .into_response());
     }
-    let from_agent = pick_agent(state, instance, instance.agent_name.as_deref()).await;
+    let from_agent = match state.acp_supervisor.worker_agent_key(&instance.id).await {
+        Some(agent) => agent,
+        None => pick_agent(state, instance, instance.agent_name.as_deref()).await,
+    };
     if from_agent == target {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1377,56 +1381,227 @@ async fn check_switch_target(
     Ok(from_agent)
 }
 
-async fn complete_agent_switch(
-    state: &Arc<AppState>,
-    store: Arc<crate::server::session_store::NativeSessionStore>,
-    id: &str,
-    target: &str,
-    model: Option<&str>,
-    launch_epoch: u64,
-) -> anyhow::Result<crate::server::acp_sandbox::LaunchExclusion> {
-    let exclusion =
-        crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), id, true).await?;
-    anyhow::ensure!(
-        state
-            .acp_supervisor
-            .is_current_launch(id, launch_epoch)
-            .await,
-        crate::session::LifecycleReservationError::Superseded
-    );
-    persist_agent_switch(store, id, target, model, exclusion).await
+/// What the switch commit changed.
+struct SwitchCommit {
+    previous: AgentSwitchUndo,
+    /// The saved link before this switch.
+    older: Option<Box<AgentSwitchUndo>>,
+    /// The saved row, when the switch went back to the link's agent and resumes it.
+    resumed: Option<crate::session::Instance>,
+    /// The saved link now holds `previous`, so a switch back resumes it.
+    linked: bool,
+    /// Native ids of `previous` and `older` that another row already held.
+    shared_native_ids: Vec<String>,
+    /// Native ids the commit left on the row. Only a transfer to another row removes one.
+    left_native_ids: Vec<String>,
 }
 
 async fn persist_agent_switch(
     store: Arc<crate::server::session_store::NativeSessionStore>,
     id: &str,
+    from: &str,
     target: &str,
     model: Option<&str>,
     exclusion: crate::server::acp_sandbox::LaunchExclusion,
-) -> anyhow::Result<crate::server::acp_sandbox::LaunchExclusion> {
+) -> anyhow::Result<(SwitchCommit, crate::server::acp_sandbox::LaunchExclusion)> {
     use crate::session::SessionStore;
     let id = id.to_owned();
+    let from = from.to_owned();
     let target = target.to_owned();
     let model = model.map(str::to_owned);
     tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let mut saved = None;
         store.commit(&mut |rows, _| {
             let instance = rows
                 .iter_mut()
                 .find(|row| row.id == id)
                 .ok_or(crate::session::SessionGone)?;
-            instance.agent_name = Some(target.clone());
-            instance.acp_session_id = None;
-            instance.import_pending = None;
-            instance.acp_effort = None;
-            if !instance.yolo_mode {
-                instance.acp_mode_id = None;
+            let older = instance.agent_switch_undo.take();
+            let previous = AgentSwitchUndo::capture(instance, &from);
+            let link = older.as_ref().filter(|link| link.agent == target);
+            if let Some(link) = link {
+                link.apply(instance);
+                // A history replay clears the journal, which holds every agent since.
+                instance.import_pending = None;
+                // The link may hold none, and the default agent can change.
+                instance.agent_name = Some(target.clone());
+                if model.is_some() {
+                    instance.agent_model = model.clone();
+                }
+            } else {
+                instance.agent_name = Some(target.clone());
+                instance.acp_session_id = None;
+                instance.import_pending = None;
+                instance.fork_pending = None;
+                // A boot launch would take its Claude store and history from these.
+                instance.set_agent_conversation(None, None, None);
+                instance.resume_intent = crate::session::ResumeIntent::Default;
+                instance.resume_binding = None;
+                instance.acp_effort = None;
+                instance.acp_model_config.clear();
+                instance.agent_model = model.clone();
+                if !instance.yolo_mode {
+                    instance.acp_mode_id = None;
+                }
+                // A resumed link keeps its own value: its conversation can go to Terminal.
+                instance.terminal_rebind_pending = true;
             }
-            instance.acp_model_config.clear();
-            instance.agent_model = model.clone();
-            instance.terminal_rebind_pending = true;
+            // Neither a blank row nor one with only a native id may replace a saved link.
+            let linked = previous.acp_session_id.is_some()
+                || previous.fork_pending.is_some()
+                || older.is_none() && previous.agent_session_id.is_some();
+            instance.agent_switch_undo = if linked {
+                Some(Box::new(previous.clone()))
+            } else {
+                older.clone()
+            };
+            let resumed = link.is_some().then(|| instance.clone());
+            let left_native_ids = instance.named_native_ids().map(str::to_owned).collect();
+            let shared_native_ids = std::iter::once(&previous)
+                .chain(older.as_deref())
+                .flat_map(|link| link.native_ids_held_elsewhere(rows, &id))
+                .map(str::to_owned)
+                .collect();
+            saved = Some(SwitchCommit {
+                resumed,
+                previous,
+                older,
+                linked,
+                shared_native_ids,
+                left_native_ids,
+            });
             Ok(())
         })?;
-        Ok(exclusion)
+        let saved = saved.ok_or(crate::session::SessionGone)?;
+        Ok((saved, exclusion))
+    })
+    .await?
+}
+
+fn events_pending_response() -> Response {
+    super::super::api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "events_pending",
+        "The agent was not switched. The session still uses its old agent, which was stopped. \
+         Try the switch again in a moment.",
+    )
+}
+
+/// A switch write reached disk but the Daemon did not adopt it, so neither value is promised.
+fn unconfirmed_write_response(id: &str, error: &anyhow::Error, outcome: &str) -> Response {
+    tracing::error!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"),
+        "an agent switch write was not adopted");
+    super::super::api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "persist_failed",
+        format!("{outcome} Check which agent the session uses before you retry."),
+    )
+}
+
+/// The launch failure's status and code, with `outcome` saying which agent the session has.
+/// The cause follows it only when it is the agent's own, without the session id.
+fn failed_launch_response(id: &str, error: &SupervisorError, outcome: String) -> Response {
+    let cause = error.to_string();
+    tracing::warn!(target: "acp.switch", session = %id, error = %cause, "the target did not start");
+    let shown = matches!(
+        error,
+        SupervisorError::Acp(_) | SupervisorError::InvalidAgentCommand(_)
+    ) && !cause.contains(id);
+    let message = if shown {
+        format!("{outcome} {cause}")
+    } else {
+        outcome
+    };
+    let (mut parts, _) = supervisor_error_response("spawn failed", error).into_parts();
+    let header = parts.headers.remove(crate::daemon::ERROR_CODE_HEADER);
+    let code = header
+        .as_ref()
+        .and_then(|code| code.to_str().ok())
+        .unwrap_or("agent_switch_failed");
+    let mut response = super::super::api_error(parts.status, code, message);
+    if let Some(header) = header {
+        response
+            .headers_mut()
+            .insert(crate::daemon::ERROR_CODE_HEADER, header);
+    }
+    response
+}
+
+/// Undo the switch commit after a failed launch, while the row is still as the
+/// commit left it. The switch claim keeps other launches out.
+async fn restore_previous_agent(
+    state: &Arc<AppState>,
+    launched: &crate::session::Instance,
+    target: &str,
+    saved: SwitchCommit,
+) -> anyhow::Result<bool> {
+    use crate::session::SessionStore;
+    let id = launched.id.clone();
+    let target = target.to_owned();
+    let (left_name, left_session) = match &saved.resumed {
+        Some(row) => (row.agent_name.clone(), row.acp_session_id.clone()),
+        None => (Some(target), None),
+    };
+    let exclusion =
+        crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true).await?;
+    let profile = launched.source_profile.clone();
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let _exclusion = exclusion;
+        // Not the launch store: it refuses a row archived during the launch.
+        let store = crate::server::session_store::NativeSessionStore::open(
+            state,
+            &profile,
+            Some(id.clone()),
+        )?;
+        let mut restored = false;
+        store.commit(&mut |rows, _| {
+            // A peer's pin can take a native id while the launch holds the row.
+            let now: Vec<&str> = rows
+                .iter()
+                .filter(|row| row.id == id)
+                .flat_map(crate::session::Instance::named_native_ids)
+                .collect();
+            let mut previous = saved.previous.clone();
+            let mut older = saved.older.clone();
+            for link in std::iter::once(&mut previous).chain(older.as_deref_mut()) {
+                let taken: Vec<String> = link
+                    .native_ids_held_elsewhere(rows, &id)
+                    // Shared before the switch counts once this row's own copy is gone.
+                    .filter(|sid| {
+                        !saved.shared_native_ids.iter().any(|shared| shared == sid)
+                            || saved.left_native_ids.iter().any(|left| left == sid)
+                                && !now.contains(sid)
+                    })
+                    .map(str::to_owned)
+                    .collect();
+                for sid in taken {
+                    link.forget_native(&sid);
+                }
+            }
+            if let Some(row) = rows.iter_mut().find(|row| {
+                row.id == id
+                    && row.agent_name == left_name
+                    && row.acp_session_id == left_session
+                    && row.is_structured()
+            }) {
+                previous.apply(row);
+                // Its conversation stays with the agent that ran it, when the row would pick
+                // another now or a configuration change could make it.
+                let ran = &previous.agent;
+                if (row.acp_session_id.is_some() || row.fork_pending.is_some())
+                    && (row.spawned_acp_agent(&row.effective_profile(), row.agent_name.clone())
+                        != *ran
+                        || *ran == row.tool && !crate::session::tool_names_agent(&row.tool, ran))
+                {
+                    row.agent_name = Some(ran.clone());
+                }
+                row.agent_switch_undo = older.clone();
+                restored = true;
+            }
+            Ok(())
+        })?;
+        Ok(restored)
     })
     .await?
 }
@@ -1448,11 +1623,29 @@ pub async fn switch_acp_agent(
         Ok(req) => req,
         Err(error) => return error.into_response(),
     };
+    // Runtime-owned so a dropped request can't skip the restore after a failed launch.
+    let work = state.runtime.work.clone();
+    match work
+        .run("server.acp.switch_agent", async move {
+            switch_acp_agent_inner(state, id, req).await
+        })
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+async fn switch_acp_agent_inner(
+    state: Arc<AppState>,
+    id: String,
+    req: SwitchAgentRequest,
+) -> Response {
     let target = req.target.trim().to_string();
     if target.is_empty() {
         return (StatusCode::BAD_REQUEST, "target is required").into_response();
     }
-    let _switch_request = match state.acp_supervisor.begin_switch_request(&id) {
+    let switch_request = match state.acp_supervisor.begin_agent_switch_request(&id) {
         Ok(request) => request,
         Err(error) => return supervisor_error_response("agent switch failed", &error),
     };
@@ -1483,6 +1676,7 @@ pub async fn switch_acp_agent(
         Ok(agent) => agent,
         Err(resp) => return resp,
     };
+    switch_request.refuse_other_launches();
     let instance =
         match crate::server::api::sessions::resume_structured_stop(&state, instance).await {
             Ok(instance) => instance,
@@ -1514,6 +1708,8 @@ pub async fn switch_acp_agent(
     if let Some(refused) = crate::server::api::refuse_host_launch(instance.is_sandboxed()) {
         return refused;
     }
+
+    let lags = crate::server::acp_events::listener_lags(&state);
     if let Err(e) = state
         .acp_supervisor
         .shutdown_and_wait(&id, std::time::Duration::from_secs(5))
@@ -1525,6 +1721,24 @@ pub async fn switch_acp_agent(
         )
             .into_response();
     }
+    // The old worker's last frames must reach the row before it is saved. The listener takes
+    // the session lock to apply them.
+    drop(exclusion);
+    if let Err(error) = crate::server::acp_events::listener_catch_up(&state, lags).await {
+        tracing::warn!(target: "acp.switch", session = %id, error = %format_args!("{error:#}"),
+            "the old agent's events are not applied yet");
+        return events_pending_response();
+    }
+    let exclusion = match crate::server::acp_sandbox::LaunchExclusion::acquire(
+        state.clone(),
+        &id,
+        true,
+    )
+    .await
+    {
+        Ok(exclusion) => exclusion,
+        Err(_) => return session_not_found(),
+    };
     {
         let mut instances = state.instances.write().await;
         if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
@@ -1532,8 +1746,8 @@ pub async fn switch_acp_agent(
         }
     }
 
-    // Admitted on the allowlist of `target`, the agent this launch runs: the stored agent
-    // changes only after the spawn, in `persist_agent_switch`.
+    // Admitted on the allowlist of `target`: the row names the old agent until
+    // `persist_agent_switch`.
     let (sandbox_info, exclusion) =
         match crate::server::acp_sandbox::ensure_container_for_session_with_request_env(
             native.clone(),
@@ -1549,19 +1763,25 @@ pub async fn switch_acp_agent(
         };
 
     let model = req.model.clone();
+    let resumes = instance
+        .agent_switch_undo
+        .as_ref()
+        .is_some_and(|link| link.agent == target && link.acp_session_id.is_some());
     let mut switched = instance.clone();
     switched.agent_name = Some(target.clone());
 
     // A new backend starts a fresh session. Effort and mode vocabularies are
     // adapter-specific, so the old picks are dropped too. A yolo session keeps
     // its mode: clearing it would fall back to the new agent's bypass mode.
-    let request = SpawnRequest {
+    let admission = crate::acp::supervisor::LaunchAdmission {
+        store: native.clone(),
+        generation: instance.lifecycle_generation,
+        namespace: Some(state.profile_namespace.clone()),
+    };
+    let resume_sandbox = sandbox_info.clone();
+    let mut request = SpawnRequest {
         account: crate::server::acp_reconciler::launch_account(&switched),
-        launch_admission: Some(crate::acp::supervisor::LaunchAdmission {
-            store: native.clone(),
-            generation: instance.lifecycle_generation,
-            namespace: Some(state.profile_namespace.clone()),
-        }),
+        launch_admission: Some(admission.clone()),
         model: model.clone(),
         effort: None,
         effort_explicit: false,
@@ -1585,31 +1805,101 @@ pub async fn switch_acp_agent(
     }
     let reservation = match state
         .acp_supervisor
-        .reserve_spawn(
+        .reserve_for_switch(
             &id,
-            crate::acp::supervisor::ResumeKind::SpawnFirst,
+            crate::acp::supervisor::ResumeKind::spawn(resumes),
             crate::process::worker_registry::ResumeAuthority::Explicit,
+            &switch_request,
         )
         .await
     {
         Ok(reservation) => reservation,
         Err(e) => return supervisor_error_response("spawn failed", &e),
     };
-    let launch_epoch = reservation.lease().epoch();
-    drop(exclusion);
-    if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
-        return supervisor_error_response("spawn failed", &e);
-    }
-    let _exclusion =
-        match complete_agent_switch(&state, native, &id, &target, model.as_deref(), launch_epoch)
-            .await
-        {
-            Ok(exclusion) => exclusion,
-            Err(error) if is_store_write_failure(&error) => {
+    // Saved before the launch, so nothing the target reports is overwritten.
+    let (saved, exclusion) = match persist_agent_switch(
+        native,
+        &id,
+        &from_agent,
+        &target,
+        model.as_deref(),
+        exclusion,
+    )
+    .await
+    {
+        Ok(saved) => saved,
+        Err(error) => {
+            drop(reservation);
+            if error.is::<crate::session::SessionCommitApplied>() {
+                state.acp_supervisor.request_respawn(&id);
+                let outcome = format!(
+                    "The switch to {target} may have been saved, but that could not be \
+                         confirmed."
+                );
+                return unconfirmed_write_response(&id, &error, &outcome);
+            }
+            if is_store_write_failure(&error) {
                 return persist_failure_response(&state, &id, "agent switch", &error).await;
             }
-            Err(error) => return launch_error_response("agent switch completion", &error),
+            return launch_error_response("agent switch", &error);
+        }
+    };
+    drop(exclusion);
+    if let Some(row) = &saved.resumed {
+        request = SpawnRequest {
+            launch_admission: Some(admission),
+            ..spawn_request_for(row, target.clone(), resume_sandbox)
         };
+    }
+    let linked = saved.linked;
+    if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
+        return match restore_previous_agent(&state, &instance, &target, saved).await {
+            Ok(true) => {
+                let outcome =
+                    format!("{target} did not start, so the session is back on {from_agent}.");
+                failed_launch_response(&id, &e, outcome)
+            }
+            Ok(false) => {
+                tracing::warn!(target: "acp.switch", session = %id,
+                    "previous agent not restored: the session changed during the launch");
+                let outcome = format!(
+                    "{target} did not start, and the session changed meanwhile. Check which \
+                     agent it uses before you retry."
+                );
+                failed_launch_response(&id, &e, outcome)
+            }
+            Err(error) if error.is::<crate::session::SessionCommitApplied>() => {
+                tracing::warn!(target: "acp.switch", session = %id, error = %e,
+                    "the target did not start");
+                let outcome = format!(
+                    "{target} did not start. The old agent may have been restored, but that \
+                     could not be confirmed."
+                );
+                unconfirmed_write_response(&id, &error, &outcome)
+            }
+            Err(error) => {
+                tracing::error!(target: "acp.switch", session = %id, cause = %e,
+                    error = %format_args!("{error:#}"),
+                    "failed to restore the previous agent");
+                let recovery = if linked {
+                    format!(
+                        " Switch back to {from_agent} before {target} starts, or that \
+                         conversation is lost."
+                    )
+                } else {
+                    String::new()
+                };
+                super::super::api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "persist_failed",
+                    format!(
+                        "{target} did not start, and the old agent could not be restored. The \
+                         session now uses {target} without its earlier conversation.{recovery}"
+                    ),
+                )
+            }
+        };
+    }
     crate::telemetry::consent::bump(&state.telemetry_structured.agent_switches);
 
     let reason = req
@@ -1689,9 +1979,9 @@ async fn persist_provider_switch(
 /// transcript: the worker stops between turns and the respawn resumes the
 /// stored ACP session.
 ///
-/// Unlike an agent switch the pick is persisted before the respawn, because
-/// both the sandbox container reconcile and the spawn request read it from the
-/// row. A failed spawn therefore leaves the pick in place, which is what lets
+/// The pick is persisted before the respawn, because both the sandbox container
+/// reconcile and the spawn request read it from the row. Unlike an agent switch,
+/// a failed spawn leaves the pick in place, which is what lets
 /// the user see the error and switch back rather than silently landing on the
 /// old provider.
 pub async fn switch_acp_provider(
@@ -3620,9 +3910,10 @@ mod tests {
             let (native, exclusion) = launch_store_for(&state, &launch_row, exclusion)
                 .await
                 .unwrap();
-            let _exclusion = persist_agent_switch(native, &id, "codex", requested, exclusion)
-                .await
-                .unwrap();
+            let _exclusion =
+                persist_agent_switch(native, &id, "claude", "codex", requested, exclusion)
+                    .await
+                    .unwrap();
 
             let on_disk = crate::server::test_support::load_instances_from_disk_for_test(profile);
             let stored = on_disk.iter().find(|i| i.id == id).expect("seeded row");
@@ -3646,12 +3937,1158 @@ mod tests {
         }
     }
 
-    /// The target spawns, then the stored write fails on a valid row: the
-    /// caller gets the 500, the new worker is stopped, nothing announces a
-    /// switch, and neither store moves. Once storage recovers the retry lands.
+    /// A `claude` session on conversation `acp-old`, stored and served with `launcher`.
+    async fn switch_fixture(
+        launcher: crate::acp::supervisor::Launcher,
+    ) -> (tempfile::TempDir, Arc<AppState>, String) {
+        use crate::server::test_support as support;
+        let project = tempfile::tempdir().unwrap();
+        let mut inst = crate::session::Instance::new("claude", project.path().to_str().unwrap());
+        inst.view = crate::session::View::Structured;
+        inst.source_profile = "default".to_string();
+        inst.agent_name = Some("claude".to_string());
+        inst.acp_session_id = Some("acp-old".to_string());
+        let id = inst.id.clone();
+        support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
+        let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
+        support::refresh_canonical_metadata_for_test(&state).await;
+        (project, state, id)
+    }
+
+    /// The overwritten conversation outlives a Daemon that dies mid-launch, and a
+    /// switch back to its agent resumes it without clearing the journal.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_failed_agent_switch_write_stops_the_target_and_a_retry_recovers() {
+    async fn a_switch_back_resumes_the_conversation_an_unfinished_switch_overwrote() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (launcher, entered, _release) = held_launcher();
+        let (_project, old_daemon, id) = switch_fixture(launcher).await;
+        let _switching = tokio::spawn(switch_to_codex(old_daemon, id.clone()));
+        within("the target launches", entered.notified()).await;
+        let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
+        let saved = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(saved["agent_switch_undo"]["acp_session_id"], "acp-old");
+
+        // A row that never named its agent: the link then holds no `agent_name`.
+        let mut rows = rows;
+        rows[0].agent_switch_undo.as_mut().unwrap().agent_name = None;
+        // An import that never established: the link still asks for a history replay.
+        rows[0].agent_switch_undo.as_mut().unwrap().import_pending = Some(true);
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+
+        // A new Daemon: one failed switch back, which keeps the link, then one that launches.
+        let resumed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = resumed.clone();
+        let (succeed, senders) = crate::server::test_support::succeeding_launcher_with_senders();
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, id| {
+            let mut seen = seen.lock().unwrap();
+            // The saved row is what a boot after a Daemon stop would launch from.
+            let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
+            seen.push((config.stored_acp_session_id.clone(), rows[0].import_pending));
+            if seen.len() == 1 {
+                Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
+            } else {
+                succeed(config, id)
+            }
+        });
+        let state = crate::server::test_support::build_test_app_state_with_launcher(rows, launcher);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        state.acp_supervisor.publish_agent_switched(
+            &id,
+            "claude".into(),
+            "codex".into(),
+            "earlier-history".into(),
+        );
+        for expected in [pick("codex", None), pick("claude", Some("acp-old"))] {
+            switch_agent(state.clone(), id.clone(), "claude").await;
+            assert_eq!(stored_pick(), expected);
+            let journal = format!("{:?}", state.acp_event_store.replay_from(&id, 0));
+            assert!(journal.contains("earlier-history"), "journal cleared");
+        }
+        assert_eq!(
+            *resumed.lock().unwrap(),
+            vec![(Some("acp-old".to_string()), None); 2]
+        );
+        let link = || {
+            let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
+            assert!(!rows[0].terminal_rebind_pending);
+            rows[0].agent_switch_undo.clone()
+        };
+        // The launch returns before session/new: only an established session drops the link.
+        assert!(link().is_some(), "after spawn");
+        let listener = tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
+        let sender = senders.lock().unwrap()[0].clone();
+        let acp_session_id = "acp-old".into();
+        let assigned = crate::acp::Event::AcpSessionAssigned { acp_session_id };
+        sender.send(assigned).await.unwrap();
+        within("the established session drops the link", async {
+            while link().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        listener.abort();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_agent_switch_links_the_running_owner_after_configuration_changes() {
+        use crate::server::test_support as support;
+        for (selector, fails) in [
+            ("[session.agent_detect_as]\nhelper", false),
+            ("[acp]\ndefault_agent", false),
+            ("[acp]\ndefault_agent", true),
+        ] {
+            let _tmp = crate::session::test_support::isolate_app_dir();
+            let config = crate::session::get_app_dir().unwrap().join("config.toml");
+            std::fs::write(&config, format!("{selector} = \"claude\"\n")).unwrap();
+            let project = tempfile::tempdir().unwrap();
+            let mut row = crate::session::Instance::new("helper", project.path().to_str().unwrap());
+            row.tool = "helper".into();
+            row.source_profile = "default".into();
+            row.view = crate::session::View::Structured;
+            row.acp_session_id = Some("acp-old".into());
+            let id = row.id.clone();
+            support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+            let (succeed, _senders) = support::succeeding_launcher_with_senders();
+            let loads = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = loads.clone();
+            let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, id| {
+                let mut seen = seen.lock().unwrap();
+                seen.push(config.stored_acp_session_id.clone());
+                // The second launch is the switch target.
+                if fails && seen.len() == 2 {
+                    Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
+                } else {
+                    succeed(config, id)
+                }
+            });
+            let state = support::build_test_app_state_with_launcher(vec![row], launcher);
+            support::refresh_canonical_metadata_for_test(&state).await;
+            let request = serde_json::from_value(serde_json::json!({})).unwrap();
+            let response = spawn_acp(State(state.clone()), Path(id.clone()), Ok(Json(request)))
+                .await
+                .into_response();
+            assert!(response.status().is_success());
+            assert_eq!(
+                state.acp_supervisor.worker_agent_key(&id).await.as_deref(),
+                Some("claude")
+            );
+            assert_eq!(stored_pick().0, None);
+
+            std::fs::write(&config, format!("{selector} = \"codex\"\n")).unwrap();
+            let response = switch_to_codex(state.clone(), id.clone()).await;
+            assert_eq!(response.status().is_success(), !fails);
+            if fails {
+                assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
+                continue;
+            }
+            let rows = support::load_instances_from_disk_for_test("default");
+            assert_eq!(rows[0].agent_switch_undo.as_ref().unwrap().agent, "claude");
+            let response = switch_agent(state.clone(), id.clone(), "claude").await;
+            assert!(response.status().is_success());
+            assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
+            assert_eq!(
+                loads.lock().unwrap().last().unwrap().as_deref(),
+                Some("acp-old")
+            );
+            state
+                .acp_supervisor
+                .shutdown_and_wait(&id, std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+        }
+    }
+
+    /// A launch refused by the switch fence must not consume a Stop first.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stopped_session_stays_stopped_while_an_agent_switch_refuses_launches() {
+        use crate::session::Status;
+        // With the target's lease held the row is not Stopped, and the refusal must still
+        // name the switch rather than the running worker.
+        // A prompt waits only when a lease is held; a refused one writes nothing.
+        for (status, target_running) in [
+            (Status::Stopped, false),
+            (Status::Idle, false),
+            (Status::Idle, true),
+        ] {
+            let _tmp = crate::session::test_support::isolate_app_dir();
+            let launcher = crate::server::test_support::succeeding_launcher();
+            let (_project, state, id) = switch_fixture(launcher).await;
+            for row in state.instances.write().await.iter_mut() {
+                row.status = status;
+                row.snooze(60);
+            }
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                state.instances.read().await.clone(),
+            );
+            if target_running {
+                state.acp_supervisor.test_insert_worker(&id).await;
+            }
+            let claim = state
+                .acp_supervisor
+                .begin_agent_switch_request(&id)
+                .unwrap();
+            claim.refuse_other_launches();
+
+            let request = serde_json::from_value(serde_json::json!({})).unwrap();
+            let response = spawn_acp(State(state.clone()), Path(id.clone()), Ok(Json(request)))
+                .await
+                .into_response();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let expected = crate::daemon::SWITCH_IN_PROGRESS_MESSAGE;
+            assert_eq!(message_of(response).await, expected);
+            use crate::server::session_service::PromptTouch;
+            let woke = state
+                .session_service
+                .touch_and_wake_on_prompt(&id, false)
+                .await;
+            let refused = matches!(woke, PromptTouch::WorkerNotReady);
+            assert_eq!(refused, !target_running);
+            let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
+            assert_eq!(rows[0].status, status);
+            assert_eq!(rows[0].is_snoozed(), refused);
+        }
+    }
+
+    async fn switch_to_codex(state: Arc<AppState>, id: String) -> Response {
+        switch_agent(state, id, "codex").await
+    }
+
+    async fn switch_agent(state: Arc<AppState>, id: String, target: &str) -> Response {
+        let request = crate::acp::protocol::SwitchAgentRequest {
+            target: target.to_string(),
+            model: None,
+            reason: None,
+        };
+        switch_acp_agent(State(state), Path(id), Ok(Json(request)))
+            .await
+            .into_response()
+    }
+
+    fn stored_pick() -> (Option<String>, Option<String>) {
+        let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
+        (rows[0].agent_name.clone(), rows[0].acp_session_id.clone())
+    }
+
+    fn pick(agent: &str, session: Option<&str>) -> (Option<String>, Option<String>) {
+        (Some(agent.to_string()), session.map(str::to_string))
+    }
+
+    /// The target's row is saved before it launches, so the id it reports is never
+    /// erased, and a failed launch puts the old agent and conversation back.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_agent_switch_saves_the_target_before_launch_and_restores_on_failure() {
+        for launch_fails in [false, true] {
+            let _tmp = crate::session::test_support::isolate_app_dir();
+            let seen = Arc::new(std::sync::Mutex::new(None));
+            let launched = seen.clone();
+            let (succeed, senders) =
+                crate::server::test_support::succeeding_launcher_with_senders();
+            let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, id| {
+                *launched.lock().unwrap() = Some(stored_pick());
+                if launch_fails {
+                    Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
+                } else {
+                    succeed(config, id)
+                }
+            });
+            let (_project, state, id) = switch_fixture(launcher).await;
+            let listener =
+                tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
+            let resp = switch_to_codex(state.clone(), id).await;
+
+            assert_eq!(resp.status().is_success(), !launch_fails);
+            let target = pick("codex", None);
+            assert_eq!(*seen.lock().unwrap(), Some(target.clone()), "at launch");
+            if !launch_fails {
+                let sender = senders.lock().unwrap()[0].clone();
+                let assigned = crate::acp::Event::AcpSessionAssigned {
+                    acp_session_id: "acp-new".into(),
+                };
+                sender.send(assigned).await.unwrap();
+                within("the listener stores the new id", async {
+                    while stored_pick().1.is_none() {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+            }
+            let after = if launch_fails {
+                pick("claude", Some("acp-old"))
+            } else {
+                pick("codex", Some("acp-new"))
+            };
+            assert_eq!(stored_pick(), after);
+            listener.abort();
+        }
+    }
+
+    /// A launcher that signals `entered`, then fails once `release` is notified.
+    fn held_launcher() -> (
+        crate::acp::supervisor::Launcher,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (launching, held) = (entered.clone(), release.clone());
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_config, _id| {
+            let (launching, held) = (launching.clone(), held.clone());
+            Box::pin(async move {
+                launching.notify_one();
+                held.notified().await;
+                Err(crate::acp::acp_client::AcpError::Spawn("no".into()))
+            })
+        });
+        (launcher, entered, release)
+    }
+
+    /// A peer's pin takes a native id while the switch holds the row; the rollback must not
+    /// give it back to this Session too. An id both held before the switch stays.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_switch_does_not_restore_a_native_id_another_session_took() {
+        use crate::server::test_support as support;
+        use crate::session::{AgentSwitchUndo, ConversationBinding, ConversationProvenance};
+        use crate::session::{ExecutionBinding, Instance, ResumeIntent, Storage};
+        let sid = "11111111-2222-4333-8444-555555555555";
+        let pinned = |intent: &ResumeIntent| match intent {
+            ResumeIntent::Use(sid) => Some(sid.clone()),
+            _ => None,
+        };
+        // Live id, pin, linked id, linked pin.
+        let native = |row: &Instance| {
+            let link = row.agent_switch_undo.as_deref();
+            [
+                row.agent_session_id.clone(),
+                pinned(&row.resume_intent),
+                link.and_then(|link| link.agent_session_id.clone()),
+                link.and_then(|link| pinned(&link.resume_intent)),
+            ]
+        };
+        // The id is on the row, or only in the link an earlier switch left, which this
+        // switch keeps in memory alone.
+        for (in_older_link, peer_held, taken) in [
+            (false, false, true),
+            (true, false, true),
+            (false, true, false),
+            (false, true, true),
+        ] {
+            let case = format!("older={in_older_link} peer_held={peer_held} taken={taken}");
+            let _tmp = crate::session::test_support::isolate_app_dir();
+            let project = tempfile::tempdir().unwrap();
+            let path = project.path().to_str().unwrap();
+            let mut binding = ConversationBinding::unknown(sid);
+            binding.provenance = ConversationProvenance::Asserted;
+            binding.execution = Some(ExecutionBinding {
+                agent: "claude".into(),
+                stores: vec![project.path().join("store")],
+                configuration: Vec::new(),
+                cwd: project.path().into(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            });
+            let mut row = Instance::new("claude", path);
+            row.view = crate::session::View::Structured;
+            row.source_profile = "default".into();
+            row.acp_session_id = Some("acp-old".into());
+            row.set_agent_conversation(Some(sid.into()), Some(binding.clone()), None);
+            row.resume_intent = ResumeIntent::Use(sid.into());
+            if in_older_link {
+                let link = AgentSwitchUndo::capture(&row, "pi");
+                row.agent_switch_undo = Some(Box::new(link));
+                row.set_agent_conversation(None, None, None);
+                row.resume_intent = ResumeIntent::Default;
+            }
+            let mut peer = Instance::new("peer", path);
+            peer.source_profile = "default".into();
+            if peer_held {
+                peer.set_agent_conversation(Some(sid.into()), Some(binding.clone()), None);
+            }
+            let id = row.id.clone();
+            let rows = vec![row, peer];
+            support::seed_instances_on_disk_for_test("default", rows.clone());
+            let (launcher, entered, release) = held_launcher();
+            let state = support::build_test_app_state_with_launcher(rows, launcher);
+            support::refresh_canonical_metadata_for_test(&state).await;
+
+            let switching = tokio::spawn(switch_to_codex(state.clone(), id.clone()));
+            within("the target launches", entered.notified()).await;
+            if taken {
+                // What a consumed pin writes: the old owner loses the id and its link's pin.
+                let transfer = Storage::new_unwatched("default")
+                    .unwrap()
+                    .update(|rows, _| {
+                        rows[0].set_agent_conversation(None, None, None);
+                        if let Some(link) = rows[0].agent_switch_undo.as_mut() {
+                            link.forget_native(sid);
+                        }
+                        rows[1].set_agent_conversation(Some(sid.into()), Some(binding), None);
+                        Ok(())
+                    });
+                transfer.unwrap();
+            }
+            release.notify_one();
+            let response = within("the switch answers", switching).await.unwrap();
+            assert!(!response.status().is_success(), "{case}");
+
+            let rows = support::load_instances_from_disk_for_test("default");
+            let row = rows.iter().find(|row| row.id == id).unwrap();
+            // An unfinished switch's link is put back as it was; the live row had none.
+            let kept = (!taken).then(|| sid.to_string());
+            let expected = if in_older_link {
+                [None, None, kept.clone(), kept]
+            } else {
+                [kept.clone(), kept, None, None]
+            };
+            assert_eq!(native(row), expected, "{case}");
+            assert_eq!(row.acp_session_id.as_deref(), Some("acp-old"), "{case}");
+        }
+    }
+
+    /// A custom ACP tool names its own agent only through its override, so a rollback records it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_switch_names_a_custom_tools_own_agent() {
+        use crate::server::test_support as support;
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let config = crate::session::get_app_dir().unwrap().join("config.toml");
+        std::fs::write(config, "[session.agent_acp_cmd]\nhelper = \"helper-acp\"\n").unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let mut row = crate::session::Instance::new("helper", project.path().to_str().unwrap());
+        row.tool = "helper".into();
+        row.view = crate::session::View::Structured;
+        row.source_profile = "default".into();
+        row.acp_session_id = Some("acp-old".into());
+        let id = row.id.clone();
+        support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(|_config, _id| {
+            Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
+        });
+        let state = support::build_test_app_state_with_launcher(vec![row], launcher);
+        support::refresh_canonical_metadata_for_test(&state).await;
+
+        let response = switch_to_codex(state.clone(), id).await;
+
+        assert!(!response.status().is_success());
+        assert_eq!(stored_pick(), pick("helper", Some("acp-old")));
+    }
+
+    async fn message_of(response: Response) -> String {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON refusal");
+        body["message"].as_str().expect("a message").to_string()
+    }
+
+    async fn within<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(10), future)
+            .await
+            .expect(what)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_cancelled_agent_switch_request_still_restores_after_a_failed_launch() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (launcher, entered, release) = held_launcher();
+        let (_project, state, id) = switch_fixture(launcher).await;
+        let request = tokio::spawn(switch_to_codex(state.clone(), id));
+        within("target launch starts", entered.notified()).await;
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        release.notify_one();
+        within("switch work finishes", state.runtime.work.drain()).await;
+
+        assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
+    }
+
+    /// The restore opens the launch profile, so nothing may take the row out of it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_row_cannot_change_profile_while_its_agent_switch_launches() {
+        use crate::daemon::{ApiErrorCode, GroupLocation, MoveGroupBody};
+        let mut answers = Vec::new();
+        for mover in ["group move", "session move", "profile rename"] {
+            let _tmp = crate::session::test_support::isolate_app_dir();
+            let (launcher, entered, release) = held_launcher();
+            let (_project, state, id) = switch_fixture(launcher).await;
+            let mut rows = state.instances.read().await.clone();
+            rows[0].group_path = "team".into();
+            state.instances.write().await.clone_from(&rows);
+            crate::server::test_support::seed_instances_on_disk_for_test("default", rows);
+            crate::server::test_support::seed_instances_on_disk_for_test("other", vec![]);
+            // Without it a profile rename fails before it moves anything.
+            let app_dir = crate::session::get_app_dir().unwrap();
+            crate::session::purge_owners::initialize(&app_dir).unwrap();
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            let switch = tokio::spawn(switch_to_codex(state.clone(), id.clone()));
+            within("target launch starts", entered.notified()).await;
+
+            let at = |profile: &str| GroupLocation {
+                profile: profile.into(),
+                path: "team".into(),
+            };
+            let moved = match mover {
+                "group move" => {
+                    let body = MoveGroupBody {
+                        source: at("default"),
+                        target: at("other"),
+                        expected_session_ids: None,
+                    };
+                    crate::server::api::move_group(State(state), Ok(Json(body))).await
+                }
+                "session move" => {
+                    let body = serde_json::from_value(serde_json::json!({"profile": "other"}));
+                    crate::server::api::rename_session(
+                        State(state),
+                        Path(id),
+                        Default::default(),
+                        Ok(Json(body.unwrap())),
+                    )
+                    .await
+                    .into_response()
+                }
+                _ => {
+                    let body = crate::daemon::RenameProfileBody {
+                        new_name: "moved".into(),
+                    };
+                    crate::server::api::rename_profile(
+                        State(state),
+                        Path("default".into()),
+                        Ok(Json(body)),
+                    )
+                    .await
+                    .into_response()
+                }
+            };
+            let status = moved.status();
+            let code = ApiErrorCode::from_headers(status, moved.headers(), false);
+            answers.push((mover, code));
+            release.notify_one();
+            within("switch returns", switch).await.unwrap();
+            if code == Some(ApiErrorCode::SwitchInProgress) {
+                assert_eq!(stored_pick(), pick("claude", Some("acp-old")), "{mover}");
+            }
+        }
+        let refused = Some(ApiErrorCode::SwitchInProgress);
+        assert_eq!(
+            answers,
+            [
+                ("group move", refused),
+                ("session move", refused),
+                ("profile rename", refused)
+            ]
+        );
+    }
+
+    /// A Daemon death mid-launch must not fork the old agent's session on the target.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_pending_fork_stays_off_the_switch_target() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (launcher, entered, release) = held_launcher();
+        let (_project, state, id) = switch_fixture(launcher).await;
+        let mut rows = state.instances.read().await.clone();
+        rows[0].acp_session_id = None;
+        rows[0].fork_pending = Some("parent".into());
+        state.instances.write().await.clone_from(&rows);
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let stored =
+            || crate::server::test_support::load_instances_from_disk_for_test("default").remove(0);
+
+        let switch = tokio::spawn(switch_to_codex(state.clone(), id));
+        within("target launch starts", entered.notified()).await;
+        let row = stored();
+        assert_eq!(row.fork_pending, None);
+        let link = row.agent_switch_undo.as_ref().expect("saved link");
+        assert_eq!(link.fork_pending.as_deref(), Some("parent"));
+        let boot = super::super::spawn_request_for(&row, "codex".into(), None);
+        assert_eq!(boot.fork_from, None);
+        release.notify_one();
+        within("switch returns", switch).await.unwrap();
+
+        assert_eq!(stored().fork_pending.as_deref(), Some("parent"));
+    }
+
+    /// A boot between the commit and the first launch builds the target from the stored row,
+    /// which must not carry the outgoing conversation or its Claude store.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_switch_target_boots_without_the_outgoing_native_conversation() {
+        use crate::session::{ConversationBinding, ConversationProvenance, ExecutionBinding};
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (launcher, entered, release) = held_launcher();
+        let (project, state, id) = switch_fixture(launcher).await;
+        let mut rows = state.instances.read().await.clone();
+        rows[0].agent_name = Some("codex".into());
+        rows[0].agent_session_id = Some("native".into());
+        rows[0].agent_session_binding = Some(ConversationBinding {
+            session_id: "native".into(),
+            execution: Some(ExecutionBinding {
+                agent: "claude".into(),
+                stores: vec![project.path().join("other-store")],
+                configuration: Vec::new(),
+                cwd: project.path().to_path_buf(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            }),
+            provenance: ConversationProvenance::Observed,
+            transcript_path: None,
+        });
+        assert!(rows[0].selected_claude_store_pin().is_some());
+        state.instances.write().await.clone_from(&rows);
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let stored =
+            || crate::server::test_support::load_instances_from_disk_for_test("default").remove(0);
+
+        let switch = tokio::spawn(switch_agent(state.clone(), id, "claude"));
+        within("target launch starts", entered.notified()).await;
+        let row = stored();
+        let boot = super::super::spawn_request_for(&row, "claude".into(), None);
+        assert!(boot.claude_store_pin.is_none());
+        // What the reconciler derives `prior_conversation` from.
+        assert_eq!((row.agent_session_id, row.pi_session_path), (None, None));
+        release.notify_one();
+        within("switch returns", switch).await.unwrap();
+
+        assert!(stored().selected_claude_store_pin().is_some());
+    }
+
+    /// A pick made during the launch would be lost by the restore, so it is refused.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_selector_pick_is_refused_while_an_agent_switch_launches() {
+        use crate::daemon::ApiErrorCode;
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (launcher, entered, release) = held_launcher();
+        let (_project, state, id) = switch_fixture(launcher).await;
+        let mut rows = state.instances.read().await.clone();
+        rows[0].agent_model = Some("old-model".into());
+        rows[0].acp_mode_id = Some("plan".into());
+        state.instances.write().await.clone_from(&rows);
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let picks = || {
+            let row =
+                crate::server::test_support::load_instances_from_disk_for_test("default").remove(0);
+            (row.agent_model, row.acp_mode_id)
+        };
+
+        let switch = tokio::spawn(switch_to_codex(state.clone(), id.clone()));
+        within("target launch starts", entered.notified()).await;
+        let saved = picks();
+        let body = serde_json::json!({"config_id": "model", "value": "new-model"});
+        let option = super::super::acp_set_config_option(
+            State(state.clone()),
+            Path(id.clone()),
+            Ok(Json(serde_json::from_value(body).unwrap())),
+        )
+        .await
+        .into_response();
+        let body = serde_json::json!({"mode_id": "default"});
+        let mode = super::super::acp_set_mode(
+            State(state),
+            Path(id),
+            Ok(Json(serde_json::from_value(body).unwrap())),
+        )
+        .await
+        .into_response();
+        for refused in [option, mode] {
+            let code = ApiErrorCode::from_headers(refused.status(), refused.headers(), false);
+            assert_eq!(
+                code,
+                Some(ApiErrorCode::SwitchInProgress),
+                "{}",
+                refused.status()
+            );
+        }
+        assert_eq!(picks(), saved);
+        release.notify_one();
+        within("switch returns", switch).await.unwrap();
+
+        assert_eq!(picks(), (Some("old-model".into()), Some("plan".into())));
+    }
+
+    /// A stop advances the lifecycle generation, which must not block the restore.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stop_during_the_target_launch_still_restores_after_it_fails() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (launcher, entered, release) = held_launcher();
+        let (_project, state, id) = switch_fixture(launcher).await;
+        let generation = || {
+            crate::server::test_support::load_instances_from_disk_for_test("default")[0]
+                .lifecycle_generation
+        };
+        let before = generation();
+        let switch = tokio::spawn(switch_to_codex(state.clone(), id.clone()));
+        within("target launch starts", entered.notified()).await;
+        let stop = tokio::spawn({
+            let state = state.clone();
+            async move {
+                shutdown_acp(
+                    State(state),
+                    Path(id),
+                    axum::extract::Query(Default::default()),
+                )
+                .await
+                .into_response()
+            }
+        });
+        within("stop commits", async {
+            while generation() == before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        release.notify_one();
+        within("stop returns", stop).await.unwrap();
+        within("switch returns", switch).await.unwrap();
+
+        assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
+    }
+
+    /// The restore would drop a resume target chosen during the launch, so it is refused.
+    /// What the launch itself writes is restored.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_switch_back_refuses_a_resume_target_and_drops_launch_writes() {
+        use crate::daemon::{ApiErrorCode, SetSessionIdBody};
+        use crate::session::{ConversationBinding, ResumeIntent, Storage};
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        // The handler resolves the native program before it links the conversation.
+        let _claude = crate::session::test_support::install_login_shell_path_command(
+            _tmp.path(),
+            "claude",
+            "#!/bin/sh\nexit 0\n",
+        );
+        let (launcher, entered, release) = held_launcher();
+        let (_project, state, id) = switch_fixture(launcher).await;
+        let store = _tmp.path().join("store");
+        let cwd = _project.path().canonicalize().unwrap();
+        let transcripts =
+            store
+                .join("projects")
+                .join(crate::session::capture::encode_claude_project_path(
+                    cwd.to_str().unwrap(),
+                ));
+        std::fs::create_dir_all(&transcripts).unwrap();
+        std::fs::write(transcripts.join("codex-old.jsonl"), "{}\n").unwrap();
+        let mut rows = state.instances.read().await.clone();
+        rows[0].agent_switch_undo = Some(Box::new(AgentSwitchUndo {
+            agent: "codex".into(),
+            acp_session_id: Some("codex-old".into()),
+            ..Default::default()
+        }));
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows);
+
+        crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+
+        let switch = tokio::spawn(switch_to_codex(state.clone(), id.clone()));
+        within("target launch starts", entered.notified()).await;
+        let storage = Storage::open_unwatched("default").unwrap();
+        let row =
+            crate::server::test_support::load_instances_from_disk_for_test("default").remove(0);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(crate::daemon::RUNTIME_EPOCH_HEADER, "test".parse().unwrap());
+        let response = crate::server::api::set_resume_target(
+            State(state),
+            Path(id),
+            headers,
+            Some(axum::Extension(
+                crate::server::principal::Principal::LocalPeer { uid: 0 },
+            )),
+            None,
+            None,
+            Json(SetSessionIdBody {
+                expected_profile: "default".into(),
+                expected_title: row.title.clone(),
+                expected_created_at: row.created_at.to_rfc3339(),
+                expected_generation: row.lifecycle_generation,
+                expected_view: row.view,
+                session_id: "codex-old".into(),
+                store: Some(store),
+            }),
+        )
+        .await;
+        assert_eq!(
+            (
+                response.status(),
+                ApiErrorCode::from_headers(response.status(), response.headers(), false)
+            ),
+            (StatusCode::CONFLICT, Some(ApiErrorCode::SwitchInProgress))
+        );
+        let chosen = &crate::server::test_support::load_instances_from_disk_for_test("default")[0];
+        assert_eq!(chosen.resume_intent, row.resume_intent);
+        storage
+            .update(|rows, _| {
+                rows[0].resume_intent = ResumeIntent::Use("codex-old".into());
+                rows[0].resume_binding = Some(ConversationBinding::unknown("codex-old"));
+                Ok(())
+            })
+            .unwrap();
+        release.notify_one();
+        within("switch returns", switch).await.unwrap();
+
+        let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
+        assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
+        assert_eq!(rows[0].resume_intent, ResumeIntent::Default);
+        assert_eq!(rows[0].resume_binding, None);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_agent_switch_is_refused_while_another_switch_is_in_progress() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (_project, state, id) =
+            switch_fixture(crate::server::test_support::succeeding_launcher()).await;
+        let _other = state.acp_supervisor.begin_switch_request(&id).unwrap();
+        let resp = switch_to_codex(state, id).await;
+
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_restore_refused_by_the_store_says_the_session_stays_on_the_target() {
+        for fork in [None, Some("parent")] {
+            let _tmp = crate::session::test_support::isolate_app_dir();
+            let (launcher, entered, release) = held_launcher();
+            let (_project, state, id) = switch_fixture(launcher).await;
+            if fork.is_some() {
+                let mut rows = state.instances.read().await.clone();
+                rows[0].acp_session_id = None;
+                rows[0].fork_pending = fork.map(str::to_string);
+                state.instances.write().await.clone_from(&rows);
+                crate::server::test_support::seed_instances_on_disk_for_test("default", rows);
+                crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+            }
+            let switch = tokio::spawn(switch_to_codex(state.clone(), id));
+            within("target launch starts", entered.notified()).await;
+            *state.canonical_health.write().await = crate::daemon::RuntimeHealth::Degraded {
+                code: crate::daemon::ReloadFailureCode::ProfileData,
+                profiles: Vec::new(),
+            };
+            release.notify_one();
+            let resp = within("switch returns", switch).await.unwrap();
+
+            assert_eq!(
+                message_of(resp).await,
+                "codex did not start, and the old agent could not be restored. \
+                 The session now uses codex without its earlier conversation. \
+                 Switch back to claude before codex starts, or that conversation is lost."
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_agent_switch_says_which_agent_the_session_has() {
+        for (changed, outcome) in [
+            (
+                false,
+                "codex did not start, so the session is back on claude.",
+            ),
+            (
+                true,
+                "codex did not start, and the session changed meanwhile. \
+                 Check which agent it uses before you retry.",
+            ),
+        ] {
+            let _tmp = crate::session::test_support::isolate_app_dir();
+            let launcher: crate::acp::supervisor::Launcher = Arc::new(move |_config, _id| {
+                if changed {
+                    crate::session::Storage::new_unwatched("default")
+                        .unwrap()
+                        .update(|rows, _| {
+                            rows[0].acp_session_id = Some("acp-other".into());
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+                Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
+            });
+            let (_project, state, id) = switch_fixture(launcher).await;
+            let message = message_of(switch_to_codex(state, id).await).await;
+
+            assert!(message.starts_with(outcome), "{message}");
+            assert!(message.ends_with("agent spawn failed: no"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_view_switch_is_refused_while_an_agent_switch_is_in_progress() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (_project, state, id) =
+            switch_fixture(crate::server::test_support::succeeding_launcher()).await;
+        let _switch = state
+            .acp_supervisor
+            .begin_agent_switch_request(&id)
+            .unwrap();
+        let resp = crate::server::api::acp::acp_disable(State(state), Path(id), Default::default())
+            .await
+            .into_response();
+
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let body: serde_json::Value = serde_json::from_str(&body).expect("a JSON refusal");
+        assert_eq!(
+            body["message"],
+            "Another agent or provider switch is still running for this session. \
+             Wait for it to finish, then try again."
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_session_restart_is_refused_while_an_agent_switch_is_in_progress() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (_project, state, id) =
+            switch_fixture(crate::server::test_support::succeeding_launcher()).await;
+        let _switch = state
+            .acp_supervisor
+            .begin_agent_switch_request(&id)
+            .unwrap();
+        let body = crate::daemon::RestartSessionBody {
+            tool: Some("codex".into()),
+            ..Default::default()
+        };
+        let resp = crate::server::api::sessions::restart_session(
+            State(state),
+            Path(id),
+            Default::default(),
+            Ok(Some(Json(body))),
+        )
+        .await
+        .into_response();
+
+        // The TUI reads no body over the Unix socket: the code alone must name the cause.
+        assert_eq!(
+            crate::daemon::ApiErrorCode::from_headers(resp.status(), resp.headers(), false),
+            Some(crate::daemon::ApiErrorCode::SwitchInProgress)
+        );
+        assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
+        let rows = crate::server::test_support::load_instances_from_disk_for_test("default");
+        assert_eq!(rows[0].tool, "claude");
+    }
+
+    /// The claim alone must not fail a launch already under way.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_launch_holding_the_exclusion_reserves_while_an_agent_switch_waits() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (_project, state, id) =
+            switch_fixture(crate::server::test_support::succeeding_launcher()).await;
+        let exclusion =
+            crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true)
+                .await
+                .unwrap();
+        let switch = tokio::spawn(switch_to_codex(state.clone(), id.clone()));
+        within("switch claims", async {
+            while !state.acp_supervisor.agent_switch_in_progress(&id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let reserved = state
+            .acp_supervisor
+            .reserve_spawn(
+                &id,
+                crate::acp::runner_lifecycle::ResumeKind::Spawn,
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+            .await;
+
+        assert!(reserved.is_ok(), "{:?}", reserved.err());
+        drop(reserved);
+        drop(exclusion);
+        let resp = within("switch returns", switch).await.unwrap();
+        assert!(resp.status().is_success());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_unconfirmed_switch_write_does_not_claim_which_agent_the_session_has() {
+        use crate::server::session_store::FAIL_ADOPTION;
+        for (restoring, outcome) in [
+            (
+                false,
+                "The switch to codex may have been saved, but that could not be confirmed.",
+            ),
+            (
+                true,
+                "codex did not start. The old agent may have been restored, but that could not \
+                 be confirmed.",
+            ),
+        ] {
+            let _tmp = crate::session::test_support::isolate_app_dir();
+            let launcher: crate::acp::supervisor::Launcher = Arc::new(|_config, _id| {
+                *FAIL_ADOPTION.lock().unwrap() = Some(|_| true);
+                Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
+            });
+            let (_project, state, id) = switch_fixture(launcher).await;
+            if !restoring {
+                *FAIL_ADOPTION.lock().unwrap() =
+                    Some(|rows| rows[0].agent_name.as_deref() == Some("codex"));
+            }
+            let message = message_of(switch_to_codex(state, id).await).await;
+
+            assert_eq!(
+                message,
+                format!("{outcome} Check which agent the session uses before you retry.")
+            );
+        }
+    }
+
+    /// The listener may still hold the old worker's frames when the switch saves; the switch
+    /// waits for them, so a failed launch restores what they say.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_agent_switch_applies_the_old_workers_queued_frames_first() {
+        use crate::acp::Event;
+        let assigned = |id: &str| Event::AcpSessionAssigned {
+            acp_session_id: id.into(),
+        };
+        for (frames, restored) in [
+            (vec![assigned("acp-new")], Some("acp-new")),
+            (vec![assigned("acp-old"), Event::SessionCleared], None),
+        ] {
+            let _tmp = crate::session::test_support::isolate_app_dir();
+            let launcher: crate::acp::supervisor::Launcher = Arc::new(|_config, _id| {
+                Box::pin(async { Err(crate::acp::acp_client::AcpError::Spawn("no".into())) })
+            });
+            let (_project, state, id) = switch_fixture(launcher).await;
+            let generation = state.acp_supervisor.test_insert_worker(&id).await;
+            let listener =
+                tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
+            let gate = crate::server::acp_events::pause_assignment_listener_for_test(&id, 1);
+            for (seq, event) in (1..).zip(frames) {
+                let frame = crate::acp::protocol::AcpBroadcastFrame {
+                    session_id: id.clone(),
+                    seq,
+                    event: Arc::new(event),
+                    worker_generation: Some(generation),
+                    sidebar_status: None,
+                    recorded_at: None,
+                };
+                state.acp_events_tx.send(frame).unwrap();
+            }
+            within("assignment reached the listener", gate.arrived)
+                .await
+                .unwrap();
+
+            let mut switch = tokio::spawn(switch_to_codex(state, id));
+            within(
+                "the switch asks for a catch-up",
+                crate::server::acp_events::BARRIER_QUEUED.notified(),
+            )
+            .await;
+            let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut switch);
+            assert!(early.await.is_err(), "the switch waits for the listener");
+            gate.release.send(()).unwrap();
+            within("the switch ends", switch).await.unwrap();
+
+            assert_eq!(stored_pick(), pick("claude", restored));
+            listener.abort();
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_agent_switch_gives_up_on_a_stalled_event_writer_without_saving() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let launcher = crate::server::test_support::succeeding_launcher();
+        let (_project, state, id) = switch_fixture(launcher).await;
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        state.acp_supervisor.test_run_on_writer(move || {
+            let _ = held.recv();
+        });
+
+        let switch = tokio::spawn(switch_to_codex(state.clone(), id.clone()));
+        let response = tokio::time::timeout(std::time::Duration::from_secs(30), switch)
+            .await
+            .expect("the switch ends while the writer is stalled")
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            message_of(response).await,
+            "The agent was not switched. The session still uses its old agent, which was \
+             stopped. Try the switch again in a moment."
+        );
+        assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
+        drop(
+            state
+                .acp_supervisor
+                .begin_agent_switch_request(&id)
+                .unwrap(),
+        );
+        drop(release);
+    }
+
+    /// A refused identity append reaches the listener as a startup error, not as the id.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_agent_switch_gives_up_when_the_event_store_drops_an_identity() {
+        let _tmp = crate::session::test_support::isolate_app_dir();
+        let (launcher, launched) = crate::server::test_support::succeeding_launcher_with_senders();
+        let (_project, state, id) = switch_fixture(launcher).await;
+        let listener = tokio::spawn(crate::server::acp_events::acp_event_listener(state.clone()));
+        let (entered, held) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let supervisor = &state.acp_supervisor;
+        supervisor.test_run_on_writer(move || {
+            let _ = entered.send(());
+            let _ = gate.recv();
+        });
+        within("writer is held", held).await.unwrap();
+        let store = state.acp_event_store.clone();
+        supervisor.test_run_on_writer(move || store.test_set_writes_failing(true));
+        let assigned = crate::acp::Event::AcpSessionAssigned {
+            acp_session_id: "acp-new".into(),
+        };
+        supervisor.test_publish_from_worker(&id, 1000, &assigned);
+        let store = state.acp_event_store.clone();
+        supervisor.test_run_on_writer(move || store.test_set_writes_failing(false));
+
+        let switch = tokio::spawn(switch_to_codex(state.clone(), id));
+        within("the switch flushes behind the append", async {
+            while supervisor.test_queued_writes() < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        release.send(()).unwrap();
+        let response = within("switch returns", switch).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(launched.lock().unwrap().is_empty());
+        assert_eq!(stored_pick(), pick("claude", Some("acp-old")));
+        listener.abort();
+    }
+
+    /// The stored write fails on a valid row: the caller gets the 500, no target
+    /// launches, nothing announces a switch, and neither store moves. Once
+    /// storage recovers the retry lands.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_agent_switch_write_launches_nothing_and_a_retry_recovers() {
         use crate::server::test_support as support;
         let profile = "default";
         let _tmp = crate::session::test_support::isolate_app_dir();
@@ -3664,8 +5101,8 @@ mod tests {
         inst.acp_effort = Some("high".to_string());
         let id = inst.id.clone();
         support::seed_instances_on_disk_for_test(profile, vec![inst.clone()]);
-        let state =
-            support::build_test_app_state_with_launcher(vec![inst], support::succeeding_launcher());
+        let (launcher, launched) = support::succeeding_launcher_with_senders();
+        let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
         support::refresh_canonical_metadata_for_test(&state).await;
         state.acp_supervisor.test_insert_worker(&id).await;
         let switch = || async {
@@ -3707,8 +5144,9 @@ mod tests {
         assert_eq!(
             state.acp_supervisor.worker_state(&id).await,
             crate::daemon::AcpWorkerState::Absent,
-            "the target worker is stopped"
+            "no worker is left"
         );
+        assert!(launched.lock().unwrap().is_empty());
         assert_eq!(switched(), 0);
         assert_eq!(
             state
@@ -4236,6 +5674,72 @@ mod tests {
                 "{label}: not persisted"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_restart_refused_for_an_agent_switch_runs_no_before_start_hook() {
+        let app_dir = crate::session::test_support::isolate_app_dir();
+        let (_runtime, _calls) =
+            crate::session::test_support::failing_container_runtime(app_dir.path());
+        let _unset = crate::session::test_support::EnvGuard::unset(&[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+        ]);
+        let hook = app_dir.path().join("hook-ran");
+        crate::session::config::update_config(|c| {
+            c.sandbox.shared_credential =
+                crate::session::config::SharedCredentialMode::SeparateLogin;
+            c.host_hooks.before_start = vec![format!("touch '{}'", hook.display())];
+        })
+        .unwrap();
+        let root = app_dir.path().join(".claude").join("sandbox-v2");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".credentials.json"), "{}").unwrap();
+        let project = app_dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut inst = crate::session::Instance::new("hook switch", project.to_str().unwrap());
+        inst.tool = "claude".to_string();
+        inst.view = crate::session::View::Structured;
+        inst.agent_name = Some("claude".to_string());
+        inst.acp_load_session_capable = Some(true);
+        inst.sandbox_info = Some(crate::session::SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "test:latest".to_string(),
+            container_name: "aoe-hook-switch-fail".to_string(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        let id = inst.id.clone();
+        let state = seeded_state(inst).await;
+        let _switch = state
+            .acp_supervisor
+            .begin_agent_switch_request(&id)
+            .unwrap();
+        let response = crate::server::api::sessions::restart_session(
+            State(state),
+            Path(id),
+            Default::default(),
+            Ok(Some(Json(Default::default()))),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(
+            !hook.exists(),
+            "the before_start hook ran before the refusal"
+        );
     }
 
     /// A `before_start` hook that fails while a switch's target launch is admitted answers

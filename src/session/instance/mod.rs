@@ -70,6 +70,7 @@ mod lifecycle;
 #[cfg(test)]
 mod managed_argv_parity;
 mod merge;
+pub use merge::tool_names_agent;
 mod omp;
 mod pane_status;
 mod polling;
@@ -684,6 +685,169 @@ pub struct LaunchDeclaration {
     pub command: String,
 }
 
+/// What an agent switch overwrote. The row keeps it until an agent session is established, so a
+/// switch back to `agent` resumes the conversation even after the Daemon died mid-switch.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentSwitchUndo {
+    /// The agent these picks belong to, resolved: `agent_name` may be unset.
+    pub agent: String,
+    pub agent_name: Option<String>,
+    pub acp_session_id: Option<String>,
+    pub import_pending: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_pending: Option<String>,
+    pub acp_effort: Option<String>,
+    pub acp_mode_id: Option<String>,
+    #[serde(default)]
+    pub acp_model_config: std::collections::BTreeMap<String, String>,
+    pub agent_model: Option<String>,
+    #[serde(default)]
+    pub terminal_rebind_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_binding: Option<ConversationBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_session_path: Option<String>,
+    #[serde(default, skip_serializing_if = "ResumeIntent::is_default")]
+    pub resume_intent: ResumeIntent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_binding: Option<ConversationBinding>,
+}
+
+impl AgentSwitchUndo {
+    pub fn capture(row: &Instance, agent: &str) -> Self {
+        Self {
+            agent: agent.to_owned(),
+            agent_name: row.agent_name.clone(),
+            acp_session_id: row.acp_session_id.clone(),
+            import_pending: row.import_pending,
+            fork_pending: row.fork_pending.clone(),
+            acp_effort: row.acp_effort.clone(),
+            acp_mode_id: row.acp_mode_id.clone(),
+            acp_model_config: row.acp_model_config.clone(),
+            agent_model: row.agent_model.clone(),
+            terminal_rebind_pending: row.terminal_rebind_pending,
+            agent_session_id: row.agent_session_id.clone(),
+            agent_session_binding: row.agent_session_binding.clone(),
+            pi_session_path: row.pi_session_path.clone(),
+            resume_intent: row.resume_intent.clone(),
+            resume_binding: row.resume_binding.clone(),
+        }
+    }
+
+    pub fn apply(&self, row: &mut Instance) {
+        row.agent_name = self.agent_name.clone();
+        row.acp_session_id = self.acp_session_id.clone();
+        row.import_pending = self.import_pending;
+        row.fork_pending = self.fork_pending.clone();
+        row.acp_effort = self.acp_effort.clone();
+        row.acp_mode_id = self.acp_mode_id.clone();
+        row.acp_model_config = self.acp_model_config.clone();
+        row.agent_model = self.agent_model.clone();
+        row.terminal_rebind_pending = self.terminal_rebind_pending;
+        row.agent_session_id = self.agent_session_id.clone();
+        row.agent_session_binding = self.agent_session_binding.clone();
+        row.pi_session_path = self.pi_session_path.clone();
+        row.resume_intent = self.resume_intent.clone();
+        row.resume_binding = self.resume_binding.clone();
+    }
+
+    /// The native conversations [`Self::apply`] would name that a row other than `id` holds in
+    /// the same store.
+    pub fn native_ids_held_elsewhere<'a>(
+        &'a self,
+        rows: &'a [Instance],
+        id: &'a str,
+    ) -> impl Iterator<Item = &'a str> {
+        let live = self
+            .agent_session_id
+            .as_deref()
+            .map(|sid| (sid, self.agent_session_binding.as_ref()));
+        let pinned = match &self.resume_intent {
+            ResumeIntent::Use(sid) => Some((sid.as_str(), self.resume_binding.as_ref())),
+            _ => None,
+        };
+        let held = move |(sid, binding): (&'a str, Option<&'a ConversationBinding>)| {
+            let source = binding
+                .filter(|binding| binding.provenance != ConversationProvenance::Unknown)
+                .and_then(|binding| binding.execution.as_ref());
+            rows.iter()
+                .filter(|peer| peer.id != id)
+                .any(|peer| {
+                    let own = (
+                        peer.agent_session_id.as_deref(),
+                        peer.agent_session_binding.as_ref(),
+                    );
+                    std::iter::once(own)
+                        .chain(peer.held_native_ids())
+                        .any(|(other, owner)| {
+                            other == Some(sid)
+                                && crate::session::capture::owner_excludes(source, owner, sid)
+                        })
+                })
+                .then_some(sid)
+        };
+        live.into_iter().chain(pinned).filter_map(held)
+    }
+
+    /// Drop native conversation `sid`, which another session owns now.
+    pub fn forget_native(&mut self, sid: &str) {
+        if self.agent_session_id.as_deref() == Some(sid) {
+            self.agent_session_id = None;
+            self.agent_session_binding = None;
+            self.pi_session_path = None;
+        }
+        if matches!(&self.resume_intent, ResumeIntent::Use(pinned) if pinned == sid) {
+            self.resume_intent = ResumeIntent::Default;
+            self.resume_binding = None;
+        }
+    }
+}
+
+impl Instance {
+    /// Every native conversation id this row holds, live or not.
+    pub fn named_native_ids(&self) -> impl Iterator<Item = &str> {
+        let held = self.held_native_ids().filter_map(|(id, _)| id);
+        self.agent_session_id.as_deref().into_iter().chain(held)
+    }
+
+    /// Native conversation ids this row owns off its live fields: parked by a tool swap, or
+    /// kept by an unfinished agent switch.
+    pub(crate) fn held_native_ids(
+        &self,
+    ) -> impl Iterator<Item = (Option<&str>, Option<&ConversationBinding>)> {
+        let parked = self.prior_tool_session_ids.values().map(|parked| {
+            (
+                parked.agent_session_id.as_deref(),
+                parked.agent_session_binding.as_ref(),
+            )
+        });
+        let linked = self.agent_switch_undo.iter().map(|link| {
+            (
+                link.agent_session_id.as_deref(),
+                link.agent_session_binding.as_ref(),
+            )
+        });
+        parked.chain(linked)
+    }
+
+    /// Every session id an import must not offer back. A fresh switch target holds none of
+    /// the outgoing conversation, but the row still owns it through `agent_switch_undo`.
+    pub fn owned_session_ids(&self) -> impl Iterator<Item = &str> {
+        let link = self.agent_switch_undo.as_deref();
+        [
+            self.acp_session_id.as_ref(),
+            self.agent_session_id.as_ref(),
+            link.and_then(|link| link.acp_session_id.as_ref()),
+            link.and_then(|link| link.agent_session_id.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub id: String,
@@ -1279,6 +1443,11 @@ pub struct Instance {
     /// the agent has no terminal tool.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal_rebind_pending: bool,
+
+    /// Set until an agent switch's target establishes its session.
+    /// Boxed: rows sit in futures that run near the thread stack limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_switch_undo: Option<Box<AgentSwitchUndo>>,
 
     // Live process state and durable capture-generation guards.
     /// Latest ACP initialize result for session/load. A daemon restart returns

@@ -1625,6 +1625,8 @@ authoritative launch settings within the daemon's admitted operation. Omitted
 settings remain unchanged; a refused operation does not persist these edits.
 Structured sessions replace their ACP worker without creating a tmux session.
 The outgoing worker must exit before its replacement is admitted.
+While an agent switch of the session runs, the request returns HTTP `409` with
+`AoE-Error-Code: switch_in_progress`; retry once the switch ends.
 
 `expected_terminal_profile` guards a plain restart: the request must carry
 `aoe-runtime-epoch`, and the session must still be a Terminal session in that
@@ -2105,6 +2107,8 @@ allows up to 250 ms to retry admission without holding the Profile namespace
 between attempts. If the Session is only saving a prompt's receipt, the edit
 waits for that save first. If the Session stays busy, it returns `409` with
 `AoE-Error-Code: lifecycle_locked`; the edit changes nothing.
+
+While an agent switch of the Session runs, a `profile` change returns `409` with `AoE-Error-Code: switch_in_progress`. So do a group move that would take the Session to another Profile, a rename or delete of its Profile, `PATCH /api/sessions/{id}/resume-target`, `POST /api/sessions/{id}/acp/config-option` and `POST /api/sessions/{id}/acp/mode`.
 
 When `GET /api/runtime` advertises `cli_rename`, a CLI may send `cli: {"expected_profile":"work","branch":"team/task"}` with the runtime epoch header. `expected_profile` fences the edit to that Profile. Optional `branch` names the exact branch and suppresses a title-derived checkout move. `cli` cannot be combined with `profile`, nor `cli.branch` with `rename_branch`.
 

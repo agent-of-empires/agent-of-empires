@@ -79,6 +79,12 @@ Malformed registry bytes remain an admission fence. After externally stopping th
 
 Prime 0.10.0 does not advertise ACP `session/load`: reattachment preserves a live session, but a cold ACP start creates a new native context and reports a context reset.
 
+### Switching agent
+
+`aoe acp switch-agent <session> <target>`, or **Switch agent** in the web session menu, moves a session to another agent and keeps the transcript ([how](structured-view/troubleshooting.md#switching-agents-manually)). The target is saved before it launches, and a failed launch puts the old agent back. Once the target starts, switching back starts a fresh conversation. If the old agent could not be put back, or the Daemon stopped during the launch, switching back restores its saved conversation, but only until the new agent reports a session id. The Daemon normally starts the new agent at boot.
+
+A switch or tool change made while the agent is running saves its conversation under that agent, even if the configured default or inherited agent changed meanwhile. After a tool swap, returning to Terminal view restores the tool's own parked conversation, unless it is bound to another agent. A different agent's Structured view conversation stays parked and is not used as the Terminal conversation.
+
 ### Switching provider
 
 A Claude session can be moved between the direct API, Bedrock, and Vertex without losing its transcript, from the provider picker next to the model picker or with `aoe acp switch-provider <session> <api|bedrock|vertex>`.

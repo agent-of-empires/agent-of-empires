@@ -212,6 +212,12 @@ pub struct PriorToolSession {
     pub(crate) pi_session_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) acp_session_id: Option<String>,
+    /// The owner of `acp_session_id`; absent means the one named like the tool.
+    /// Native fields retain their own `agent_session_binding` authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) terminal_rebind_pending: bool,
 }
 
 impl PriorToolSession {

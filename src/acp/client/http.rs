@@ -1202,7 +1202,10 @@ impl HttpClient {
             path_segment(session_id)?
         );
         let res = self.execute(self.http.post(&url)).await?;
-        check_status(res, session_id)?;
+        if !res.status().is_success() {
+            let error = status_error(&res, Some(session_id), false);
+            return Err(brief_server_error(error, res).await);
+        }
         Ok(())
     }
 
@@ -1228,7 +1231,10 @@ impl HttpClient {
             reason: reason.map(str::to_string),
         };
         let res = self.execute(self.http.post(&url).json(&body)).await?;
-        let res = check_status(res, session_id)?;
+        if !res.status().is_success() {
+            let error = status_error(&res, Some(session_id), false);
+            return Err(brief_server_error(error, res).await);
+        }
         Ok(crate::daemon::decode_json::<SwitchAgentResponse>(res).await?)
     }
 
@@ -1246,7 +1252,10 @@ impl HttpClient {
             provider: provider.to_owned(),
         };
         let response = self.execute(self.http.post(&url).json(&body)).await?;
-        let response = check_status(response, session_id)?;
+        if !response.status().is_success() {
+            let error = status_error(&response, Some(session_id), false);
+            return Err(brief_server_error(error, response).await);
+        }
         Ok(crate::daemon::decode_json::<SwitchProviderResponse>(response).await?)
     }
 
@@ -2247,6 +2256,57 @@ mod tests {
                     && body == "provider_worker_gone: worker exited"),
             "{error:?}"
         );
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn acp_disable_keeps_the_daemons_reason() {
+        use axum::{http::StatusCode, routing::post, Router};
+        let app = Router::new().route(
+            "/api/sessions/{id}/acp/disable",
+            post(|| async {
+                let refusal =
+                    serde_json::json!({"error": "switch_in_progress", "message": "Retry shortly."});
+                (StatusCode::CONFLICT, axum::Json(refusal))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = HttpClient::new(endpoint(&url, Some("fixture-token"))).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let error = client.acp_disable("s").await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "daemon returned HTTP 409 Conflict: Retry shortly."
+        );
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn agent_and_provider_switches_keep_the_daemons_reason() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        let app = Router::new().route(
+            "/api/sessions/{id}/acp/{switch}",
+            post(|| async {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({"error": "events_pending", "message": "Retry the switch."})),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = HttpClient::new(endpoint(&url, Some("fixture-token"))).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let error = client
+            .switch_agent("s", "codex", None, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Retry the switch."), "{error}");
+        let error = client.switch_provider("s", "bedrock").await.unwrap_err();
+        assert!(error.to_string().contains("Retry the switch."), "{error}");
         server.abort();
         let _ = server.await;
     }

@@ -251,12 +251,12 @@ const requestCases: RequestCase[] = [
   [
     "POST /api/sessions/s-1/acp/switch-agent",
     () => api.switchAcpAgent("s-1", "codex", "opus-4.7"),
-    { body: { target: "codex", model: "opus-4.7" } },
+    { body: { target: "codex", model: "opus-4.7" }, respond: json(switched) },
   ],
   [
     "POST /api/sessions/s-1/acp/switch-agent",
     () => api.switchAcpAgent("s-1", "claude", null, "manual"),
-    { body: { target: "claude", reason: "manual" } },
+    { body: { target: "claude", reason: "manual" }, respond: json(switched) },
   ],
   [
     "POST /api/sessions/s-1/acp/enable",
@@ -874,6 +874,17 @@ describe("request shapes", () => {
   });
 });
 
+describe("switchAcpAgent refusals", () => {
+  it.each([
+    ["a plain-text body", new Response("spawn failed: busy", { status: 409 }), "spawn failed: busy"],
+    ["a JSON message", json({ error: "persist_failed", message: "not restored" }, 500), "not restored"],
+    ["an empty body", empty(502), "request failed (502)"],
+  ])("throws the server's reason from %s", async (_shape, response, message) => {
+    fetchSpy.mockResolvedValueOnce(response);
+    await expect(api.switchAcpAgent("s-1", "codex")).rejects.toThrow(message);
+  });
+});
+
 describe("saveSessionMcpAccess", () => {
   const rows = (mcpAccess?: string) => runtimeJson({ sessions: [{ id: "s1", mcp_access: mcpAccess }] });
 
@@ -1372,6 +1383,11 @@ describe("ensureTerminal", () => {
   });
 });
 describe("acpDisable", () => {
+  it("returns only the message of a JSON refusal", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ error: "switch_in_progress", message: "Try again." }, 409));
+    expect(await api.acpDisable("s-1")).toEqual({ ok: false, message: "Try again." });
+  });
+
   it("sends the expected plan alone when the server picks the conversation", async () => {
     fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
     const expected = { context: "command_decides", reason: "command_selects_conversation" } as const;

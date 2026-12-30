@@ -3442,6 +3442,61 @@ async fn hook_failure_after_a_newer_stop_refuses_the_promoted_prompt() {
     assert!(crate::process::worker_registry::stop_requested(&id));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_send_runs_no_hook_while_an_agent_switch_refuses_launches() {
+    let app_dir = crate::session::test_support::isolate_app_dir();
+    let (_runtime, _calls) =
+        crate::session::test_support::failing_container_runtime(app_dir.path());
+    let marker = app_dir.path().join("hook-ran");
+    crate::session::config::update_config(|c| {
+        c.host_hooks.before_start = vec![format!("touch '{}'; exit 3", marker.display())]
+    })
+    .unwrap();
+    let id = "sess-switching".to_string();
+    let mut inst = structured_instance(&id, true);
+    inst.project_path = app_dir.path().to_string_lossy().into_owned();
+    crate::session::test_support::sandbox_needing_login(app_dir.path(), &mut inst);
+    crate::server::test_support::seed_instances_on_disk_for_test(
+        &inst.source_profile,
+        vec![inst.clone()],
+    );
+    let state = crate::server::test_support::build_native_test_app_state(vec![inst]).await;
+    let claim = state
+        .acp_supervisor
+        .begin_agent_switch_request(&id)
+        .unwrap();
+    claim.refuse_other_launches();
+    // A queue drain sends without the prompt's wake, so it reaches the launch check.
+    let turn = crate::server::session_service::SendTurnRequest {
+        resume_authority: crate::process::worker_registry::ResumeAuthority::Automatic,
+        text: "hello",
+        attachments: &[],
+        woke_idle_dormant: false,
+        prompt_ids: Vec::new(),
+        synthesized: false,
+        origin: crate::daemon::PromptOrigin::Unknown,
+        origin_session: None,
+        no_revive: false,
+    };
+    let sent = state
+        .session_service
+        .send_turn(
+            &crate::server::session_service::SessionCaller::User,
+            &id,
+            turn,
+        )
+        .await;
+    assert!(!marker.exists(), "the hook ran under the switch fence");
+    assert!(matches!(
+        sent,
+        Err(crate::server::session_service::SendTurnError::ResumeFailed(
+            crate::acp::supervisor::SupervisorError::SwitchInProgress(_)
+        ))
+    ));
+}
+
 /// A `before_start` hook that fails during the send's admission is its own error: the text
 /// is queued and the pending initial turn stays, as for a login refusal.
 #[cfg(unix)]

@@ -425,16 +425,14 @@ struct NoImports;
 
 fn already_imported(instances: &[Instance], id: &str) -> bool {
     instances.iter().any(|inst| {
-        if inst.agent_session_id.as_deref() == Some(id) {
-            return true;
-        }
-        if matches!(&inst.resume_intent, ResumeIntent::Use(s) if s == id) {
-            return true;
-        }
-        if inst.acp_session_id.as_deref() == Some(id) {
-            return true;
-        }
-        false
+        let link = inst.agent_switch_undo.as_deref();
+        inst.owned_session_ids().any(|owned| owned == id)
+            || [
+                Some(&inst.resume_intent),
+                link.map(|link| &link.resume_intent),
+            ]
+            .iter()
+            .any(|intent| matches!(intent, Some(ResumeIntent::Use(s)) if s == id))
     })
 }
 
@@ -818,13 +816,23 @@ mod import_tests {
         let mut by_structured = Instance::new("c", "/p");
         by_structured.acp_session_id = Some("id-3".to_string());
         let fresh = Instance::new("d", "/p");
-        let instances = vec![by_resume, by_observed, by_structured, fresh];
+        let mut switched = Instance::new("e", "/p");
+        switched.agent_switch_undo = Some(Box::new(crate::session::AgentSwitchUndo {
+            agent_session_id: Some("id-5".to_string()),
+            acp_session_id: Some("id-6".to_string()),
+            resume_intent: ResumeIntent::Use("id-7".to_string()),
+            ..Default::default()
+        }));
+        let instances = vec![by_resume, by_observed, by_structured, fresh, switched];
 
         for (id, claimed) in [
             ("id-1", true),
             ("id-2", true),
             ("id-3", true),
             ("id-4", false),
+            ("id-5", true),
+            ("id-6", true),
+            ("id-7", true),
         ] {
             assert_eq!(already_imported(&instances, id), claimed, "{id}");
         }

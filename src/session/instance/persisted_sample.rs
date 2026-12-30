@@ -282,6 +282,8 @@ pub(crate) fn instance() -> Value {
             "agent_session_binding": conversation,
             "pi_session_path": "/pi",
             "acp_session_id": "acp",
+            "agent_name": "codex",
+            "terminal_rebind_pending": true,
         }},
         "resume_probe_failed_sid": "sid",
         "resume_intent": {"kind": "Fork", "value": {"from": "sid"}},
@@ -308,7 +310,27 @@ pub(crate) fn instance() -> Value {
         "pi_session_path": "/pi",
         "retroactive_capture_excludes": [conversation],
     });
-    for part in [rest, rest2] {
+    // Separate literals keep each under the macro recursion limit.
+    let rest3 = json!({
+        "agent_switch_undo": {
+            "agent": "claude",
+            "agent_name": "claude",
+            "acp_session_id": "acp",
+            "import_pending": true,
+            "fork_pending": "parent",
+            "acp_effort": "high",
+            "acp_mode_id": "plan",
+            "acp_model_config": {"k": "v"},
+            "agent_model": "opus",
+            "terminal_rebind_pending": true,
+            "agent_session_id": "sid",
+            "agent_session_binding": conversation,
+            "pi_session_path": "/pi",
+            "resume_intent": {"kind": "Fork", "value": {"from": "sid"}},
+            "resume_binding": conversation,
+        },
+    });
+    for part in [rest, rest2, rest3] {
         row.as_object_mut()
             .unwrap()
             .extend(part.as_object().unwrap().clone());

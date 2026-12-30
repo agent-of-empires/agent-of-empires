@@ -156,13 +156,9 @@ pub(crate) fn compose_exclusion_with_persisted_peers(
         {
             continue;
         }
-        for parked in inst.prior_tool_session_ids.values() {
-            if let Some(sid) = parked
-                .agent_session_id
-                .as_deref()
-                .filter(|sid| !sid.is_empty())
-            {
-                if owner_excludes(source, parked.agent_session_binding.as_ref(), sid) {
+        for (sid, binding) in inst.held_native_ids() {
+            if let Some(sid) = sid.filter(|sid| !sid.is_empty()) {
+                if owner_excludes(source, binding, sid) {
                     set.insert(sid.to_string());
                 }
             }
@@ -416,6 +412,8 @@ mod tests {
                 agent_session_binding: None,
                 pi_session_path: None,
                 acp_session_id: None,
+                agent_name: None,
+                terminal_rebind_pending: false,
             },
         );
         let storage = crate::session::Storage::new_unwatched(PROFILE).unwrap();

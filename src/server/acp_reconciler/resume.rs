@@ -154,6 +154,7 @@ fn refused_admission(id: &str, what: &str, error: SupervisorError) -> ResumeOutc
     match &error {
         SupervisorError::SpawnCancelled(_)
         | SupervisorError::PurgeInProgress(_)
+        | SupervisorError::SwitchInProgress(_)
         | SupervisorError::TeardownPending(_) => {
             tracing::debug!(target: "acp.supervisor", session = %id, "{what} not admitted: {error}");
         }
@@ -162,7 +163,9 @@ fn refused_admission(id: &str, what: &str, error: SupervisorError) -> ResumeOutc
         }
     }
     match error {
-        SupervisorError::PurgeInProgress(_) => ResumeOutcome::AdmissionDeferred,
+        SupervisorError::PurgeInProgress(_) | SupervisorError::SwitchInProgress(_) => {
+            ResumeOutcome::AdmissionDeferred
+        }
         SupervisorError::TeardownPending(_) => ResumeOutcome::Retry,
         _ => ResumeOutcome::SpawnFinished,
     }
@@ -216,6 +219,8 @@ pub(super) async fn resume_one(state: Arc<AppState>, target: ResumeTarget) -> Re
         .filter(|fresh| {
             fresh.lifecycle_generation == target.lifecycle_generation
                 && fresh.source_profile == target.source_profile
+                // An agent switch changes the conversation without a new generation.
+                && fresh.stored_acp_session_id == target.stored_acp_session_id
         })
         .is_none()
     {
@@ -1168,6 +1173,38 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_resume_waits_out_an_agent_switch() {
+        let id = "s-switching";
+        let (_home, state, project) = test_state(id);
+        let target = ResumeTarget::from_instance(&structured_instance(
+            id,
+            &project.path().to_string_lossy(),
+        ));
+        let claim = state.acp_supervisor.begin_agent_switch_request(id).unwrap();
+        claim.refuse_other_launches();
+
+        let outcome = resume_one(Arc::clone(&state), target).await;
+        assert!(matches!(outcome, ResumeOutcome::AdmissionDeferred));
+        assert!(state.acp_event_store.replay_from(id, 0).is_empty());
+    }
+
+    /// A snapshot taken between an agent switch's save and its restore is stale.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn resume_one_refuses_a_snapshot_with_another_conversation() {
+        let id = "s-stale-pick";
+        let (_home, state, project) = test_state(id);
+        let mut row = structured_instance(id, &project.path().to_string_lossy());
+        row.acp_session_id = Some("acp-other".into());
+        let target = ResumeTarget::from_instance(&row);
+
+        let outcome = resume_one(Arc::clone(&state), target).await;
+        assert!(matches!(outcome, ResumeOutcome::Retry));
+        assert!(state.acp_event_store.replay_from(id, 0).is_empty());
     }
 
     /// A session that left the live set after the snapshot is never spawned.

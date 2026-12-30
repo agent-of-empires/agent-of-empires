@@ -155,7 +155,7 @@ enum ResumeOutcome {
     Attached,
     /// Attachment, retirement or launch prep lost a race; retry next tick unless parked.
     Retry,
-    /// A purge fenced admission; re-arm without charging the crash-loop budget.
+    /// A purge or agent switch fenced admission; re-arm without charging the crash-loop budget.
     AdmissionDeferred,
     /// Spawn finished with or without error; `attempted` stays set so a
     /// permanently failing spawn does not loop.

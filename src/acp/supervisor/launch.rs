@@ -61,6 +61,21 @@ impl<S: BroadcastSink> Supervisor<S> {
         )
     }
 
+    /// [`Self::reserve_spawn`] for the agent switch holding `switch`, which every other launch
+    /// of the session is refused under.
+    pub async fn reserve_for_switch(
+        &self,
+        session_id: &str,
+        kind: ResumeKind,
+        authority: crate::process::worker_registry::ResumeAuthority,
+        switch: &super::SwitchRequestGuard,
+    ) -> Result<ResumeReservation, SupervisorError> {
+        let outcome = self
+            .begin_resume_with_restart_claim(session_id, kind, authority, None, Some(switch), None)
+            .await?;
+        Self::reserved(session_id, outcome)
+    }
+
     /// [`Self::reserve_spawn`] under the restart claim that excludes concurrent ordinary starts,
     /// so a restart is refused at capacity before it shows anything.
     pub async fn reserve_for_restart(
@@ -123,7 +138,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         kind: ResumeKind,
         authority: crate::process::worker_registry::ResumeAuthority,
         restart: Option<&RestartRequestGuard>,
-        cancellation: Option<CancellationToken>,
+        switch: Option<&super::SwitchRequestGuard>,
         observed_stop: Option<Option<worker_registry::StopIntent>>,
     ) -> Result<ResumeReservationOutcome, SupervisorError> {
         let caller_observed = observed_stop.is_some();
@@ -135,17 +150,16 @@ impl<S: BroadcastSink> Supervisor<S> {
         // Hold the worker gate while claiming the matching durable stop token.
         let _workers = self.workers.lock().await;
         let request_state = lock_recover(&self.spawn_requests);
-        if cancellation
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-        {
-            return Err(SupervisorError::spawn_cancelled(session_id));
-        }
         let admission_error = request_state.admission_error(session_id, restart.is_some());
         if let Some(error) = admission_error {
             return Err(stop_refusal(error, caller_observed, authority));
         }
+        let switching = request_state.switching_agent(session_id, switch);
         drop(request_state);
+        // Before `admit_resume` consumes a stop. A lease already held is answered below.
+        if switching && lock_recover(&self.lifecycle).phase(session_id) == WorkerPhase::Absent {
+            return Err(SupervisorError::SwitchInProgress(session_id.to_string()));
+        }
         let restart_requests = lock_recover(&self.restart_requests);
         let active_restart = restart_requests.get(session_id);
         let restart_in_progress = active_restart.is_some();
@@ -205,14 +219,13 @@ impl<S: BroadcastSink> Supervisor<S> {
         // A stop may have installed its fence while durable admission was
         // being prepared. Abandon this exact Lease before any launch work.
         let request_state = lock_recover(&self.spawn_requests);
-        let admission_error = if cancellation
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-        {
-            Some(SupervisorError::spawn_cancelled(session_id))
-        } else {
-            request_state.admission_error(session_id, restart.is_some())
-        };
+        let admission_error = request_state
+            .admission_error(session_id, restart.is_some())
+            .or_else(|| {
+                request_state
+                    .switching_agent(session_id, switch)
+                    .then(|| SupervisorError::SwitchInProgress(session_id.to_string()))
+            });
         if let Some(error) = admission_error {
             table.abandon(&lease);
             return Err(stop_refusal(error, caller_observed, authority));

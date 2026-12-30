@@ -834,12 +834,7 @@ fn persist_conversation_observation_to_store(
                 && (owns(
                     peer.agent_session_id.as_deref(),
                     peer.agent_session_binding.as_ref(),
-                ) || peer.prior_tool_session_ids.values().any(|parked| {
-                    owns(
-                        parked.agent_session_id.as_deref(),
-                        parked.agent_session_binding.as_ref(),
-                    )
-                }))
+                ) || peer.held_native_ids().any(|(id, owner)| owns(id, owner)))
         });
         if conflict {
             // A peer durably owns this sid, so the publication is a conflict to

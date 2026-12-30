@@ -13,6 +13,9 @@ pub mod transport;
 mod values;
 mod wire;
 
+/// What every Client shows for [`ApiErrorCode::SwitchInProgress`].
+pub const SWITCH_IN_PROGRESS_MESSAGE: &str = "Another agent or provider switch is still running for this session. Wait for it to finish, then try again.";
+
 pub use endpoint::{DaemonEndpoint, Source};
 pub use error::{
     ApiErrorCode, ManagedResumeCause, TerminalSwitchReason, ERROR_CODE_HEADER,
@@ -299,6 +302,9 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         }
         Some(ApiErrorCode::LifecycleSuperseded) => {
             "Session changed after it was selected; it may be partly processed, refresh and check before retrying".into()
+        }
+        Some(ApiErrorCode::SwitchInProgress) => {
+            SWITCH_IN_PROGRESS_MESSAGE.into()
         }
         _ => format!("daemon returned HTTP {status}: {body}"),
     }

@@ -2379,24 +2379,42 @@ export interface SwitchAgentResponse {
 
 /** Hand off an acp session from its current ACP backend to
  *  `target` (registry key, e.g. "codex"). Backend stops the old
- *  worker, spawns the new one, persists the agent change, and emits
- *  an AgentSwitched event. On failure (unknown target, spawn error)
- *  the instance is left untouched. `reason` is recorded on the event
- *  and shown in the transcript divider: "rate_limited" for the
+ *  worker, saves the target, launches it, and emits an AgentSwitched
+ *  event. A failed launch puts the old agent back and throws with the
+ *  server's reason; if the old agent cannot be restored the session stays
+ *  on `target`. Once the target starts, switching back starts a fresh
+ *  conversation; after a failed restore, or a Daemon exit during the launch,
+ *  it restores the saved one, but only until the new agent reports a session
+ *  id (the Daemon normally starts it at boot). `reason` is recorded on the
+ *  event and shown in the transcript divider: "rate_limited" for the
  *  recovery flow, "manual" for an explicit user switch. See #1282. */
 export async function switchAcpAgent(
   sessionId: string,
   target: string,
   model?: string | null,
   reason?: string | null,
-): Promise<SwitchAgentResponse | null> {
+): Promise<SwitchAgentResponse> {
   const body: { target: string; model?: string; reason?: string } = { target };
   if (model) body.model = model;
   if (reason) body.reason = reason;
-  return fetchJson<SwitchAgentResponse>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-agent`,
-    jsonInit("POST", body),
-  );
+  return postOrThrow<SwitchAgentResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-agent`, body);
+}
+
+/** POST that throws with the server's reason instead of collapsing to null. */
+async function postOrThrow<T>(url: string, payload: unknown): Promise<T> {
+  const res = await fetch(url, jsonInit("POST", payload));
+  const body = await res.text();
+  if (!res.ok) {
+    // Structured refusals carry `message`; the launch failures are plain text.
+    let message: string | undefined;
+    try {
+      message = stringField(JSON.parse(body) as Payload, "message");
+    } catch {
+      message = undefined;
+    }
+    throw new Error(message || body.slice(0, 200) || `request failed (${res.status})`);
+  }
+  return JSON.parse(body) as T;
 }
 
 export interface SwitchProviderResponse {
@@ -2414,22 +2432,9 @@ export interface SwitchProviderResponse {
  *  leaves the session changed, so the caller must not read a failure as a
  *  no-op. */
 export async function switchAcpProvider(sessionId: string, provider: string): Promise<SwitchProviderResponse> {
-  const res = await fetch(
-    `/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-provider`,
-    jsonInit("POST", { provider }),
-  );
-  const body = await res.text();
-  if (!res.ok) {
-    // Structured refusals carry `message`; the respawn failures are plain text.
-    let message: string | undefined;
-    try {
-      message = stringField(JSON.parse(body) as Payload, "message");
-    } catch {
-      message = undefined;
-    }
-    throw new Error(message || body.slice(0, 200) || `request failed (${res.status})`);
-  }
-  return JSON.parse(body) as SwitchProviderResponse;
+  return postOrThrow<SwitchProviderResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/acp/switch-provider`, {
+    provider,
+  });
 }
 
 /** Response from the view-switch endpoints. `view` is the session's view
@@ -2504,7 +2509,14 @@ export async function acpDisable(
       }),
     });
     if (response.ok) return { ok: true, data: (await response.json()) as ViewSwitchResponse };
-    const message = (await response.text()).trim();
+    const body = (await response.text()).trim();
+    // Some refusals are JSON with a `message`, the rest plain text.
+    let message = body;
+    try {
+      message = stringField(JSON.parse(body) as Payload, "message") ?? body;
+    } catch {
+      // Plain text.
+    }
     const code = response.headers.get("AoE-Error-Code") ?? undefined;
     return { ok: false, ...(message && { message }), ...(code && { code }) };
   } catch {

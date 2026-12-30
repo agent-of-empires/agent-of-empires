@@ -328,7 +328,10 @@ impl Instance {
     /// that holds it, and drops that name.
     pub fn swap_tool_from(&mut self, new_tool: &str, launched: bool) {
         if launched && new_tool == self.tool {
-            if let Some(account) = self.agent_name.take() {
+            // Left in place, so the park below needs no config to see the account owns itself.
+            if let Some(account) = self.agent_name.clone() {
+                // The link belongs to the tool being renamed, so park it first.
+                self.park_agent_switch_link();
                 self.tool = account;
             }
         }
@@ -347,27 +350,104 @@ impl Instance {
         if new_tool == self.tool {
             return;
         }
+        let (mut owner, mut rebind_pending) = (None, false);
         if !matches!(self.resume_intent, ResumeIntent::Fork { .. }) {
-            let outgoing = PriorToolSession {
+            // Before the outgoing park, so the row's own ids win over the link's.
+            self.park_agent_switch_link();
+            let agent_name = self.agent_name.take();
+            let mut outgoing = PriorToolSession {
                 agent_session_id: self.agent_session_id.take(),
                 agent_session_binding: self.agent_session_binding.take(),
                 pi_session_path: self.pi_session_path.take(),
                 acp_session_id: self.acp_session_id.take(),
+                ..Default::default()
             };
             if !outgoing.is_empty() {
+                // Ids a Terminal row captured belong to its tool.
+                if self.is_structured() {
+                    let owner = self.spawned_acp_agent(&self.effective_profile(), agent_name);
+                    // A rebind moves the row to another tool, and the Terminal handoff stays
+                    // stuck on a flag that cannot.
+                    outgoing.terminal_rebind_pending =
+                        self.terminal_rebind_pending && owner != self.tool;
+                    outgoing.agent_name =
+                        Some(owner).filter(|owner| !tool_names_agent(&self.tool, owner));
+                } else if outgoing.acp_session_id.is_some() {
+                    // Came back with its owner, which the tool alone may not name.
+                    outgoing.agent_name = agent_name.filter(|name| *name == self.tool);
+                }
+                if !self.is_structured() && outgoing.acp_session_id.is_none() {
+                    if let Some(parked) = self
+                        .prior_tool_session_ids
+                        .get_mut(&self.tool)
+                        .filter(|parked| parked.agent_name.is_some())
+                    {
+                        // A Terminal return consumed only the native lane.
+                        outgoing.acp_session_id = parked.acp_session_id.take();
+                        outgoing.agent_name = parked.agent_name.take();
+                        outgoing.terminal_rebind_pending = parked.terminal_rebind_pending;
+                    }
+                }
                 self.prior_tool_session_ids
                     .insert(self.tool.clone(), outgoing);
             }
-            let restored = self
+            let owned = self
                 .prior_tool_session_ids
-                .remove(new_tool)
-                .unwrap_or_default();
+                .get(new_tool)
+                .is_some_and(|parked| {
+                    parked
+                        .agent_name
+                        .as_deref()
+                        .is_some_and(|name| name != new_tool)
+                });
+            let restored = if owned && !self.is_structured() {
+                // The ACP owner says nothing about the native ids. They are the tool's own
+                // unless their binding names another agent.
+                let foreign = self.prior_tool_session_ids[new_tool]
+                    .agent_session_binding
+                    .as_ref()
+                    .and_then(|binding| binding.execution.as_ref())
+                    // A plugin-declared agent binds under its tool's name.
+                    .filter(|execution| execution.agent != new_tool)
+                    .is_some_and(|execution| {
+                        let native = crate::agents::native_definition(new_tool).or_else(|| {
+                            let config =
+                                crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+                                    &self.effective_profile(),
+                                    self.repo_config_path(),
+                                );
+                            Self::execution_agent_for(
+                                new_tool,
+                                &config.session.resolve_tool_command(new_tool),
+                                &config.session,
+                            )
+                            .ok()
+                        });
+                        native.is_none_or(|agent| agent.name != execution.agent)
+                    });
+                if foreign {
+                    PriorToolSession::default()
+                } else {
+                    let parked = self.prior_tool_session_ids.get_mut(new_tool).unwrap();
+                    PriorToolSession {
+                        agent_session_id: parked.agent_session_id.take(),
+                        agent_session_binding: parked.agent_session_binding.take(),
+                        pi_session_path: parked.pi_session_path.take(),
+                        ..Default::default()
+                    }
+                }
+            } else {
+                self.prior_tool_session_ids
+                    .remove(new_tool)
+                    .unwrap_or_default()
+            };
             self.set_agent_conversation(
                 restored.agent_session_id,
                 restored.agent_session_binding,
                 restored.pi_session_path,
             );
             self.acp_session_id = restored.acp_session_id;
+            (owner, rebind_pending) = (restored.agent_name, restored.terminal_rebind_pending);
             self.resume_intent = ResumeIntent::Default;
             self.resume_binding = None;
         }
@@ -387,7 +467,34 @@ impl Instance {
         self.import_pending = None;
         self.fork_pending = None;
 
-        self.agent_name = None;
+        self.terminal_rebind_pending = rebind_pending;
+        // An agent the row picks anyway must not become a fixed choice. A rebind needs the name.
+        self.agent_name = owner.filter(|name| {
+            if *name == self.tool {
+                !tool_names_agent(&self.tool, name)
+            } else {
+                rebind_pending || *name != self.spawned_acp_agent(&self.effective_profile(), None)
+            }
+        });
+    }
+
+    /// The agent a structured spawn of this row picks under `profile`. An inherited or default
+    /// pick is not in `agent_name`.
+    pub fn spawned_acp_agent(&self, profile: &str, agent_name: Option<String>) -> String {
+        if let Some(name) = agent_name.filter(|name| !name.is_empty()) {
+            return name;
+        }
+        let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
+            profile,
+            self.repo_config_path(),
+        );
+        crate::acp::pick_acp_agent_name(
+            &crate::acp::AgentRegistry::with_defaults(),
+            &config.session,
+            &config.acp,
+            &self.tool,
+            None,
+        )
     }
 
     /// Move this row to a different `tool` that runs the SAME agent on another
@@ -436,6 +543,36 @@ impl Instance {
         self.acp_load_session_capable = None;
     }
 
+    /// Drop the agent switch link, parking any ids it holds under the current tool: after an
+    /// unfinished switch it is their only copy. They replace an older parked entry.
+    pub fn park_agent_switch_link(&mut self) {
+        let Some(link) = self.agent_switch_undo.take() else {
+            return;
+        };
+        if link.acp_session_id.is_none()
+            && link.agent_session_id.is_none()
+            && link.agent_session_binding.is_none()
+            && link.pi_session_path.is_none()
+        {
+            return;
+        }
+        // `agent` is resolved; `agent_name` is unset for an inherited or default pick.
+        let terminal_rebind_pending =
+            link.terminal_rebind_pending && !link.agent.is_empty() && link.agent != self.tool;
+        let agent_name =
+            Some(link.agent).filter(|name| !name.is_empty() && !tool_names_agent(&self.tool, name));
+        let parked = PriorToolSession {
+            agent_session_id: link.agent_session_id,
+            agent_session_binding: link.agent_session_binding,
+            pi_session_path: link.pi_session_path,
+            acp_session_id: link.acp_session_id,
+            terminal_rebind_pending,
+            agent_name,
+        };
+        self.prior_tool_session_ids
+            .insert(self.tool.clone(), parked);
+    }
+
     /// Take on `new_tool`'s identity: the name plus the `agent_detect_as`
     /// alias resolved for it.
     ///
@@ -449,6 +586,7 @@ impl Instance {
     /// lookup rather than a config load, and the row ends up exactly as if it
     /// had been built on the new tool.
     fn adopt_tool(&mut self, new_tool: &str) {
+        self.park_agent_switch_link();
         self.tool = new_tool.to_string();
         self.detect_as =
             tmux::status_rules::effective_detect_as(&self.source_profile, new_tool, "")
@@ -687,6 +825,15 @@ fn splice<T: PartialEq + Clone>(dst: &mut T, pre: &T, post: &T) {
     if pre != post {
         dst.clone_from(post);
     }
+}
+
+/// Whether `tool` alone names `agent` whatever the configuration says later, which only a
+/// built-in row guarantees.
+pub fn tool_names_agent(tool: &str, agent: &str) -> bool {
+    tool == agent
+        && crate::acp::AgentRegistry::with_defaults()
+            .builtin_row(tool)
+            .is_some()
 }
 
 #[cfg(test)]
@@ -1256,6 +1403,7 @@ mod tests {
         inst.agent_model = Some("claude-opus-4-7".to_string());
         inst.agent_name = Some("claude-code".to_string());
         inst.acp_mode_id = Some("plan".to_string());
+        inst.agent_switch_undo = Some(Default::default());
         inst.unwritten_pin = Some(super::UnwrittenPin {
             session_id: "claude-session-123".into(),
             launch_id: "launch-1".into(),
@@ -1267,6 +1415,7 @@ mod tests {
 
         inst.swap_tool("pi");
         assert_eq!(inst.tool, "pi");
+        assert!(inst.agent_switch_undo.is_none());
         assert!(inst.unwritten_pin.is_none());
         assert!(inst.launch_declaration.is_none());
         assert_eq!(
@@ -1303,6 +1452,275 @@ mod tests {
         inst.swap_tool("claude");
         assert_eq!(inst.agent_session_id.as_deref(), Some("claude-session-123"));
         assert!(!inst.prior_tool_session_ids.contains_key("claude"));
+    }
+
+    /// Parked ids keep their agent and rebind flag, on both park paths, over a stale entry.
+    #[test]
+    fn swap_tool_restores_the_agent_that_owns_the_parked_ids() {
+        for (switch_link, owner, pending) in [
+            (false, "codex", true),
+            (true, "codex", true),
+            (false, "claude-code", false),
+        ] {
+            let case = format!("switch_link={switch_link} owner={owner}");
+            let mut inst = tool_instance("claude", "/home/user/project");
+            inst.view = View::Structured;
+            let stale = PriorToolSession {
+                acp_session_id: Some("stale".into()),
+                ..Default::default()
+            };
+            inst.prior_tool_session_ids.insert("claude".into(), stale);
+            if switch_link {
+                inst.agent_switch_undo =
+                    Some(Box::new(crate::session::instance::AgentSwitchUndo {
+                        agent: owner.into(),
+                        acp_session_id: Some("owned".into()),
+                        terminal_rebind_pending: pending,
+                        ..Default::default()
+                    }));
+            } else {
+                inst.agent_name = Some(owner.into());
+                inst.acp_session_id = Some("owned".into());
+                inst.terminal_rebind_pending = pending;
+            }
+
+            inst.swap_tool("pi");
+            assert_eq!(inst.agent_name, None, "{case}");
+            assert!(!inst.terminal_rebind_pending, "{case}");
+            inst.swap_tool("claude");
+
+            assert_eq!(
+                (inst.agent_name.as_deref(), inst.acp_session_id.as_deref()),
+                (Some(owner), Some("owned")),
+                "{case}"
+            );
+            assert_eq!(inst.terminal_rebind_pending, pending, "{case}");
+
+            inst.swap_tool("pi");
+            inst.view = View::Terminal;
+            inst.swap_tool("claude");
+            assert_eq!(
+                (&inst.agent_name, &inst.acp_session_id),
+                (&None, &None),
+                "{case}"
+            );
+            assert!(inst.prior_tool_session_ids.contains_key("claude"), "{case}");
+        }
+    }
+
+    /// Native and ACP conversations can share a tool slot without sharing an owner: a Terminal
+    /// return takes the native ids, unless bound to another agent, and never the ACP one.
+    #[test]
+    #[serial_test::serial]
+    fn terminal_swap_restores_native_ids_unless_bound_to_another_agent() {
+        use ConversationProvenance::{Observed, Preallocated};
+        let root = tempfile::tempdir().unwrap();
+        let _app = crate::session::test_support::isolate_app_dir_at(root.path());
+        let sid = "11111111-2222-4333-8444-555555555555";
+        let path = root.path().join("pi.jsonl").to_str().unwrap().to_string();
+        for (tool, bound) in [
+            ("pi", Some(("pi", Observed))),
+            ("pi", Some(("pi", Preallocated))),
+            ("pi", Some(("codex", Observed))),
+            ("pi", None),
+            ("example-helper", Some(("example-helper", Observed))),
+        ] {
+            let restores = bound.as_ref().is_none_or(|(agent, _)| *agent == tool);
+            let mut binding = ConversationBinding::unknown(sid);
+            if let Some((agent, provenance)) = &bound {
+                binding.provenance = provenance.clone();
+                binding.execution = Some(ExecutionBinding {
+                    agent: (*agent).into(),
+                    stores: vec![root.path().join("store")],
+                    configuration: Vec::new(),
+                    cwd: root.path().into(),
+                    cwd_filesystem: "host".into(),
+                    filesystem: "host".into(),
+                    exported_default_store: None,
+                });
+            }
+            let acp = PriorToolSession {
+                acp_session_id: Some("acp-codex".into()),
+                agent_name: Some("codex".into()),
+                terminal_rebind_pending: true,
+                ..Default::default()
+            };
+            let both = PriorToolSession {
+                agent_session_id: Some(sid.into()),
+                agent_session_binding: Some(binding.clone()),
+                pi_session_path: Some(path.clone()),
+                ..acp.clone()
+            };
+            for switch_link in [false, true] {
+                let case = format!("tool={tool} bound={bound:?} switch_link={switch_link}");
+                let mut inst = tool_instance(tool, root.path().to_str().unwrap());
+                inst.view = View::Structured;
+                if switch_link {
+                    inst.agent_switch_undo = Some(Box::new(AgentSwitchUndo {
+                        agent: "codex".into(),
+                        acp_session_id: both.acp_session_id.clone(),
+                        agent_session_id: both.agent_session_id.clone(),
+                        agent_session_binding: both.agent_session_binding.clone(),
+                        pi_session_path: both.pi_session_path.clone(),
+                        terminal_rebind_pending: true,
+                        ..Default::default()
+                    }));
+                } else {
+                    inst.agent_name = both.agent_name.clone();
+                    inst.acp_session_id = both.acp_session_id.clone();
+                    inst.set_agent_conversation(
+                        both.agent_session_id.clone(),
+                        both.agent_session_binding.clone(),
+                        both.pi_session_path.clone(),
+                    );
+                    inst.terminal_rebind_pending = true;
+                }
+                let live = |inst: &Instance| PriorToolSession {
+                    agent_session_id: inst.agent_session_id.clone(),
+                    agent_session_binding: inst.agent_session_binding.clone(),
+                    pi_session_path: inst.pi_session_path.clone(),
+                    acp_session_id: inst.acp_session_id.clone(),
+                    agent_name: inst.agent_name.clone(),
+                    terminal_rebind_pending: inst.terminal_rebind_pending,
+                };
+
+                inst.swap_tool("claude");
+                inst.view = View::Terminal;
+                inst.swap_tool(tool);
+                let native = PriorToolSession {
+                    agent_session_id: both.agent_session_id.clone(),
+                    agent_session_binding: both.agent_session_binding.clone(),
+                    pi_session_path: both.pi_session_path.clone(),
+                    ..Default::default()
+                };
+                let (restored, parked) = if restores {
+                    (native, &acp)
+                } else {
+                    (PriorToolSession::default(), &both)
+                };
+                assert_eq!(live(&inst), restored, "{case}");
+                assert_eq!(&inst.prior_tool_session_ids[tool], parked, "{case}");
+                if restores && tool == "pi" {
+                    // The launch picks the restored id instead of minting one.
+                    let selected = inst
+                        .clone()
+                        .acquire_session_id_with(None, &|_| panic!("{case}: minted a new id"));
+                    assert_eq!((selected.0.as_deref(), selected.1), (Some(sid), true));
+                }
+
+                // A second round trip gets the same native ids back.
+                inst.swap_tool("claude");
+                inst.swap_tool(tool);
+                assert_eq!(live(&inst), restored, "{case}");
+
+                // Reparking from Terminal keeps the ACP conversation for Structured view.
+                inst.swap_tool("claude");
+                inst.view = View::Structured;
+                inst.swap_tool(tool);
+                assert_eq!(live(&inst), both, "{case}");
+            }
+        }
+    }
+
+    /// An inherited or default ACP pick leaves `agent_name` unset. Parking still names the
+    /// agent, so a changed config or a Terminal row can't take its conversation.
+    #[test]
+    #[serial_test::serial]
+    fn swap_tool_parks_an_implicit_agent_as_the_owner() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let config = crate::session::get_app_dir().unwrap().join("config.toml");
+        let inherit = |base: &str| {
+            let toml = format!("[session.agent_detect_as]\nmy-codex = \"{base}\"\n");
+            std::fs::write(&config, toml).unwrap();
+        };
+        for (tool, owner, switch_link) in [
+            ("my-codex", "codex", false),
+            ("my-codex", "codex", true),
+            ("plain-tool", "claude-code", false),
+        ] {
+            let case = format!("tool={tool} switch_link={switch_link}");
+            inherit("codex");
+            let mut inst = tool_instance(tool, "/tmp/x");
+            inst.view = View::Structured;
+            if switch_link {
+                inst.agent_name = Some("claude".into());
+                inst.agent_switch_undo = Some(Box::new(crate::session::AgentSwitchUndo {
+                    agent: owner.into(),
+                    acp_session_id: Some("owned".into()),
+                    ..Default::default()
+                }));
+            } else {
+                inst.acp_session_id = Some("owned".into());
+            }
+
+            inst.swap_tool("pi");
+            inst.view = View::Terminal;
+            inst.swap_tool(tool);
+            assert_eq!(inst.acp_session_id, None, "{case}");
+
+            inst.swap_tool("pi");
+            inst.view = View::Structured;
+            inst.swap_tool(tool);
+            assert_eq!(
+                (&inst.agent_name, inst.acp_session_id.as_deref()),
+                (&None, Some("owned")),
+                "{case}"
+            );
+
+            inst.swap_tool("pi");
+            inherit("claude");
+            inst.swap_tool(tool);
+            let kept = (tool == "my-codex").then_some(owner);
+            assert_eq!(inst.agent_name.as_deref(), kept, "{case}");
+        }
+    }
+
+    /// A custom ACP tool runs as an agent of its own name, which only its override keeps true.
+    #[test]
+    #[serial_test::serial]
+    fn a_parked_owner_named_like_its_tool_survives_the_override_removal() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        let config = crate::session::get_app_dir().unwrap().join("config.toml");
+        for (switch_link, terminal_return) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let case = format!("switch_link={switch_link} terminal_return={terminal_return}");
+            std::fs::write(
+                &config,
+                "[session.agent_acp_cmd]\nhelper = \"helper-acp\"\n",
+            )
+            .unwrap();
+            let mut inst = tool_instance("helper", "/tmp/x");
+            inst.view = View::Structured;
+            if switch_link {
+                inst.agent_name = Some("codex".into());
+                inst.agent_switch_undo = Some(Box::new(crate::session::AgentSwitchUndo {
+                    agent: "helper".into(),
+                    acp_session_id: Some("owned".into()),
+                    ..Default::default()
+                }));
+            } else {
+                inst.acp_session_id = Some("owned".into());
+            }
+
+            inst.swap_tool("pi");
+            if terminal_return {
+                inst.view = View::Terminal;
+                inst.swap_tool("helper");
+            }
+            std::fs::write(&config, "").unwrap();
+            if terminal_return {
+                inst.swap_tool("pi");
+                inst.view = View::Structured;
+            }
+            inst.swap_tool("helper");
+
+            assert_eq!(
+                (inst.agent_name.as_deref(), inst.acp_session_id.as_deref()),
+                (Some("helper"), Some("owned")),
+                "{case}"
+            );
+        }
     }
 
     /// The cross-profile move re-applies the swap to the freshly locked disk
@@ -1373,6 +1791,8 @@ mod tests {
                 acp_session_id: None,
                 agent_session_binding: None,
                 pi_session_path: None,
+                agent_name: None,
+                terminal_rebind_pending: false,
             },
         );
 
@@ -1412,6 +1832,8 @@ mod tests {
                 acp_session_id: None,
                 agent_session_binding: None,
                 pi_session_path: None,
+                agent_name: None,
+                terminal_rebind_pending: false,
             },
         );
         inst.swap_account("claude-2");
@@ -1426,6 +1848,22 @@ mod tests {
             inst.swap_account("claude");
             assert_eq!(inst.agent_name.as_deref(), expected, "{agent_name}");
         }
+    }
+
+    /// An unfinished switch leaves the row blank and the old ids only in the link.
+    #[test]
+    fn swap_tool_parks_the_ids_only_the_switch_link_holds() {
+        let mut inst = tool_instance("claude", "/home/user/project");
+        inst.agent_switch_undo = Some(Box::new(crate::session::AgentSwitchUndo {
+            acp_session_id: Some("acp-old".to_string()),
+            ..Default::default()
+        }));
+
+        inst.swap_tool("pi");
+        assert!(inst.agent_switch_undo.is_none());
+        inst.swap_tool("claude");
+
+        assert_eq!(inst.acp_session_id.as_deref(), Some("acp-old"));
     }
 
     /// A tool swap gives the row no execution, so the poller it may still hold watches files the

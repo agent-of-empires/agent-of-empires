@@ -176,6 +176,9 @@ fn supervisor_error_response(context: &str, err: &SupervisorError) -> Response {
         SupervisorError::RestartInProgress(_) => {
             (StatusCode::CONFLICT, format!("restart_in_progress: {err}"))
         }
+        SupervisorError::SwitchInProgress(_) => {
+            return crate::server::api::switch_in_progress_response()
+        }
         SupervisorError::Superseded(_) | SupervisorError::StopSuperseded(_) => {
             (StatusCode::CONFLICT, err.to_string())
         }
@@ -1408,11 +1411,13 @@ mod tests {
             inst.source_profile = "default".into();
             inst.view = crate::session::View::Structured;
             inst.status = crate::session::Status::Idle;
+            inst.acp_session_id = Some("acp-old".into());
             let id = inst.id.clone();
             let profile = inst.source_profile.clone();
             support::seed_instances_on_disk_for_test(&profile, vec![inst.clone()]);
             let (launcher, launches) = support::counting_failing_launcher();
             let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
+            support::refresh_canonical_metadata_for_test(&state).await;
 
             let handler = tokio::spawn({
                 let state = Arc::clone(&state);
@@ -1468,6 +1473,10 @@ mod tests {
                 "{endpoint}: launched"
             );
             assert!(!state.acp_supervisor.is_running(&id).await, "{endpoint}");
+            let rows = support::load_instances_from_disk_for_test(&profile);
+            let row = rows.iter().find(|row| row.id == id).expect("seeded row");
+            let pick = (row.agent_name.as_deref(), row.acp_session_id.as_deref());
+            assert_eq!(pick, (None, Some("acp-old")), "{endpoint}");
         }
     }
 

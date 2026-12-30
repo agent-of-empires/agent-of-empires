@@ -48,6 +48,10 @@ pub async fn acp_set_mode(
     else {
         return session_not_found();
     };
+    // The restore after a failed switch would drop the pick.
+    if state.acp_supervisor.agent_switch_in_progress(&id) {
+        return crate::server::api::switch_in_progress_response();
+    }
     match state.acp_supervisor.set_mode(&id, &req.mode_id).await {
         Ok(()) => {
             tracing::info!(
@@ -197,6 +201,10 @@ pub async fn acp_set_config_option(
     else {
         return session_not_found();
     };
+    // The restore after a failed switch would drop the pick.
+    if state.acp_supervisor.agent_switch_in_progress(&id) {
+        return crate::server::api::switch_in_progress_response();
+    }
     // Respawns reuse persisted selector picks.
     let mut is_model_config = false;
     let selector = if req.config_id == "model" {

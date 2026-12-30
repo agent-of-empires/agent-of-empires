@@ -132,10 +132,6 @@ export function SwitchAgentModal({
     setError(null);
     try {
       const result = await switchAcpAgent(sessionId, selected, null, rateLimited ? "rate_limited" : "manual");
-      if (!result) {
-        setError("Switch failed: server returned no response.");
-        return;
-      }
       onClose();
       inFlightHandoffs.set(sessionId, "recap");
       publishHandoffs();
@@ -162,7 +158,7 @@ export function SwitchAgentModal({
         );
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Switch failed.");
+      setError(e instanceof Error ? `Switch failed: ${e.message}` : "Switch failed.");
     } finally {
       inFlightHandoffs.delete(sessionId);
       publishHandoffs();

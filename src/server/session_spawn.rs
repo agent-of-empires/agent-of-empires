@@ -400,10 +400,7 @@ pub(crate) async fn spawn_structured_session(
             let rows = worker_state.instances.blocking_read();
             if let Some(import_id) = import_acp_session_id.as_deref().filter(|id| !id.is_empty()) {
                 anyhow::ensure!(
-                    !rows.iter().any(|row| {
-                        row.acp_session_id.as_deref() == Some(import_id)
-                            || row.agent_session_id.as_deref() == Some(import_id)
-                    }),
+                    !rows.iter().any(|row| row.owned_session_ids().any(|id| id == import_id)),
                     "import source is already owned by an AoE session"
                 );
             }

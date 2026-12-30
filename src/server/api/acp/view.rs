@@ -1488,6 +1488,7 @@ fn commit_terminal_in(
         row.adopt_conversation_state(terminal);
         row.view = View::Terminal;
         row.acp_session_id = None;
+        row.park_agent_switch_link();
         row.import_pending = None;
         row.fork_pending = None;
         row.acp_load_session_capable = None;
@@ -1720,6 +1721,14 @@ async fn terminal_handoff_request(
     } else {
         if let Some(refused) = crate::server::api::refuse_host_launch(durable.is_sandboxed()) {
             return refused;
+        }
+        // An agent switch claims before it takes the exclusion held here, and reservation
+        // refuses a row it has saved since this read.
+        if state.acp_supervisor.agent_switch_in_progress(&id) {
+            return supervisor_error_response(
+                "view switch failed",
+                &crate::acp::supervisor::SupervisorError::SwitchInProgress(id),
+            );
         }
         if cached.is_structured()
             && (cached.view != durable.view

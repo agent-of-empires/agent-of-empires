@@ -94,8 +94,10 @@ pub use instance::install_aliases;
 pub use instance::resume_profile_config;
 #[cfg(any(test, debug_assertions))]
 pub use instance::test_helpers::publish_host_pi_transcript;
+pub use instance::tool_names_agent;
 #[cfg(any(test, debug_assertions))]
 pub use instance::ActiveExecution;
+pub use instance::AgentSwitchUndo;
 pub(crate) use instance::CaptureContext;
 pub use instance::DestinationContainerDeferred;
 pub use instance::FirstTurnHandoff;

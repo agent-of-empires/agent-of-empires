@@ -104,6 +104,62 @@ async fn pause_assignment_for_test(
     ack
 }
 
+const LISTENER_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// An update that never reached the row, so a catch-up over it fails.
+fn count_missed_update(state: &AppState) {
+    state
+        .acp_listener_lags
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// How often the listener has missed an update: skipped frames, or an identity that it or the
+/// event store could not save. Read it before the work a catch-up covers.
+pub(crate) fn listener_lags(state: &AppState) -> u64 {
+    state
+        .acp_listener_lags
+        .load(std::sync::atomic::Ordering::SeqCst)
+        + state.acp_supervisor.lost_identity_writes()
+}
+
+/// Signalled when a barrier is queued, for a test that must know a catch-up is waiting.
+#[cfg(test)]
+pub(crate) static BARRIER_QUEUED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Queues a barrier that resolves once the listener has applied the frames broadcast so far.
+fn request_barrier(state: &AppState) -> anyhow::Result<Option<tokio::sync::oneshot::Receiver<()>>> {
+    let Some(listener) = state.acp_listener_barrier.get() else {
+        return Ok(None);
+    };
+    let (ack, applied) = tokio::sync::oneshot::channel();
+    listener.send(ack)?;
+    #[cfg(test)]
+    BARRIER_QUEUED.notify_one();
+    Ok(Some(applied))
+}
+
+/// Waits until every event published before this call is stored and applied by the listener, and
+/// fails if the listener missed an update since `lags_before`. The caller must hold no session
+/// lock: applying a frame can take it.
+pub(crate) async fn listener_catch_up(state: &AppState, lags_before: u64) -> anyhow::Result<()> {
+    let caught_up = async {
+        let supervisor = state.acp_supervisor.clone();
+        tokio::task::spawn_blocking(move || supervisor.flush_events()).await?;
+        // Without a listener nothing applies.
+        let Some(applied) = request_barrier(state)? else {
+            return Ok(());
+        };
+        // A dropped barrier means the listener skipped frames.
+        applied.await?;
+        anyhow::ensure!(
+            listener_lags(state) == lags_before,
+            "the event listener missed an update"
+        );
+        Ok(())
+    };
+    tokio::time::timeout(LISTENER_CATCH_UP, caught_up).await?
+}
+
 /// Applies live status, unread and session-id observations.
 /// One line per lifecycle frame. Approval lines carry the call id, never the
 /// title: for Bash-style tools the title is the full command.
@@ -382,23 +438,42 @@ pub(super) fn acp_event_listener(
     state: Arc<AppState>,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
     let rx = state.acp_events_tx.subscribe();
-    listen_to_acp_events(state, rx)
+    let (barrier, barriers) = tokio::sync::mpsc::unbounded_channel();
+    let _ = state.acp_listener_barrier.set(barrier);
+    listen_to_acp_events(state, rx, barriers)
 }
 
 async fn listen_to_acp_events(
     state: Arc<AppState>,
     mut rx: tokio::sync::broadcast::Receiver<super::AcpBroadcastFrame>,
+    mut barriers: tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>>,
 ) {
+    // Each waits for the frames that were queued when it arrived.
+    let mut waiting: Vec<(usize, tokio::sync::oneshot::Sender<()>)> = Vec::new();
     loop {
+        for (_, ack) in waiting.extract_if(.., |(left, _)| *left == 0) {
+            let _ = ack.send(());
+        }
         let received = tokio::select! {
             biased;
             _ = state.shutdown.cancelled() => return,
+            Some(ack) = barriers.recv() => {
+                waiting.push((rx.len(), ack));
+                continue;
+            }
             frame = rx.recv() => frame,
         };
         let frame = match received {
-            Ok(f) => f,
+            Ok(f) => {
+                for (left, _) in &mut waiting {
+                    *left = left.saturating_sub(1);
+                }
+                f
+            }
             // Unread is edge-triggered; replay missed durable turn ends.
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                count_missed_update(&state);
+                waiting.clear();
                 recover_after_lag(&state, skipped).await;
                 continue;
             }
@@ -930,6 +1005,7 @@ async fn listen_to_acp_events(
             match save_result {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
+                    count_missed_update(&state);
                     tracing::warn!(
                         target: "acp.event_listener",
                         session = %session_id_for_log,
@@ -937,6 +1013,7 @@ async fn listen_to_acp_events(
                     );
                 }
                 Err(join_err) => {
+                    count_missed_update(&state);
                     tracing::warn!(
                         target: "acp.event_listener",
                         session = %session_id_for_log,
@@ -1285,10 +1362,21 @@ async fn persist_assigned_observation(
             .await;
         }
         Ok(Ok(None)) => {}
-        Ok(Err(error)) => tracing::warn!(target: "acp.event_listener",
-            session = %frame.session_id, "save after acp_session_id update: {error}"),
-        Err(error) => tracing::warn!(target: "acp.event_listener",
-            session = %frame.session_id, "spawn_blocking join error during acp_session_id save: {error}"),
+        Ok(Err(error)) => {
+            // A superseded or removed row refuses the id on purpose.
+            if !(error.is::<crate::session::LifecycleReservationError>()
+                || error.is::<crate::session::SessionGone>())
+            {
+                count_missed_update(state);
+            }
+            tracing::warn!(target: "acp.event_listener",
+                session = %frame.session_id, "save after acp_session_id update: {error}");
+        }
+        Err(error) => {
+            count_missed_update(state);
+            tracing::warn!(target: "acp.event_listener",
+                session = %frame.session_id, "spawn_blocking join error during acp_session_id save: {error}");
+        }
     }
 }
 
@@ -1940,6 +2028,7 @@ impl RetryStartingGuard {
             | E::AgentNotAllowed(_)
             | E::AlreadyRunning(_)
             | E::RestartInProgress(_)
+            | E::SwitchInProgress(_)
             | E::CapacityFull { .. }
             | E::SpawnCancelled(_)
             | E::PurgeInProgress(_)
@@ -2410,6 +2499,8 @@ pub(super) fn apply_acp_session_change(
                     return None;
                 }
             }
+            // The session is established: an agent switch is no longer undone.
+            let dropped_undo = inst.agent_switch_undo.take().is_some();
             // #2276.
             let cleared_import_pending = if assignment_scoped && same_acp_session {
                 inst.import_pending.take().unwrap_or(false)
@@ -2427,7 +2518,7 @@ pub(super) fn apply_acp_session_change(
                     );
                     return Some(inst.source_profile.clone());
                 }
-                return None;
+                return dropped_undo.then(|| inst.source_profile.clone());
             }
             tracing::info!(
                 target: "acp.event_listener",
@@ -2472,6 +2563,7 @@ pub(super) fn apply_acp_session_change(
             inst.acp_session_id = None;
             inst.fork_pending = None;
             inst.import_pending = None;
+            inst.agent_switch_undo = None;
         }
     }
     if let Some(stale) = inst.resume_binding.as_ref().filter(|binding| {
@@ -2856,6 +2948,73 @@ mod tests {
             let _ = listener.await;
         }
     }
+    #[tokio::test]
+    async fn listener_catch_up_fails_when_the_listener_skipped_frames() {
+        let state = test_support::build_test_app_state(vec![]);
+        let listener = acp_event_listener(state.clone());
+        // The test channel holds 8.
+        for seq in 1..=9 {
+            let frame = AcpBroadcastFrame {
+                session_id: "gone".into(),
+                seq,
+                event: Arc::new(crate::acp::Event::SessionCleared),
+                worker_generation: None,
+                sidebar_status: None,
+                recorded_at: None,
+            };
+            state.acp_events_tx.send(frame).unwrap();
+        }
+        let lags = listener_lags(&state);
+        // Queued before the listener first runs, so the lag finds it waiting.
+        let waiting = request_barrier(&state).unwrap().expect("a listener");
+        let listener = tokio::spawn(listener);
+
+        assert!(waiting.await.is_err());
+        assert!(
+            listener_catch_up(&state, lags).await.is_err(),
+            "a lag the barrier did not see"
+        );
+        listener_catch_up(&state, listener_lags(&state))
+            .await
+            .expect("no lag since");
+        listener.abort();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn listener_catch_up_fails_when_an_identity_save_failed() {
+        let assigned = crate::acp::Event::AcpSessionAssigned {
+            acp_session_id: "acp-new".into(),
+        };
+        for event in [crate::acp::Event::SessionCleared, assigned] {
+            let _app_dir = crate::session::test_support::isolate_app_dir();
+            let mut inst = Instance::new("unsaved", "/tmp/acp");
+            inst.source_profile = "default".into();
+            inst.view = crate::session::View::Structured;
+            inst.acp_session_id = Some("acp-old".into());
+            let id = inst.id.clone();
+            test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
+            let state = test_support::build_test_app_state(vec![inst]);
+            test_support::refresh_canonical_metadata_for_test(&state).await;
+            let listener = tokio::spawn(acp_event_listener(state.clone()));
+            let _failure = test_support::fail_session_writes_for_test("default");
+            let lags = listener_lags(&state);
+            let frame = AcpBroadcastFrame {
+                session_id: id,
+                seq: 1,
+                event: Arc::new(event.clone()),
+                worker_generation: None,
+                sidebar_status: None,
+                recorded_at: None,
+            };
+            state.acp_events_tx.send(frame).unwrap();
+
+            let caught_up = listener_catch_up(&state, lags).await;
+            assert!(caught_up.is_err(), "{event:?}");
+            listener.abort();
+        }
+    }
+
     /// End to end over `acp_event_listener` itself, the path that actually
     /// closes #3181. The predicate table and the TUI ownership tests all pass
     /// even if the snapshot is taken *after* `apply_status_intent`, the persist
@@ -3470,6 +3629,7 @@ mod tests {
         inst.acp_session_id = Some("pre-clear-id".into());
         inst.fork_pending = Some("parent-acp-id".into());
         inst.import_pending = Some(true);
+        inst.agent_switch_undo = Some(Default::default());
 
         let profile = apply_acp_session_change(
             &mut inst,

@@ -193,6 +193,10 @@ struct SpawnRequestState {
     /// Admission fences distinguish a temporary purge from an explicit stop.
     stop_fences: HashMap<String, SpawnFence>,
     switches: HashMap<String, usize>,
+    /// Sessions whose claimed switch changes the agent.
+    agent_switches: HashSet<String>,
+    /// Agent switches that passed their checks: every other launch is refused.
+    launch_locks: HashSet<String>,
     /// Stops that may cancel a launch, per session. Unlike the disk intent it is set
     /// before the stop cancels or waits on anything.
     launch_cancelling_stops: HashMap<String, u64>,
@@ -205,6 +209,12 @@ struct SpawnFence {
 }
 
 impl SpawnRequestState {
+    /// Whether an agent switch other than `holder` refuses launches of the session.
+    fn switching_agent(&self, session_id: &str, holder: Option<&SwitchRequestGuard>) -> bool {
+        !holder.is_some_and(|claim| claim.agent && claim.session_id == session_id)
+            && self.launch_locks.contains(session_id)
+    }
+
     #[track_caller]
     fn admission_error(&self, session_id: &str, restarting: bool) -> Option<SupervisorError> {
         let fence = self.stop_fences.get(session_id)?;
@@ -244,6 +254,8 @@ pub enum SupervisorError {
     AlreadyRunning(String),
     #[error("session {0:?} has a restart in progress")]
     RestartInProgress(String),
+    #[error("session {0:?} has a switch in progress")]
+    SwitchInProgress(String),
     #[error("structured view worker capacity full ({current}/{limit}); raise [acp] max_concurrent_workers or delete an existing structured view session")]
     CapacityFull { current: usize, limit: u32 },
     /// A concurrent shutdown cancelled the resume; callers treat it as a soft success.
@@ -480,17 +492,34 @@ pub struct PendingSpawnGuard {
 
 pub struct SwitchRequestGuard {
     session_id: String,
+    agent: bool,
     requests: SpawnRequests,
 }
 
 impl Drop for SwitchRequestGuard {
     fn drop(&mut self) {
         let mut requests = lock_recover(&self.requests);
+        if self.agent {
+            requests.agent_switches.remove(&self.session_id);
+            requests.launch_locks.remove(&self.session_id);
+        }
         if let Some(count) = requests.switches.get_mut(&self.session_id) {
             *count -= 1;
             if *count == 0 {
                 requests.switches.remove(&self.session_id);
             }
+        }
+    }
+}
+
+impl SwitchRequestGuard {
+    /// Until this agent switch ends, refuse every launch of the session but its own. Call under
+    /// the launch exclusion, so a launch already holding it is not refused.
+    pub fn refuse_other_launches(&self) {
+        if self.agent {
+            lock_recover(&self.requests)
+                .launch_locks
+                .insert(self.session_id.clone());
         }
     }
 }
@@ -1221,15 +1250,54 @@ impl<S: BroadcastSink> Supervisor<S> {
         &self,
         session_id: &str,
     ) -> Result<SwitchRequestGuard, SupervisorError> {
+        self.claim_switch(session_id, false)
+    }
+
+    /// An agent switch is exclusive: no other switch runs beside it.
+    pub fn begin_agent_switch_request(
+        &self,
+        session_id: &str,
+    ) -> Result<SwitchRequestGuard, SupervisorError> {
+        self.claim_switch(session_id, true)
+    }
+
+    fn claim_switch(
+        &self,
+        session_id: &str,
+        exclusive: bool,
+    ) -> Result<SwitchRequestGuard, SupervisorError> {
         let mut requests = lock_recover(&self.spawn_requests);
         if lock_recover(&self.restart_requests).contains_key(session_id) {
             return Err(SupervisorError::RestartInProgress(session_id.to_string()));
         }
+        let taken = requests.agent_switches.contains(session_id)
+            || exclusive && requests.switches.contains_key(session_id);
+        if taken {
+            return Err(SupervisorError::SwitchInProgress(session_id.to_string()));
+        }
         *requests.switches.entry(session_id.to_string()).or_default() += 1;
+        if exclusive {
+            requests.agent_switches.insert(session_id.to_string());
+        }
         Ok(SwitchRequestGuard {
             session_id: session_id.to_string(),
+            agent: exclusive,
             requests: Arc::clone(&self.spawn_requests),
         })
+    }
+
+    /// Whether an agent switch refuses every launch but its own. Ask before a launch's
+    /// first side effect, under the launch exclusion where the caller holds it.
+    pub fn agent_switch_refuses_launches(&self, session_id: &str) -> bool {
+        lock_recover(&self.spawn_requests)
+            .launch_locks
+            .contains(session_id)
+    }
+
+    pub fn agent_switch_in_progress(&self, session_id: &str) -> bool {
+        lock_recover(&self.spawn_requests)
+            .agent_switches
+            .contains(session_id)
     }
 
     /// Fence replacement admission and cancel every spawn that has not yet
@@ -1620,6 +1688,32 @@ mod tests {
 
         drop(first);
         assert!(sup.try_begin_restart_with_reason("s-restart").await.is_ok());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_agent_switch_claim_refuses_every_other_launch() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let sup = Supervisor::new(VecSink::new());
+        let reserve = || {
+            sup.reserve_spawn(
+                "s",
+                crate::acp::runner_lifecycle::ResumeKind::Spawn,
+                crate::process::worker_registry::ResumeAuthority::Explicit,
+            )
+        };
+        let claim = sup.begin_agent_switch_request("s").unwrap();
+        claim.refuse_other_launches();
+        assert!(matches!(
+            reserve().await,
+            Err(SupervisorError::SwitchInProgress(_))
+        ));
+        assert!(matches!(
+            sup.begin_switch_request("s"),
+            Err(SupervisorError::SwitchInProgress(_))
+        ));
+        drop(claim);
+        assert!(reserve().await.is_ok());
     }
 
     #[tokio::test]
