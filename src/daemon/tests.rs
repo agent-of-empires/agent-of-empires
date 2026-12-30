@@ -110,7 +110,7 @@ fn persisted_prompts_default_unknown_origins() {
 #[serial_test::serial]
 fn a_stale_startup_report_gives_no_process_to_stop() {
     let _home = crate::session::test_support::isolate_app_dir();
-    let _progress = lifecycle::StartupProgress::begin();
+    let progress = lifecycle::StartupProgress::begin();
     let pid = std::process::id();
     assert!(lifecycle::stop_starting_process()
         .is_some_and(|(found, process)| found == pid && process.is_some()));
@@ -131,12 +131,28 @@ fn a_stale_startup_report_gives_no_process_to_stop() {
             "{stale}"
         );
     }
+    // A report without a birth identity leaves the stop unconfirmed.
+    let ours = report.split_whitespace().nth(4).unwrap();
+    let attempt = progress.attempt();
+    let unborn = lifecycle::reporter(pid, None);
     std::fs::write(
         socket.with_file_name("startup.progress"),
-        format!("{pid} 2"),
+        format!("{attempt} {unborn} {ours} 2"),
+    )
+    .unwrap();
+    assert!(lifecycle::stop_starting_process()
+        .is_some_and(|(found, process)| found == pid && process.is_none()));
+
+    // One that was copied with its app dir is not about a process of this one.
+    let mark = socket.with_file_name("startup.stop");
+    std::fs::remove_file(&mark).unwrap();
+    std::fs::write(
+        socket.with_file_name("startup.progress"),
+        report.replace(ours, "elsewhere"),
     )
     .unwrap();
     assert!(lifecycle::stop_starting_process().is_none());
+    assert!(!mark.exists());
 }
 
 #[cfg(target_os = "linux")]
@@ -170,10 +186,12 @@ fn a_reporter_exiting_before_capture_retains_an_unconfirmed_stop() {
         .unwrap()
         .unwrap();
     let socket = host_transport::local_socket_path().unwrap();
+    let ours =
+        super::serve_files::namespace_scope(&crate::session::get_app_dir().unwrap()).unwrap();
     std::fs::write(
         socket.with_file_name("startup.progress"),
         format!(
-            "{} {pid} {} {} 1",
+            "{} {pid} {} {} {ours} 1",
             progress.attempt(),
             birth.start_id,
             birth.boot_id

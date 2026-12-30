@@ -80,7 +80,7 @@ impl ServeStopRequest {
         async move {
             match ticket.finish(attempt).await? {
                 JobResult::Stopped(note) => Ok(note),
-                JobResult::Retried { .. } => Ok(None),
+                JobResult::Retried { note, .. } => Ok(note),
                 JobResult::Failed(message) => Err(anyhow::anyhow!(message)),
                 _ => anyhow::bail!("The dashboard stop returned an unrelated result"),
             }
@@ -906,6 +906,8 @@ pub struct ServeView {
     last_attempt: u64,
     target: Option<crate::cli::serve::TuiControlTarget>,
     control_error: Option<String>,
+    /// The last stop's warning, shown on the picker screens until the next launch.
+    stop_note: Option<String>,
     local_primary: String,
     elapsed_second: Option<u64>,
     /// When Active last re-read the daemon's URLs and Funnel state.
@@ -1026,6 +1028,7 @@ impl ServeView {
             last_attempt: 0,
             target: None,
             control_error: None,
+            stop_note: None,
             local_primary: String::new(),
             elapsed_second: None,
         }
@@ -1396,6 +1399,7 @@ impl ServeView {
         self.unasked = None;
         self.pending_confirm = None;
         self.show_help = false;
+        self.stop_note = None;
         self.launch_in_flight = true;
         self.state = ServeViewState::Starting {
             mode: request.mode,
@@ -1506,7 +1510,7 @@ impl ServeView {
         }
     }
 
-    pub(crate) fn finish_stop(&mut self, result: Result<(), String>) {
+    pub(crate) fn finish_stop(&mut self, result: Result<Option<String>, String>) {
         if !self.stop_requested {
             return;
         }
@@ -1514,7 +1518,10 @@ impl ServeView {
         self.launch_in_flight = false;
         let (mode, transport) = self.context();
         match result {
-            Ok(()) => self.request_picker(None),
+            Ok(note) => {
+                self.stop_note = note;
+                self.request_picker(None);
+            }
             Err(message) => {
                 self.state = ServeViewState::Error {
                     message,
@@ -2015,9 +2022,11 @@ impl ServeView {
                     tailscale,
                     cloudflare,
                     target,
+                    note,
                 },
             ) => {
                 self.target = Some(target);
+                self.stop_note = note;
                 self.state = ServeViewState::provider_retry(failed, tailscale, cloudflare);
                 self.providers_checked_at = Some(Instant::now());
             }

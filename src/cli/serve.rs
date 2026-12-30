@@ -1284,11 +1284,9 @@ const SERVE_STATE_FILES: [&str; 5] = [
 
 /// Records this process as the Daemon. A killed predecessor leaves its address behind, which a
 /// Client would otherwise read as this Daemon's until it publishes its own.
-fn publish_serve_pid(path: &std::path::Path) -> Result<()> {
-    let _lock = lock_serve_state()?;
+fn publish_serve_pid(path: &std::path::Path, _state_lock: &std::fs::File) {
     let _ = std::fs::remove_file(path.with_file_name("serve.url"));
     let _ = std::fs::write(path, std::process::id().to_string());
-    Ok(())
 }
 
 /// Deletes the serve state only while `serve.pid` still names `expected_pid`.
@@ -1560,13 +1558,16 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
 
     let _lifetime = transaction.lifetime()?;
     let (termination, exit_without_state) = signals.context("serve signal handlers missing")?;
+    // Another process can hold the state lock, so a signal still ends this one meanwhile.
+    let state_lock = tokio::task::spawn_blocking(lock_serve_state).await??;
     // From here an exit must clear the serve state. A signal in between stays in the token.
     exit_without_state.abort();
     let _ = exit_without_state.await;
     if let Ok(path) = pid_file_path() {
-        publish_serve_pid(&path)?;
+        publish_serve_pid(&path, &state_lock);
         tracing::debug!(target: "serve.lifecycle", path = %path.display(), pid = std::process::id(), "wrote pid file");
     }
+    drop(state_lock);
     progress.step();
     // The bundle and tmux can block, and nothing needs cleanup yet. Success keeps launchd from
     // starting the Daemon again.
@@ -1861,7 +1862,9 @@ const SUPERVISED_RESTART_WAIT: std::time::Duration = std::time::Duration::from_s
 async fn acquire_for_autostart(
     announce_wait: bool,
 ) -> Result<(crate::daemon::lifecycle::Transaction, DaemonStatus)> {
-    use crate::daemon::serve_files::{not_restarted, recorded_service, still_busy};
+    use crate::daemon::serve_files::{
+        not_restarted, recorded_service, service_record, still_busy, unreadable_record,
+    };
     let mut announced = false;
     let deadline = tokio::time::Instant::now() + SUPERVISED_RESTART_WAIT;
     loop {
@@ -1880,8 +1883,12 @@ async fn acquire_for_autostart(
             }
         };
         let status = daemon_status();
-        let Some(service) = recorded_service() else {
-            return Ok((transaction, status));
+        let service = match service_record() {
+            Ok(Some(service)) => service,
+            Err(path) if status == DaemonStatus::Absent => {
+                return Err(ServiceDown(unreadable_record(&path)).into());
+            }
+            Ok(None) | Err(_) => return Ok((transaction, status)),
         };
         // A Daemon that exits between two of these checks looks foreign or outdated, so any
         // other answer counts only once the wait is over.
@@ -3800,6 +3807,12 @@ async fn stop_daemon_locked(
     .await?;
     match identity {
         DaemonProcessIdentity::Verified => {
+            if crate::daemon::lifecycle::startup_report_disowns(pid as u32, &birth) {
+                bail!(
+                    "Could not confirm that PID {pid} is the daemon that was starting, so it was \
+                     left running. Check it with `ps -p {pid}`, then stop it yourself."
+                );
+            }
             if contradicts {
                 bail!(
                     "PID {} is an aoe serve process, but not the daemon recorded in \
@@ -4305,9 +4318,16 @@ mod tests {
         let socket = crate::daemon::host_transport::local_socket_path().unwrap();
         let report = socket.with_file_name("startup.progress");
         let stopped = socket.with_file_name("startup.stop");
+        let ours =
+            crate::daemon::serve_files::namespace_scope(&crate::session::get_app_dir().unwrap())
+                .unwrap();
         std::fs::write(
             &report,
-            format!("{} {pid} earlier {} 1", progress.attempt(), birth.boot_id),
+            format!(
+                "{} {pid} earlier {} {ours} 1",
+                progress.attempt(),
+                birth.boot_id
+            ),
         )
         .unwrap();
 
@@ -4339,7 +4359,10 @@ mod tests {
             .unwrap();
         std::fs::write(
             &report,
-            format!("next-attempt {pid} {} {} 1", birth.start_id, birth.boot_id),
+            format!(
+                "next-attempt {pid} {} {} {ours} 1",
+                birth.start_id, birth.boot_id
+            ),
         )
         .unwrap();
         let (stopped_pid, note) = stop_starting_daemon().await.unwrap();
@@ -4352,6 +4375,73 @@ mod tests {
         assert!(!reporter.0.wait().unwrap().success());
         assert!(unrelated.0.try_wait().unwrap().is_none());
         assert_eq!(std::fs::read_to_string(&stopped).unwrap(), "next-attempt");
+    }
+
+    /// The PID that an unverified report names can be another `aoe serve` by now.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stop_leaves_a_process_that_the_start_report_disowns() {
+        use std::os::unix::process::CommandExt;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let fixture = tempfile::tempdir().unwrap();
+        let fifo = fixture.path().join("serve");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        // Blocks on the FIFO under the command line `aoe serve`.
+        let mut other = std::process::Command::new("cat")
+            .arg0("aoe")
+            .arg("serve")
+            .current_dir(fixture.path())
+            .spawn()
+            .unwrap();
+        let pid = other.id();
+        let birth = crate::process::process_birth_identity(pid)
+            .unwrap()
+            .unwrap();
+        let ours =
+            crate::daemon::serve_files::namespace_scope(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+        let socket = crate::daemon::host_transport::local_socket_path().unwrap();
+        // Creates the private runtime directory.
+        drop(crate::daemon::lifecycle::try_admit(""));
+        std::fs::write(pid_file_path().unwrap(), pid.to_string()).unwrap();
+        for fields in [
+            format!("earlier {} {ours}", birth.boot_id),
+            format!("{} {} elsewhere", birth.start_id, birth.boot_id),
+        ] {
+            let report = format!("x {pid} {fields} 1");
+            std::fs::write(socket.with_file_name("startup.progress"), report).unwrap();
+            let stopped = stop_daemon().await;
+            let running = other.try_wait().unwrap().is_none();
+            if !running {
+                break;
+            }
+            let error = stopped.expect_err("the stop is unconfirmed").to_string();
+            assert!(error.contains("left running"), "{error}");
+        }
+        let running = other.try_wait().unwrap().is_none();
+        let _ = other.kill();
+        let _ = other.wait();
+        assert!(running, "an unrelated process was signalled");
+    }
+
+    /// Auto-start cannot tell whether a second Daemon would displace a service.
+    #[tokio::test(start_paused = true)]
+    async fn a_damaged_service_record_refuses_auto_start() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        record_test_service();
+        let record = std::fs::read_dir(crate::session::get_app_dir().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.to_string_lossy().contains("serve.supervisor"))
+            .unwrap();
+        std::fs::write(&record, "{").unwrap();
+
+        let error = acquire_for_autostart(false).await.err().expect("refused");
+
+        assert!(error.is::<ServiceDown>(), "{error:#}");
+        let name = record.file_name().unwrap().to_string_lossy();
+        assert!(error.to_string().contains(&*name), "{error:#}");
     }
 
     /// #8078: a replacement can hold the lifecycle lock for longer than a Client may wait, also one
@@ -5755,7 +5845,8 @@ mod tests {
             let dir = crate::session::get_app_dir().unwrap();
             publish(&dir, 4242);
 
-            publish_serve_pid(&pid_file_path().unwrap()).unwrap();
+            let state_lock = lock_serve_state().unwrap();
+            publish_serve_pid(&pid_file_path().unwrap(), &state_lock);
 
             assert_eq!(
                 std::fs::read_to_string(dir.join("serve.pid")).unwrap(),

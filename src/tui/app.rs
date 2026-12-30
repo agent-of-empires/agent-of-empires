@@ -3540,7 +3540,7 @@ impl App {
         self.dashboard_stop_request = None;
         self.home.dashboard_stop = None;
         if let Some(serve) = &mut self.home.serve_view {
-            serve.finish_stop(result.clone().map(drop));
+            serve.finish_stop(result.clone());
         }
         let message = result.map_or_else(
             |error| error,

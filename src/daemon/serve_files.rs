@@ -1,6 +1,6 @@
 //! What a running Daemon leaves on disk for Clients: its addresses and its log.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -12,15 +12,23 @@ use crate::process::{is_service_name, Service, ServiceState};
 /// by the service manager from a Daemon that nobody runs. The app dir can be synced or copied, so
 /// each machine and app dir has its own file, and neither reads nor changes another's.
 fn service_file() -> Result<crate::session::ResolvedDataFile> {
+    launch_file(&service_file_name()?)
+}
+
+fn service_file_name() -> Result<String> {
+    let scope = namespace_scope(&crate::session::get_app_dir()?)?;
+    Ok(format!("serve.supervisor.{scope}"))
+}
+
+/// Names `app_dir` on this machine.
+pub fn namespace_scope(app_dir: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     let host = crate::process::host_scope().context("this machine has no identity")?;
-    let app_dir = crate::session::get_app_dir()?.canonicalize()?;
     let digest = Sha256::new()
         .chain_update(host)
-        .chain_update(app_dir.as_os_str().as_encoded_bytes())
+        .chain_update(app_dir.canonicalize()?.as_os_str().as_encoded_bytes())
         .finalize();
-    let scope: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    launch_file(&format!("serve.supervisor.{scope}"))
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// Records what starts this Daemon again; `None` forgets an earlier service.
@@ -34,11 +42,36 @@ pub fn record_service(service: Option<Service>) -> Result<()> {
 }
 
 /// The service that ran the last Daemon here. A name that no unit can have does not count.
-pub fn recorded_service() -> Option<Service> {
-    let raw = service_file().ok()?.read().ok()??;
-    let mut service: Service = serde_json::from_str(&raw).ok()?;
+/// `Err` names a record that exists and cannot be read.
+pub fn service_record() -> Result<Option<Service>, PathBuf> {
+    // Without a name for it, no record was ever written.
+    let (Ok(app_dir), Ok(name)) = (crate::session::get_app_dir(), service_file_name()) else {
+        return Ok(None);
+    };
+    let unreadable = || app_dir.join(&name);
+    let Some(raw) = launch_file(&name)
+        .and_then(|file| file.read())
+        .map_err(|_| unreadable())?
+    else {
+        return Ok(None);
+    };
+    let mut service: Service = serde_json::from_str(&raw).map_err(|_| unreadable())?;
     service.name = service.name.filter(|name| is_service_name(name));
-    Some(service)
+    Ok(Some(service))
+}
+
+pub fn recorded_service() -> Option<Service> {
+    service_record().ok().flatten()
+}
+
+/// Why auto-start starts nothing while the record at `path` cannot be read.
+pub fn unreadable_record(path: &Path) -> String {
+    format!(
+        "AoE did not start its daemon: it cannot read {}, which says whether a service manager \
+         runs it. Your Sessions are saved. If a service runs aoe, start that service; if none \
+         does, delete the file and try again.",
+        path.display()
+    )
 }
 
 /// What to do when no local Daemon runs. The TUI formats it on its event loop, so it does not

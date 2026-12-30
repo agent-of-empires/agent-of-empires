@@ -338,21 +338,28 @@ async fn hand_off<T>(
     held: T,
     mut try_ready: impl FnMut() -> std::io::Result<()>,
 ) -> Option<T> {
-    let deadline = tokio::time::Instant::now() + READY_SEND_LIMIT;
+    let mut ready_deadline = None;
     loop {
-        let admitted = {
-            // A signal counts either before the check or after the release. Each try ends at once,
-            // so it never waits long for this lock.
+        let stopped = {
+            // A signal counts either before the check or after the release. Nothing here waits, so
+            // a signal never waits long for this lock.
             let _ordered = termination.order();
             if termination.token.is_cancelled() {
                 return Some(held);
             }
-            let admission = crate::daemon::lifecycle::admit(attempt);
-            if admission.is_some() {
-                match try_ready() {
+            match crate::daemon::lifecycle::try_admit(attempt) {
+                None => false,
+                Some(None) => true,
+                Some(Some(_admission)) => match try_ready() {
                     Err(error)
                         if error.kind() == std::io::ErrorKind::WouldBlock
-                            && tokio::time::Instant::now() < deadline => {}
+                            && tokio::time::Instant::now()
+                                < *ready_deadline.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + READY_SEND_LIMIT
+                                }) =>
+                    {
+                        false
+                    }
                     sent => {
                         drop(held);
                         if let Err(error) = sent {
@@ -360,11 +367,10 @@ async fn hand_off<T>(
                         }
                         return None;
                     }
-                }
+                },
             }
-            admission.is_some()
         };
-        if admitted {
+        if !stopped {
             tokio::time::sleep(Duration::from_millis(10)).await;
         } else if tokio::time::timeout(STOP_SIGNAL_LIMIT, termination.token.cancelled())
             .await
@@ -2257,33 +2263,49 @@ mod tests {
     /// A signal on another thread must not land between the check and the lock release.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_signal_during_the_ready_attempt_counts_after_the_handoff() {
+    async fn a_signal_cannot_count_between_the_ready_attempt_and_the_release() {
         let _home = crate::session::test_support::isolate_app_dir();
-        struct Held(CancellationToken);
+        struct Held(Termination);
         impl Drop for Held {
             fn drop(&mut self) {
-                assert!(!self.0.is_cancelled(), "released after the signal");
+                assert!(self.0.handoff.try_lock().is_err(), "released out of order");
             }
         }
         let termination = Termination::default();
-        let token = termination.token.clone();
-        let mut signal = None;
-        let retained = hand_off(&termination, "", Held(token.clone()), || {
-            let (started, running) = std::sync::mpsc::channel();
-            let termination = termination.clone();
-            signal = Some(std::thread::spawn(move || {
-                started.send(()).unwrap();
-                termination.signal();
-            }));
-            running.recv().unwrap();
-            // The window in which an unordered signal would land.
-            std::thread::sleep(Duration::from_millis(50));
+        let retained = hand_off(&termination, "", Held(termination.clone()), || {
+            assert!(termination.handoff.try_lock().is_err(), "sent out of order");
             Ok(())
         })
         .await;
         assert!(retained.is_none());
-        signal.unwrap().join().unwrap();
-        assert!(token.is_cancelled());
+    }
+
+    /// A suspended `--stop` can hold the start report for as long as it likes.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_held_start_report_does_not_keep_a_signal_from_the_handoff() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        // Creates the lock file.
+        drop(crate::daemon::lifecycle::try_admit(""));
+        let socket = crate::daemon::host_transport::local_socket_path().unwrap();
+        let lock = std::fs::File::open(socket.with_file_name("startup.lock")).unwrap();
+        fs2::FileExt::lock_exclusive(&lock).unwrap();
+        // Bounds the failure: a handoff that blocks on the lock gets it and sends READY.
+        let (done, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _ = released.recv_timeout(Duration::from_secs(10));
+            drop(lock);
+        });
+        let termination = Termination::default();
+        let (retained, ()) = tokio::join!(
+            hand_off(&termination, "", (), || panic!(
+                "READY while the report is held"
+            )),
+            async { termination.signal() },
+        );
+        assert!(retained.is_some());
+        drop(done);
+        holder.join().unwrap();
     }
 
     #[test]

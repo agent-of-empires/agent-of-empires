@@ -744,8 +744,9 @@ fn a_stop_that_ends_the_launcher_also_ends_its_detached_start() {
     let birth = agent_of_empires::process::process_birth_identity(launcher.id())
         .unwrap()
         .unwrap();
+    let ours = agent_of_empires::daemon::serve_files::namespace_scope(&app).unwrap();
     let report = format!(
-        "handoff {} {} {} 1",
+        "handoff {} {} {} {ours} 1",
         launcher.id(),
         birth.start_id,
         birth.boot_id
@@ -773,6 +774,47 @@ fn a_stop_that_ends_the_launcher_also_ends_its_detached_start() {
     let launcher = format!("(PID {})", launcher.id());
     assert!(stopped.contains(&launcher), "{stopped}");
     h.run_cli_ok(&["serve", "--core-only"]);
+}
+
+/// The state lock belongs to whoever reads or writes the serve state.
+#[cfg(target_os = "linux")]
+#[test]
+#[parallel]
+fn a_signal_ends_a_start_that_waits_for_the_serve_state() {
+    let mut h = TuiTestHarness::new_in_tmp("autostart_state_lock");
+    h.stop_daemon_on_drop();
+    h.run_cli_ok(&["serve", "--core-only"]);
+    h.run_cli_ok(&["serve", "--stop"]);
+    let app = app_dir_in(h.home_path());
+    let lock = fs::File::options()
+        .write(true)
+        .open(app.join("serve.state.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let args = ["serve", "--foreground", "--core-only"];
+    let mut child = h.cli_command(&args).spawn().unwrap();
+    let waiter = format!(" {} ", child.id());
+    wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+        let locks = fs::read_to_string("/proc/locks").unwrap();
+        let blocked = |line: &str| line.contains("->") && line.contains(&waiter);
+        locks.lines().any(blocked).then_some(()).ok_or(locks)
+    });
+
+    let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break status,
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the start still runs after SIGTERM");
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    assert!(status.success(), "{status}");
 }
 
 /// The start clears secrets from tmux before the server can watch for a signal.
