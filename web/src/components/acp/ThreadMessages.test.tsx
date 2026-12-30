@@ -83,6 +83,7 @@ describe("AssistantMessage images", () => {
     const images = container.querySelectorAll("img");
     expect(Array.from(images, (img) => img.getAttribute("src"))).toEqual(["data:image/png;base64,aGk="]);
     expect(container.textContent).toMatch(/Before.*After.*image \(image\/png\)/s);
+    expect(screen.queryByRole("link", { name: "image (image/png)" })).toBeNull();
     const before = images[0]!.compareDocumentPosition(screen.getByText("Before"));
     const after = images[0]!.compareDocumentPosition(screen.getByText("After"));
     expect(before & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
