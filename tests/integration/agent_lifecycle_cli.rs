@@ -27,7 +27,7 @@ fn stub_dir(names: &[&str]) -> (tempfile::TempDir, PathBuf) {
 fn isolated_dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let home = tmp.path().join("home");
-    let xdg = tmp.path().join("xdg");
+    let xdg = home.join(".config");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&xdg).unwrap();
     (tmp, home, xdg)

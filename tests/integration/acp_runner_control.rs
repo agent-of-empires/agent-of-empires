@@ -195,7 +195,7 @@ fn agent_request_during_session_new_does_not_deadlock_the_runner() {
 
     let scratch = Scratch::new("dl");
     let home = scratch.0.join("home");
-    let xdg = scratch.0.join("xdg");
+    let xdg = home.join(".config");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&xdg).unwrap();
 
@@ -376,7 +376,7 @@ async fn cancelled_attach_reaps_runner_before_replacement_load_fallback() {
 
     let scratch = Scratch::new("latehs");
     let home = scratch.0.join("home");
-    let xdg = scratch.0.join("xdg");
+    let xdg = home.join(".config");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&xdg).unwrap();
 
@@ -610,7 +610,7 @@ fn runner_owns_handshake_and_caches_across_attaches() {
 
     let scratch = Scratch::new("hs");
     let home = scratch.0.join("home");
-    let xdg = scratch.0.join("xdg");
+    let xdg = home.join(".config");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&xdg).unwrap();
 
@@ -800,7 +800,7 @@ async fn streaming_during_reattach_does_not_overflow_pending_replay() {
     };
     let scratch = Scratch::new("stream-reattach");
     let home = scratch.0.join("home");
-    let xdg = scratch.0.join("xdg");
+    let xdg = home.join(".config");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&xdg).unwrap();
     let trigger = scratch.0.join("flood-trigger");
@@ -973,7 +973,7 @@ async fn resumed_prompt_completes_only_for_its_own_runner_request() {
             "prompt-new-first"
         });
         let home = scratch.0.join("home");
-        let xdg = scratch.0.join("xdg");
+        let xdg = home.join(".config");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&xdg).unwrap();
         let received = scratch.0.join("old-received");
@@ -1117,7 +1117,7 @@ fn runner_native_identity_is_announced_before_callbacks_and_never_reassigned() {
     };
     let scratch = Scratch::new("nativeidentity");
     let home = scratch.0.join("home");
-    let xdg = scratch.0.join("xdg");
+    let xdg = home.join(".config");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&xdg).unwrap();
     let agent = scratch.0.join("agent.py");

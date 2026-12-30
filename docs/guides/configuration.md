@@ -21,7 +21,9 @@ A project registry entry can override `worktree.enabled`, `session.smart_rename`
 | Linux | `$XDG_CONFIG_HOME/agent-of-empires/config.toml` (default `~/.config/agent-of-empires/`) |
 | macOS | `~/.agent-of-empires/config.toml`, or the XDG path under the precedence below |
 
-`XDG_CONFIG_HOME` must be absolute; empty or relative values use `~/.config` as the XDG base. On macOS, AoE first uses an existing XDG app directory, then an existing `~/.agent-of-empires/`. If neither exists, an absolute `XDG_CONFIG_HOME` selects the XDG path; otherwise AoE uses `~/.agent-of-empires/`. Nothing moves automatically.
+`XDG_CONFIG_HOME` must be absolute; empty or relative values use `~/.config` as the XDG base. On macOS, AoE uses the XDG app directory or `~/.agent-of-empires/`, whichever holds your settings or sessions: a `config.toml`, `sessions.json`, `projects.json` or `mcp.json`, at the top or in a profile. If both do, the XDG one wins, and the TUI and the Daemon log a warning when they start. If neither does, an existing XDG directory wins over an existing `~/.agent-of-empires/`. If there is none yet, an absolute `XDG_CONFIG_HOME` selects the XDG path, unless `HOME` was changed and the XDG path lies outside it; otherwise AoE uses `~/.agent-of-empires/`.
+
+To start afresh in the XDG directory, creating it empty is not enough: move `~/.agent-of-empires/` away first. Nothing moves automatically, and a running AoE keeps its directory until it restarts.
 
 ```
 ~/.agent-of-empires/

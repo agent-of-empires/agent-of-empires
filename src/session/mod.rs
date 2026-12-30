@@ -340,43 +340,105 @@ fn xdg_config_home_set() -> bool {
         .unwrap_or(false)
 }
 
-/// macOS app-dir resolution: prefer the XDG location, fall back to the
-/// home-dotfile location, without ever moving data. See issue #1948.
-///
-/// Precedence (the first matching rule wins):
-/// 1. the XDG dir already exists -> use it (picks up a `~/.config` tree synced
-///    from Linux even when `$XDG_CONFIG_HOME` is unset);
-/// 2. the legacy dir already exists -> use it (an existing install keeps its
-///    data in place even after the user later sets `$XDG_CONFIG_HOME`);
-/// 3. `$XDG_CONFIG_HOME` is set -> use the XDG dir (a fresh XDG opt-in);
-/// 4. otherwise -> the home-dotfile dir (the historical macOS default).
-///
-/// `xdg_name` / `legacy_name` are passed in (rather than read from the
-/// constants) so the dev/release namespace warning can resolve the release
-/// pair from a debug build.
+/// The XDG and the home-dotfile app dir. The names are passed in because a build also looks at the
+/// other namespace's pair.
 #[cfg(target_os = "macos")]
-fn macos_app_dir(xdg_name: &str, legacy_name: &str) -> Option<PathBuf> {
+fn macos_app_dirs(xdg_name: &str, legacy_name: &str) -> Option<(PathBuf, PathBuf)> {
     let xdg = xdg_config_base().ok()?.join(xdg_name);
-    let legacy = dirs::home_dir()?.join(legacy_name);
-    Some(resolve_app_dir_with_fallback(
-        xdg,
-        legacy,
-        xdg_config_home_set(),
-    ))
+    Some((xdg, dirs::home_dir()?.join(legacy_name)))
 }
 
-/// Pure precedence used by [`macos_app_dir`]; split out so the rule is testable
-/// off-macOS. See that function for the meaning of each branch.
+#[cfg(target_os = "macos")]
+fn macos_app_dir(xdg_name: &str, legacy_name: &str) -> Option<PathBuf> {
+    let (xdg, legacy) = macos_app_dirs(xdg_name, legacy_name)?;
+    let fresh_xdg = starts_fresh_in_xdg(&xdg);
+    Some(resolve_app_dir_with_fallback(xdg, legacy, fresh_xdg))
+}
+
+#[cfg(target_os = "macos")]
+fn starts_fresh_in_xdg(xdg: &Path) -> bool {
+    let account = nix::unistd::User::from_uid(nix::unistd::getuid());
+    let account = account.ok().flatten().map(|user| user.dir);
+    xdg_config_home_set()
+        && dirs::home_dir().is_some_and(|home| xdg_belongs_to(xdg, &home, account.as_deref()))
+}
+
+/// Whether `$XDG_CONFIG_HOME` was meant for this `HOME`. A test that changes only `HOME` still
+/// inherits the user's own, and must not create an app dir there.
 #[cfg(any(target_os = "macos", test))]
-fn resolve_app_dir_with_fallback(xdg: PathBuf, legacy: PathBuf, xdg_env_set: bool) -> PathBuf {
-    if xdg.exists() {
-        xdg
-    } else if legacy.exists() {
-        legacy
-    } else if xdg_env_set {
+fn xdg_belongs_to(xdg: &Path, home: &Path, account_home: Option<&Path>) -> bool {
+    xdg.starts_with(home) || account_home.is_none_or(|account| same_dir(account, home))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Whether somebody uses aoe in `dir`. A start alone writes none of these files.
+#[cfg(any(target_os = "macos", test))]
+fn holds_install(dir: &Path) -> bool {
+    let used = |dir: &Path| {
+        ["config.toml", "sessions.json", "projects.json", "mcp.json"]
+            .iter()
+            .any(|file| dir.join(file).exists())
+    };
+    let profiles = fs::read_dir(dir.join("profiles")).into_iter().flatten();
+    used(dir) || profiles.flatten().any(|profile| used(&profile.path()))
+}
+
+/// The macOS app dir, without ever moving data. The one that holds an install wins, and the XDG
+/// one if both do, so that a `~/.config` tree synced from Linux is picked up (#1948). If neither
+/// does, the one that exists wins, XDG first. `fresh_xdg` decides if there is none yet.
+#[cfg(any(target_os = "macos", test))]
+fn resolve_app_dir_with_fallback(xdg: PathBuf, legacy: PathBuf, fresh_xdg: bool) -> PathBuf {
+    let use_xdg = if holds_install(&xdg) {
+        true
+    } else if holds_install(&legacy) {
+        false
+    } else {
+        xdg.exists() || (fresh_xdg && !legacy.exists())
+    };
+    if use_xdg {
         xdg
     } else {
         legacy
+    }
+}
+
+/// Keeps the first choice for a pair of dirs, so that one that appears later does not take a
+/// running process away from its data.
+#[cfg(any(target_os = "macos", test))]
+fn remembered_app_dir(
+    (xdg, legacy): (PathBuf, PathBuf),
+    fresh_xdg: impl FnOnce(&Path) -> bool,
+) -> PathBuf {
+    type Chosen = std::collections::BTreeMap<(PathBuf, PathBuf), PathBuf>;
+    static CHOSEN: std::sync::Mutex<Chosen> = std::sync::Mutex::new(Chosen::new());
+
+    let mut chosen = CHOSEN.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = chosen
+        .entry((xdg.clone(), legacy.clone()))
+        .or_insert_with(|| {
+            let fresh_xdg = fresh_xdg(&xdg);
+            resolve_app_dir_with_fallback(xdg, legacy, fresh_xdg)
+        });
+    dir.clone()
+}
+
+/// Call once the log is open: the app dir is chosen before that.
+pub fn warn_about_second_app_dir() {
+    #[cfg(target_os = "macos")]
+    if let Some((xdg, legacy)) = macos_app_dirs(APP_DIR_NAME_XDG, APP_DIR_NAME_OTHER) {
+        if holds_install(&xdg) && holds_install(&legacy) && !same_dir(&xdg, &legacy) {
+            tracing::warn!(
+                target: "session.storage",
+                "Both {} and {} hold AoE data. This process uses {}; move the other one away.",
+                xdg.display(),
+                legacy.display(),
+                get_app_dir_path().unwrap_or(xdg.clone()).display()
+            );
+        }
     }
 }
 
@@ -410,8 +472,11 @@ pub(crate) fn get_app_dir_path() -> Result<PathBuf> {
     let dir = xdg_config_base()?.join(APP_DIR_NAME_XDG);
 
     #[cfg(target_os = "macos")]
-    let dir = macos_app_dir(APP_DIR_NAME_XDG, APP_DIR_NAME_OTHER)
-        .ok_or_else(|| anyhow::anyhow!("Cannot find home directory"))?;
+    let dir = remembered_app_dir(
+        macos_app_dirs(APP_DIR_NAME_XDG, APP_DIR_NAME_OTHER)
+            .ok_or_else(|| anyhow::anyhow!("Cannot find home directory"))?,
+        starts_fresh_in_xdg,
+    );
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let dir = dirs::home_dir()
@@ -1383,59 +1448,89 @@ mod tests {
         assert_eq!(xdg_config_base().unwrap(), temp.path().join(".config"));
     }
 
-    // Precedence behind the macOS read-fallback resolution (issue #1948). These
-    // exercise the pure rule, so they run on every platform's CI, not just
-    // macOS where `macos_app_dir` is compiled.
-    #[test]
-    fn test_fallback_prefers_existing_xdg_dir_even_over_legacy() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let xdg = tmp.path().join(".config").join("agent-of-empires");
-        let legacy = tmp.path().join(".agent-of-empires");
-        fs::create_dir_all(&xdg).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
+    /// Creates `dir` with these empty files.
+    fn fill(dir: &Path, files: &[&str]) {
+        fs::create_dir_all(dir).unwrap();
+        for file in files {
+            let file = dir.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "").unwrap();
+        }
+    }
 
-        // Both present: XDG wins, so there is never a split brain.
-        assert_eq!(
-            resolve_app_dir_with_fallback(xdg.clone(), legacy.clone(), true),
-            xdg
-        );
-        assert_eq!(
-            resolve_app_dir_with_fallback(xdg.clone(), legacy, false),
-            xdg
-        );
+    // The macOS rule (#1948), tested on every platform.
+    #[test]
+    fn the_app_dir_that_holds_an_install_wins() {
+        let started: &[&str] = &[".schema_version", "state.toml", "serve.lock"];
+        let sessions: &[&str] = &[".schema_version", "profiles/main/sessions.json"];
+        let config: &[&str] = &["config.toml"];
+        for (xdg_files, legacy_files, fresh_xdg, xdg_wins) in [
+            (None, None, true, true),
+            (None, None, false, false),
+            (None, Some(started), true, false),
+            (Some(started), Some(started), false, true),
+            (Some(started), Some(sessions), true, false),
+            // A person who keeps only the settings in `~/.config`, without and with an old dir.
+            (Some(config), None, false, true),
+            (Some(config), Some(started), false, true),
+            (Some(config), Some(sessions), false, true),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (xdg, legacy) = (tmp.path().join("xdg"), tmp.path().join("legacy"));
+            for (dir, files) in [(&xdg, xdg_files), (&legacy, legacy_files)] {
+                if let Some(files) = files {
+                    fill(dir, files);
+                }
+            }
+            assert_eq!(
+                resolve_app_dir_with_fallback(xdg.clone(), legacy, fresh_xdg) == xdg,
+                xdg_wins,
+                "xdg {xdg_files:?}, legacy {legacy_files:?}, fresh_xdg {fresh_xdg}"
+            );
+        }
     }
 
     #[test]
-    fn test_fallback_keeps_legacy_when_xdg_absent_even_if_env_set() {
+    fn a_call_with_another_home_does_not_take_the_app_dir_from_a_running_daemon() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let xdg = tmp.path().join(".config").join("agent-of-empires");
-        let legacy = tmp.path().join(".agent-of-empires");
-        fs::create_dir_all(&legacy).unwrap();
+        let (home, other_home) = (tmp.path().join("home"), tmp.path().join("other"));
+        fs::create_dir_all(&other_home).unwrap();
+        let xdg = home.join(".config/agent-of-empires");
+        let legacy = home.join(".agent-of-empires");
+        fill(&legacy, &["profiles/main/sessions.json"]);
+        let daemon = || remembered_app_dir((xdg.clone(), legacy.clone()), |_| true);
+        assert_eq!(daemon(), legacy);
 
-        // An existing install that later sets XDG_CONFIG_HOME keeps reading its
-        // data in place; nothing appears as a fresh install.
+        // The call inherits the user's `XDG_CONFIG_HOME` and finds no app dir at all.
+        assert!(xdg_belongs_to(&xdg, &home, Some(&home)));
+        let fresh_xdg = xdg_belongs_to(&xdg, &other_home, Some(&home));
+        let other = other_home.join(".agent-of-empires");
         assert_eq!(
-            resolve_app_dir_with_fallback(xdg, legacy.clone(), true),
-            legacy
+            resolve_app_dir_with_fallback(xdg.clone(), other.clone(), fresh_xdg),
+            other
         );
-    }
 
-    #[test]
-    fn test_fallback_fresh_install_follows_env() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let xdg = tmp.path().join(".config").join("agent-of-empires");
-        let legacy = tmp.path().join(".agent-of-empires");
-
-        // Neither dir exists yet: XDG_CONFIG_HOME set -> XDG opt-in; unset ->
-        // the historical macOS home-dotfile default.
+        // A version without this rule still creates the XDG dir, and then a session in it.
+        fill(&xdg, &[".schema_version", "state.toml"]);
         assert_eq!(
             resolve_app_dir_with_fallback(xdg.clone(), legacy.clone(), true),
-            xdg
-        );
-        assert_eq!(
-            resolve_app_dir_with_fallback(xdg, legacy.clone(), false),
             legacy
         );
+        fill(&xdg, &["profiles/main/sessions.json"]);
+        assert_eq!(daemon(), legacy);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[serial_test::serial]
+    fn a_changed_home_alone_creates_no_app_dir_in_the_inherited_xdg_config_home() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let (home, xdg) = (temp.path().join("home"), temp.path().join("xdg"));
+        let _home = super::test_support::isolate_home(&home);
+        let _xdg = super::test_support::EnvGuard::set(&[("XDG_CONFIG_HOME", &xdg)]);
+
+        assert_eq!(get_app_dir().unwrap(), home.join(APP_DIR_NAME_OTHER));
+        assert!(!xdg.exists());
     }
 
     #[test]

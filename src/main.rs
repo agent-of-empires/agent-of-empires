@@ -214,6 +214,9 @@ async fn run_cli(mut cli: Cli, read_source: cli::runtime_read::ReadRequestSource
                 if let Some(w) = resolution.warning {
                     tracing::warn!(target: "log.runtime", "{}", w);
                 }
+                if ctx != ProcessContext::OneShotCli {
+                    agent_of_empires::session::warn_about_second_app_dir();
+                }
                 (res, path_for_msg)
             }
             Err(_) => (
