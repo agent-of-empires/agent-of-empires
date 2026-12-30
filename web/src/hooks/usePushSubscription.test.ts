@@ -285,7 +285,7 @@ describe("usePushSubscription in the phone app", () => {
     const state = await act_(result, "disable");
     expect(state).toEqual(problem ? { kind: "enabled", problem } : { kind: "off" });
     expect(app.unsubscribe).toHaveBeenCalledTimes(problem ? 0 : 1);
-    expect(localStorage.getItem("aoe.push.wanted")).toBe(problem ? "turning-off" : "0");
+    expect(localStorage.getItem("aoe.push.wanted")).toBe(problem ? "t" : "0");
   });
 
   it("finishes turning off at a later refresh, and never signs up on the way", async () => {
@@ -747,6 +747,79 @@ describe("usePushSubscription health", () => {
     expect(called("/api/push/subscribe")).toBe(false);
   });
 
+  it("fails to turn off when the choice can't be saved, and asks nobody", async () => {
+    const { result } = await mountAndSettle();
+    calls = [];
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    expect(await act_(result, "disable")).toEqual({ kind: "enabled", problem: "" });
+    expect(currentSub!.unsubscribe).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
+    full.mockRestore();
+    expect(await act_(result, "disable")).toEqual({ kind: "off" });
+  });
+
+  it("turns off with a full storage, and a kept subscription stays off", async () => {
+    const { result } = await mountAndSettle();
+    currentSub!.unsubscribe.mockResolvedValue(false);
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+      if (value.length > (this.getItem(key) ?? "").length) throw new DOMException("full", "QuotaExceededError");
+      setItem.call(this, key, value);
+    });
+    expect(await act_(result, "disable")).toEqual({ kind: "off" });
+    calls = [];
+    installFetch(statusWith(serverSub({ registered: false })));
+    expect(await act_(result, "refresh")).toEqual({ kind: "off" });
+    expect(called("/api/push/subscribe")).toBe(false);
+  });
+
+  it("removes a row the server still has under a stored Off", async () => {
+    localStorage.setItem("aoe.push.wanted", "0");
+    currentSub!.unsubscribe.mockResolvedValue(false);
+    installFetch({ unsubscribe: 500, ...statusWith(serverSub()) });
+    const { result } = await mountAndSettle();
+    expect(result.current.state).toEqual({ kind: "enabled", problem: "Server returned 500" });
+    installFetch(statusWith(serverSub()));
+    expect(await act_(result, "refresh")).toEqual({ kind: "off" });
+    expect(localStorage.getItem("aoe.push.wanted")).toBe("0");
+    expect(called("/api/push/subscribe")).toBe(false);
+  });
+
+  it("leaves an Off from another tab when the answer to Enable comes after it", async () => {
+    noSubscription();
+    const { result } = await mountAndSettle();
+    const real = fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/subscribe")) localStorage.setItem("aoe.push.wanted", "0");
+      return real(input, init);
+    });
+    await act_(result, "enable");
+    expect(localStorage.getItem("aoe.push.wanted")).toBe("0");
+  });
+
+  it.each([
+    { answer: 0, stored: "1", state: { kind: "enabled" } }, // the server took it, its answer was lost
+    { answer: 422, stored: "0", state: { kind: "off" } },
+  ])("keeps the choice of an Enable after Off, answer $answer", async ({ answer, stored, state }) => {
+    localStorage.setItem("aoe.push.wanted", "0");
+    noSubscription();
+    const { result } = await mountAndSettle();
+    installFetch({ subscribe: answer || 200 });
+    const real = fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await real(input, init);
+      if (!answer && String(input).endsWith("/subscribe")) throw new Error("offline");
+      return response;
+    });
+    expect((await act_(result, "enable")).kind).toBe("error");
+    expect(localStorage.getItem("aoe.push.wanted")).toBe(stored);
+    installFetch(statusWith(serverSub()));
+    expect(await act_(result, "refresh")).toEqual(state);
+    expect(called("/api/push/unsubscribe")).toBe(false);
+  });
+
   it.each([
     ["key-mismatch", "The push service rejected this device's key. Enable notifications again."],
     ["gone", "This device's subscription has expired. Enable notifications again."],
@@ -805,6 +878,38 @@ describe("usePushSubscription shared state and stale writes", () => {
     expect(called("/api/push/subscribe")).toBe(false);
     expect(result.current.health).toBe("not-wanted");
     expect(result.current.state).toEqual({ kind: "off" });
+  });
+
+  it("stays off when a status from before the removal arrives after it", async () => {
+    const { result } = await mountAndSettle();
+    currentSub!.unsubscribe.mockResolvedValue(false);
+    localStorage.setItem("aoe.push.wanted", "t");
+    installFetch(statusWith(serverSub()));
+    const real = fetch;
+    const held: Record<string, () => void> = {};
+    // Holds the first removal and the second status until the test lets them go.
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await real(input, init);
+      const name = String(input).split("/").at(-1)!;
+      const nth = calls.filter((u) => u.includes(`/${name}`)).length;
+      if (`${name} ${nth}` === "unsubscribe 1" || `${name} ${nth}` === "status 2")
+        await new Promise<void>((r) => (held[name] = r));
+      return response;
+    });
+    const removing = result.current.refresh();
+    await flush();
+    const late = result.current.refresh();
+    await flush();
+    held.unsubscribe!();
+    await act(() => removing);
+    expect(localStorage.getItem("aoe.push.wanted")).toBe("0");
+    held.status!();
+    await act(() => late);
+    expect(result.current.state).toEqual({ kind: "off" });
+
+    installFetch(statusWith(serverSub({ registered: false })));
+    expect(await act_(result, "refresh")).toEqual({ kind: "off" });
+    expect(called("/api/push/subscribe")).toBe(false);
   });
 
   it("converges two mounted consumers and ignores a conflicting action in flight", async () => {

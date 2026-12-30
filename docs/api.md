@@ -36,6 +36,16 @@ Read-only mode (`aoe serve --read-only`) blocks write endpoints
 with `403 read_only`. Read endpoints work normally. `POST /api/push/unsubscribe` also stays
 allowed, so that a device can end its own notifications.
 
+## Push subscriptions
+
+`POST /api/push/subscribe` answers `410 Gone` for an address that its push service no longer takes, as
+long as the keys are the same. Sending the saved body again does not help: drop the subscription on the device,
+make a new one with fresh keys and send that. `GET /api/push/status` takes the address to ask about in
+the `X-Aoe-Push-Endpoint` header. For the owner, `subscription.p256dh` is the public key that aoe
+encrypts with; otherwise it is `null`. If it is not the device's own key, send the subscription
+again. `POST /api/push/unsubscribe` takes `endpoint` and optionally the subscription's `keys`. With them a
+device can end its notifications also after its login or access token changed.
+
 ## Device sign-in
 
 A new device signs in with a one-time code that a signed-in browser or the TUI shows; see

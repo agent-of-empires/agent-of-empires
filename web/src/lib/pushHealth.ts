@@ -100,7 +100,8 @@ const WANTED_KEY = "aoe.push.wanted";
 /** `turning-off` lasts until the server has let this device go, also across a reload or a restart. */
 export type PushIntent = "on" | "off" | "turning-off";
 
-const STORED: Record<PushIntent, string> = { on: "1", off: "0", "turning-off": "turning-off" };
+// One character each, so a full storage still takes a new intent over the old one.
+const STORED: Record<PushIntent, string> = { on: "1", off: "0", "turning-off": "t" };
 
 /** Null when this device was never asked, or asked before intent was recorded. */
 export function readPushIntent(): PushIntent | null {
@@ -108,6 +109,7 @@ export function readPushIntent(): PushIntent | null {
   return (Object.keys(STORED) as PushIntent[]).find((intent) => STORED[intent] === stored) ?? null;
 }
 
-export function writePushIntent(intent: PushIntent): void {
-  safeSetItem(WANTED_KEY, STORED[intent]);
+/** False when storage refused it, so the intent before still counts. */
+export function writePushIntent(intent: PushIntent): boolean {
+  return safeSetItem(WANTED_KEY, STORED[intent]);
 }

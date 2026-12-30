@@ -16,7 +16,7 @@ export type PushState =
   | { kind: "off" }
   | { kind: "asking" }
   | { kind: "subscribing" }
-  /** `problem`: why turning off failed. */
+  /** `problem`: why turning off failed, empty when there is nothing to add. */
   | { kind: "enabled"; problem?: string }
   | { kind: "sending-test" }
   | { kind: "disabling" }
@@ -195,17 +195,19 @@ async function refresh() {
     if (!live()) return;
     if (!status.enabled) return publish(gen, { state: { kind: "disabled-by-server" }, health: "unknown" });
     const intent = readPushIntent();
-    if (intent === "turning-off") {
+    const registered = status.subscription?.registered === true;
+    // A row under a stored Off is one to remove, never a reason to turn on again.
+    if (intent === "off" && registered) writePushIntent("turning-off");
+    if (intent === "turning-off" || (intent === "off" && registered)) {
       const removal = turnOff(sub);
       registration = Promise.all([registration, removal.catch(() => {})]);
       const problem = await removal.then(() => null, messageOf);
       const state: PushState = problem === null ? { kind: "off" } : { kind: "enabled", problem };
       return publish(gen, { health: "not-wanted", state: perm === "denied" ? { kind: "denied" } : state });
     }
-    // Subscriptions made before intent was recorded count as wanted. The app's keys alone do not, nor
-    // does what the browser kept when it was turned off.
-    const known = status.subscription?.registered === true || (intent === null && !inPhoneApp());
-    const wanted = intent === "on" || (perm === "granted" && !!sub && known);
+    // Subscriptions made before intent was recorded count as wanted. The app's keys alone do not.
+    const known = registered || !inPhoneApp();
+    const wanted = intent === "on" || (intent === null && perm === "granted" && !!sub && known);
     if (wanted) writePushIntent("on");
     let next = classifyPushHealth({
       wanted,
@@ -306,16 +308,21 @@ async function enable() {
       registered = false;
     }
     sub ??= await device.subscribe(public_key);
+    // Before the server can know the device: its answer can get lost, or come after an Off from another tab.
+    const wasOn = readPushIntent() === "on";
+    writePushIntent("on");
     // Also refreshes the server-side origin after the dashboard moved (#1188).
     const subscribeResp = await postPush("subscribe", sub.body);
     if (!subscribeResp.ok) {
       // Don't keep a subscription the server has no record of, nor drop one that still works.
-      if (!registered) await (inPhoneApp() ? removeAppDevice(sub) : sub.unsubscribe()).catch(() => {});
+      if (!registered) {
+        const dropped = inPhoneApp() ? removeAppDevice(sub).then(() => true) : sub.unsubscribe();
+        if ((await dropped.catch(() => false)) && !wasOn) writePushIntent("off");
+      }
       return publish(gen, {
         state: { kind: "error", message: `Server returned ${subscribeResp.status} on subscribe` },
       });
     }
-    writePushIntent("on");
     publish(gen, { health: "healthy", state: { kind: "enabled" } });
   } catch (e) {
     publish(gen, { state: errorState(e) });
@@ -327,7 +334,11 @@ async function enable() {
 async function disable() {
   const gen = beginAction();
   if (gen === null) return;
-  writePushIntent("turning-off");
+  // An Off that can't be kept would be undone by the next refresh.
+  if (!writePushIntent("turning-off")) {
+    publish(gen, { state: { kind: "enabled", problem: "" } });
+    return endAction(gen);
+  }
   publish(gen, { health: "not-wanted", state: { kind: "disabling" } });
   try {
     await registration;

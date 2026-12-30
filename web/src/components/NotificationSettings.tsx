@@ -91,13 +91,13 @@ function StatusRow({ state }: { state: ReturnType<typeof usePushSubscription>["s
     case "subscribing":
       return <p className="text-sm text-text-secondary">Registering device...</p>;
     case "enabled":
-      if (state.problem) {
+      if (state.problem !== undefined) {
         return (
           <div className="text-sm text-status-error">
             <p>
               Notifications could not be turned off, so this device may still get them. Press Turn off to try again.
             </p>
-            <p className="mt-1 text-text-dim">{state.problem}</p>
+            {state.problem && <p className="mt-1 text-text-dim">{state.problem}</p>}
           </div>
         );
       }
