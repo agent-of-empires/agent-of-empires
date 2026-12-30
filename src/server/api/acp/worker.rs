@@ -8,6 +8,7 @@ use crate::acp::protocol::{
     SwitchProviderRequest, SwitchProviderResponse,
 };
 use crate::acp::state::StartupCause;
+use crate::acp::version_probe::{core_pins, AcpLaunches, PathLaunch};
 use crate::server::acp_events::{RetryOrigin, RetryStartingGuard};
 use crate::server::acp_reconciler::{
     discard_restart_continuation, install_rate_limit_continuation, prepare_restart_continuation,
@@ -43,6 +44,23 @@ pub struct SpawnAcpResponse {
     pub session_id: String,
     pub agent: String,
     pub status: &'static str,
+}
+
+/// Only the request knows an agent or model the row does not store, so the launch is marked and
+/// an automatic restart leaves it running.
+fn launch_env(
+    env: Vec<EnvPair>,
+    picks: [(Option<&str>, Option<&str>); 2],
+) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = env.into_iter().map(|p| (p.key, p.value)).collect();
+    let unstored = picks
+        .iter()
+        .any(|(requested, stored)| requested.is_some() && requested != stored)
+        || env.iter().any(|(key, _)| key == "AOE_AGENT_MODEL");
+    if unstored {
+        env.push(("AOE_REQUEST_ONLY".into(), "1".into()));
+    }
+    env
 }
 
 fn not_structured_response() -> Response {
@@ -240,11 +258,13 @@ pub async fn spawn_acp(
             namespace: Some(state.profile_namespace.clone()),
         }),
         additional_dirs: req.additional_dirs,
-        provider_env: req
-            .provider_env
-            .into_iter()
-            .map(|p| (p.key, p.value))
-            .collect(),
+        provider_env: launch_env(
+            req.provider_env,
+            [
+                (req.agent.as_deref(), instance.agent_name.as_deref()),
+                (req.model.as_deref(), instance.agent_model.as_deref()),
+            ],
+        ),
         model: req.model.or_else(|| instance.agent_model.clone()),
         ..spawn_request_for(&instance, agent.clone(), sandbox_info)
     };
@@ -299,6 +319,8 @@ pub async fn spawn_acp(
     };
     drop(exclusion);
     if let Some(reservation) = reservation {
+        // A launch the user asked for may start over, as it could before an MCP reload.
+        crate::acp::mcp_stamp::McpStamp::release_reload(&request.session_id);
         if let Err(e) = state.acp_supervisor.spawn_inner(request, reservation).await {
             if let Some(starting) = starting {
                 starting.fail(&agent, &e);
@@ -748,11 +770,13 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
             namespace: Some(state.profile_namespace.clone()),
         }),
         additional_dirs: req.additional_dirs,
-        provider_env: req
-            .provider_env
-            .into_iter()
-            .map(|p| (p.key, p.value))
-            .collect(),
+        provider_env: launch_env(
+            req.provider_env,
+            [
+                (req.agent.as_deref(), instance.agent_name.as_deref()),
+                (req.model.as_deref(), instance.agent_model.as_deref()),
+            ],
+        ),
         model: req.model.or_else(|| instance.agent_model.clone()),
         ..spawn_request_for(&instance, agent.clone(), sandbox_info)
     };
@@ -833,6 +857,8 @@ async fn restart_acp_inner(state: Arc<AppState>, id: String, req: SpawnAcpReques
         None => RetryStartingGuard::begin(&state, &id, origin, reservation.lease().epoch()).await,
     };
     drop(exclusion);
+    // A launch the user asked for may start over, as it could before an MCP reload.
+    crate::acp::mcp_stamp::McpStamp::release_reload(&request.session_id);
     match state.acp_supervisor.spawn_inner(request, reservation).await {
         Ok(()) => {
             abandon.armed = false;
@@ -1267,6 +1293,30 @@ fn acp_agent_entries(
         .collect();
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     entries
+}
+
+/// `GET /api/acp/launches`: how this Daemon starts each agent it finds on `PATH`, whatever
+/// the operator policy permits, and the version of each adapter it installs.
+pub async fn list_acp_launches(State(state): State<Arc<AppState>>) -> Response {
+    let registry = state.acp_supervisor.registry_snapshot().await;
+    let launches = tokio::task::spawn_blocking(move || {
+        let path_tools = registry
+            .agents
+            .iter()
+            .filter_map(|(id, row)| Some((id.clone(), PathLaunch::of(&row.spec)?)))
+            .collect();
+        AcpLaunches {
+            path_tools,
+            core_pins: core_pins(),
+        }
+    });
+    match launches.await {
+        Ok(launches) => Json(launches).into_response(),
+        Err(e) => {
+            tracing::error!(target: "http.api.acp", "looking up what agents launch failed: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 /// `GET /api/acp/option-catalog`: config options each agent last advertised.
@@ -1850,6 +1900,30 @@ pub async fn switch_acp_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pick_only_the_request_knows_marks_the_launch() {
+        for (key, model, marked) in [
+            (None, None, false),
+            (None, Some("stored"), false),
+            (None, Some("other"), true),
+            (Some("AOE_AGENT_MODEL"), None, true),
+        ] {
+            let env = key.map(|key: &str| EnvPair {
+                key: key.into(),
+                value: "m".into(),
+            });
+            let env = launch_env(
+                env.into_iter().collect(),
+                [(None, None), (model, Some("stored"))],
+            );
+            assert_eq!(
+                env.iter().any(|(key, _)| key == "AOE_REQUEST_ONLY"),
+                marked,
+                "{key:?} {model:?}"
+            );
+        }
+    }
 
     async fn durable_stop_state(row: crate::session::Instance) -> Arc<AppState> {
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);

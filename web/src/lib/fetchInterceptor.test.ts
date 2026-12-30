@@ -397,12 +397,16 @@ describe("installFetchErrorToasts", () => {
 
   it.each<[string, Response, string, RequestInit | undefined, boolean, string | null]>([
     ["an /api 5xx", json(503, {}), "/api/projects", undefined, false, "Server error 503 from /api/projects"],
+    ["a query string", json(500, {}), "/api/projects?q=x", undefined, false, "Server error 500 from /api/projects"],
     ["a 5xx while the server is known down", json(500, {}), "/api/projects", undefined, true, null],
     ["a non-/api 5xx", json(500, {}), "/static", undefined, false, null],
     // Every view that loads suggestions shows its own error.
     ["the suggestions snapshot", json(500, {}), "/api/suggestions", undefined, false, null],
     ["plugin discovery", json(503, {}), "/api/plugins/discover?q=x", undefined, false, null],
+    ["a page's search", json(504, {}), "/api/plugins/acme.a/pages/p/search?q=x", undefined, false, null],
     ["the About watch", json(503, {}), "/api/about", undefined, false, null],
+    ["the key for notifications", json(500, {}), "/api/push/vapid-public-key", undefined, false, null],
+    ["turning notifications off", json(500, {}), "/api/push/unsubscribe", { method: "POST" }, false, null],
     ["a refused Daemon restart", json(500, {}), "/api/daemon/restart", { method: "POST" }, false, null],
     ["the speech server's models", json(502, {}), "/api/speech/models", undefined, false, null],
     [
@@ -447,6 +451,7 @@ describe("installFetchErrorToasts", () => {
 
   it.each<[string, Error, string, boolean, string | null, RequestInit?]>([
     ["an /api failure", new TypeError("Failed to fetch"), "/api/projects", false, networkToast],
+    ["a query string", new TypeError("Failed to fetch"), "/api/projects?q=x", false, networkToast],
     ["a known-down server", new TypeError("Failed to fetch"), "/api/projects", true, null],
     ["the sessions poll, which raises the banner", new TypeError("Failed to fetch"), "/api/sessions", false, null],
     ["the suggestions snapshot", new TypeError("Failed to fetch"), "/api/suggestions", false, null],

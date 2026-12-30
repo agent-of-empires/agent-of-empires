@@ -22,6 +22,14 @@ use crate::util::truncate_id;
 pub struct Session {
     name: String,
 }
+
+struct NativeSwitchClient {
+    name: String,
+    condition: String,
+    origin: String,
+    origin_condition: String,
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error(
     "aoe-input-refused: the terminal changed, its input is off, or tmux synchronize-panes is on"
@@ -68,6 +76,10 @@ impl PaneEnvMutation {
 /// the web daemon and the native TUI read and write the same state.
 const SIZE_OWNER_OPT: &str = "@aoe_size_owner";
 const SIZE_OWNER_HB_OPT: &str = "@aoe_size_owner_hb";
+
+/// Whether every link of a window is in its own tmux session or group. Each group member links
+/// it; any extra winlink lengthens the comma-joined list.
+pub(super) const OWN_LINKS: &str = "#{==:#{n:window_linked_sessions_list},#{?session_grouped,#{n:session_group_list},#{n:session_name}}}";
 
 pub(crate) enum VtPipeScope<'a> {
     Grid,
@@ -597,11 +609,13 @@ impl Session {
             extra_env,
             container_env,
             scope,
+            crate::daemon::PromptOrigin::Unknown,
             std::process::Command::spawn,
         )
     }
 
     /// The scope is frozen and durably recorded by the caller before physical pane birth.
+    /// `client` is the one that created the Session; the agent starts with its theme.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_with_pane_spawn(
         &self,
@@ -612,6 +626,7 @@ impl Session {
         extra_env: &[PaneEnvMutation],
         container_env: &[(String, String)],
         scope: Option<&crate::process::systemd::ScopePrefix>,
+        client: crate::daemon::PromptOrigin,
         spawn: impl FnOnce(&mut std::process::Command) -> std::io::Result<std::process::Child>,
     ) -> Result<Option<crate::session::LegacyToolObservation>> {
         if self.exists_live() {
@@ -647,10 +662,12 @@ impl Session {
         );
 
         let config = super::tmux_option_config(profile);
+        let view = super::theme_background::view_of(client);
 
         // Forward the host desktop env so agents and browsers they open reach it.
-        let mut protected_env =
-            launch_script_env(crate::session::environment::inherited_host_env(profile));
+        let mut protected_env = launch_script_env(
+            crate::session::environment::inherited_host_env_in(profile, view),
+        );
         let mut tmux_env: Vec<(&str, &str)> = Vec::new();
         for mutation in extra_env {
             let key = mutation.key();
@@ -674,7 +691,10 @@ impl Session {
         }
 
         let mut env_file = EphemeralEnvFile::create(&protected_env, container_env)?;
-        let wrapped_command = env_file.wrap_command(command, scope)?;
+        let target = format!("={}:", self.name);
+        let command =
+            command.map(|command| super::theme_background::launch_line(&target, view) + command);
+        let wrapped_command = env_file.wrap_command(command.as_deref(), scope)?;
         let mut args = build_create_args(
             &self.name,
             working_dir,
@@ -690,7 +710,6 @@ impl Session {
                 "#{session_id}|#{pane_id}|#{pane_pid}|#{pid}|#{socket_path}".to_owned(),
             ],
         );
-        let target = format!("={}:", self.name);
         append_session_setup_args(&mut args, &target, &config, None);
         crate::tmux::append_session_kind_args(&mut args, &target, crate::tmux::SessionKind::Agent);
         if let Some(source) = extra_env.iter().find_map(|mutation| match mutation {
@@ -856,11 +875,15 @@ impl Session {
     }
 
     pub fn attach(&self) -> Result<()> {
-        self.attach_if(|| Ok(()))
+        self.attach_if(false, || Ok(()))
     }
 
-    /// [`Self::attach`], unless `check` fails. It runs right before the client starts.
-    pub fn attach_if(&self, check: impl FnOnce() -> Result<()>) -> Result<()> {
+    /// Attach after `check` passes. Guarded attaches only refresh literal, non-AoE names.
+    pub fn attach_if(
+        &self,
+        guard_environment: bool,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         if !self.exists() {
             bail!("Session does not exist: {}", self.name);
         }
@@ -877,15 +900,30 @@ impl Session {
             false
         };
         let mut command = crate::tmux::tmux_command();
-        if switch_existing {
-            command.args(["switch-client", "-t", &target]);
+        let verb = if switch_existing {
+            "switch-client"
         } else {
             // An inherited TMUX without a caller client must not block a fresh client.
-            command
-                .args(["attach-session", "-t", &target])
-                .env_remove("TMUX")
-                .env_remove("TMUX_PANE");
+            command.env_remove("TMUX").env_remove("TMUX_PANE");
+            "attach-session"
+        };
+        if guard_environment {
+            let [refresh, preserve] = Self::attach_commands(verb, &InputPane::word(&target));
+            command.args([
+                "if-shell",
+                "-t",
+                &target,
+                "-F",
+                Self::SAFE_ATTACH_ENV,
+                &refresh,
+                &preserve,
+            ]);
+        } else {
+            command.args([verb, "-t", &target]);
         }
+        command
+            .arg(";")
+            .args(super::theme_background::clear_args(&target));
         check()?;
         let status = command.status()?;
         if !status.success() {
@@ -898,6 +936,237 @@ impl Session {
             );
         }
 
+        Ok(())
+    }
+
+    // Older tmux formats cannot expose the full array. Check it in the attach command queue.
+    const SAFE_ATTACH_ENV: &str =
+        "#{&&:#{update-environment},#{==:#{m/r:(^| )AOE_|[^A-Za-z0-9_ ],#{update-environment}},0}}";
+
+    fn attach_commands(verb: &str, target_word: &str) -> [String; 2] {
+        [
+            format!("{verb} -t {target_word}"),
+            format!("{verb} -E -t {target_word}"),
+        ]
+    }
+
+    fn native_attach_scope(
+        receipt: &crate::daemon::TerminalAttachTarget,
+    ) -> Result<(String, String)> {
+        let (target, scope) = Self::input_scope(&receipt.pane)?;
+        let pid = receipt
+            .pane
+            .identity
+            .pane_pid
+            .context("terminal pane process is unknown")?;
+        anyhow::ensure!(
+            crate::process::process_birth_is_live(pid, &receipt.pane_birth)?,
+            InputTargetChanged
+        );
+        let marker = crate::tmux::env::AOE_INSTANCE_ID_KEY;
+        let id = Self::tmux_format_literal(&receipt.id);
+        // tmux 3.8 can silently decline to select a different pane while a modal pane is open.
+        let selectable = "#{||:#{==:#{window_modal_pane},},#{==:#{window_modal_pane},#{pane_id}}}";
+        Ok((
+            target,
+            format!("#{{&&:{scope},#{{&&:#{{==:#{{{marker}}},{id}}},{selectable}}}}}"),
+        ))
+    }
+
+    fn observe_attach_marker(receipt: &crate::daemon::TerminalAttachTarget) -> String {
+        format!(
+            "show-environment -h -t {} {}",
+            InputPane::word(&receipt.pane.identity.session_id),
+            crate::tmux::env::AOE_INSTANCE_ID_KEY,
+        )
+    }
+
+    pub fn verify_native_attach_target(
+        receipt: &crate::daemon::TerminalAttachTarget,
+    ) -> Result<()> {
+        let (target, condition) = Self::native_attach_scope(receipt)?;
+        let mut command = crate::tmux::tmux_query_command_for_socket(&receipt.pane.server.socket);
+        command.args([
+            "if-shell",
+            "-t",
+            &target,
+            "-F",
+            &condition,
+            &Self::observe_attach_marker(receipt),
+        ]);
+        let out = crate::tmux::TmuxCommandDeadline::new().run(&mut command)?;
+        anyhow::ensure!(
+            out.status.success()
+                && std::str::from_utf8(&out.stdout)?.trim_end()
+                    == format!("{}={}", crate::tmux::env::AOE_INSTANCE_ID_KEY, receipt.id),
+            InputTargetChanged
+        );
+        Ok(())
+    }
+
+    fn native_switch_client(
+        server: &crate::session::TmuxServerIdentity,
+    ) -> Result<Option<NativeSwitchClient>> {
+        if !crate::tmux::utils::inside_tmux() {
+            return Ok(None);
+        }
+        let context = std::env::var("TMUX").context("Could not read the caller's tmux server.")?;
+        let (socket, pid) = super::tmux_server_context(&context)
+            .context("Could not verify the caller's tmux server.")?;
+        if (socket, pid) != (server.socket.as_str(), server.pid) {
+            return Ok(None);
+        }
+        let pane = std::env::var("TMUX_PANE").context("Could not read the caller's tmux pane.")?;
+        anyhow::ensure!(
+            crate::tmux::utils::is_pane_id(&pane),
+            "Could not verify the caller's tmux pane."
+        );
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        let mut command = crate::tmux::tmux_query_command_for_socket(socket);
+        command.args([
+            "display-message",
+            "-p",
+            "-t",
+            &pane,
+            "-F",
+            &format!(
+                "#{{pane_id}}|#{{pid}}|{OWN_LINKS}|#{{session_attached}}|#{{session_id}}|\
+                 #{{client_name}}|#{{client_pid}}|#{{client_session}}|#{{L:1}}|#{{client_flags}}"
+            ),
+        ]);
+        let out = deadline.run(&mut command)?;
+        let observed = std::str::from_utf8(&out.stdout)?.trim_end();
+        let prefix = format!("{pane}|{pid}|");
+        let mut origin = observed
+            .strip_prefix(&prefix)
+            .filter(|_| out.status.success())
+            .context("Could not verify the caller's tmux pane.")?
+            .splitn(4, '|');
+        let (Some(source), Some(attached), Some(session_id), Some(client)) =
+            (origin.next(), origin.next(), origin.next(), origin.next())
+        else {
+            bail!("Could not verify the caller's tmux pane.");
+        };
+        anyhow::ensure!(
+            source == "1",
+            "The caller's pane is linked outside a tmux session group. Attach from outside tmux."
+        );
+
+        // display-message uses tmux's best client for the pane's session.
+        // Tmux can report a client from another session if this one is detached.
+        if attached == "0" {
+            return Ok(None);
+        }
+        let mut fields = client.rsplitn(5, '|');
+        let (Some(flags), Some(proof), Some(session), Some(pid), Some(name)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            bail!("Could not verify the caller's tmux client.");
+        };
+        let pid = pid
+            .parse::<u32>()
+            .context("Could not verify the caller's tmux client.")?;
+        anyhow::ensure!(
+            !name.is_empty(),
+            "Could not verify the caller's tmux client."
+        );
+        anyhow::ensure!(
+            !flags.split(',').any(|flag| flag == "active-pane"),
+            "This tmux client chooses its own active pane. Attach from outside tmux."
+        );
+        anyhow::ensure!(
+            !proof.is_empty() && proof.bytes().all(|byte| byte == b'1'),
+            "This tmux version cannot verify a client switch. Attach from outside tmux."
+        );
+        let name_literal = Self::tmux_format_literal(name);
+        let session = Self::tmux_format_literal(session);
+        let same = format!(
+            "#{{&&:#{{==:#{{client_name}},{name_literal}}},#{{&&:#{{==:#{{client_pid}},{pid}}},#{{==:#{{client_session}},{session}}}}}}}"
+        );
+        // switch-client selects the window's shared pane, not a client's private pane.
+        let shared_pane = "#{==:#{m:*active-pane*,#{client_flags}},0}";
+        let caller_pane = Self::tmux_format_literal(&pane);
+        let caller_session = Self::tmux_format_literal(session_id);
+        let origin_identity = format!(
+            "#{{&&:#{{==:#{{session_id}},{caller_session}}},#{{==:#{{pane_id}},{caller_pane}}}}}"
+        );
+        let origin_owner = format!("#{{&&:#{{==:#{{session_name}},{session}}},{OWN_LINKS}}}");
+        Ok(Some(NativeSwitchClient {
+            name: InputPane::word(name),
+            condition: format!("#{{==:#{{L:#{{?#{{&&:{same},{shared_pane}}},1,}}}},1}}"),
+            origin: format!("{session_id}:.{pane}"),
+            origin_condition: format!("#{{&&:{origin_identity},{origin_owner}}}"),
+        }))
+    }
+
+    pub fn attach_to_observed(receipt: &crate::daemon::TerminalAttachTarget) -> Result<()> {
+        let server = &receipt.pane.server;
+        let mut command = super::tmux_client_command(Some(("-S", server.socket.as_ref())));
+        let caller = Self::native_switch_client(server)?;
+        let (target, condition) = Self::native_attach_scope(receipt)?;
+        let target_word = InputPane::word(&target);
+        let refuse = "display-message -p aoe-attach-refused";
+        let clear = super::theme_background::clear_args(&target)
+            .map(|word| InputPane::word(&word))
+            .join(" ");
+        let native = |verb: &str| {
+            let [refresh, preserve] = Self::attach_commands(verb, &target_word);
+            format!(
+                "if-shell -t {target_word} -F {} {} {} ; {clear}",
+                InputPane::quoted(Self::SAFE_ATTACH_ENV),
+                InputPane::quoted(&refresh),
+                InputPane::quoted(&preserve),
+            )
+        };
+        if let Some(caller) = caller {
+            let client_condition = caller.condition;
+            let condition = format!("#{{&&:{condition},{client_condition}}}");
+            let handoff = format!(
+                "if-shell -t {target_word} -F {} {} {}",
+                InputPane::quoted(&condition),
+                InputPane::quoted(&native(&format!("switch-client -c {}", caller.name))),
+                InputPane::quoted(refuse),
+            );
+            command.args([
+                "if-shell",
+                "-t",
+                &caller.origin,
+                "-F",
+                &caller.origin_condition,
+                &handoff,
+                refuse,
+            ]);
+        } else {
+            command.env_remove("TMUX").env_remove("TMUX_PANE").args([
+                "if-shell",
+                "-t",
+                &target,
+                "-F",
+                &condition,
+                &native("attach-session"),
+                refuse,
+            ]);
+        }
+        let output = command
+            .stdin(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .output()
+            .context("Could not run tmux to attach.")?;
+        anyhow::ensure!(
+            !String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line == "aoe-attach-refused"),
+            InputTargetChanged
+        );
+        std::io::stdout().write_all(&output.stdout)?;
+        anyhow::ensure!(
+            output.status.success(),
+            "tmux could not attach to the selected pane."
+        );
         Ok(())
     }
 
@@ -2526,6 +2795,12 @@ impl Session {
             "set-option",
             "-t",
             &target,
+            super::theme_background::HOLDER_OPTION,
+            owner_id,
+            ";",
+            "set-option",
+            "-t",
+            &target,
             opt,
             owner_id,
             ";",
@@ -2558,8 +2833,14 @@ impl Session {
         let condition = Self::owner_pair_condition(opt, hb_opt, observed.0, observed.1);
         let owner_id = Self::tmux_command_string_literal(owner_id);
         let target = Self::tmux_command_string_literal(&format!("={}:", self.name));
+        let holder = if opt == SIZE_OWNER_OPT {
+            let option = super::theme_background::HOLDER_OPTION;
+            format!("set-option -t {target} {option} {owner_id} ; ")
+        } else {
+            String::new()
+        };
         let replace = format!(
-            "set-option -t {target} {opt} {owner_id} ; set-option -t {target} {hb_opt} {heartbeat} ; display-message -p aoe-owner-replaced"
+            "{holder}set-option -t {target} {opt} {owner_id} ; set-option -t {target} {hb_opt} {heartbeat} ; display-message -p aoe-owner-replaced"
         );
         let mut command = crate::tmux::tmux_command();
         command.args([
@@ -3676,7 +3957,7 @@ impl<'a> InputPane<'a> {
 
     /// Quote for command parsing only. `if-shell` branches and `-F` conditions nest
     /// without a format pass between the levels, so `#` must not be doubled.
-    fn quoted(word: &str) -> String {
+    pub(super) fn quoted(word: &str) -> String {
         Session::tmux_command_format_string(word)
     }
 

@@ -40,6 +40,9 @@ const PROFILE_FLAGS: [keyof PluginAgentProfile, string][] = [
 const CARD_KINDS = ["execute", "read", "edit", "delete", "search", "fetch", "think"] as const;
 const TITLE_KINDS = ["skill", "workflow"] as const;
 
+// Quoted, so a value holding ", " cannot read as two.
+const quotedList = (values: string[]) => values.map((value) => JSON.stringify(value)).join(", ");
+
 function profileDetails(profile: PluginAgentProfile): string[] {
   const flags = PROFILE_FLAGS.filter(([key]) => profile[key]).map(([, label]) => label);
   const details = [`profile: ${flags.length > 0 ? flags.join(", ") : "no capabilities"}`];
@@ -64,9 +67,7 @@ function profileDetails(profile: PluginAgentProfile): string[] {
   }
   if (profile.free_text_options) {
     const { selected, labels } = profile.free_text_options;
-    // Quoted, so a label holding ", " cannot read as two.
-    const quoted = labels.map((label) => JSON.stringify(label)).join(", ");
-    details.push(`profile free-text options (highlighted by ${JSON.stringify(selected)}): ${quoted}`);
+    details.push(`profile free-text options (highlighted by ${JSON.stringify(selected)}): ${quotedList(labels)}`);
   }
   if (profile.sign_in) {
     const { command, api_key_env, sandbox_command } = profile.sign_in;
@@ -82,6 +83,11 @@ function profileDetails(profile: PluginAgentProfile): string[] {
   }
   if (profile.use_agent_wording != null) {
     details.push(`profile use agent wording: ${profile.use_agent_wording ? "on" : "off"}`);
+  }
+  if (profile.startup_banner) {
+    const { gate, lines } = profile.startup_banner;
+    const when = gate != null ? ` (when the text matches ${JSON.stringify(gate)})` : "";
+    details.push(`profile startup banner lines dropped before auto-naming${when}: ${quotedList(lines)}`);
   }
   const onOff = (on: boolean) => (on ? "on" : "off");
   const execution = [
@@ -159,9 +165,24 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
             : `flags ${launch.resume.existing} / ${launch.resume.new_session}`;
       details.push(`resume: ${resume}`);
     }
-    if (launch.capture) {
+    if (launch.startup_turns) {
+      const turns = launch.startup_turns;
+      const tables: string[] = [];
+      for (const [label, list] of [
+        ["value options", turns.value_options],
+        ["optional value options", turns.optional_value_options],
+        ["switches", turns.switches],
+      ] as const) {
+        if (list?.length) tables.push(`${label}: ${list.map(displayAgentText).join(", ")}`);
+      }
       details.push(
-        `capture: ${launch.capture.backend} (host ${launch.capture.host}, sandbox ${launch.capture.sandbox})`,
+        tables.length > 0 ? `startup turns: ${tables.join("; ")}` : "startup turns: positional words are turns",
+      );
+    }
+    if (launch.capture) {
+      const deprecated = launch.capture.backend === "omp" ? " (deprecated)" : "";
+      details.push(
+        `capture: ${launch.capture.backend}${deprecated} (host ${launch.capture.host}, sandbox ${launch.capture.sandbox})`,
       );
     }
     if (launch.host_only) details.push("host only");

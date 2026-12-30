@@ -834,15 +834,12 @@ fn wrap_native_container_command(
     ))
 }
 
-fn declared_options_of(
+fn startup_turns_of(
     agent: &crate::agents::AgentDef<'_>,
-) -> crate::session::capture::DeclaredOptions {
-    let owned = |list: &[&str]| list.iter().map(|flag| (*flag).to_owned()).collect();
-    let argv = agent.managed_argv_table();
-    crate::session::capture::DeclaredOptions {
-        switches: owned(argv.switches),
-        value_options: owned(argv.value_options),
-    }
+) -> Option<crate::session::capture::StartupTurnOptions> {
+    agent
+        .startup_turns
+        .map(crate::session::capture::StartupTurnOptions::from)
 }
 
 impl Instance {
@@ -1234,7 +1231,7 @@ impl Instance {
             let mut handoff_prior = None;
             let (execution, unpinned) = self.resolve_launch_routing().map_err(refuse)?;
             if let Some(execution) = execution.as_ref() {
-                handoff_prior = self.hand_off_prime_fork_parent(execution)?;
+                handoff_prior = self.hand_off_fork_parent(execution)?;
                 if validate_target {
                     self.validate_conversation_target(
                         &execution.binding,
@@ -1430,19 +1427,17 @@ impl Instance {
             .map(use_agent)
     }
 
-    /// The options this launch's agent declares, which the OMP relaunch classifier must not
-    /// guess about: a switch takes no value, a value option takes the next word.
-    pub fn declared_options(&self) -> crate::session::capture::DeclaredOptions {
-        self.effective_agent(declared_options_of)
-            .unwrap_or_default()
+    /// The options this launch's agent declares for its startup turns, which the relaunch
+    /// classifier must not guess about: a switch takes no value, a value option takes the
+    /// next word.
+    pub fn startup_turns(&self) -> Option<crate::session::capture::StartupTurnOptions> {
+        self.effective_agent(startup_turns_of).flatten()
     }
 
-    /// Whether this launch follows OMP's argv contract, keyed on its argv grammar. Only
-    /// such a launch reads a positional word as a turn, so only it strips one or owes a
-    /// replacement.
-    pub fn launches_omp_argv(&self) -> bool {
-        self.effective_agent(super::execution::follows_omp_argv_contract)
-            .unwrap_or(false)
+    /// Whether this launch's agent reads a positional word as a startup turn. Only such a
+    /// launch strips one or owes a replacement.
+    pub fn declares_startup_turns(&self) -> bool {
+        self.startup_turns().is_some()
     }
 
     /// The stored command with a positional startup prompt removed, for a relaunch that
@@ -1456,16 +1451,14 @@ impl Instance {
             return supplied;
         }
         let stripped = self.effective_agent(|agent| {
-            super::execution::follows_omp_argv_contract(agent)
-                .then(|| {
-                    crate::session::capture::strip_startup_prompt(
-                        &supplied,
-                        agent.binary,
-                        self.command_delivered_turns.as_deref(),
-                        &declared_options_of(agent),
-                    )
-                })
-                .flatten()
+            agent.startup_turns.and_then(|turns| {
+                crate::session::capture::strip_startup_prompt(
+                    &supplied,
+                    agent.binary,
+                    self.command_delivered_turns.as_deref(),
+                    &crate::session::capture::StartupTurnOptions::from(turns),
+                )
+            })
         });
         stripped.flatten().unwrap_or(supplied)
     }
@@ -1496,13 +1489,13 @@ impl Instance {
     /// conversation that already received it. With `extra_args_delivered_turns` set, only
     /// those leading words drop.
     fn launch_extra_args(&self, selected_command: Option<&str>) -> String {
-        if !self.launches_omp_argv() || !self.conversation_state().replays_startup_prompt() {
+        if !self.declares_startup_turns() || !self.conversation_state().replays_startup_prompt() {
             return self.extra_args.clone();
         }
         let Ok(command) = shell_words::split(&self.launch_command_from(selected_command)) else {
             return self.extra_args.clone();
         };
-        let declared = self.declared_options();
+        let declared = self.startup_turns().unwrap_or_default();
         let Some(stripped) = crate::session::capture::strip_startup_messages(
             &command,
             &self.extra_args,

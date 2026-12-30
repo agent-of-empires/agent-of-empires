@@ -199,6 +199,44 @@ fn store_transcript_needs_api_75_and_one_shape() {
 }
 
 #[test]
+fn startup_turns_need_api_75_and_disjoint_option_lists() {
+    let body = |tables: &str| {
+        format!(
+            "[[agent_integrations]]\ntool = \"example\"\ncommand = \"example\"\n\
+             [agent_integrations.launch.startup_turns]\n{tables}\n"
+        )
+    };
+    let valid = "value_options = [\"--model\"]\noptional_value_options = [\"--resume\"]\nswitches = [\"--yolo\"]";
+    let manifest = parse(75, &body(valid));
+    let turns = manifest.agent_integrations[0]
+        .launch
+        .as_ref()
+        .unwrap()
+        .startup_turns
+        .as_ref()
+        .unwrap();
+    assert_eq!(turns.value_options, ["--model"]);
+    assert_eq!(turns.optional_value_options, ["--resume"]);
+    assert_eq!(turns.switches, ["--yolo"]);
+    let overlap = "value_options = [\"--model\"]\nswitches = [\"--model\"]";
+    for (api, tables, expected) in [
+        (74, valid, "launch.startup_turns requires api_version >= 75"),
+        (75, overlap, "declares an option in more than one list"),
+        (
+            75,
+            "switches = [\"--bad option\"]",
+            "startup_turns.switches",
+        ),
+    ] {
+        let errors = invalid(api, &body(tables));
+        assert!(
+            errors.iter().any(|e| e.contains(expected)),
+            "{expected}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn preassign_capture_needs_api_62_flag_pair_and_extension_sidecar() {
     let body = |resume: &str, backend: &str| {
         format!(
@@ -1368,6 +1406,44 @@ fn agent_profile_help_needs_api_74_and_is_bounded() {
 }
 
 #[test]
+fn agent_profile_startup_banner_needs_api_75_and_is_bounded() {
+    let with = |banner: &str| {
+        PROFILE.replace(
+            "todos = true\n",
+            &format!("todos = true\nstartup_banner = {banner}\n"),
+        )
+    };
+    let lines = |n: usize| format!("{{ lines = [{}] }}", vec!["\"a\""; n].join(", "));
+    let ok = with("{ lines = [\"^[│╭]\"] }");
+    parse(75, &ok);
+    parse(75, &with(&lines(32)));
+    parse(
+        75,
+        &with(&format!("{{ lines = [\"{}\"] }}", "a".repeat(256))),
+    );
+    let unset =
+        serde_json::to_value(aoe_plugin_api::agent_integration::AgentProfileDeclaration::default())
+            .unwrap();
+    assert!(unset.get("startup_banner").is_none());
+    let errors = invalid(74, &ok);
+    let want = "startup_banner requires api_version >= 75";
+    assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
+    let mut cases = vec![(lines(0), "startup_banner"), (lines(33), "startup_banner")];
+    for bad in ["", "(unclosed", "a\\u001b", &"é".repeat(129)] {
+        cases.push((format!("{{ lines = [\"{bad}\"] }}"), "startup_banner.lines"));
+        let gated = format!("{{ gate = \"{bad}\", lines = [\"a\"] }}");
+        cases.push((gated, "startup_banner.gate"));
+    }
+    for (banner, want) in cases {
+        let errors = invalid(75, &with(&banner));
+        assert!(
+            errors.iter().any(|e| e.contains(want)),
+            "{banner}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn agent_profile_is_validated() {
     let with = |extra: &str| PROFILE.replace("todos = true\n", &format!("todos = true\n{extra}\n"));
     let with_regex = |regex: &str| {
@@ -2249,7 +2325,7 @@ fn acp_declaration_rejects_bad_fields() {
         ("command = \"bin/proxy\"", "command = \"\"", "proxy.command"),
         ("protocol_version = 2", "protocol_version = 3", "protocol_version"),
         ("primitive_schema_version = 3", "primitive_schema_version = 0", "primitive_schema_version"),
-        ("primitive_schema_version = 3", "primitive_schema_version = 5", "primitive_schema_version"),
+        ("primitive_schema_version = 3", "primitive_schema_version = 6", "primitive_schema_version"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \"^1.2.3\"", "upstream_pin"),
         ("upstream_pin = \"1.2.3\"", "upstream_pin = \">=1.2\"", "upstream_pin"),
         ("package_dir = \"adapter\"", "package_dir = \"../adapter\"", "package_dir"),
@@ -2390,6 +2466,7 @@ fn a_capability_is_gated_on_its_version() {
         ("speech.input", 74),
         ("suggestions.read", 75),
         ("suggestions.write", 75),
+        ("search.provide", 75),
     ] {
         let body = format!("capabilities = [\"{capability}\"]\n");
         let errors = invalid(version - 1, &body);

@@ -138,7 +138,7 @@ pub const TOOL_PRESENTATION_OMIT_ARG_MAX: usize = 48;
 
 /// The only `compat.capability_min_versions` key the host enforces: it floors `_session/steering`.
 pub const ACP_STEERING_CAPABILITY: &str = "steering";
-pub const ACP_PRIMITIVE_SCHEMA_VERSION: u32 = 4;
+pub const ACP_PRIMITIVE_SCHEMA_VERSION: u32 = 5;
 
 /// How a plugin supplies an agent's ACP adapter and proxy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -322,6 +322,8 @@ pub const AGENT_DISPLAY_NAME_MAX: usize = 40;
 pub const AGENT_PROFILE_LIST_MAX: usize = 32;
 pub const AGENT_PROFILE_STRING_MAX: usize = 128;
 pub const AGENT_PROFILE_REGEX_MAX: usize = 256;
+/// Bytes a profile regex may compile to.
+pub const AGENT_PROFILE_REGEX_SIZE_MAX: usize = 1 << 20;
 pub const AGENT_FREE_TEXT_LABELS_MAX: usize = 8;
 pub const AGENT_FREE_TEXT_SELECTED_MAX: usize = 4;
 pub const AGENT_MCP_TITLE_SEPARATOR_MAX: usize = 4;
@@ -380,6 +382,50 @@ pub struct AgentProfileDeclaration {
     pub sign_in: Option<AgentSignInDeclaration>,
     /// Hints shown for a startup error whose message contains `match`, ignoring case.
     pub startup_error_hints: Vec<AgentStartupErrorHint>,
+    /// The banner dropped from a terminal capture before auto-naming. Requires API 75. Left out
+    /// when unset, since an older Client refuses a preview with a field it does not know.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_banner: Option<AgentStartupBannerDeclaration>,
+}
+
+/// An agent's startup banner, as regexes matched ignoring case.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentStartupBannerDeclaration {
+    /// Nothing is dropped unless the captured text matches this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<String>,
+    /// Leading lines that match any of these are dropped.
+    pub lines: Vec<String>,
+}
+
+/// The compiled patterns of a startup banner.
+pub struct StartupBannerMatcher {
+    pub gate: Option<regex::Regex>,
+    pub lines: regex::RegexSet,
+}
+
+impl AgentStartupBannerDeclaration {
+    /// The compiled patterns, or the name of the field that does not compile.
+    pub fn matcher(&self) -> Result<StartupBannerMatcher, &'static str> {
+        let gate = self
+            .gate
+            .as_deref()
+            .map(|gate| {
+                regex::RegexBuilder::new(gate)
+                    .case_insensitive(true)
+                    .size_limit(AGENT_PROFILE_REGEX_SIZE_MAX)
+                    .build()
+            })
+            .transpose()
+            .map_err(|_| "gate")?;
+        let lines = regex::RegexSetBuilder::new(&self.lines)
+            .case_insensitive(true)
+            .size_limit(AGENT_PROFILE_REGEX_SIZE_MAX)
+            .build()
+            .map_err(|_| "lines")?;
+        Ok(StartupBannerMatcher { gate, lines })
+    }
 }
 
 /// How a user signs an agent in.
@@ -813,6 +859,11 @@ pub struct AgentLaunchDeclaration {
     /// means a bundled or the host's generic table, not "accept anything".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_argv: Option<ManagedArgvDeclaration>,
+    /// Requires API 75: the agent reads bare positional words as startup turns.
+    /// Present makes positional words turns; absent means the agent has none.
+    /// A takeover without this table keeps its bundled fallback's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_turns: Option<AgentStartupTurnsDeclaration>,
     /// Requires API 75: how the agent forks a conversation. Absent means a
     /// bundled agent's own fork, else no fork.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -892,6 +943,24 @@ pub const MANAGED_ARGV_LIST_MAX: usize = 64;
 /// Bytes per `managed_argv` token.
 pub const MANAGED_ARGV_TOKEN_MAX: usize = 64;
 
+/// How an agent's command-line options consume words, so the host can find
+/// the bare positional startup turns among them. Unknown long options fail
+/// open and consume a following non-flag word.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentStartupTurnsDeclaration {
+    /// Options whose value is the next word, even a flag-shaped one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_options: Vec<String>,
+    /// Options whose value is optional: the next word is theirs unless it
+    /// starts with `-`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional_value_options: Vec<String>,
+    /// Options that take no value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switches: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentYoloDeclaration {
@@ -941,6 +1010,9 @@ pub enum AgentCaptureBackend {
     Kimi,
     Pi,
     PrimeAgent,
+    /// Deprecated: kept for manifests that still ask for it; the bundled OMP
+    /// fallback still launches through it. New declarations use
+    /// `extension_sidecar`, a store declaration and `startup_turns`.
     Omp,
 }
 

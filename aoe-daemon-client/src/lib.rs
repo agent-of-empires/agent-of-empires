@@ -85,6 +85,7 @@ enum ErrorDetails {
     Default,
     SetBase,
     GuardedTerminalRestart,
+    TerminalAttach,
 }
 
 /// Failure from constructing or calling a [`DaemonClient`].
@@ -256,6 +257,7 @@ fn daemon_status_message(status: StatusCode, code: Option<ApiErrorCode>, body: &
         Some(ApiErrorCode::PluginTerminalFailed) => rejection_message(body)
             .unwrap_or_else(|| "The plugin's program did not start; check the Daemon logs".into()),
         Some(ApiErrorCode::PluginTerminalNotFound) => "No installed plugin has this page any more".into(),
+        Some(ApiErrorCode::PluginLinkInvalid) => "This page can't open that link".into(),
         Some(ApiErrorCode::PluginInactive) => "The plugin is off or needs approval".into(),
         Some(ApiErrorCode::SessionNotRunning) => rejection_message(body)
             .unwrap_or_else(|| "The program in this pane is not running".into()),
@@ -591,6 +593,26 @@ impl DaemonClient {
         self.request_json(self.http.post(url).json(body)).await
     }
 
+    /// `GET /api/plugins/{id}/pages/{page_id}/search`: what the page's plugin finds for `text`.
+    pub async fn search_plugin_page(
+        &self,
+        plugin_id: &str,
+        page_id: &str,
+        text: &str,
+    ) -> Result<PluginSearchResults, DaemonClientError> {
+        let path = format!(
+            "plugins/{}/pages/{}/search",
+            transport::path_segment(plugin_id)?,
+            transport::path_segment(page_id)?
+        );
+        let url = self
+            .sessions_url
+            .join(&path)
+            .map_err(|_| DaemonClientError::Transport)?;
+        self.request_json(self.http.get(url).query(&[("q", text)]))
+            .await
+    }
+
     /// `POST /api/home-terminal`: start the home terminal's first shell, or find the running one.
     pub async fn open_home_terminal(
         &self,
@@ -684,6 +706,26 @@ impl DaemonClient {
             transport::path_segment(session_id)?
         );
         self.request_mutation(self.http.post(url), epoch).await
+    }
+
+    pub async fn terminal_attach_target(
+        &self,
+        query: &TerminalAttachQuery,
+        epoch: &str,
+    ) -> Result<TerminalAttachTarget, DaemonClientError> {
+        let url = format!("{}/terminal-attach", self.sessions_url);
+        let response = self
+            .request_response_with_peer(
+                self.http
+                    .get(url)
+                    .query(query)
+                    .header(RUNTIME_EPOCH_HEADER, epoch),
+                None,
+                ErrorDetails::TerminalAttach,
+            )
+            .await?;
+        validate_receipt_epoch(response.headers(), epoch)?;
+        decode_json(response).await
     }
 
     /// Prepare the agent pane; apply the receipt snapshot before using its target.
@@ -1659,6 +1701,28 @@ impl DaemonClient {
         let status = response.status();
         if !status.is_success() {
             let code = ApiErrorCode::from_headers(status, response.headers(), false);
+            if details == ErrorDetails::TerminalAttach {
+                let (body, truncated) = if self.is_unix()
+                    && !self.authenticated()
+                    && matches!(
+                        code,
+                        Some(
+                            ApiErrorCode::SessionNotRunning
+                                | ApiErrorCode::SurfaceUnavailable
+                                | ApiErrorCode::LaunchIndeterminate
+                        )
+                    ) {
+                    self.read_error_body(&mut response).await?
+                } else {
+                    (String::new(), false)
+                };
+                return Err(DaemonClientError::Status {
+                    status,
+                    code,
+                    body,
+                    truncated,
+                });
+            }
             if matches!(
                 code,
                 Some(

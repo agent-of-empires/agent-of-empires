@@ -32,8 +32,19 @@ diagnostics omit login and elevation response bodies, which can reflect secrets.
 Native HTTP operation deadlines cover connection, headers, and the complete body
 stream with one absolute budget, including explicit longer operation timeouts.
 
-Read-only mode (`aoe serve --read-only`) blocks every write endpoint
-with `403 read_only`. Read endpoints work normally.
+Read-only mode (`aoe serve --read-only`) blocks write endpoints
+with `403 read_only`. Read endpoints work normally. `POST /api/push/unsubscribe` also stays
+allowed, so that a device can end its own notifications.
+
+## Push subscriptions
+
+`POST /api/push/subscribe` answers `410 Gone` for an address that its push service no longer takes, as
+long as the keys are the same. Sending the saved body again does not help: drop the subscription on the device,
+make a new one with fresh keys and send that. `GET /api/push/status` takes the address to ask about in
+the `X-Aoe-Push-Endpoint` header. For the owner, `subscription.p256dh` is the public key that aoe
+encrypts with; otherwise it is `null`. If it is not the device's own key, send the subscription
+again. `POST /api/push/unsubscribe` takes `endpoint` and optionally the subscription's `keys`. With them a
+device can end its notifications also after its login or access token changed.
 
 ## Device sign-in
 
@@ -107,14 +118,16 @@ daemon-wide bearer keeps working unchanged. A session credential has the same
 authority as the daemon-wide bearer on `/mcp`: `list_sessions` is not scoped to the
 caller, so one session can list every session.
 
-With `[mcp] enabled`, every Session AoE launches under an agent that expands
-`${VAR}` in MCP entries (Claude Code, `claude` and `claude-code`) gets an `aoe`
-entry pointing at `/mcp`, unless a server already holds that key. It carries a
-second credential, derived from the same secret but distinct from the one above:
+With `[mcp] enabled`, every Session AoE launches under an agent that takes a
+credential by reference in MCP entries (Claude Code, `claude` and `claude-code`,
+and OMP, `omp`) gets an `aoe` entry pointing at `/mcp`, unless a server already
+holds that key. It carries a second credential, derived from the same secret but
+distinct from the one above:
 `hex(HMAC-SHA256(secret, "aoe-scoped-mcp-v1" ‖ len(session_id) ‖ session_id))`,
-sent with `X-AoE-Session`, by reference (`Authorization: Bearer ${AOE_PLUGIN_MCP_CRED_<id>}`),
-so the value lives in the agent's environment and not on its command line. Like
-the one above it works only while the session is neither archived nor trashed.
+sent with `X-AoE-Session`, by reference (`Authorization: Bearer ${AOE_PLUGIN_MCP_CRED_<id>}`
+for Claude Code, the bare `AOE_PLUGIN_MCP_CRED_AUTH_<id>` for OMP), so the value lives in
+the agent's environment and not on its command line. Like the one above it works
+only while the session is neither archived nor trashed.
 Unlike it, this one passes the passphrase login, from any source, on exactly
 `/mcp`, so a Session works under `--auth=passphrase` and `--behind-proxy`. Anyone
 holding the value can use it that way, including through a tunnel, which is why
@@ -547,17 +560,28 @@ manifest. A completed command returns `200 OK` with `stdout`, `stderr` and
 for limits and context. Read-only allows discovery but not invocation.
 CityHall mode refuses both. No elevation is required.
 
-## Plugin terminal views
+## Plugin pages
 
 `POST /api/plugins/{id}/pages/{page_id}/terminal` opens the [terminal view](plugin-api.md#terminal-view)
 of a plugin's page. The body is `{}` or `{"size": {"cols": 120, "rows": 40}}`; the answer is
-`{"tmux_session": "…", "status": "created"}`, or `"exists"` when it still runs. With
+`{"tmux_session": "…", "status": "created", "input_pane": {…}}`, or `"exists"` when it still runs. With
 `"only_if_running": true` it starts nothing and answers 409 `session_not_running` when the program has
-ended; `/ensure`, `/terminal`, `/container-terminal` and `/tools/ensure` of a session take the same
-field. Errors, as
-`AoE-Error-Code` too: 403 `local_owner_required` for any caller but the Daemon's owner on its Unix
+ended; `/ensure`, `/terminal`, `/container-terminal` and `/tools/ensure` of a session take the same field.
+`"link"` is what the page should show; its plugin gets it once the view is open. The answer has
+`"link_refused": true` when the plugin didn't take it within 2 seconds; the view is open then too. Without
+`input_pane` the program isn't running, and the plugin did not get the link. Errors, as `AoE-Error-Code`
+too: 400 `invalid_link`, 403 `local_owner_required` for any caller but the Daemon's owner on its Unix
 socket, 403 `read_only` and `cityhall_mode`, 404 `plugin_terminal_not_found`, 409 `plugin_inactive` when the
 plugin is off or not approved, and 500 `terminal_failed`.
+
+`GET /api/plugins/{id}/pages/{page_id}/search?q=` asks the page's plugin what it finds for `q`,
+and answers `{ total, results }` as in
+[Search in the command palette](plugin-api.md#search-in-the-command-palette). A `q` of
+fewer than two characters finds nothing, and so does a page that its setting hides, or whose setting can't
+be read. Other failures have the statuses and codes of a [provider call](plugin-api.md#provider-calls-api_version--30),
+such as 404 `provider_call_undeclared` for a page without `search`, 502 `provider_rejected` for an answer
+without a `results` list, and 504 `provider_timeout` after 2 seconds or the call's shorter `timeout_ms`. With `--read-only`, where no plugin runs,
+every search answers 503 `no_host`, and in CityHall mode 403.
 
 ## Plugin lifecycle
 
@@ -810,6 +834,43 @@ response is `201 {"ok": true}` with the mutation receipt headers.
 
 Nothing is written when a request is refused. Without `sessions`, an empty Group
 is created; `aoe group create` does this.
+
+## PATCH /api/groups
+
+Move a Group, with every Group and Session under it, to another path or
+profile. The body is
+
+```json
+{
+  "source": { "profile": "default", "path": "work/api" },
+  "target": { "profile": "default", "path": "work/backend" },
+  "expected_session_ids": ["<session id>"]
+}
+```
+
+`expected_session_ids` is optional: the ids of every Session in the source
+profile whose group path is the source path or under it, trashed, archived and
+hidden ones included, not only the ones on screen. When it is present and the
+Sessions under that path differ, the move is refused. Whether or not it is sent, the
+Daemon reads the Sessions to move once before it takes its locks and again
+under them, and refuses a move whose Sessions changed in between. The response
+is `200 {"ok": true}` with the mutation receipt headers.
+
+| Status | `AoE-Error-Code` | Meaning |
+| --- | --- | --- |
+| `400` | | A path is empty, a project header, or not a valid label. |
+| `403` | `read_only` | The Daemon runs `--read-only`. |
+| `403` | `cityhall_mode` | CityHall mode and the move changes profile. |
+| `403` | | CityHall mode and a Session under the Group is not in Structured view. |
+| `404` | | A profile does not exist, or, in a move within one profile without a non-empty `expected_session_ids`, the source Group does not exist. |
+| `409` | `group_membership_changed` | The Sessions under the source Group are not the ones named (a missing source Group with a non-empty list included), or changed before the move committed. |
+| `409` | | The target Group exists, a moved Session would duplicate one in the target profile, a Session is being created or deleted, or, in a move to another profile without a non-empty `expected_session_ids`, the source Group does not exist. |
+| `500` | | The move failed after it started, with the runtime still healthy. |
+| `503` | | The runtime is not healthy, before the move or after it failed. |
+
+Nothing is written when a request is refused with a `4xx` status. A `500` or
+`503` can come after the move was written in full or in part, so read the
+Groups again before retrying.
 
 ## GET /api/sessions
 
@@ -1242,6 +1303,17 @@ can change the folder at launch, and so is a source with that hook and no record
 folder. These refusals are `400 fork_unsupported` for `fork_from` and
 `409 fork_unsupported` for `fork_session_id`, except that a new profile that maps
 a sandboxed fork's `tool` to another agent returns `400` for both.
+
+A Terminal view fork of a sandboxed Claude session with `"sandbox": true` is
+sandboxed, with the source's image, extra env and hook env. Leave
+`sandbox_image`, `extra_env` and `hook_env` out: any of them returns `400
+fork_unsupported`. So do a `tool` other than the source's, a `path` other than
+the source's folder, `worktree_enabled`, `worktree_branch`, `scratch`, and a
+source whose sandbox store hasn't moved to its own folder yet, whose
+conversation is waiting to be reset or isn't stored on this machine. So does
+`"sandbox": true` on a fork of a host Claude session. The conversation is copied
+during the create, which returns `400 fork_unsupported` and creates no session
+if the copy fails. Without `"sandbox": true` the fork runs on the host.
 
 The `acp_can_fork` field of `GET /api/sessions` says whether a Structured view
 session's ACP adapter forks, independently of terminal
@@ -2172,6 +2244,48 @@ agent and provider at delivery time.
 
 Saved prompts live in the session store. Builds that predate the feature can
 drop them when rewriting that store. See [Downgrading](upgrading.md#downgrading).
+
+## CLI Terminal session attach
+
+`aoe session attach` requires a local Daemon that advertises
+`cli_terminal_attach: true`. `GET /api/sessions/terminal-attach` takes
+`identifier` and `profile` (empty for the Daemon's default) and requires the
+current `AoE-Runtime-Epoch` header. The Daemon resolves the selector and
+returns an epoch-bound target for an existing, running Terminal pane. It
+does not start a Session, run launch hooks or attach a tmux client.
+`409 attach_selection_busy` means no Session has been selected yet. The
+CLI briefly retries only that refusal, on the same Daemon and epoch.
+Once a Session is selected, the Daemon tries again for up to one second
+while a lock it needs is taken, and checks the Session anew each time. If
+the lock stays taken, it answers `409 lifecycle_locked`. The CLI does not
+retry that.
+
+The Daemon checks the profile and runtime epoch at admission. The CLI asks
+tmux to check the server PID and the session and pane IDs on the admitted
+socket in the same command queue as the attach. It never falls back to a
+pane or session name. Attach refuses a stopped Session, a dead pane, an
+unconfirmed launch, an ambiguous selector, a remote or unreachable Daemon,
+and read-only or CityHall mode. It does not read Sessions from disk.
+A Terminal Session left running by `archive --no-kill` stays archived.
+A live pane can be attached even if its agent has returned to a shell.
+
+Inside tmux, attach switches the selected source session's most recently
+active client, including in session groups. If that client has a private
+active pane, run attach from outside tmux. Attach refuses when a modal
+pane prevents selecting the admitted pane.
+
+Tmux refreshes the session environment, including `SSH_AUTH_SOCK` when
+configured, if it can show that `update-environment` contains only literal
+names outside `AOE_*`. Patterns, AoE metadata names, and older tmux
+versions that cannot display the full list skip the refresh. This protects
+the hidden environment used to identify the pane and capture conversations.
+
+This guarantees the exact pane, not a particular process incarnation inside
+it. Process birth is checked before the native command. At the handoff,
+tmux checks liveness and PID, but cannot distinguish a same-pane respawn
+that reuses the same PID. A foreground command change alone does not
+replace the pane. The Daemon owns conversation capture; detaching the
+client does not stop it.
 
 ## CLI Terminal session stop
 

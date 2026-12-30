@@ -1217,14 +1217,8 @@ fn test_typed_tilde_path_finds_the_registered_projects_overrides() {
     assert!(dialog.worktree_enabled, "worktree override via ~ path");
 }
 
-#[test]
-fn terminal_fork_hides_structured_despite_structured_default() {
-    let mut dialog = single_tool_dialog();
-    dialog.structured_default = true;
-    dialog.set_structured_capable(true);
-    dialog.apply_structured_default();
-    assert!(dialog.structured_enabled);
-    dialog.set_fork_from(crate::session::ForkSeed::Terminal {
+fn terminal_fork_seed() -> crate::session::ForkSeed {
+    crate::session::ForkSeed::Terminal {
         parent: Box::new(crate::session::ConversationBinding {
             session_id: "parent".into(),
             execution: Some(crate::session::ExecutionBinding {
@@ -1241,9 +1235,68 @@ fn terminal_fork_hides_structured_despite_structured_default() {
         }),
         child_session_id: "child".into(),
         unattributed_parent_agent: None,
-    });
+        source_image: None,
+    }
+}
+
+#[test]
+fn terminal_fork_hides_structured_despite_structured_default() {
+    let mut dialog = single_tool_dialog();
+    dialog.structured_default = true;
+    dialog.set_structured_capable(true);
+    dialog.apply_structured_default();
+    assert!(dialog.structured_enabled);
+    dialog.set_fork_from(terminal_fork_seed());
     assert!(!dialog.structured_capable);
     assert!(!dialog.structured_enabled);
+}
+
+#[test]
+#[serial_test::serial]
+fn a_fork_that_keeps_its_sandbox_ignores_the_dialogs_own_settings() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    crate::session::update_config(|config| {
+        config.sandbox.enabled_by_default = false;
+        config.worktree.enabled = true;
+    })
+    .unwrap();
+    let mut dialog = single_tool_dialog();
+    dialog.docker_available = true;
+    dialog.set_fork_from(terminal_fork_seed());
+    dialog.keep_fork_sandboxed();
+    dialog.extra_env = vec!["OWN=1".into()];
+    dialog.extra_env_overridden = true;
+    dialog.hook_env.entries = vec!["OWN=1".into()];
+    let data = submitted(dialog.build_submit_result());
+    assert!(data.sandbox && data.sandbox_image.is_empty());
+    assert!(data.extra_env.is_empty() && data.hook_env.is_empty());
+
+    dialog.reload_config_defaults();
+    focus(&mut dialog, |fields| fields.sandbox);
+    dialog.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+    assert!(!dialog.sandbox_config_mode);
+    let data = submitted(dialog.build_submit_result());
+    assert!(data.sandbox && !data.worktree_enabled);
+}
+
+#[test]
+#[serial_test::serial]
+fn a_fork_left_on_the_host_without_a_runtime_stays_in_its_folder() {
+    let temp_home = tempfile::tempdir().expect("temp home");
+    let _home = crate::session::test_support::isolate_home(temp_home.path());
+    crate::session::update_config(|config| config.worktree.enabled = true).unwrap();
+    let mut dialog = single_tool_dialog();
+    dialog.docker_available = false;
+    dialog.worktree_enabled = true;
+    dialog.set_fork_from(terminal_fork_seed());
+    dialog.keep_fork_sandboxed();
+    let data = submitted(dialog.build_submit_result());
+    assert!(!data.sandbox && !data.worktree_enabled);
+
+    dialog.reload_config_defaults();
+    let data = submitted(dialog.build_submit_result());
+    assert!(!data.sandbox && !data.worktree_enabled, "after a reload");
 }
 
 /// A structured fork's child must run the ACP `session/fork` handshake, so the

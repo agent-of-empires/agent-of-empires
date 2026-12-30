@@ -134,10 +134,10 @@ test.describe("Sidebar project pin/unpin", () => {
     const toggle = page.getByTestId("sidebar-projects-toggle");
     // The section names what it holds, with a count only while folded.
     await expect(toggle).toContainText("Projects, no sessions");
-    await expect(toggle).toHaveAttribute("aria-expanded", "true");
-    await expect(toggle).not.toContainText("(1)");
-    await expect(page.getByTestId("sidebar-project-row").filter({ hasText: "repo-b" })).toBeVisible();
-    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
     await expect(toggle).toContainText("(1)");
+    await toggle.click();
+    await expect(page.getByTestId("sidebar-project-row").filter({ hasText: "repo-b" })).toBeVisible();
+    await expect(toggle).not.toContainText("(1)");
   });
 });

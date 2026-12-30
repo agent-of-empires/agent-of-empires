@@ -34,7 +34,12 @@ import type {
   SuggestionPresetEntry,
   SuggestionsSnapshot,
 } from "./types";
-import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
+import {
+  PROMPT_ORIGIN_HEADERS,
+  type AcpAttachment,
+  type ConfigOptionDescriptor,
+  type PromptAttachmentInput,
+} from "./acpTypes";
 import type { FreeTextOptions } from "./agentProfile";
 import type { LivePaneControl } from "./liveControl";
 import { homeShellClosed, homeShellPane, rememberHomeShell } from "./homeShells";
@@ -1120,6 +1125,11 @@ export interface PluginAgentLaunch {
     hook_disabling?: string[];
     hook_disabling_unless?: { option: string; contains: string }[];
   };
+  startup_turns?: {
+    value_options?: string[];
+    optional_value_options?: string[];
+    switches?: string[];
+  };
   fork?: { args: string };
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
   container_env?: Record<string, string>;
@@ -1165,6 +1175,7 @@ export interface PluginAgentProfile {
   use_agent_wording?: boolean | null;
   sign_in?: { command: string; api_key_env: string; sandbox_command?: string | null } | null;
   startup_error_hints?: { match: string; title: string; body: string; docs_url?: string | null }[];
+  startup_banner?: { gate?: string | null; lines: string[] } | null;
 }
 
 export interface PluginAcpDeclaration {
@@ -1491,6 +1502,10 @@ export interface PluginPage {
   capabilities: string[];
   /** The page takes the `?link=` value of its dashboard URL over the bridge. Absent on older daemons. */
   deep_link?: boolean;
+  /** The page's plugin answers the command palette's search. Absent on older daemons. */
+  search?: boolean;
+  /** The worker that answers it now, which another start names differently. Absent while none can. */
+  search_worker?: string;
   /** Where a wide screen lists the page. Absent on older daemons, which list every page in the header. */
   placement?: "header" | "sidebar";
   /** The page's `openSession` opens a split view with that session. Absent on older daemons. */
@@ -1501,6 +1516,30 @@ export interface PluginPage {
   hidden?: boolean;
   /** Changes when an update replaces the page's file. Absent on older daemons, or when the file can't be read. */
   revision?: string | null;
+}
+
+/** What a page's plugin found, best first; the Daemon has checked and cut it. */
+export interface PluginSearchResults {
+  /** How many the plugin has, which can be more than `results`. */
+  total: number;
+  results: {
+    title: string;
+    /** The page's `?link=` value. */
+    link: string;
+    detail?: string;
+    meta?: string;
+    status?: { text: string; tone?: PluginUiTone; icon?: string };
+    at?: string;
+  }[];
+}
+
+/** Null when the plugin gave no answer. */
+export function searchPluginPage(
+  pageUrl: string,
+  query: string,
+  signal?: AbortSignal,
+): Promise<PluginSearchResults | null> {
+  return fetchJson<PluginSearchResults>(`${pageUrl}/search?q=${encodeURIComponent(query)}`, { signal });
 }
 
 export interface PluginUiState {
@@ -2573,7 +2612,7 @@ export async function enqueueServerPrompt(
         name: a.name,
       })),
     },
-    { "X-Aoe-Prompt-Origin": "dashboard" },
+    PROMPT_ORIGIN_HEADERS,
   );
   request.signal = signal;
   return queueWrite<ServerQueuedPrompt | { id: string; delivered?: true; cleared?: true; delivery_unknown?: true }>(
@@ -3216,7 +3255,7 @@ export async function createSession(body: CreateSessionRequest): Promise<{
   failure?: CreateFailure;
 }> {
   try {
-    const res = await fetch("/api/sessions", jsonInit("POST", body));
+    const res = await fetch("/api/sessions", jsonInit("POST", body, PROMPT_ORIGIN_HEADERS));
     if (res.status === 409 && res.headers.get("aoe-error-code") === "creation_trust_changed") {
       return {
         ok: false,

@@ -171,10 +171,54 @@ fn resolved_profile_config(profile: Option<&str>) -> crate::session::config::Con
     )
 }
 
+/// Whether the session behind `scope` takes AoE's minted MCP credentials. A custom agent that
+/// runs its base adapter through `agent_detect_as` takes them as the base does, the same way a
+/// launch resolves it.
+fn takes_mcp_credentials(scope: &ToggleScope) -> bool {
+    let profile =
+        crate::session::config::effective_profile(scope.profile.as_deref().unwrap_or_default());
+    let config = match scope.local_config_path() {
+        Some(path) => {
+            crate::session::config::repo_config::resolve_config_with_repo_or_warn(&profile, path)
+        }
+        None => crate::session::config::profile_config::resolve_config_or_warn(&profile),
+    };
+    let adapter = crate::acp::pick_acp_agent_name(
+        &crate::acp::AgentRegistry::with_defaults(),
+        &config.session,
+        &config.acp,
+        &scope.agent,
+        None,
+    );
+    crate::acp::agent_profiles::resolve(&adapter)
+        .mcp_env_refs
+        .is_some()
+}
+
+thread_local! {
+    static UNREADABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SKIPPED: std::cell::RefCell<BTreeSet<String>> = const { std::cell::RefCell::new(BTreeSet::new()) };
+}
+
+/// Runs `load` and says whether a source failed to load, so its servers are missing rather
+/// than removed, and which native entries were skipped as malformed.
+pub(crate) fn noting_unreadable<T>(load: impl FnOnce() -> T) -> (T, bool, BTreeSet<String>) {
+    UNREADABLE.set(false);
+    SKIPPED.with_borrow_mut(BTreeSet::clear);
+    let out = load();
+    (out, UNREADABLE.replace(false), SKIPPED.take())
+}
+
+/// For a source outside this module that failed to load inside [`noting_unreadable`].
+pub(crate) fn mark_unreadable() {
+    UNREADABLE.set(true);
+}
+
 /// A broken source must never block a spawn: warn and contribute nothing.
 fn or_warn<T: Default>(result: Result<T>, source: &str) -> T {
     result.unwrap_or_else(|e| {
         warn!(target: "acp.mcp", error = %e, "failed to load {source} MCP config; contributing none from it");
+        UNREADABLE.set(true);
         T::default()
     })
 }
@@ -230,7 +274,10 @@ fn native_layer(
         native_config_override,
         cwd,
     )
-    .map(NativeRead::into_enabled);
+    .map(|read| {
+        SKIPPED.with_borrow_mut(|skipped| skipped.extend(read.skipped.iter().cloned()));
+        read.into_enabled()
+    });
     McpLayer {
         provenance: McpProvenance::AgentNative {
             agent: agent_key.to_string(),
@@ -531,9 +578,7 @@ fn rows_for(scope: &ToggleScope, listings: &[PluginListing]) -> Vec<ToggleRow> {
         }
     }
 
-    if !rows.contains_key(aoe_key)
-        && crate::acp::agent_profiles::resolve(&scope.agent).expands_mcp_env_refs
-    {
+    if !rows.contains_key(aoe_key) && takes_mcp_credentials(scope) {
         let mut r = row(aoe_key, ToggleRowKind::Builtin);
         if !r.enabled {
             r.shadowed_by = suppliers
@@ -1765,6 +1810,42 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A custom agent that runs its base adapter through `agent_detect_as` gets the built-in
+    /// `aoe` row the base gets, since a launch sends it the server. A tool no adapter serves
+    /// follows the configured default agent, as a launch does.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn toggle_rows_show_the_builtin_server_for_a_wrapper_of_an_agent_that_takes_credentials()
+    {
+        let (_home, _env) = set_tmp_home();
+        crate::session::update_config(|c| {
+            c.session
+                .agent_detect_as
+                .insert("work-omp".into(), "omp".into());
+        })
+        .unwrap();
+        let keys = |scope: ToggleScope| async move {
+            let rows = toggle_rows(scope).await.rows;
+            rows.into_iter().map(|r| r.key).collect::<Vec<_>>()
+        };
+        let mut omp_wrapper = scope(None, OwnedToggleLayers::default());
+        omp_wrapper.agent = "work-omp".into();
+        assert!(keys(omp_wrapper).await.iter().any(|k| k == "aoe"));
+
+        let mut opencode = scope(None, OwnedToggleLayers::default());
+        opencode.agent = "opencode".into();
+        assert!(!keys(opencode).await.iter().any(|k| k == "aoe"));
+
+        // A tool no adapter serves picks the configured default, as a launch does.
+        crate::session::update_config(|c| {
+            c.acp.default_agent = Some("opencode".into());
+        })
+        .unwrap();
+        let mut unsupported = scope(None, OwnedToggleLayers::default());
+        unsupported.agent = "work-other".into();
+        assert!(!keys(unsupported).await.iter().any(|k| k == "aoe"));
     }
 
     #[tokio::test]

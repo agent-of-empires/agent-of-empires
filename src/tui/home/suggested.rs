@@ -284,6 +284,7 @@ impl HomeView {
                     group: PaletteGroup::Actions,
                     keywords: vec!["open", "link", "source", "record", "browser", "session"],
                     hotkey: String::new(),
+                    state: None,
                     payload,
                 }
             })
@@ -299,6 +300,7 @@ impl HomeView {
             group: PaletteGroup::Actions,
             keywords: vec!["open", "link", "source", "browser"],
             hotkey: String::new(),
+            state: None,
             payload: PaletteAction::OpenLink(url?),
         })
     }

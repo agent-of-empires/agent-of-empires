@@ -19,6 +19,7 @@ describe("agentIntegrationDetails", () => {
         use_agent_wording: false,
         clear_aliases: ["/reset"],
         yolo_mode_id: "bypass",
+        startup_banner: { gate: "helper cli", lines: ["^\\s*[|]", "tips, news"] },
       },
     });
     expect(after).toEqual([
@@ -32,6 +33,7 @@ describe("agentIntegrationDetails", () => {
       "profile sign-in API key variable: TOOL_KEY",
       'profile startup error hint on "exploded": shows "t" with body "b", links to https://e.com/x',
       "profile use agent wording: off",
+      'profile startup banner lines dropped before auto-naming (when the text matches "helper cli"): "^\\\\s*[|]", "tips, news"',
       "profile execution (applies only to a featured or core plugin): clear aliases /reset; YOLO mode id bypass",
       "native replies: no",
     ]);
@@ -90,7 +92,7 @@ describe("agentIntegrationDetails", () => {
       "Session selectors, which pick the conversation instead of AoE: --continue",
       "Disables AoE session hooks: --bare, --setting-sources without user",
       "resume: flags --continue / --new",
-      "capture: omp (host pane_scoped, sandbox unsupported)",
+      "capture: omp (deprecated) (host pane_scoped, sandbox unsupported)",
       "host only",
       "install: install \\u{202e}now",
       "detection: native_only",
@@ -99,6 +101,27 @@ describe("agentIntegrationDetails", () => {
       'reply fallback: allow ["y"], deny [Escape], allow always [Enter]',
     ]);
     expect(displayAgentText("a\u202eb\u001b")).toBe("a\\u{202e}b\\u{1b}");
+  });
+
+  it("discloses declared startup-turn tables", () => {
+    expect(
+      agentIntegrationDetails({
+        tool: "agent",
+        launch: {
+          startup_turns: {
+            value_options: ["--model"],
+            optional_value_options: ["--plan"],
+            switches: ["--yolo"],
+          },
+        },
+      }),
+    ).toEqual([
+      "startup turns: value options: --model; optional value options: --plan; switches: --yolo",
+      "native replies: no",
+    ]);
+    expect(agentIntegrationDetails({ tool: "agent", launch: { startup_turns: {} } })[0]).toBe(
+      "startup turns: positional words are turns",
+    );
   });
 
   it("keeps one launch environment entry from reading as two", () => {

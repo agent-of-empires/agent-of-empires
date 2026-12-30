@@ -6,11 +6,15 @@ use crate::acp::state::Event;
 use agent_client_protocol::v1::schema::{
     CompactionStatus, ContentBlock, SessionUpdate, ToolCallContent, ToolCallStatus,
 };
+use std::collections::HashMap;
+use std::sync::Mutex;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tracing::trace;
 
 use super::raw_input::wakeup_event_from_raw;
 use super::update_events::{is_compact_completion, is_compact_failure, is_compact_start};
+use super::watchdog::OFF_PROTOCOL_WORK_GRACE_FLOOR;
 
 #[derive(Debug, Clone)]
 pub(crate) enum LifecycleSignal {
@@ -327,6 +331,64 @@ pub(super) fn detect_off_protocol_work_completed(
                 None
             }
         })
+}
+
+/// Tool calls whose background job has no reported end, for an agent that [reports background
+/// jobs](agent_profiles::AgentProfile::reports_background_jobs). Kept for the connection, not
+/// the turn: a job outlives a cancelled turn, and the agent holds the next one open for it
+/// without announcing it again. Keyed by tool call, since a call that spawns several jobs
+/// reports one state under a changing `jobId`.
+#[derive(Debug, Default)]
+pub(super) struct BackgroundJobs(Mutex<HashMap<String, Instant>>);
+
+impl BackgroundJobs {
+    /// `age` is how long ago the runner received the update: one queued while the daemon
+    /// was away does not start a fresh hold.
+    pub(super) fn observe(&self, update: &SessionUpdate, age: std::time::Duration) {
+        match update {
+            // omp sends usage only once a run has ended, which a running job forbids, and a
+            // job's end that fell between turns was never sent. A free model reports no cost.
+            SessionUpdate::UsageUpdate(_) => self.clear(),
+            SessionUpdate::ToolCallUpdate(u) => {
+                let Some(state) = u
+                    .fields
+                    .raw_output
+                    .as_ref()
+                    .and_then(|raw| raw.pointer("/details/async/state"))
+                else {
+                    return;
+                };
+                let mut jobs = self.0.lock().expect("background jobs mutex poisoned");
+                if state == "running" {
+                    let deadline =
+                        Instant::now() + OFF_PROTOCOL_WORK_GRACE_FLOOR.saturating_sub(age);
+                    if let Some(expires_at) = jobs.get_mut(&*u.tool_call_id.0) {
+                        *expires_at = deadline;
+                    } else {
+                        jobs.insert(u.tool_call_id.0.to_string(), deadline);
+                    }
+                } else {
+                    jobs.remove(&*u.tool_call_id.0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn running(&self) -> bool {
+        let mut jobs = self.0.lock().expect("background jobs mutex poisoned");
+        let now = Instant::now();
+        // A job can finish with no update between prompts; a new turn must not renew it.
+        jobs.retain(|_, expires_at| now < *expires_at);
+        !jobs.is_empty()
+    }
+
+    pub(super) fn clear(&self) {
+        self.0
+            .lock()
+            .expect("background jobs mutex poisoned")
+            .clear();
+    }
 }
 
 /// Wake signal from a non-failed `ScheduleWakeup` tool update. The initial
