@@ -12,7 +12,27 @@ pub fn run() -> Result<()> {
     for path in super::sessions_file::session_files(&crate::session::get_app_dir()?)? {
         migrate_file(&path)?;
     }
-    Ok(())
+    let app = crate::session::get_app_dir()?;
+    let root = crate::session::AnchoredDir::open(&app)?;
+    let _identity = crate::session::acquire_session_identity_lock()?;
+    super::v045_runner_scope_ownership::migrate_journal(&root, &app)
+}
+
+/// A pending purge can hold the only copy of its session's row.
+pub(crate) fn strip_purge_journal(journal: &mut Value) -> bool {
+    let Some(owners) = journal.get_mut("owners").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for owner in owners {
+        if let Some(row) = owner
+            .pointer_mut("/request/instance")
+            .and_then(Value::as_object_mut)
+        {
+            changed |= strip_row(row);
+        }
+    }
+    changed
 }
 
 fn migrate_file(path: &Path) -> Result<()> {
@@ -109,12 +129,12 @@ fn object<'a>(parent: &'a mut Object, key: &str) -> Option<&'a mut Object> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::session::Instance;
     use serde_json::json;
 
-    fn metadata() -> Value {
+    pub(crate) fn metadata() -> Value {
         json!({
             "layout": {"sessions": "/s", "managed_sessions": "/s", "terminal_sessions": "/t", "kind": "managed"},
             "launched_at_ms": 1, "launch_id": "l", "launch_marker": "m",
@@ -122,7 +142,7 @@ mod tests {
         })
     }
 
-    fn execution(capture: Value) -> Value {
+    pub(crate) fn execution(capture: Value) -> Value {
         json!({
             "launch_id": "l",
             "binding": {

@@ -103,7 +103,7 @@ mod v088_suggestion_link_displaced;
 mod v089_push_login_ids;
 mod v090_drop_event_sequence_index;
 mod v091_mcp_drift_stores;
-mod v092_retire_omp_capture_state;
+pub(crate) mod v092_retire_omp_capture_state;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]

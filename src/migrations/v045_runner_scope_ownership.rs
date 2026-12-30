@@ -157,7 +157,7 @@ pub(super) fn migrate_journal(root: &crate::session::AnchoredDir, app: &Path) ->
         )?;
         file.replace(&encoded)?;
         file.sync_parent()?;
-        tracing::info!(target: "migrations.v045", "Preserved unresolved legacy purge scope ownership");
+        tracing::info!(target: "migrations.v045", "Rewrote the pending purge journal in its current shape");
     }
     Ok(())
 }

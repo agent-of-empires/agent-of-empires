@@ -685,6 +685,8 @@ pub(crate) fn upcast_journal(
 ) -> Result<std::borrow::Cow<'_, [u8]>> {
     let mut value: serde_json::Value =
         serde_json::from_str(content).context("Reading pending purge ownership backup")?;
+    let stripped =
+        crate::migrations::v092_retire_omp_capture_state::strip_purge_journal(&mut value);
     match value.get("version").and_then(serde_json::Value::as_u64) {
         Some(3) => {
             if matches!(input, JournalInput::CompleteBackup) {
@@ -697,6 +699,11 @@ pub(crate) fn upcast_journal(
                         && owner.get("additional_protection").is_some()),
                     "Incomplete purge backup omits frozen cleanup request or protection"
                 );
+            }
+            if stripped {
+                let cleaned = serde_json::to_string(&value)?;
+                decode(Some(&cleaned))?;
+                return Ok(std::borrow::Cow::Owned(cleaned.into_bytes()));
             }
             decode(Some(content))?;
             return Ok(std::borrow::Cow::Borrowed(content.as_bytes()));
@@ -1617,6 +1624,104 @@ mod tests {
             .is_err());
             assert_eq!(std::fs::read(&target)?, original);
             assert_eq!(std::fs::read(checkout.join("sentinel"))?, b"retained");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_pending_purge_of_an_old_omp_session_survives_upgrade_and_restore() -> Result<()> {
+        use crate::migrations::v092_retire_omp_capture_state::tests::{execution, metadata};
+        use serde_json::{json, Value};
+        for (schema, version) in [("91", 3), ("44", 2)] {
+            let home = tempfile::tempdir()?;
+            let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+            let app = crate::session::get_app_dir()?;
+            initialize(&app)?;
+            let store = Storage::new_unwatched("default")?;
+            let purge = |title: &str| -> Result<String> {
+                let mut row = Instance::new(title, home.path().to_str().unwrap());
+                row.source_profile = "default".into();
+                row.view = crate::session::View::Terminal;
+                row.terminal_scopes = Some(Vec::new());
+                let request = DeletionRequest {
+                    session_id: row.id.clone(),
+                    instance: row.clone(),
+                    delete_worktree: false,
+                    delete_branch: false,
+                    delete_sandbox: false,
+                    force_delete: false,
+                    detach_hooks: true,
+                    keep_scratch: true,
+                };
+                let capture = PurgeCapture::new(&row)?;
+                let owner =
+                    PurgeOwner::record_plan(&store, &row, 0, Some(&request), None, capture)?;
+                Ok(owner.token().to_owned())
+            };
+            let token = purge("omp")?;
+            purge("other")?;
+
+            let target = app.join(FILE_NAME);
+            let marker = app.join(".schema_version");
+            let read =
+                || -> Result<Value> { Ok(serde_json::from_slice(&std::fs::read(&target)?)?) };
+            let with_capture = |journal: &Value, capture: Value| {
+                let mut journal = journal.clone();
+                journal["owners"][0]["request"]["instance"]["active_execution"] =
+                    execution(capture);
+                journal
+            };
+            let clean = with_capture(&read()?, Value::Null);
+            let mut old = with_capture(&clean, json!({"Omp": metadata()}));
+            old["version"] = json!(version);
+            old["owners"][0]["request"]["instance"]["omp_capture_generation"] = json!("g");
+            let old = serde_json::to_vec(&old)?;
+
+            // Not an unambiguous retired capture, so the evidence stays for repair.
+            let mixed = with_capture(&clean, json!({"Omp": null, "Hooks": "/hooks"}));
+            let mixed = serde_json::to_vec(&mixed)?;
+            std::fs::write(&target, &mixed)?;
+            std::fs::write(&marker, "91")?;
+            assert!(crate::migrations::run_migrations().is_err());
+            assert_eq!(std::fs::read(&target)?, mixed);
+            assert_eq!(std::fs::read(&marker)?, b"91");
+
+            std::fs::write(&target, &old)?;
+            assert!(recovery_plans().is_err());
+            std::fs::write(&marker, schema)?;
+            crate::migrations::run_migrations()?;
+            assert_eq!(read()?, clean, "from schema {schema}");
+            let migrated = std::fs::read(&target)?;
+            std::fs::write(&marker, "91")?;
+            crate::migrations::run_migrations()?;
+            assert_eq!(std::fs::read(&target)?, migrated);
+            let backups = super::super::migration_backups(&target)?;
+            assert_eq!(backups.len(), 1);
+            assert_eq!(std::fs::read(&backups[0].1)?, old);
+
+            assert_eq!(recovery_plans()?[0].token, token);
+            PurgeOwner::recover(&store, &token)?;
+            purge("later")?;
+            assert_eq!(protection(&store, None)?.len(), 3);
+
+            let transaction = crate::daemon::lifecycle::Transaction::acquire_blocking_for(
+                std::time::Duration::from_secs(1),
+            )?;
+            let serve = crate::daemon::serve_lock::try_lock_serve()?.unwrap();
+            let restore = || {
+                crate::daemon::serve_lock::with_inactive_serve_state(
+                    &transaction,
+                    Some(&serve),
+                    |serve| restore_from_complete_backup(&backups[0].1, &transaction, serve),
+                )
+            };
+            std::fs::write(&target, &old)?;
+            assert!(restore().is_err(), "an old healthy journal was replaced");
+            assert_eq!(std::fs::read(&target)?, old);
+            std::fs::remove_file(&target)?;
+            restore()?;
+            assert_eq!(read()?, clean);
         }
         Ok(())
     }
