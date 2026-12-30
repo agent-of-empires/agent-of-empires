@@ -931,6 +931,13 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_plugin: Option<String>,
 
+    /// The client that created this session. Its launches start with that client's theme.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::daemon::PromptOrigin::is_unknown"
+    )]
+    pub created_from: crate::daemon::PromptOrigin,
+
     /// Create-idempotency record for a plugin-created session, persisted
     /// atomically with the row itself (same `Storage::update`). Scoped to
     /// `created_by_plugin`; retention equals the lifetime of this session

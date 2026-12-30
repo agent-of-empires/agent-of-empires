@@ -3675,18 +3675,11 @@ mod tests {
         }
     }
 
-    fn crash_staging_and_recover(phase: &str, legacy: bool, plugins_mode: u32) {
-        use std::io::Read as _;
+    async fn crash_staging_and_recover(phase: &str, legacy: bool, plugins_mode: u32) {
         use std::os::unix::fs::PermissionsExt as _;
-        use std::os::unix::net::UnixListener;
         use std::time::{Duration, Instant};
-        struct Daemon(std::process::Child);
-        impl Drop for Daemon {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
+        use tokio::io::AsyncReadExt as _;
+        use tokio::net::UnixListener;
         let _home = isolate_app_dir();
         let root = crate::session::get_app_dir().unwrap();
         let plugins = root.join("plugins");
@@ -3695,47 +3688,50 @@ mod tests {
         let control_dir = tempfile::tempdir_in("/tmp").unwrap();
         let socket = control_dir.path().join("control");
         let listener = UnixListener::bind(&socket).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let mut daemon = Daemon(
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "plugin::install::tests::staging_crash_child",
-                    "--ignored",
-                    "--nocapture",
-                ])
-                .env("AOE_STAGING_CRASH_ROOT", &root)
-                .env("AOE_STAGING_CRASH_PHASE", phase)
-                .env("AOE_STAGING_CRASH_CONTROL", &socket)
-                .stdout(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let mut control = loop {
-            match listener.accept() {
-                Ok((control, _)) => break control,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(
-                        daemon.0.try_wait().unwrap().is_none(),
-                        "staging daemon exited before its phase gate"
-                    );
-                    assert!(
-                        Instant::now() < deadline,
-                        "staging daemon did not reach phase gate"
-                    );
-                    std::thread::yield_now();
+        let mut daemon = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "plugin::install::tests::staging_crash_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("AOE_STAGING_CRASH_ROOT", &root)
+            .env("AOE_STAGING_CRASH_PHASE", phase)
+            .env("AOE_STAGING_CRASH_CONTROL", &socket)
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        // `id` returns nothing once the child is reaped.
+        let daemon_pid = daemon.id().unwrap();
+        let gate = tokio::select! {
+            biased;
+            status = daemon.wait() => {
+                Err(anyhow!("staging daemon exited before its {phase} phase gate: {status:?}"))
+            }
+            readiness = tokio::time::timeout(Duration::from_secs(120), async {
+                let (mut control, _) = listener.accept().await?;
+                let mut ready = [0];
+                control.read_exact(&mut ready).await?;
+                if ready != *b"R" {
+                    bail!("unexpected readiness byte: {ready:?}");
                 }
-                Err(error) => panic!("staging control failed: {error}"),
+                Ok(control)
+            }) => match readiness {
+                Ok(result) => result.with_context(|| format!("staging daemon {phase} phase gate")),
+                Err(_) => Err(anyhow!("staging daemon did not reach its {phase} phase gate")),
+            },
+        };
+        // Keep the connection open until the intentional crash.
+        let _control = match gate {
+            Ok(control) => control,
+            Err(error) => {
+                if let Err(cleanup) = daemon.kill().await {
+                    panic!("{error:#}; could not kill and reap staging daemon: {cleanup}");
+                }
+                panic!("{error:#}");
             }
         };
-        control.set_nonblocking(false).unwrap();
-        control
-            .set_read_timeout(Some(Duration::from_secs(15)))
-            .unwrap();
-        let mut ready = [0];
-        control.read_exact(&mut ready).unwrap();
-        assert_eq!(ready, *b"R");
         assert!(
             recover_stale_staging().is_err(),
             "live operation exclusion must hold"
@@ -3790,7 +3786,7 @@ mod tests {
                     "kernel did not tear down live staging writers"
                 );
                 assert!(
-                    daemon.0.try_wait().unwrap().is_none(),
+                    daemon.try_wait().unwrap().is_none(),
                     "daemon must stay alive during init teardown"
                 );
                 std::thread::yield_now();
@@ -3801,8 +3797,7 @@ mod tests {
             );
         }
 
-        daemon.0.kill().unwrap();
-        daemon.0.wait().unwrap();
+        daemon.kill().await.unwrap();
         #[cfg(target_os = "linux")]
         if phase != "prepared" {
             let mut foreign = std::process::Command::new("unshare")
@@ -3884,7 +3879,7 @@ mod tests {
             recover_staging(&root).is_err(),
             "reused PID must not match old custody"
         );
-        evidence.owner_pid = daemon.0.id();
+        evidence.owner_pid = daemon_pid;
         evidence.owner_birth = serde_json::from_slice::<StagingEvidence>(
             original.split(|byte| *byte == b'\n').next().unwrap(),
         )
@@ -4065,27 +4060,27 @@ mod tests {
         );
     }
 
-    #[test]
+    #[tokio::test]
     #[serial]
-    fn startup_reclaims_preacquisition_after_real_daemon_crash() {
+    async fn startup_reclaims_preacquisition_after_real_daemon_crash() {
         for mode in [0o755, 0o775] {
-            crash_staging_and_recover("prepared", false, mode);
+            crash_staging_and_recover("prepared", false, mode).await;
         }
     }
 
-    #[test]
+    #[tokio::test]
     #[serial]
-    fn startup_reclaims_legacy_journal_without_removing_staging_directory() {
-        crash_staging_and_recover("prepared", true, 0o755);
+    async fn startup_reclaims_legacy_journal_without_removing_staging_directory() {
+        crash_staging_and_recover("prepared", true, 0o755).await;
     }
 
-    #[test]
+    #[tokio::test]
     #[serial]
     #[cfg(target_os = "linux")]
     #[ignore = "requires private user/PID/mount namespaces, nsenter, Git, and bubblewrap"]
-    fn startup_reclaims_bounded_linux_volume_after_real_daemon_crash() {
+    async fn startup_reclaims_bounded_linux_volume_after_real_daemon_crash() {
         for phase in ["volume", "writers"] {
-            crash_staging_and_recover(phase, false, 0o755);
+            crash_staging_and_recover(phase, false, 0o755).await;
         }
     }
 
@@ -4306,40 +4301,24 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    #[cfg_attr(
-        target_os = "linux",
-        ignore = "requires private user/mount namespaces and bubblewrap"
-    )]
     async fn readonly_nonempty_installation_uninstalls() {
         readonly_installation_cleanup("uninstall").await;
     }
 
     #[tokio::test]
     #[serial]
-    #[cfg_attr(
-        target_os = "linux",
-        ignore = "requires private user/mount namespaces and bubblewrap"
-    )]
     async fn readonly_nonempty_failed_install_removes_uncommitted_tree() {
         readonly_installation_cleanup("failed-install").await;
     }
 
     #[tokio::test]
     #[serial]
-    #[cfg_attr(
-        target_os = "linux",
-        ignore = "requires private user/mount namespaces and bubblewrap"
-    )]
     async fn readonly_nonempty_failed_build_restores_prior_installation() {
         readonly_installation_cleanup("failed-build").await;
     }
 
     #[tokio::test]
     #[serial]
-    #[cfg_attr(
-        target_os = "linux",
-        ignore = "requires private user/mount namespaces and bubblewrap"
-    )]
     async fn readonly_nonempty_update_removes_old_backup() {
         readonly_installation_cleanup("update").await;
     }

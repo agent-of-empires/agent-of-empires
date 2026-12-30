@@ -102,6 +102,7 @@ impl Instance {
             pending_attach_move: None,
             plugin_meta: std::collections::BTreeMap::new(),
             created_by_plugin: None,
+            created_from: Default::default(),
             plugin_create_idempotency: None,
             suggestion: None,
             plugin_revival_pending: false,
@@ -1298,14 +1299,25 @@ impl Instance {
     pub fn declares_always_yolo(&self) -> bool {
         !self.is_structured()
             && self.declared_agent().is_some_and(|agent| {
-                matches!(
-                    agent
-                        .contribution()
-                        .launch
-                        .as_ref()
-                        .and_then(|launch| launch.yolo.as_ref()),
-                    Some(aoe_plugin_api::agent_integration::AgentYoloDeclaration::Always)
-                )
+                agent
+                    .with_definition(|definition| {
+                        let Some(yolo) = definition.yolo.as_ref() else {
+                            return false;
+                        };
+                        if !yolo.always_on() {
+                            return false;
+                        }
+                        let generation = if definition.spans_agent_generations {
+                            self.host_agent_command(definition, None)
+                                .map_or(crate::agents::AgentGeneration::Unknown, |command| {
+                                    crate::agents::agent_generation_for(definition, &command)
+                                })
+                        } else {
+                            crate::agents::AgentGeneration::Current
+                        };
+                        yolo.always_on_in(generation)
+                    })
+                    .unwrap_or(false)
             })
     }
 

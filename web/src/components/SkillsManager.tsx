@@ -603,7 +603,7 @@ export function SkillsManager({ readOnly = false }: { readOnly?: boolean } = {})
                   {selected.writable ? (
                     <>
                       <span
-                        className={`text-[11px] md:text-meta ${dirty ? "text-status-warning" : "text-status-running"}`}
+                        className={`text-[11px] md:text-meta ${dirty ? "text-status-warning-text" : "text-status-running"}`}
                       >
                         {dirty ? "Unsaved changes" : "All changes saved"}
                       </span>

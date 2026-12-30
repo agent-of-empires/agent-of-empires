@@ -161,6 +161,7 @@ pub(crate) fn instance() -> Value {
     row["launched_startup_turns"] = json!({"command": ["a"], "extra_args": ["b"]});
     row["yolo_chosen"] = json!(true);
     let rest = json!({
+        "created_from": "dashboard",
         "unused_reset_at": when,
         "account_pinned": true,
         "pending_initial_turn": {

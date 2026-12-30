@@ -1,7 +1,8 @@
 // Web Push health: whether a device that asked for notifications still gets them.
 
 import { isIOS } from "./platform";
-import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
+import { inPhoneApp } from "./pushDevice";
+import { safeGetItem, safeSetItem } from "./safeStorage";
 
 export type PushHealth =
   | "unknown"
@@ -17,11 +18,13 @@ export type PushHealth =
   // The push service refused the most recent send for this subscription.
   | "delivery-failed";
 
-/** What `/api/push/status?endpoint=` reports about one subscription. */
+/** What `/api/push/status` reports about one subscription. */
 export interface ServerSubscriptionStatus {
   registered: boolean;
   /** Whether the server bound this row to the login that registered it; older rows are not. */
   session_bound?: boolean;
+  /** The public key the server encrypts with, when the row is this caller's. */
+  p256dh?: string | null;
   owned: boolean;
   last_success_at: string | null;
   last_failure_at: string | null;
@@ -49,10 +52,10 @@ function failureIsNewerThanSuccess(failureAt: string, successAt: string | null):
   return !successAt || Date.parse(failureAt) > Date.parse(successAt);
 }
 
-/** Whether the push service permanently retired this endpoint after its last success. */
-export function hasFreshGoneFailure(server: ServerSubscriptionStatus | null): boolean {
+/** Whether the push service gave this address up after its last success. Only new keys bring it back. */
+export function isRetired(server: ServerSubscriptionStatus | null): boolean {
   return (
-    server?.last_failure === "gone" &&
+    (server?.last_failure === "gone" || server?.last_failure === "key-mismatch") &&
     !!server.last_failure_at &&
     failureIsNewerThanSuccess(server.last_failure_at, server.last_success_at)
   );
@@ -84,6 +87,8 @@ export function needsAttention(health: PushHealth): boolean {
 
 /** Blocked-permission guidance; a page cannot re-prompt once permission is denied. */
 export function deniedGuidance(): string {
+  // The app also runs on a Mac.
+  if (inPhoneApp()) return "Notifications are blocked. Allow them for aoe in your device's settings.";
   return isIOS()
     ? "Notifications are blocked. Turn them on in iOS Settings > Notifications > Agent of Empires."
     : "Notifications are blocked. Allow them in this site's browser settings.";
@@ -92,11 +97,19 @@ export function deniedGuidance(): string {
 // Per device: the key is deliberately not in webUiSync's synced set.
 const WANTED_KEY = "aoe.push.wanted";
 
-export function readPushWanted(): boolean {
-  return safeGetItem(WANTED_KEY) === "1";
+/** `turning-off` lasts until the server has let this device go, also across a reload or a restart. */
+export type PushIntent = "on" | "off" | "turning-off";
+
+// One character each, so a full storage still takes a new intent over the old one.
+const STORED: Record<PushIntent, string> = { on: "1", off: "0", "turning-off": "t" };
+
+/** Null when this device was never asked, or asked before intent was recorded. */
+export function readPushIntent(): PushIntent | null {
+  const stored = safeGetItem(WANTED_KEY);
+  return (Object.keys(STORED) as PushIntent[]).find((intent) => STORED[intent] === stored) ?? null;
 }
 
-export function writePushWanted(wanted: boolean): void {
-  if (wanted) safeSetItem(WANTED_KEY, "1");
-  else safeRemoveItem(WANTED_KEY);
+/** False when storage refused it, so the intent before still counts. */
+export function writePushIntent(intent: PushIntent): boolean {
+  return safeSetItem(WANTED_KEY, STORED[intent]);
 }

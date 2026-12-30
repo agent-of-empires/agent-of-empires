@@ -1324,6 +1324,124 @@ fn tui_disconnect_hides_sessions_and_explicit_reconnect_restores_them() {
     assert!(!screen.contains("Not responding"), "{screen}");
 }
 
+#[test]
+#[parallel]
+fn tui_revives_a_dead_agent_only_after_daemon_reconnect() {
+    use agent_of_empires::tmux::Session;
+
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("agent_revival");
+    h.stop_daemon_on_drop();
+    h.remove_env("AOE_CITYHALL_MODE");
+    h.set_env("AOE_TEST_PANE_SOURCE", "tui-marker");
+    h.append_config(
+        r#"environment = ["AOE_TEST_PANE_VALUE=global-marker"]
+[tmux]
+vt_live = false"#,
+    );
+    let profile = app_dir_in(h.home_path()).join("profiles/launch-env");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.toml"),
+        r#"environment = ["AOE_TEST_PANE_VALUE=$AOE_TEST_PANE_SOURCE"]"#,
+    )
+    .unwrap();
+
+    let launches = h.home_path().join("agent-launches");
+    let bin = h.install_path_command("fake-agent");
+    std::fs::write(
+        bin.join("fake-agent"),
+        format!(
+            r#"#!/bin/sh
+set -eu
+marker=${{AOE_TEST_PANE_VALUE-unset}}
+printf '%s\n' "$marker" >> {}
+printf 'Launch source: %s\n' "$marker"
+while IFS= read -r line && [ -n "$line" ]; do
+    printf 'Agent replied: %s\n' "$line"
+done
+"#,
+            shell_words::quote(launches.to_str().unwrap()),
+        ),
+    )
+    .unwrap();
+    h.tmux_new_detached("seed-tmux-environment", "exec cat");
+    let start_daemon = |h: &TuiTestHarness, marker: &str| {
+        let start = h
+            .cli_command(&["serve", "--core-only", "--daemon"])
+            .env("AOE_TEST_PANE_SOURCE", marker)
+            .output()
+            .unwrap();
+        assert!(start.status.success(), "{start:?}");
+        daemon_pid(h).expect("core daemon PID")
+    };
+    let original = start_daemon(&h, "initial-daemon");
+    let title = "Agent revival";
+    let project = h.project_path();
+    let id = parse_session_id(&h.run_cli_ok(&[
+        "-p",
+        "launch-env",
+        "add",
+        project.to_str().unwrap(),
+        "-t",
+        title,
+    ]));
+    h.run_cli_ok(&["-p", "launch-env", "session", "start", &id]);
+    h.spawn(&["--no-autostart", "-p", "launch-env"]);
+    h.wait_for_runtime_ready();
+    h.wait_for("Launch source: initial-daemon");
+
+    let target = format!("={}:^", Session::generate_name(&id, title));
+    let tmux = |args: &[&str]| {
+        let output = h.tmux().args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let pane = tmux(&["display-message", "-p", "-t", &target, "#{pane_id}"]);
+    let pane = pane.trim();
+    tmux(&["set-option", "-p", "-t", pane, "remain-on-exit", "on"]);
+    let stopped = h.run_cli_ok(&["serve", "--stop"]);
+    assert!(stopped.contains(&format!("Stopped aoe serve daemon (PID {original})")));
+    h.wait_for("[ r Reconnect ]");
+    h.send_session_keys(pane, "Enter");
+    let panes = || tmux(&["list-panes", "-a", "-F", "#{pane_id} #{pane_dead}"]);
+    let dead = format!("{pane} 1");
+    let offline = wait_until(Duration::from_secs(10), Duration::from_millis(25), || {
+        let current = panes();
+        if current.lines().any(|line| line == dead) {
+            Ok(current)
+        } else {
+            Err(current)
+        }
+    });
+    h.send_keys("Enter");
+    h.assert_screen_contains("[ r Reconnect ]");
+    assert_eq!(panes(), offline, "offline input changed the tmux panes");
+    assert_eq!(daemon_pid(&h), None, "offline input started a Daemon");
+
+    let read_launches = || std::fs::read_to_string(&launches).unwrap();
+    assert_eq!(read_launches(), "initial-daemon\n");
+    let replacement = start_daemon(&h, "revival-daemon");
+    h.send_keys("r");
+    h.wait_for_runtime_ready();
+    h.wait_for(title);
+    assert_eq!(panes(), offline, "reconnect changed the tmux panes");
+    assert_eq!(read_launches(), "initial-daemon\n");
+
+    h.send_keys("Enter");
+    h.wait_for("● LIVE");
+    h.wait_for("Launch source: revival-daemon");
+    h.type_text("revival-probe");
+    h.send_keys("Enter");
+    h.wait_for("Agent replied: revival-probe");
+    assert_eq!(
+        tmux(&["display-message", "-p", "-t", &target, "#{pane_dead}"]).trim(),
+        "0"
+    );
+    assert_eq!(read_launches(), "initial-daemon\nrevival-daemon\n");
+    assert_eq!(daemon_pid(&h), Some(replacement));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[parallel]
