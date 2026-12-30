@@ -2056,6 +2056,13 @@ mod tests {
         let mut claude = crate::agents::native_definition("claude").unwrap().clone();
         claude.instruction_flag = Some("--context {}");
         claude.model_flag = Some("-m");
+        claude.oneshot_flag = Some("run");
+        claude.oneshot_flag_takes_prompt = true;
+        claude.startup_turns = Some(crate::agents::StartupTurns {
+            value_options: &[],
+            optional_value_options: &["--mode"],
+            switches: &[],
+        });
         claude.managed_argv = Some(crate::agents::ManagedArgv {
             value_options: &["--system-prompt", "--model"],
             switches: &["-m"],
@@ -2068,6 +2075,9 @@ mod tests {
             ("--context --bare", true),
             ("--context --setting-sources project", true),
             ("--context x --bare", false),
+            ("run --bare", true),
+            ("--mode run --bare", false),
+            ("--mode --bare", false),
             ("-m --bare", false),
             ("-m --setting-sources project", false),
             ("--name --safe-mode", true),

@@ -1251,9 +1251,8 @@ impl AgentDef<'_> {
         self.managed_argv.unwrap_or(GENERIC_MANAGED_ARGV)
     }
 
-    /// Whether `option` takes the next word as its value, whatever that word looks like.
-    /// Wider than `value_options`, which also says what a managed launch admits.
-    fn takes_value(&self, option: &str) -> bool {
+    /// Whether the scanner consumes `next` as a value, independent of managed admission.
+    fn takes_value(&self, option: &str, next: Option<&str>) -> bool {
         let argv = self.managed_argv_table();
         if argv.value_options.contains(&option) {
             return true;
@@ -1264,9 +1263,11 @@ impl AgentDef<'_> {
         argv.hook_disabling_unless
             .iter()
             .any(|(name, _)| *name == option)
-            || self
-                .startup_turns
-                .is_some_and(|turns| turns.value_options.contains(&option))
+            || self.startup_turns.is_some_and(|turns| {
+                turns.value_options.contains(&option)
+                    || (turns.optional_value_options.contains(&option)
+                        && next.is_some_and(|value| !value.starts_with('-') && !value.is_empty()))
+            })
             || [self.model_flag, self.session_name_flag].contains(&Some(option))
             || (self.oneshot_flag_takes_prompt && self.oneshot_flag == Some(option))
             || self.instruction_value_option() == Some(option)
@@ -1298,8 +1299,9 @@ impl AgentDef<'_> {
                 if std::mem::take(&mut is_value) {
                     return None;
                 }
-                is_value = self.takes_value(word);
-                Some((word.as_str(), words.get(index + 1).map(String::as_str)))
+                let next = words.get(index + 1).map(String::as_str);
+                is_value = self.takes_value(word, next);
+                Some((word.as_str(), next))
             })
     }
 

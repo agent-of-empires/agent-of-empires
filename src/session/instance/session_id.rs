@@ -1754,14 +1754,15 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let _registry = crate::plugin::install_test_registry(vec![crate::plugin::LoadedPlugin {
             manifest: toml::from_str(
-                "id = \"aoe.zeta\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 75\n\
+                "id = \"aoe.zeta\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 76\n\
                  [[agent_integrations]]\ntool = \"zeta\"\ncommand = \"zeta\"\n\
                  [agent_integrations.launch]\ninstruction_flag = \"--context {}\"\n\
                  model_flag = \"-m\"\nsession_name_flag = \"--name\"\n\
-                 oneshot_flag = \"--draft\"\noneshot_flag_takes_prompt = true\n\
+                 oneshot_flag = \"run\"\noneshot_flag_takes_prompt = true\n\
                  [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--pick\"\n\
                  [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
-                 host = \"pane_scoped\"\nsandbox = \"unsupported\"\n",
+                 host = \"pane_scoped\"\nsandbox = \"unsupported\"\n\
+                 [agent_integrations.launch.startup_turns]\noptional_value_options = [\"--mode\"]\n",
             )
             .unwrap(),
             enabled: true,
@@ -1783,8 +1784,12 @@ mod tests {
             ("--system-prompt x --pick y", Some("--pick")),
             ("--context --pick", None),
             ("--context --name --pick external", Some("--pick")),
-            ("--draft --pick", None),
-            ("--draft --name --pick external", Some("--pick")),
+            ("run --pick", None),
+            ("run --name --pick external", Some("--pick")),
+            ("--mode run --pick external", Some("--pick")),
+            ("--mode=run --pick external", Some("--pick")),
+            ("--mode --pick external", Some("--pick")),
+            ("--mode '' run --pick external", None),
         ] {
             let words = shell_words::split(&format!("zeta {args}")).unwrap();
             let found = declared.with_definition(|agent| super::session_selector(agent, &words));
@@ -1792,7 +1797,20 @@ mod tests {
         }
         declared
             .with_definition(|agent| {
+                let args = shell_words::split("--mode run").unwrap();
+                assert!(super::super::execution::validate_managed_arguments(agent, &args).is_err());
+
                 let mut agent = agent.clone();
+                agent.managed_argv = Some(crate::agents::ManagedArgv {
+                    switches: &["--mode"],
+                    ..agent
+                        .managed_argv
+                        .unwrap_or(crate::agents::GENERIC_MANAGED_ARGV)
+                });
+                let words = shell_words::split("zeta --mode run --pick external").unwrap();
+                assert_eq!(super::session_selector(&agent, &words), None);
+
+                agent.oneshot_flag = Some("--draft");
                 for (template, args, selector) in [
                     ("--context={}", "--context --pick external", Some("--pick")),
                     (
