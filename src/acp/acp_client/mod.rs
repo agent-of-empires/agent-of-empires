@@ -79,7 +79,7 @@ use crate::acp::terminal_handler::TerminalManager;
 use crate::daemon::PromptAttachmentKind;
 use agent_client_protocol::v1::schema::{
     AudioContent, BlobResourceContents, ContentBlock, EmbeddedResource, EmbeddedResourceResource,
-    ImageContent, McpServer, TextContent,
+    ImageContent, McpServer, TextContent, TextResourceContents,
 };
 use agent_client_protocol::ByteStreams;
 use std::collections::HashMap;
@@ -1143,10 +1143,21 @@ impl AcpClient {
                 PromptAttachmentKind::Resource => {
                     // The bytes never leave the daemon; the uri only names them.
                     let uri = format!("attachment:///{}", att.id);
-                    let blob = BlobResourceContents::new(data, uri).mime_type(mime);
-                    ContentBlock::Resource(EmbeddedResource::new(
-                        EmbeddedResourceResource::BlobResourceContents(blob),
-                    ))
+                    let is_text = mime.starts_with("text/") || mime == "application/json";
+                    let text = if is_text {
+                        String::from_utf8(att.data.clone()).ok()
+                    } else {
+                        None
+                    };
+                    let contents = match text {
+                        Some(text) => EmbeddedResourceResource::TextResourceContents(
+                            TextResourceContents::new(text, uri).mime_type(mime),
+                        ),
+                        None => EmbeddedResourceResource::BlobResourceContents(
+                            BlobResourceContents::new(data, uri).mime_type(mime),
+                        ),
+                    };
+                    ContentBlock::Resource(EmbeddedResource::new(contents))
                 }
             });
         }

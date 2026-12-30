@@ -18,15 +18,7 @@ const NOTIFICATION_RING: usize = 200;
 const MAX_TITLE_LEN: usize = 256;
 const MAX_BODY_LEN: usize = 4096;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Tone {
-    Neutral,
-    Info,
-    Success,
-    Warn,
-    Danger,
-}
+pub use crate::daemon::Tone;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -318,8 +310,27 @@ pub struct UiSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub terminal_pages: Vec<TerminalPage>,
     /// Set by the daemon response.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<PageSummary>,
+    /// Set by the daemon response.
     #[serde(default, skip_serializing)]
     pub plugin_revision: String,
+}
+
+/// What the TUI reads of a dashboard page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageSummary {
+    pub plugin_id: String,
+    pub id: String,
+    pub title: String,
+    /// The page's plugin answers the command palette's search.
+    #[serde(default)]
+    pub search: bool,
+    /// The worker that answers it now; another start has another name.
+    #[serde(default)]
+    pub search_worker: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 /// A page with a terminal view, which the TUI lists in a row of its own.
@@ -669,6 +680,7 @@ impl UiStore {
             notifications: inner.notifications.iter().cloned().collect(),
             revisions,
             terminal_pages: Vec::new(),
+            pages: Vec::new(),
         }
     }
 

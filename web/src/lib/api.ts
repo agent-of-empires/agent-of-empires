@@ -1491,6 +1491,10 @@ export interface PluginPage {
   capabilities: string[];
   /** The page takes the `?link=` value of its dashboard URL over the bridge. Absent on older daemons. */
   deep_link?: boolean;
+  /** The page's plugin answers the command palette's search. Absent on older daemons. */
+  search?: boolean;
+  /** The worker that answers it now, which another start names differently. Absent while none can. */
+  search_worker?: string;
   /** Where a wide screen lists the page. Absent on older daemons, which list every page in the header. */
   placement?: "header" | "sidebar";
   /** The page's `openSession` opens a split view with that session. Absent on older daemons. */
@@ -1501,6 +1505,30 @@ export interface PluginPage {
   hidden?: boolean;
   /** Changes when an update replaces the page's file. Absent on older daemons, or when the file can't be read. */
   revision?: string | null;
+}
+
+/** What a page's plugin found, best first; the Daemon has checked and cut it. */
+export interface PluginSearchResults {
+  /** How many the plugin has, which can be more than `results`. */
+  total: number;
+  results: {
+    title: string;
+    /** The page's `?link=` value. */
+    link: string;
+    detail?: string;
+    meta?: string;
+    status?: { text: string; tone?: PluginUiTone; icon?: string };
+    at?: string;
+  }[];
+}
+
+/** Null when the plugin gave no answer. */
+export function searchPluginPage(
+  pageUrl: string,
+  query: string,
+  signal?: AbortSignal,
+): Promise<PluginSearchResults | null> {
+  return fetchJson<PluginSearchResults>(`${pageUrl}/search?q=${encodeURIComponent(query)}`, { signal });
 }
 
 export interface PluginUiState {

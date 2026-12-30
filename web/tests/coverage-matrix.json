@@ -2982,11 +2982,15 @@
       "id": "palette.category-tabs",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/command-palette/__tests__/CommandPalette.test.tsx"],
+      "specs": [
+        "src/components/command-palette/__tests__/CommandPalette.test.tsx",
+        "src/hooks/usePluginSearch.test.ts"
+      ],
       "components": [
         "web/src/components/command-palette/CommandPalette.tsx",
         "web/src/components/command-palette/Marked.tsx",
-        "web/src/components/command-palette/groups.ts"
+        "web/src/components/command-palette/groups.ts",
+        "web/src/hooks/usePluginSearch.ts"
       ]
     },
     {

@@ -10064,6 +10064,76 @@ async fn group_move_rechecks_the_choice_against_the_stored_rows() -> anyhow::Res
     Ok(())
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn group_move_moves_only_the_sessions_the_client_named() -> anyhow::Result<()> {
+    use crate::daemon::{ApiErrorCode, GroupLocation, MoveGroupBody};
+    use crate::server::test_support::{build_test_app_state, refresh_canonical_metadata_for_test};
+
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut rows: Vec<Instance> = ["One", "Two", "Joining"]
+        .iter()
+        .map(|title| {
+            let mut row = Instance::new(title, &format!("/tmp/group-{title}"));
+            row.source_profile = "default".into();
+            row.group_path = "team/a".into();
+            row
+        })
+        .collect();
+    // A Session that joined while still being created: a membership change, not a busy Session.
+    rows[2].status = Status::Creating;
+    let ids: Vec<String> = rows[..2].iter().map(|row| row.id.clone()).collect();
+    let storage = Storage::new_unwatched("default")?;
+    storage.update(|stored, groups| {
+        stored.extend(rows.clone());
+        groups.push(crate::session::Group::new("a", "team/a"));
+        Ok(())
+    })?;
+    let state = build_test_app_state(rows);
+    refresh_canonical_metadata_for_test(&state).await;
+    let files = || -> anyhow::Result<_> {
+        let groups = storage.sessions_path().with_file_name("groups.json");
+        Ok((
+            std::fs::read(storage.sessions_path())?,
+            std::fs::read(groups)?,
+        ))
+    };
+    let before = files()?;
+    let location = |path: &str| GroupLocation {
+        profile: "default".into(),
+        path: path.into(),
+    };
+    let send = |source: &str, expected: Vec<String>| {
+        crate::server::api::move_group(
+            State(state.clone()),
+            Ok(Json(MoveGroupBody {
+                source: location(source),
+                target: location("team/b"),
+                expected_session_ids: Some(expected),
+            })),
+        )
+    };
+    for source in ["team/a", "team/A"] {
+        let response = send(source, ids.clone()).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{source}");
+        assert_eq!(
+            response.headers()["aoe-error-code"],
+            ApiErrorCode::GroupMembershipChanged.as_str()
+        );
+        assert_eq!(files()?, before, "{source}");
+    }
+    storage.update(|stored, _| {
+        stored.truncate(2);
+        Ok(())
+    })?;
+    let mut descending = ids.clone();
+    descending.sort_unstable_by(|a, b| b.cmp(a));
+    let response = send("team/a", descending).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(storage.load()?.iter().all(|row| row.group_path == "team/b"));
+    Ok(())
+}
+
 // --- #2066: web-API on_create hook trust + execution ---
 
 /// Write `.agent-of-empires/config.toml` with the given `on_create` hooks

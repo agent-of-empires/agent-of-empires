@@ -5,7 +5,7 @@
     "version": "0.1",
     "platforms": ["ios"],
     "orientation": "default",
-    "userInterfaceStyle": "dark",
+    "userInterfaceStyle": "automatic",
     "icon": "./assets/icon.png",
     "ios": {
       "supportsTablet": true,
@@ -13,7 +13,8 @@
       "infoPlist": {
         "NSMicrophoneUsageDescription": "Dictate messages to your agents.",
         "NSCameraUsageDescription": "Scan the code of a server to add it, or attach a photo to a message.",
-        "NSPhotoLibraryUsageDescription": "Attach a picture to a message."
+        "NSPhotoLibraryUsageDescription": "Attach a picture to a message.",
+        "NSPhotoLibraryAddUsageDescription": "Save a picture from one of your servers."
       }
     }
   }

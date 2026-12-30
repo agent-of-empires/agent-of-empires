@@ -1,3 +1,5 @@
+#import "Package.h"
+#import "PageSound.h"
 #import <React/RCTUtils.h>
 #import <WebKit/WebKit.h>
 #import <objc/runtime.h>
@@ -14,10 +16,14 @@
 - (WKWebView *)webView;
 @end
 
-@interface RNCWebViewImpl (InFront)
-- (BOOL)aoe_inFront;
+@interface RNCWebViewImpl (InFront) <AoeRecordingPage>
 - (void)aoe_endRecording;
 @end
+
+// Of a page's web view, only on a Mac.
+static AoePageSound *SoundOf(WKWebView *page) {
+  return objc_getAssociatedObject(page, SoundOf);
+}
 
 // Ends a recording that starts while its page is not in front. A request from just before can still get through.
 @interface AoeRecordingWatch : NSObject
@@ -35,9 +41,14 @@
 
 @implementation RNCWKWebView (PageTop)
 
++ (void)load {
+  AoeCheckAdded(self, @[ @"didMoveToWindow" ]);
+}
+
 // iOS 26 and later blur and tint what a scroll view shows behind the clock. The page paints that strip itself.
 - (void)didMoveToWindow {
   [super didMoveToWindow];
+  if (!self.window) [SoundOf(self) end];
   if (@available(iOS 26.0, *)) self.scrollView.topEdgeEffect.hidden = YES;
   static char key;
   if (objc_getAssociatedObject(self, &key)) return;
@@ -46,6 +57,14 @@
   for (NSString *path in @[ @"microphoneCaptureState", @"cameraCaptureState" ]) {
     [self addObserver:watch forKeyPath:path options:0 context:nil];
   }
+  // There WebKit gives the web view of an iPhone app no microphone.
+  UIView *page = self.superview;
+  if (!NSProcessInfo.processInfo.isiOSAppOnMac || ![page isKindOfClass:RNCWebViewImpl.class]) return;
+  AoePageSound *sound = [[AoePageSound alloc] initWithPage:(RNCWebViewImpl *)page];
+  objc_setAssociatedObject(self, SoundOf, sound, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  [self.configuration.userContentController addScriptMessageHandlerWithReply:sound
+                                                                contentWorld:WKContentWorld.pageWorld
+                                                                        name:@"aoeSound"];
 }
 
 @end
@@ -54,17 +73,13 @@
 @implementation RNCWebViewImpl (PageTop)
 
 + (void)load {
-  for (NSString *name in @[
-         @"webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:",
-         @"webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:",
-         @"webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:",
-         @"setMediaCapturePermissionGrantType:"
-       ]) {
-    Method theirs = class_getInstanceMethod(self, NSSelectorFromString(name));
-    Method ours = class_getInstanceMethod(self, NSSelectorFromString([@"aoe_" stringByAppendingString:name]));
-    if (!theirs) [NSException raise:NSInternalInconsistencyException format:@"react-native-webview has no %@", name];
-    method_exchangeImplementations(theirs, ours);
-  }
+  AoeReplace(self, @[
+    @"webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:",
+    @"webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:",
+    @"webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:",
+    @"webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:",
+    @"setMediaCapturePermissionGrantType:"
+  ]);
 }
 
 // src/ServerPage.tsx says "deny" for a page that is not in front.
@@ -76,6 +91,15 @@
 - (void)aoe_endRecording {
   [self.webView setMicrophoneCaptureState:WKMediaCaptureStateNone completionHandler:^{}];
   [self.webView setCameraCaptureState:WKMediaCaptureStateNone completionHandler:^{}];
+  [SoundOf(self.webView) end];
+}
+
+- (BOOL)aoe_isServer:(WKSecurityOrigin *)origin {
+  NSURL *server = [NSURL URLWithString:self.source[@"uri"] ?: @""];
+  // Only WebKit keeps the brackets around an address of numbers.
+  NSString *host = [origin.host stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"[]"]];
+  return [origin.protocol isEqualToString:server.scheme] && [host isEqualToString:server.host] &&
+         origin.port == server.port.integerValue;
 }
 
 - (UIAlertController *)aoe_dialog:(NSString *)message from:(WKFrameInfo *)frame {
@@ -90,6 +114,42 @@
 - (void)aoe_setMediaCapturePermissionGrantType:(RNCWebViewPermissionGrantType)type {
   [self aoe_setMediaCapturePermissionGrantType:type];
   if (!self.aoe_inFront) [self aoe_endRecording];
+}
+
+// Asks once per server for the microphone. No page gets the camera: the dashboard only records sound.
+- (void)aoe_webView:(WKWebView *)webView
+    requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)origin
+                          initiatedByFrame:(WKFrameInfo *)frame
+                                      type:(WKMediaCaptureType)type
+                           decisionHandler:(void (^)(WKPermissionDecision))decide {
+  if (type != WKMediaCaptureTypeMicrophone || !self.aoe_inFront) return decide(WKPermissionDecisionDeny);
+  if (!frame.isMainFrame) return decide(WKPermissionDecisionPrompt);
+  [self aoe_askForMicrophone:frame
+                        then:^(BOOL allowed) {
+                          decide(allowed ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
+                        }];
+}
+
+- (void)aoe_askForMicrophone:(WKFrameInfo *)frame then:(void (^)(BOOL))then {
+  WKSecurityOrigin *origin = frame.securityOrigin;
+  NSString *server = [NSString stringWithFormat:@"%@://%@:%ld", origin.protocol, origin.host, (long)origin.port];
+  NSUserDefaults *stored = NSUserDefaults.standardUserDefaults;
+  NSArray<NSString *> *allowed = [stored stringArrayForKey:@"microphone-servers"] ?: @[];
+  if ([allowed containsObject:server]) return then(YES);
+  UIAlertController *dialog = [self aoe_dialog:@"May this server use the microphone while you have it open?" from:frame];
+  [dialog addAction:[UIAlertAction actionWithTitle:@"Don't Allow"
+                                             style:UIAlertActionStyleCancel
+                                           handler:^(UIAlertAction *action) {
+                                             then(NO);
+                                           }]];
+  [dialog addAction:[UIAlertAction actionWithTitle:@"Allow"
+                                             style:UIAlertActionStyleDefault
+                                           handler:^(UIAlertAction *action) {
+                                             [stored setObject:[allowed arrayByAddingObject:server]
+                                                        forKey:@"microphone-servers"];
+                                             then(self.aoe_inFront);
+                                           }]];
+  [RCTPresentedViewController() presentViewController:dialog animated:YES completion:nil];
 }
 
 // The package's dialogs once more: its own have an empty title, which can't be set for one that iOS shows a little later.
