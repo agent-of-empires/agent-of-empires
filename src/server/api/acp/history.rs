@@ -666,6 +666,7 @@ pub(crate) fn list_error_response(e: crate::acp::acp_client::ListSessionsError) 
         E::NotInstalled => (StatusCode::BAD_REQUEST, "agent_not_installed"),
         E::NotAllowed => (StatusCode::FORBIDDEN, "agent_not_allowed"),
         E::Unsupported => (StatusCode::UNPROCESSABLE_ENTITY, "list_unsupported"),
+        E::OtherAdapter => (StatusCode::UNPROCESSABLE_ENTITY, "import_other_adapter"),
         E::Timeout(_) | E::Failed(_) => (StatusCode::BAD_GATEWAY, "list_failed"),
     };
     crate::server::api::api_error(status, code, e.to_string())

@@ -12,18 +12,69 @@ pub async fn list_agent_sessions(
     profile: &str,
     owned: &Owned,
 ) -> Result<ImportableList, ListSessionsError> {
-    let row = listable_row(&AgentRegistry::with_defaults(), agent)?;
-    // A pinned adapter is checked at spawn, against the profile's launch environment.
-    if row.spec.adapter_ref().is_none() && !crate::acp::command_lookup::command_present(&row.spec) {
-        return Err(ListSessionsError::NotInstalled);
-    }
     let profile_owned = profile.to_string();
     let cfg = tokio::task::spawn_blocking(move || {
         crate::session::config::profile_config::resolve_config_or_warn(&profile_owned)
     })
     .await
     .map_err(|e| ListSessionsError::Failed(format!("config load task failed: {e}")))?;
+    let registry = AgentRegistry::with_defaults();
+    let row = listable_row(&registry, agent)?;
+    if !launches_row(&registry, &row, agent, &cfg, "") {
+        return Err(ListSessionsError::OtherAdapter);
+    }
+    // A pinned adapter is checked at spawn, against the profile's launch environment.
+    if row.spec.adapter_ref().is_none() && !crate::acp::command_lookup::command_present(&row.spec) {
+        return Err(ListSessionsError::NotInstalled);
+    }
     list_from_row(agent, row, &cfg, profile, owned).await
+}
+
+/// Refuses an import into `project` whose launch would not run the plugin adapter its session was
+/// listed from, since another adapter can use another store. Reads configuration.
+pub fn check_import_launch(
+    tool: &str,
+    profile: &str,
+    project: &std::path::Path,
+    command_override: &str,
+) -> Result<(), ListSessionsError> {
+    let cfg =
+        crate::session::config::repo_config::resolve_config_with_repo_or_warn(profile, project);
+    let registry = AgentRegistry::with_defaults();
+    let row = listable_row(&registry, tool)?;
+    if launches_row(&registry, &row, tool, &cfg, command_override) {
+        Ok(())
+    } else {
+        Err(ListSessionsError::OtherAdapter)
+    }
+}
+
+/// Whether a session of `tool` runs plugin row `row` with its own command. Always true for a
+/// built-in row.
+fn launches_row(
+    registry: &AgentRegistry,
+    row: &ResolvedAcpAgent,
+    tool: &str,
+    cfg: &crate::session::Config,
+    command_override: &str,
+) -> bool {
+    use crate::acp::supervisor::{apply_agent_command_override, command_override_for_spawn};
+    if row.source == AcpAgentSource::Builtin {
+        return true;
+    }
+    let picked = crate::acp::pick_acp_agent_name(registry, &cfg.session, &cfg.acp, tool, None);
+    if registry.launched_row(&picked, &cfg.session) != Some(row) {
+        return false;
+    }
+    let command = match command_override.trim() {
+        "" => cfg.session.resolve_tool_command(tool),
+        command => command.to_string(),
+    };
+    let Some(command) = command_override_for_spawn(tool, &command) else {
+        return true;
+    };
+    let mut spec = row.spec.clone();
+    apply_agent_command_override(&picked, true, &command, &mut spec).is_ok() && spec == row.spec
 }
 
 /// The row whose adapter to list from, unless it refuses to launch.
@@ -55,6 +106,7 @@ async fn list_from_row(
             .command
             .replace("${aoe_data_dir}", &data_dir.to_string_lossy());
     }
+    let adapter_compat = row.proxy.as_ref().and_then(|proxy| proxy.adapter.clone());
     let admitted = (row.source != AcpAgentSource::Builtin).then(|| Box::new(row));
     // `session/list` touches no cwd; the spawn only needs an existing one.
     let tmp = tempfile::tempdir().map_err(|e| ListSessionsError::Failed(e.to_string()))?;
@@ -102,7 +154,7 @@ async fn list_from_row(
         proxy: None,
         degraded: None,
         execution: None,
-        adapter_compat: None,
+        adapter_compat,
         admitted,
         command_override: None,
         claude_store_pin: None,
@@ -143,6 +195,35 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn a_plugin_row_lists_only_when_a_session_would_run_its_adapter() {
+        let mut registry = AgentRegistry::with_snapshot(
+            &crate::plugin::PluginRegistry::from_test_plugins(Vec::new()),
+        );
+        registry.agents.get_mut("omp").unwrap().source = AcpAgentSource::Plugin {
+            plugin_id: "aoe.omp".into(),
+        };
+        let row = registry.resolved("omp").unwrap();
+        for (settings, command_override, runs) in [
+            ("", "", true),
+            ("", "omp", true),
+            ("", "omp --profile other", false),
+            ("agent_acp_cmd = { omp = \"my-omp acp\" }", "", false),
+            ("agent_detect_as = { omp = \"codex\" }", "", false),
+            ("agent_command_override = { omp = \"/opt/omp\" }", "", false),
+        ] {
+            let cfg = crate::session::Config {
+                session: toml::from_str(settings).unwrap(),
+                ..Default::default()
+            };
+            assert_eq!(
+                launches_row(&registry, row, "omp", &cfg, command_override),
+                runs,
+                "{settings} {command_override}"
+            );
+        }
+    }
+
     /// The fixture's proxy is an empty file, so a list that started it would fail.
     #[tokio::test]
     #[serial_test::serial]
@@ -169,6 +250,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(list.sessions.len(), 1);
+
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join(".agent-of-empires")).unwrap();
+        check_import_launch("zeta", "", &project, "").unwrap();
+        std::fs::write(
+            project.join(".agent-of-empires/config.toml"),
+            "[session]\nagent_detect_as = { zeta = \"codex\" }\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_import_launch("zeta", "", &project, ""),
+            Err(ListSessionsError::OtherAdapter)
+        ));
 
         install_agent_plugin(
             "aoe.zeta",
