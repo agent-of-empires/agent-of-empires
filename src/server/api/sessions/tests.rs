@@ -5312,7 +5312,7 @@ async fn create_judges_a_cross_profile_fork_by_the_checkout_it_plans() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn create_resolves_a_forks_relative_folder_from_the_checkout_it_plans() {
+async fn create_resolves_a_forks_folder_from_the_checkout_it_plans() {
     let _home = crate::session::test_support::isolate_app_dir();
     crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
     let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
@@ -5343,6 +5343,16 @@ async fn create_resolves_a_forks_relative_folder_from_the_checkout_it_plans() {
     for (profile, dir, _) in cases {
         save_claude_folder_profile(profile, dir, serde_json::json!({}));
     }
+    let alias = temp.path().join("alias");
+    std::os::unix::fs::symlink(&checkouts, &alias).unwrap();
+    let aliased = [
+        ("fork_from", FORK_PARENT_ACP_ID),
+        ("fork_session_id", "parent"),
+    ];
+    for (field, _) in aliased {
+        let store = alias.join(field).join("store");
+        save_claude_folder_profile(field, store.to_str().unwrap(), serde_json::json!({}));
+    }
     let mut unfit = fork_parent_in_work();
     (unfit.id, unfit.source_profile) = ("a-apart".into(), "apart".into());
     let mut fits = fork_parent_in_work();
@@ -5356,6 +5366,19 @@ async fn create_resolves_a_forks_relative_folder_from_the_checkout_it_plans() {
         made += if allowed { 2 } else { 0 };
         let left = std::fs::read_dir(&checkouts).unwrap().count() - 1;
         assert_eq!(left, made, "{profile} left a checkout behind");
+    }
+    for (field, source) in aliased {
+        let request = serde_json::json!({
+            "path": repo, "tool": "claude", "view": "structured", "profile": field,
+            "worktree_branch": field, "create_new_branch": true, field: source,
+        });
+        let (status, _, body) = post_create_raw(&state, request).await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{field} through an alias: {body}"
+        );
+        made += 1;
     }
     let rows = state.instances.read().await;
     let forks: Vec<_> = rows.iter().filter(|r| r.worktree_info.is_some()).collect();

@@ -2280,7 +2280,11 @@ pub(crate) fn host_claude_config_dir(
         }
     }
     base.extend(rest);
-    if !cwd.exists() && base.starts_with(identity(cwd)) {
+    let through_links = base.ancestors().find_map(|known| {
+        let rest = base.strip_prefix(known).ok()?;
+        Some(known.canonicalize().ok()?.join(rest))
+    });
+    if !cwd.exists() && through_links.is_some_and(|dir| dir.starts_with(identity(cwd))) {
         return Err(UnsettledFolder::Checkout);
     }
     Ok(identity(&base))
