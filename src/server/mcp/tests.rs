@@ -2387,6 +2387,34 @@ async fn pane_approvals_are_listed_and_settled_by_nonce() {
     assert_eq!(fixture.reply()["response"]["choice"], "allow");
 }
 
+/// A wait spanning a switch to Terminal view must use the pane's current approval source.
+#[tokio::test]
+#[serial_test::serial]
+async fn wait_for_lists_the_current_views_approvals() {
+    use crate::session::{Status, View};
+    let fixture = crate::server::api::PaneApprovalFixture::new();
+    fixture.state.instances.write().await[0].view = View::Structured;
+    let app = test_support::build_router_for_test(fixture.state.clone());
+    let subscribers = fixture.state.status_tx.receiver_count();
+    let id = fixture.id.clone();
+    let waiter = tokio::spawn(async move {
+        call(
+            &app,
+            "wait_for",
+            json!({"session_id": id, "states": ["Waiting"]}),
+        )
+        .await
+    });
+    await_subscriber(&fixture.state, subscribers).await;
+    fixture.state.instances.write().await[0].view = View::Terminal;
+    move_status(&fixture.state, &fixture.id, Status::Waiting).await;
+    let woke = tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
+        .await
+        .expect("wait_for returned on the pane's status change")
+        .unwrap();
+    assert_eq!(woke["pending_approvals"][0]["nonce"], fixture.nonce);
+}
+
 /// Hidden Sessions and an unavailable report must never publish an answer for a pane nonce.
 #[tokio::test]
 #[serial_test::serial]

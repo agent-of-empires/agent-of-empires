@@ -229,6 +229,7 @@ impl McpServer {
             pending_approvals: if hide_approvals {
                 Vec::new()
             } else {
+                let view = self.view_of(&id).await.ok_or_else(|| not_found(&id))?;
                 self.pending_approvals(&id, view).await
             },
         }))
