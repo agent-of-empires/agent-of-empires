@@ -6273,7 +6273,7 @@
       "id": "story.projects-add",
       "kind": "live-playwright",
       "risk": "medium",
-      "specs": ["tests/live/acp-stories/projects.spec.ts"],
+      "specs": ["tests/live/acp-stories/projects.spec.ts", "tests/sidebar-view.spec.ts"],
       "components": ["web/src/components/ProjectsSection.tsx", "web/src/components/ProjectFormModal.tsx"]
     },
     {
