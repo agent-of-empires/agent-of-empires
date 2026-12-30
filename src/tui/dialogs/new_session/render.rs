@@ -555,7 +555,7 @@ impl NewSessionDialog {
             );
             if self.sandbox_enabled {
                 let note = if self.takes_source_sandbox() {
-                    "  (uses the source session's image and env)"
+                    "  (source's image and env)"
                 } else {
                     "  (Ctrl+P to configure)"
                 };

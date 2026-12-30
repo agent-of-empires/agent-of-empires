@@ -12,7 +12,7 @@
 //! its transcripts sit. A different agent cannot read them, and `Instance::swap_tool`
 //! parks the outgoing ids for it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Seek};
@@ -20,7 +20,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use aoe_plugin_api::agent_integration::{AgentStoreDeclaration, TranscriptLayout};
@@ -1648,13 +1649,12 @@ fn try_copy_conversation(
                 None,
             )?
         }
-        Existing::ReplaceOlder => publish_newer(
-            &target,
-            &relative,
-            &mut lines,
-            Some(modified),
-            CopyTime::Source,
-        )?,
+        Existing::ReplaceOlder => {
+            let time = CopyTime::Source {
+                len: lines.0.limit(),
+            };
+            publish_newer(&target, &relative, &mut lines, Some(modified), time)?
+        }
     };
     anyhow::ensure!(published, "the fork's store already has {relative:?}");
     Ok(())
@@ -2005,9 +2005,37 @@ fn copy_file_confirmed(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CopyTime {
     Now,
-    /// The source's, read before the copy. A source written during the copy still counts as
-    /// newer, and so does one with the same time, which can be in whole seconds.
-    Source,
+    /// The source's, read before the copy, so a source written during it still counts as newer.
+    /// `len` is the copy's length.
+    Source {
+        len: u64,
+    },
+}
+
+/// Whether a copy of `len` bytes modified at `modified` is newer than the `existing` one.
+/// The helper reports whole seconds, and conversations only grow, so a tie goes to the longer.
+fn is_newer_copy(modified: SystemTime, len: u64, existing: SystemTime, existing_len: u64) -> bool {
+    let since_epoch = |time: SystemTime| {
+        time.duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+    };
+    let (modified, existing) = (since_epoch(modified), since_epoch(existing));
+    let order = if modified.subsec_nanos() == 0 || existing.subsec_nanos() == 0 {
+        modified.as_secs().cmp(&existing.as_secs())
+    } else {
+        modified.cmp(&existing)
+    };
+    order.then(len.cmp(&existing_len)).is_gt()
+}
+
+/// The lock for one conversation in one store, whose copies share a staging name.
+fn publishing_lock(target: &AnchoredDir, relative: &Path) -> Result<Arc<Mutex<()>>> {
+    type Key = ((nix::libc::dev_t, nix::libc::ino_t), PathBuf);
+    static LOCKS: LazyLock<Mutex<HashMap<Key, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+    let key = (target.identity()?, relative.to_path_buf());
+    let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    Ok(locks.entry(key).or_default().clone())
 }
 
 /// Publish `reader` as `relative` unless `target` has a copy that `incoming` doesn't show to be
@@ -2019,20 +2047,27 @@ fn publish_newer(
     incoming: Option<std::time::SystemTime>,
     time: CopyTime,
 ) -> Result<bool> {
-    // Copies of one conversation share a staging name.
-    static PUBLISHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _publishing = PUBLISHING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let publishing = publishing_lock(target, relative)?;
+    let _publishing = publishing.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(parent) = relative.parent() {
         target.ensure_dir(parent)?;
     }
-    let replace = match (target.regular_modified(relative)?, incoming) {
+    let existing = match target.open_regular(relative, usize::MAX)? {
+        Some(file) => {
+            let metadata = file.metadata()?;
+            Some((metadata.modified()?, metadata.len()))
+        }
+        None => None,
+    };
+    let replace = match (existing, incoming) {
         // Nothing there, or nothing readable there: publish without replacing,
         // so a writer that lands one first keeps it.
         (None, _) => None,
-        (Some(existing), Some(incoming))
-            if incoming > existing || (incoming == existing && time == CopyTime::Source) =>
+        (Some((existing, existing_len)), Some(incoming))
+            if match time {
+                CopyTime::Now => incoming > existing,
+                CopyTime::Source { len } => is_newer_copy(incoming, len, existing, existing_len),
+            } =>
         {
             Some(existing)
         }
@@ -2049,7 +2084,7 @@ fn publish_newer(
     };
     let copied = std::io::copy(reader, &mut writer)
         .and_then(|_| match (time, incoming) {
-            (CopyTime::Source, Some(incoming)) => writer.set_modified(incoming),
+            (CopyTime::Source { .. }, Some(incoming)) => writer.set_modified(incoming),
             _ => Ok(()),
         })
         .and_then(|()| writer.sync_all())
@@ -2519,6 +2554,33 @@ esac
 
         std::fs::write(&copy, "continued on the host\n").unwrap();
         assert_eq!(fork_reads(true), "continued on the host\n");
+    }
+
+    /// The helper reports whole seconds, and snapshots can be published out of order.
+    #[test]
+    fn a_copy_in_the_same_second_keeps_the_longer_conversation() {
+        let relative = Path::new("projects/real/sid.jsonl");
+        for (case, copied, copied_ms, incoming, incoming_ms, kept) in [
+            ("older snapshot last", "a\nb\n", 5000, "a\n", 5000, "a\nb\n"),
+            ("newer snapshot last", "a\n", 5000, "a\nb\n", 5000, "a\nb\n"),
+            ("direct, then helper", "a\n", 5100, "a\nb\n", 5000, "a\nb\n"),
+            ("host turn, then direct", "h\n", 5900, "a\nb\n", 5100, "h\n"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let target = AnchoredDir::open(&temp.path().canonicalize().unwrap()).unwrap();
+            for (body, ms) in [(copied, copied_ms), (incoming, incoming_ms)] {
+                let modified = std::time::UNIX_EPOCH + Duration::from_millis(ms);
+                let time = CopyTime::Source {
+                    len: body.len() as u64,
+                };
+                let mut reader = body.as_bytes();
+                let published =
+                    publish_newer(&target, relative, &mut reader, Some(modified), time).unwrap();
+                assert!(published, "{case}");
+            }
+            let read = std::fs::read_to_string(temp.path().join(relative)).unwrap();
+            assert_eq!(read, kept, "{case}");
+        }
     }
 
     #[test]
