@@ -251,12 +251,30 @@ pub fn wait_for_pane_command(pane_id: &str, expected: &str) {
 }
 
 /// The processes of a pane started with `sleep`. On macOS an exec changes the audit token a proof
-/// holds, so one taken from the shell reads as exited once the shell has become `sleep`.
+/// holds, so one taken before it reads as exited afterwards. The process's own argv shows the exec;
+/// `pane_current_command` falls back to the launch command while tmux can't look the process up.
 pub fn capture_sleeping_pane(pane_id: &str) -> crate::process::CapturedProcessTree {
-    wait_for_pane_command(pane_id, "sleep");
-    let pid = pane_field(pane_id, "#{pane_pid}")
+    let pid: u32 = pane_field(pane_id, "#{pane_pid}")
         .parse()
         .expect("pane pid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let argv0 = match crate::process::process_argv(pid) {
+            Some(argv) => argv.into_iter().next(),
+            None => std::fs::read(format!("/proc/{pid}/cmdline"))
+                .ok()
+                .and_then(|line| line.split(|byte| *byte == 0).next().map(<[u8]>::to_vec)),
+        };
+        if argv0.as_deref() == Some(b"sleep".as_slice()) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pane {pane_id} (pid {pid}) never became sleep, last argv[0] {:?}",
+            argv0.as_deref().map(String::from_utf8_lossy)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     crate::process::CapturedProcessTree::capture(pid).expect("capture sleeping pane")
 }
 
