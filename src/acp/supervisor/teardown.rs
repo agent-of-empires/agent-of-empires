@@ -3086,6 +3086,17 @@ impl<S: BroadcastSink> Supervisor<S> {
                 return None;
             }
             if let Some(handle) = workers.remove(&id) {
+                // The reaper can win before the drain queues its retained resume.
+                if !gone
+                    && record.is_none()
+                    && matches!(registry.stop(), Ok(None))
+                    && handle
+                        .client
+                        .establishment_projection()
+                        .is_some_and(|projection| projection.applied().is_some())
+                {
+                    lock_recover(&self.startup_requeues).insert(id.clone());
+                }
                 capture_adapter_route_from_record(
                     &lease,
                     &handle.client,

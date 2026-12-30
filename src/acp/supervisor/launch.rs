@@ -884,7 +884,10 @@ impl<S: BroadcastSink> Supervisor<S> {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Different resume paths supply independent predecessor, restart, cancellation and Stop proofs"
+    )]
     async fn begin_resume_with_restart_claim(
         &self,
         session_id: &str,

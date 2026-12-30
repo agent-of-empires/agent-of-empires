@@ -384,6 +384,12 @@ impl PublicationWait {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EscalatedExit {
+    Child(RunnerIdentity),
+    Attached(RunnerIdentity),
+}
+
 #[derive(Debug)]
 enum RestartDecision {
     Respawn(Box<SpawnConfig>),
@@ -509,8 +515,8 @@ impl<S: BroadcastSink> Drain<S> {
                 self.drop_handle(&lease).await;
                 return;
             }
-            let reaped_escalation = self.reaped_escalation(&lease, end.escalated_stop).await;
-            let (returned, config) = self.approve_respawn(&lease, reaped_escalation).await;
+            let escalated_exit = self.escalated_exit(&lease, end.escalated_stop).await;
+            let (returned, config) = self.approve_respawn(&lease, escalated_exit).await;
             self = returned;
             let Some(config) = config else {
                 if let Some(carried) = carried {
@@ -2267,30 +2273,43 @@ impl<S: BroadcastSink> Drain<S> {
         Some(inbound)
     }
 
-    /// A runner that exits after TERM can remove its registry record before the Child wait.
-    async fn reaped_escalation(
+    async fn escalated_exit(
         &self,
         lease: &Lease,
         terminal: Option<NativeEventOrigin>,
-    ) -> Option<RunnerIdentity> {
-        let terminal = terminal.filter(|terminal| terminal.producer == lease.producer_id())?;
+    ) -> Option<EscalatedExit> {
+        let terminal = terminal?;
         let owner = terminal.owner.filter(|owner| {
             owner.birth_fingerprint.is_some()
                 && lease.spawned_runner() == Some(*owner)
                 && !self.process_control.is_alive(*owner)
         })?;
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while lease.owned_child_wait_pending() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        if terminal.producer == lease.producer_id() {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while lease.owned_child_wait_pending() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            return lease
+                .owned_child_reaped()
+                .then_some(EscalatedExit::Child(owner));
         }
-        lease.owned_child_reaped().then_some(owner)
+
+        // An attachment has no Child to reap. Match the terminal to the original receipt.
+        let projection = lease.retirement().establishment_projection()?;
+        let receipt = projection.receipt_snapshot()?;
+        let applied = projection.applied()?;
+        (receipt.owner == owner
+            && receipt.attempt.producer == Some(terminal.producer)
+            && receipt.attempt.id == terminal.attempt_id
+            && applied.attempt_id == terminal.attempt_id)
+            .then_some(EscalatedExit::Attached(owner))
     }
 
     /// Decide whether the closed worker respawns, publishing why when it does not.
     async fn approve_respawn(
         self,
         lease: &Lease,
-        reaped_escalation: Option<RunnerIdentity>,
+        escalated_exit: Option<EscalatedExit>,
     ) -> (Self, Option<SpawnConfig>) {
         let session_id = &self.session_id;
         match restart_decision(
@@ -2298,7 +2317,7 @@ impl<S: BroadcastSink> Drain<S> {
             &self.lifecycle,
             session_id,
             lease,
-            reaped_escalation,
+            escalated_exit,
         )
         .await
         {
@@ -3455,7 +3474,7 @@ async fn restart_decision(
     lifecycle: &std::sync::Mutex<LifecycleTable>,
     session_id: &str,
     lease: &Lease,
-    reaped_escalation: Option<RunnerIdentity>,
+    escalated_exit: Option<EscalatedExit>,
 ) -> RestartDecision {
     let mut guard = workers.lock().await;
     let Some(handle) = guard.get_mut(session_id) else {
@@ -3489,13 +3508,17 @@ async fn restart_decision(
         match registry.record() {
             Ok(Some(_)) => {}
             Ok(None)
-                if reaped_escalation.is_some()
-                    && identity == reaped_escalation
-                    && matches!(handle.kind, WorkerKind::Runner { .. })
-                    && lease.admission().is_some() =>
+                if matches!(
+                    (identity, escalated_exit, &handle.kind),
+                    (Some(owner), Some(EscalatedExit::Child(exited)), WorkerKind::Runner { .. })
+                        if owner == exited && lease.admission().is_some()
+                ) || matches!(
+                    (identity, escalated_exit, &handle.kind),
+                    (Some(owner), Some(EscalatedExit::Attached(exited)), WorkerKind::Attached)
+                        if owner == exited
+                ) =>
             {
-                // Pending admission will still validate the terminal, saved choice, and
-                // registry under native exclusion before a replacement can launch.
+                // Resume still revalidates the saved choice under native exclusion.
             }
             _ => return RestartDecision::Fenced,
         }

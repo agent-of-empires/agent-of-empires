@@ -28,7 +28,7 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
         .expect("actual recovery boundary completes")
 }
 
-/// Drive the daemon's automatic recovery after the predecessor's drain moves on.
+/// Drive the daemon's automatic recovery, including its acknowledgement of the old lease.
 pub(super) async fn reconcile_until<T>(
     state: &Arc<crate::server::AppState>,
     predecessor: &crate::acp::runner_lifecycle::Lease,
@@ -36,18 +36,7 @@ pub(super) async fn reconcile_until<T>(
 ) -> T {
     use crate::server::acp_reconciler::{reconcile_acp_workers, ReapCadence};
 
-    // Do not count the outgoing worker as an attempted resume. Its drain
-    // either starts the retained construction or gives up the old lease.
-    while state
-        .acp_supervisor
-        .current_lease(predecessor.session_id())
-        .as_ref()
-        == Some(predecessor)
-    {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-
-    let mut attempted = Default::default();
+    let mut attempted = std::collections::HashSet::from([predecessor.session_id().to_owned()]);
     let mut cadence = ReapCadence::default();
     let mut respawn_history = Default::default();
     let mut parked = Default::default();

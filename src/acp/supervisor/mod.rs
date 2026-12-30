@@ -1147,7 +1147,11 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.explicit_retries).drain().collect()
     }
     pub fn take_startup_requeues(&self) -> Vec<String> {
-        lock_recover(&self.startup_requeues).drain().collect()
+        // RetirementComplete still owns a slot until the durable ACK.
+        let lifecycle = lock_recover(&self.lifecycle);
+        lock_recover(&self.startup_requeues)
+            .extract_if(|id| lifecycle.can_reuse_or_admit(id) && !lifecycle.is_running(id))
+            .collect()
     }
 
     pub fn take_respawned_in_place(&self) -> Vec<String> {

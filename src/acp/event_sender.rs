@@ -655,7 +655,10 @@ impl AcpEventData {
 
 /// Private SDK barriers do not allocate or masquerade as public Event payloads.
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)] // Keep the common SDK event allocation-free.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "The common SDK event must remain allocation-free"
+)]
 pub enum SdkEvent {
     Data(AcpEventData),
     EstablishmentClosed {

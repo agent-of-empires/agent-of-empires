@@ -2517,11 +2517,18 @@ socket.on('error', error => { console.error(error); process.exit(1); });
         )
         .await;
 
-        let previous = original.lease.retirement();
+        let retired = original.lease.retirement();
         assert!(retirement.prepared.get().is_none());
         assert!(!original.lease.stop_completion_pending());
-        assert!(previous.binding_checkpoint().is_none());
-        assert!(!previous.binding_checkpoint_delegated());
+        if physical == &original.lease {
+            assert!(retired.binding_checkpoint().is_none());
+            assert!(!retired.binding_checkpoint_delegated());
+        } else {
+            let attached = retired
+                .establishment_projection()
+                .expect("the attached controller retained the Native projection");
+            assert!(!attached.retirement_checkpoint_pending());
+        }
         let previous = physical
             .retirement()
             .establishment_projection()
@@ -2574,8 +2581,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
             .establishment_seal(&receipt)
             .expect("durable seal for the replacement's exact receipt");
 
-        // This was an Applied crash predecessor, not a controller-owned retirement.
-        // Reopening its checkpoint would try to write against the successor's Applied row.
+        // The successor's receipt proves the old lease has no outstanding retirement debt.
         retirement
             .completed
             .store(true, std::sync::atomic::Ordering::Release);
