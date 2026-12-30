@@ -194,7 +194,6 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
             SettingsPage {
                 blurb: Some("Sessions your suggestion plugins propose."),
                 intro: Some("Sessions your suggestion plugins propose, and how they start."),
-                tui: false,
                 ..page("suggestions", "Suggestions")
             },
         ],

@@ -541,16 +541,14 @@ fn spawn_worker() -> Worker<Req, Res> {
     })
 }
 
-/// The empty pane's setup advice for the plugin providers' `enabled` flags.
-/// `offered` says whether the dashboard shows Set up suggestions, which it
-/// does only while a featured plugin offers them.
+/// Setup advice for providers that are off or not installed.
 fn setup_lines(enabled: &[bool], offered: bool) -> Option<&'static [&'static str]> {
     if enabled.contains(&true) {
         None
     } else if !enabled.is_empty() {
         Some(&[
-            "Your suggestion sources are off. Turn one on in the web",
-            "dashboard under Settings › Suggestions.",
+            "Your suggestion sources are off. Turn one on in",
+            "Settings › Profile › Suggestions.",
         ])
     } else if offered {
         Some(&[
@@ -560,11 +558,11 @@ fn setup_lines(enabled: &[bool], offered: bool) -> Option<&'static [&'static str
             "  suggest_session tool, or run: aoe suggest \"<title>\" --prompt \"<prompt>\"",
             "",
             "Suggestions stay until you start or dismiss them. For GitHub issues and",
-            "PRs too, use Set up suggestions on the web dashboard's homepage, or run:",
+            "PRs too, install the featured provider:",
             "",
             "  aoe plugin install gh:agent-of-empires/plugin-github",
             "",
-            "then turn it on in the web dashboard under Settings › Suggestions.",
+            "then turn it on in Settings › Profile › Suggestions.",
         ])
     } else {
         Some(&[
@@ -578,7 +576,7 @@ fn setup_lines(enabled: &[bool], offered: bool) -> Option<&'static [&'static str
             "",
             "  aoe plugin install gh:agent-of-empires/plugin-github",
             "",
-            "then turn it on in the web dashboard under Settings › Suggestions.",
+            "then turn it on in Settings › Profile › Suggestions.",
         ])
     }
 }
@@ -714,7 +712,7 @@ fn key_rows(units: &[String], width: usize) -> Vec<String> {
 }
 
 /// "just now", "5 min ago", "3h ago", "2d ago".
-fn ago_label(secs: i64) -> String {
+pub(crate) fn ago_label(secs: i64) -> String {
     match secs.max(0) / 60 {
         0 => "just now".to_string(),
         m if m < 60 => format!("{m} min ago"),
@@ -820,6 +818,11 @@ impl SuggestionsView {
             marked: Vec::new(),
             forever_pending: None,
         }
+    }
+
+    pub(super) fn show_dismissed(&mut self, store: &SuggestionsFeed) {
+        self.show_dismissed = true;
+        self.reorder(store, None);
     }
 
     /// Shows a start the daemon answered with a failure on its row; Enter tries again.
@@ -3016,6 +3019,7 @@ mod tests {
             stale: false,
             criterion: "assigned".into(),
             auto_note: None,
+            variables: Default::default(),
         }
     }
 
@@ -3048,6 +3052,8 @@ mod tests {
                 refreshing: false,
                 checks: vec![],
                 sources: vec![],
+                fix: None,
+                uses_agent: false,
             }],
             items,
             prefs: shown_prefs(),
@@ -3172,6 +3178,8 @@ mod tests {
                 refreshing: false,
                 checks: vec![],
                 sources: vec![],
+                fix: None,
+                uses_agent: false,
             }],
             items: vec![it],
             prefs: shown_prefs(),

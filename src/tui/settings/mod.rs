@@ -3,6 +3,7 @@
 mod fields;
 mod input;
 mod render;
+mod suggestions;
 
 use tui_input::Input;
 
@@ -284,6 +285,8 @@ pub struct SettingsView {
 
     /// The plugin whose settings fill the Plugins pane; `None` shows the list.
     pub(super) open_plugin: Option<String>,
+
+    suggestions: suggestions::SuggestionsSettings,
 }
 
 impl SettingsView {
@@ -365,9 +368,11 @@ impl SettingsView {
             list_hover: Default::default(),
             plugin_manager: crate::tui::dialogs::PluginManagerDialog::embedded(),
             open_plugin: None,
+            suggestions: suggestions::SuggestionsSettings::new(profile),
         };
 
         // 0 is the leading section divider; land on the first real Tab.
+        view.rebuild_categories_for_scope();
         view.selected_category = view.first_tab_index();
         view.rebuild_fields();
         Ok(view)
@@ -377,7 +382,7 @@ impl SettingsView {
     fn categories_for_scope(scope: SettingsScope) -> Vec<CategoryRow> {
         let visible = |id: &str| {
             // Profiles holds only its notice until a Profile's description is on hand.
-            if id == "profiles" {
+            if matches!(id, "profiles" | "suggestions") {
                 return scope == SettingsScope::Profile;
             }
             if scope == SettingsScope::Global {
@@ -455,6 +460,10 @@ impl SettingsView {
             .get(self.selected_category)
             .and_then(|row| row.as_tab());
         self.categories = Self::categories_for_scope(self.scope);
+        if !self.suggestions.available() {
+            self.categories
+                .retain(|row| *row != CategoryRow::Tab(SettingsCategory::SUGGESTIONS));
+        }
         self.selected_category = current
             .and_then(|category| {
                 self.categories
@@ -646,6 +655,7 @@ impl SettingsView {
     /// Switch to a different profile, reloading its config from disk
     pub(super) fn switch_profile(&mut self, new_profile: &str) -> anyhow::Result<()> {
         self.profile = new_profile.to_string();
+        self.suggestions.set_profile(new_profile);
         self.profile_config = load_profile_config(new_profile)?;
         self.baseline_profile = config_to_json(&self.profile_config);
         self.resolved_base = merge_configs(self.global_config.clone(), &self.profile_config);
@@ -773,7 +783,7 @@ impl SettingsView {
     /// Whether the help overlay or instruction editor covers the panels, so
     /// wheel and scrollbar input must not move the fields behind it.
     pub(super) fn has_overlay(&self) -> bool {
-        self.show_help || self.custom_instruction_dialog.is_some()
+        self.show_help || self.custom_instruction_dialog.is_some() || self.suggestions.has_overlay()
     }
 
     /// Move the fields viewport by the wheel. `up` scrolls toward the top.
@@ -793,6 +803,9 @@ impl SettingsView {
         const STEP: u16 = 1;
         if self.has_overlay() {
             return false;
+        }
+        if self.current_category() == SettingsCategory::SUGGESTIONS && self.search_input.is_none() {
+            return self.suggestions.wheel(up);
         }
         if self.search_input.is_some() {
             if up {
@@ -1187,6 +1200,12 @@ impl SettingsView {
         // next keypress. A completed lifecycle operation rewrote plugin config
         // on disk; resync right away so this view's staged copy (and the dirty
         // marker) never lags a keypress behind.
+        let available = self.suggestions.available();
+        let suggestions_changed = self.suggestions.tick();
+        if available != self.suggestions.available() {
+            self.rebuild_categories_for_scope();
+            self.rebuild_fields();
+        }
         let plugin_changed = self.plugin_manager.tick();
         if plugin_changed && self.plugin_manager.take_mutated() {
             self.resync_after_plugin_mutation();
@@ -1199,7 +1218,19 @@ impl SettingsView {
             }
             _ => false,
         };
-        plugin_changed || toast_changed
+        plugin_changed || toast_changed || suggestions_changed
+    }
+
+    pub(in crate::tui) fn take_dismissed(&mut self) -> bool {
+        if !self.suggestions.take_dismissed() {
+            return false;
+        }
+        if self.has_changes {
+            self.error_message =
+                Some("Save your Settings changes before opening dismissed suggestions.".into());
+            return false;
+        }
+        true
     }
 
     /// Open the settings search: the permanent bar becomes the query
@@ -1244,6 +1275,22 @@ impl SettingsView {
         let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         let mut scored: Vec<(SearchHit, (u32, bool))> = Vec::new();
         for category in self.categories.iter().filter_map(|r| r.as_tab()) {
+            if category == SettingsCategory::SUGGESTIONS {
+                for (field_ident, field_label) in self.suggestions.search(&query) {
+                    scored.push((
+                        SearchHit {
+                            category,
+                            plugin_id: None,
+                            field_ident,
+                            field_label,
+                            category_label: category.label(),
+                            value_display: String::new(),
+                        },
+                        (TITLE_MATCH_BONUS, true),
+                    ));
+                }
+                continue;
+            }
             let label = category.label().to_lowercase();
             let names_tab = tokens.iter().any(|t| label.starts_with(t.as_str()));
             let fields = fields::build_fields_for_category(
@@ -1296,6 +1343,12 @@ impl SettingsView {
             return;
         };
         self.select_category(hit.category);
+        if hit.category == SettingsCategory::SUGGESTIONS {
+            self.suggestions.jump(&hit.field_ident);
+            self.focus = SettingsFocus::Fields;
+            self.close_search();
+            return;
+        }
         match &hit.plugin_id {
             Some(id) => self.open_plugin_settings(id),
             None => self.rebuild_fields(),

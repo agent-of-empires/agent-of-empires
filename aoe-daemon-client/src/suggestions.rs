@@ -2,6 +2,7 @@
 //! snapshot and prepare wire types and the [`DaemonClient`] calls that read
 //! and act on them.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use reqwest::StatusCode;
@@ -40,15 +41,19 @@ pub struct Snapshot {
 #[serde(default)]
 pub struct Prefs {
     pub show_source_ref: bool,
+    pub homepage: bool,
     /// "Show in the sidebar": the web sidebar group and the TUI Home row.
     pub sidebar: bool,
+    pub refresh_minutes: u32,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
         Self {
             show_source_ref: true,
+            homepage: true,
             sidebar: false,
+            refresh_minutes: 15,
         }
     }
 }
@@ -70,12 +75,27 @@ pub struct Provider {
     pub checks: Vec<Check>,
     #[serde(default)]
     pub sources: Vec<Source>,
+    #[serde(default)]
+    pub fix: Option<Fix>,
+    #[serde(default)]
+    pub uses_agent: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Fix {
+    pub label: String,
 }
 
 /// One kind of suggestion a provider declares.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Source {
     pub criterion: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub variables: Vec<String>,
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
     /// Set to `{ cap, in_flight }` when open items of this kind start on their own.
     #[serde(default)]
     pub auto_start: Option<serde_json::Value>,
@@ -158,6 +178,29 @@ pub struct Item {
     /// stale client cannot hide a newer one.
     #[serde(default)]
     pub trigger: Option<String>,
+    #[serde(default)]
+    pub variables: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PresetEntry {
+    pub provider_id: String,
+    pub criterion: String,
+    pub preset: serde_json::Map<String, serde_json::Value>,
+    pub defaults: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Mapping {
+    pub provider_id: String,
+    pub mapping_key: String,
+    pub projects: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MappingProject {
+    pub name: String,
+    pub path: String,
 }
 
 /// The live Session an item was started as.
@@ -292,15 +335,11 @@ impl DaemonClient {
         }
     }
 
-    async fn suggestion_post(
+    async fn suggestion_write(
         &self,
-        path: &str,
-        body: serde_json::Value,
+        request: reqwest::RequestBuilder,
     ) -> Result<(), DaemonClientError> {
-        let url = self.suggestions_url(path)?;
-        let response = self
-            .send_suggestion_request(self.http.post(url).json(&body))
-            .await?;
+        let response = self.send_suggestion_request(request).await?;
         if response.status().is_success() {
             Ok(())
         } else {
@@ -314,15 +353,99 @@ impl DaemonClient {
         self.request_json(self.http.get(url)).await
     }
 
+    pub async fn suggestion_presets(&self) -> Result<Vec<PresetEntry>, DaemonClientError> {
+        #[derive(Deserialize)]
+        struct Body {
+            presets: Vec<PresetEntry>,
+        }
+        let url = self.suggestions_url("suggestions/presets")?;
+        Ok(self.request_json::<Body>(self.http.get(url)).await?.presets)
+    }
+
+    pub async fn suggestion_mappings(&self) -> Result<Vec<Mapping>, DaemonClientError> {
+        #[derive(Deserialize)]
+        struct Body {
+            mappings: Vec<Mapping>,
+        }
+        let url = self.suggestions_url("suggestions/mappings")?;
+        Ok(self
+            .request_json::<Body>(self.http.get(url))
+            .await?
+            .mappings)
+    }
+
+    pub async fn suggestion_projects(&self) -> Result<Vec<MappingProject>, DaemonClientError> {
+        #[derive(Deserialize)]
+        struct Body {
+            projects: Vec<MappingProject>,
+        }
+        let url = self.suggestions_url("suggestions/projects")?;
+        Ok(self
+            .request_json::<Body>(self.http.get(url))
+            .await?
+            .projects)
+    }
+
+    pub async fn set_suggestion_source(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<(), DaemonClientError> {
+        let url = self.suggestions_url("suggestions/sources")?;
+        self.suggestion_write(self.http.patch(url).json(body)).await
+    }
+
+    pub async fn run_suggestion_fix(
+        &self,
+        body: serde_json::Value,
+    ) -> Result<(), DaemonClientError> {
+        let url = self.suggestions_url("suggestions/fix")?;
+        self.suggestion_write(self.http.post(url).json(&body)).await
+    }
+
+    pub async fn set_suggestion_preset(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<(), DaemonClientError> {
+        let url = self.suggestions_url("suggestions/presets")?;
+        self.suggestion_write(self.http.put(url).json(body)).await
+    }
+
+    pub async fn set_suggestion_mapping(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<(), DaemonClientError> {
+        let url = self.suggestions_url("suggestions/mappings")?;
+        self.suggestion_write(self.http.put(url).json(body)).await
+    }
+
+    pub async fn delete_suggestion_mapping(
+        &self,
+        expected_profile: Option<&str>,
+        provider_id: &str,
+        mapping_key: &str,
+    ) -> Result<(), DaemonClientError> {
+        let url = self.suggestions_url("suggestions/mappings")?;
+        let mut request = self
+            .http
+            .delete(url)
+            .query(&[("provider_id", provider_id), ("mapping_key", mapping_key)]);
+        if let Some(profile) = expected_profile {
+            request = request.query(&[("expected_profile", profile)]);
+        }
+        self.suggestion_write(request).await
+    }
+
     /// `POST /api/suggestions/refresh`. Asks every provider to discover again;
     /// the new items arrive in a later [`suggestions`](Self::suggestions) read.
     pub async fn refresh_suggestions(
         &self,
         expected_profile: Option<&str>,
     ) -> Result<(), DaemonClientError> {
-        self.suggestion_post(
-            "suggestions/refresh",
-            serde_json::json!({ "expected_profile": expected_profile }),
+        let url = self.suggestions_url("suggestions/refresh")?;
+        self.suggestion_write(
+            self.http
+                .post(url)
+                .json(&serde_json::json!({ "expected_profile": expected_profile })),
         )
         .await
     }
@@ -351,8 +474,8 @@ impl DaemonClient {
             body["scope"] = scope.as_str().into();
             body["trigger"] = trigger.into();
         }
-        self.suggestion_post(&format!("suggestions/{verb}"), body)
-            .await
+        let url = self.suggestions_url(&format!("suggestions/{verb}"))?;
+        self.suggestion_write(self.http.post(url).json(&body)).await
     }
 
     /// `PATCH /api/suggestions/prefs` with a partial prefs object.
@@ -361,14 +484,8 @@ impl DaemonClient {
         patch: &serde_json::Value,
     ) -> Result<(), DaemonClientError> {
         let url = self.suggestions_url("suggestions/prefs")?;
-        let response = self
-            .send_suggestion_request(self.http.patch(url).json(patch))
-            .await?;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(Self::suggestion_refusal(response).await)
-        }
+        self.suggestion_write(self.http.patch(url).json(patch))
+            .await
     }
 
     /// `PUT /api/suggestions/auto-start`: turns auto start on or off for one kind.
@@ -377,14 +494,7 @@ impl DaemonClient {
         body: &serde_json::Value,
     ) -> Result<(), DaemonClientError> {
         let url = self.suggestions_url("suggestions/auto-start")?;
-        let response = self
-            .send_suggestion_request(self.http.put(url).json(body))
-            .await?;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(Self::suggestion_refusal(response).await)
-        }
+        self.suggestion_write(self.http.put(url).json(body)).await
     }
 
     /// `POST /api/suggestions/prepare`. The New Session prefill for one item.

@@ -151,7 +151,8 @@ static CATALOG: &[Tip] = &[
         body: "Plugins can propose sessions worth starting, like pull requests waiting for \
                your review. Nothing runs until you press Start.\n\n\
                To set them up, use Set up suggestions on the dashboard's homepage. To turn on \
-               a source you already installed, open Settings › Suggestions in the dashboard. \
+               a source you already installed, open Settings › Suggestions in the dashboard or \
+               the TUI (Profile scope). \
                In the TUI, press S to open the list, and h there to show its row on Home.",
         trigger: TipTrigger::Earned(earned_suggested_sessions),
         surfaces: &[TipSurface::Tui, TipSurface::Web],

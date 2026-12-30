@@ -385,7 +385,10 @@ impl SettingsView {
             .split(area);
 
         self.render_categories(frame, layout[0], theme);
-        if self.current_category() == SettingsCategory::PLUGINS {
+        if self.current_category() == SettingsCategory::SUGGESTIONS {
+            self.suggestions
+                .render(frame, layout[1], theme, self.focus == SettingsFocus::Fields);
+        } else if self.current_category() == SettingsCategory::PLUGINS {
             let focused = self.focus == SettingsFocus::Fields;
             let title = self
                 .open_plugin
@@ -1275,6 +1278,10 @@ impl SettingsView {
                     Span::styled(": close list", desc_style),
                 ]
             }
+        } else if self.current_category() == SettingsCategory::SUGGESTIONS
+            && self.focus == SettingsFocus::Fields
+        {
+            vec![Span::styled(self.suggestions.hint(), desc_style)]
         } else if self.current_category() == SettingsCategory::PLUGINS
             && self.focus == SettingsFocus::Fields
             && (self.open_plugin.is_none() || self.plugin_manager.captures_input())
@@ -1438,50 +1445,70 @@ impl SettingsView {
         let inner = block.inner(dialog_area);
         frame.render_widget(block, dialog_area);
 
-        let shortcuts: Vec<(&str, Vec<(&str, &str)>)> = vec![
-            (
-                "Navigation",
+        let shortcuts: Vec<(&str, Vec<(&str, &str)>)> =
+            if self.current_category() == SettingsCategory::SUGGESTIONS {
+                vec![(
+                    "Suggestions",
+                    vec![
+                        ("Up/Down", "Select a setting"),
+                        ("Left/Right", "Choose kind or refresh interval"),
+                        ("Space", "Turn a provider or kind on/off"),
+                        ("Ctrl+Up/Down", "Reorder the selected provider"),
+                        ("Enter", "Edit template or mapping, or run a fix"),
+                        ("a", "Map a known source key"),
+                        ("r", "Reload from the Daemon"),
+                        ("Tab / Esc", "Fields / categories"),
+                        ("[ ] / { }", "Change scope / Profile"),
+                        ("/", "Search settings"),
+                        ("? / Esc", "Close help"),
+                    ],
+                )]
+            } else {
                 vec![
-                    ("j/k, Up/Dn", "Move up / down"),
-                    ("Tab, l/h", "Switch to fields / categories"),
-                    ("Enter", "Edit field / expand list / select"),
-                    ("Esc", "Back one level (fields -> categories -> close)"),
-                ],
-            ),
-            (
-                "Editing",
-                vec![
-                    ("Space", "Toggle boolean field"),
-                    ("Enter/Esc", "Confirm / cancel text edit"),
-                    ("r", "Reset field to inherited value (Profile/Repo)"),
-                ],
-            ),
-            (
-                "Scope & Profile",
-                vec![
-                    ("[ and ]", "Cycle scope (Global / Profile / Repo)"),
-                    ("{ and }", "Cycle profile (in Profile scope)"),
-                ],
-            ),
-            (
-                "List Editing",
-                vec![
-                    ("a", "Add item"),
-                    ("d", "Delete item"),
-                    ("Enter", "Edit item"),
-                    ("Esc", "Close list"),
-                ],
-            ),
-            (
-                "Other",
-                vec![
-                    ("/", "Search settings across all tabs, Enter jumps"),
-                    ("Ctrl+s", "Save settings"),
-                    ("?", "Toggle this help"),
-                    ("q", "Close settings"),
-                ],
-            ),
-        ];
+                    (
+                        "Navigation",
+                        vec![
+                            ("j/k, Up/Dn", "Move up / down"),
+                            ("Tab, l/h", "Switch to fields / categories"),
+                            ("Enter", "Edit field / expand list / select"),
+                            ("Esc", "Back one level (fields -> categories -> close)"),
+                        ],
+                    ),
+                    (
+                        "Editing",
+                        vec![
+                            ("Space", "Toggle boolean field"),
+                            ("Enter/Esc", "Confirm / cancel text edit"),
+                            ("r", "Reset field to inherited value (Profile/Repo)"),
+                        ],
+                    ),
+                    (
+                        "Scope & Profile",
+                        vec![
+                            ("[ and ]", "Cycle scope (Global / Profile / Repo)"),
+                            ("{ and }", "Cycle profile (in Profile scope)"),
+                        ],
+                    ),
+                    (
+                        "List Editing",
+                        vec![
+                            ("a", "Add item"),
+                            ("d", "Delete item"),
+                            ("Enter", "Edit item"),
+                            ("Esc", "Close list"),
+                        ],
+                    ),
+                    (
+                        "Other",
+                        vec![
+                            ("/", "Search settings across all tabs, Enter jumps"),
+                            ("Ctrl+s", "Save settings"),
+                            ("?", "Toggle this help"),
+                            ("q", "Close settings"),
+                        ],
+                    ),
+                ]
+            };
 
         let mut lines: Vec<Line> = Vec::new();
 

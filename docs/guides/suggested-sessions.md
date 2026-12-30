@@ -14,7 +14,7 @@ Plugins add to this list; they do not replace it.
 
 ## Setting up
 
-With no provider installed, the web homepage (once a session exists) and the empty `/suggestions` view offer **Set up suggestions** when a featured plugin exists. The sheet installs the sources you tick, runs each plugin's setup checks (✓, `!`, ✕, with the plugin's fix text and **Check again**), and ends with "Suggestions are on". **Finish later** closes it; the plugin stays installed. **More sources in the Marketplace ›** opens Settings › Plugins › Marketplace filtered to plugins that work with suggestions. With no provider, the TUI's list (`S`) says to run `aoe plugin install gh:agent-of-empires/plugin-github` and turn the provider on in the dashboard, and names **Set up suggestions** when the dashboard offers it. With every provider off, it says to turn one on in Settings › Suggestions.
+With no provider installed, the web homepage (once a session exists) and the empty `/suggestions` view offer **Set up suggestions** when a featured plugin exists. The sheet installs the sources you tick, runs each plugin's setup checks (✓, `!`, ✕, with the plugin's fix text and **Check again**), and ends with "Suggestions are on". **Finish later** closes it; the plugin stays installed. **More sources in the Marketplace ›** opens Settings › Plugins › Marketplace filtered to plugins that work with suggestions. With no provider, the TUI's list (`S`) says to run `aoe plugin install gh:agent-of-empires/plugin-github`, then turn the provider on in Settings › Suggestions (Profile scope). It names **Set up suggestions** when the dashboard offers it.
 
 Providers are off until you turn one on, in the setup sheet, in Settings › Suggestions › Sources, or through the API (`PATCH /api/suggestions/prefs` with `provider_enabled`). The sheet turns on each source it installs, and no other. To skip the sheet, install a provider with `aoe plugin install` ([Plugins](../plugins.md)), then turn it on. While every installed provider is off, `/suggestions` (and the homepage section, once it shows) says so and offer **Turn it on** (**Turn them on** for several); a read-only dashboard says it can't turn them on.
 
@@ -121,6 +121,8 @@ The prompt is a template. `{name}` expands to the item's variable of that name; 
 Change any proposal with its select, then **Link N repos** stores every checked row as a mapping to that one Project. Saving is refused on read-only dashboards and in CityHall mode.
 
 ## TUI
+
+**Settings.** Suggestions is available in Profile scope when a provider plugin is installed. Changes save immediately through the connected daemon, unlike other Settings pages' Ctrl+s save. Templates affect new Sessions only; resetting a template keeps the kind's other preset settings. Settings can edit only the Profile the connected daemon serves.
 
 > The TUI keys below are provisional until #4597 settles the key bindings.
 

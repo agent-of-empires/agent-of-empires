@@ -16,14 +16,17 @@ pub enum PrepareRefusal {
 
 /// An expanded prompt would exceed [`MAX_INITIAL_PROMPT_BYTES`].
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct PromptTooLong;
+pub struct PromptTooLong;
 
 /// Replaces `{name}` with the item's variable of that name, scanning left to
 /// right: `{a{pr_number}}` becomes `{a42}`. Anything else, including unknown
 /// names and stray braces, stays as typed, and substituted values are never
 /// scanned again: they are untrusted text. Returns [`PromptTooLong`] once the
 /// output would exceed [`MAX_INITIAL_PROMPT_BYTES`].
-fn expand(template: &str, variables: &BTreeMap<String, String>) -> Result<String, PromptTooLong> {
+pub fn expand_prompt_template(
+    template: &str,
+    variables: &BTreeMap<String, String>,
+) -> Result<String, PromptTooLong> {
     fn push(out: &mut String, text: &str) -> Result<(), PromptTooLong> {
         if out.len() + text.len() > MAX_INITIAL_PROMPT_BYTES {
             return Err(PromptTooLong);
@@ -309,7 +312,7 @@ fn start_prompt(
     let Some(template) = preset.and_then(|p| p.prompt.as_deref()) else {
         return Ok(published.to_string());
     };
-    let expanded = expand(template, variables)?;
+    let expanded = expand_prompt_template(template, variables)?;
     Ok(if expanded.trim().is_empty() {
         String::new()
     } else {
