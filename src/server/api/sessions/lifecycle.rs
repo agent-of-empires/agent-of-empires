@@ -2734,24 +2734,16 @@ async fn begin_structured_resume(
         })?;
     // The original has retired. Copy outside the native locks, then commit the
     // carried route with the establishment that will Load it.
-    let preferred = if selection == ResumeSelection::PreferAccount
+    let (expected, account_move) = if selection == ResumeSelection::PreferAccount
         && establishment.is_none()
         && !expected.has_unresolved_acp_establishment()
         && matches!(
             expected.selected_acp_target(),
             Ok(crate::acp::establishment::EstablishmentTarget::Load { import: false, .. })
         ) {
-        crate::server::acp_reconciler::preferred_account(state, &expected).await
-    } else {
-        None
-    };
-    let (expected, account_move) = if let Some(tool) = preferred {
-        tokio::task::spawn_blocking(move || {
-            let moved = wake_account_move(&expected, &tool);
-            (expected, moved)
-        })
-        .await
-        .map_err(|error| resume_error(error.into()))?
+        Box::pin(prepare_wake_account_move(state, expected))
+            .await
+            .map_err(|error| resume_error(error.into()))?
     } else {
         (expected, None)
     };
@@ -3502,9 +3494,29 @@ fn is_asleep(row: &Instance) -> bool {
         && (row.status == Status::Stopped || row.is_idle_dormant())
 }
 
-/// Prepare a prompt wake on `tool` by carrying the conversation before the native commit.
-/// `None` leaves the session on its current account.
-fn wake_account_move(row: &Instance, tool: &str) -> Option<Instance> {
+struct WakeAccountMove {
+    tool: String,
+    agent_session_binding: Option<crate::session::ConversationBinding>,
+    resume_binding: Option<crate::session::ConversationBinding>,
+}
+
+async fn prepare_wake_account_move(
+    state: &Arc<AppState>,
+    expected: Instance,
+) -> Result<(Instance, Option<WakeAccountMove>), tokio::task::JoinError> {
+    let Some(tool) = crate::server::acp_reconciler::preferred_account(state, &expected).await
+    else {
+        return Ok((expected, None));
+    };
+    tokio::task::spawn_blocking(move || {
+        let moved = wake_account_move(&expected, &tool);
+        (expected, moved)
+    })
+    .await
+}
+
+/// Carry only the metadata needed to commit the chosen account with the retained Load.
+fn wake_account_move(row: &Instance, tool: &str) -> Option<WakeAccountMove> {
     use crate::session::conversation_carry;
     let body = crate::daemon::RestartSessionBody {
         tool: Some(tool.to_owned()),
@@ -3529,11 +3541,15 @@ fn wake_account_move(row: &Instance, tool: &str) -> Option<Instance> {
             return None;
         }
     }
-    Some(moved)
+    Some(WakeAccountMove {
+        tool: moved.tool,
+        agent_session_binding: moved.agent_session_binding,
+        resume_binding: moved.resume_binding,
+    })
 }
 
 /// Apply the prepared carry to the validated source row before arming Load.
-fn apply_wake_account_move(row: &mut Instance, moved: &Instance) {
+fn apply_wake_account_move(row: &mut Instance, moved: &WakeAccountMove) {
     let launched = crate::session::conversation_carry::launched_account(row).is_some();
     row.swap_account_from(&moved.tool, launched);
     row.agent_session_binding
