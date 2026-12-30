@@ -216,8 +216,9 @@ const OPEN_SUBAGENTS_SQL: &str = "SELECT latest.event_json
            IN ('running', 'requires_action')
      ORDER BY latest.seq ASC";
 
-/// The latest snapshot of each working subagent, by first announcement, after
-/// the last `AgentSwitched`. A subagent's own children are left out.
+/// The latest snapshot of each working child of the current ACP session, by
+/// first announcement, after the last `AgentSwitched`. A subagent's own
+/// children name it as their parent, so they stay out even when it has no row.
 const ACTIVE_SUBAGENTS_SQL: &str = "WITH g AS (
        SELECT json_extract(event_json, '$.SubagentUpdated.subagent.session_id') AS id,
               MIN(seq) AS first, MAX(seq) AS last
@@ -232,8 +233,12 @@ const ACTIVE_SUBAGENTS_SQL: &str = "WITH g AS (
      FROM g JOIN acp_events e ON e.session_id = ?1 AND e.seq = g.last
      WHERE json_extract(e.event_json, '$.SubagentUpdated.subagent.state')
            IN ('running', 'requires_action')
-       AND json_extract(e.event_json, '$.SubagentUpdated.subagent.parent_session_id')
-           NOT IN (SELECT id FROM g)
+       AND json_extract(e.event_json, '$.SubagentUpdated.subagent.parent_session_id') =
+           (SELECT json_extract(event_json, '$.AcpSessionAssigned.acp_session_id')
+            FROM acp_events
+            WHERE session_id = ?1
+              AND discriminant = 'AcpSessionAssigned'
+            ORDER BY seq DESC LIMIT 1)
      ORDER BY g.first ASC";
 
 /// Every subagent the log holds after the last `AgentSwitched`.
@@ -1484,17 +1489,23 @@ mod tests {
         };
         let ids = ["a", "b", "c"];
         let announced = ids.iter().map(|id| child(id, SubagentState::Running));
-        let grandchild = match child("g", SubagentState::Running) {
-            Event::SubagentUpdated { mut subagent, at } => {
-                subagent.parent_session_id = "b".into();
-                Event::SubagentUpdated { subagent, at }
+        let grandchild = |id: &str, parent: &str| {
+            let mut event = child(id, SubagentState::Running);
+            if let Event::SubagentUpdated { subagent, .. } = &mut event {
+                subagent.parent_session_id = parent.into();
             }
-            other => other,
+            event
         };
         let events = announced.chain([
-            grandchild,
+            grandchild("g", "b"),
+            // Its parent was announced without a state, so it has no row.
+            grandchild("h", "unlogged"),
             child("b", SubagentState::Idle),
             child("a", SubagentState::RequiresAction),
+            // A `session/load` publishes its children before the assignment.
+            Event::AcpSessionAssigned {
+                acp_session_id: "root".into(),
+            },
         ]);
         record_from(&store, "s", 1, events);
         let active = store.active_subagents("s");
