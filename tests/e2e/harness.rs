@@ -1564,6 +1564,9 @@ last_seen_version = "{}"
             .env_remove("AOE_DAEMON_URL")
             .env_remove("AOE_DAEMON_TOKEN")
             .env_remove("AOE_SERVE_TOKEN")
+            // Inherited, these pause a debug CLI's passphrase prompt on a gate.
+            .env_remove("AOE_TEST_PASSPHRASE_BOUNDARY")
+            .env_remove("AOE_TEST_PASSPHRASE_BOUNDARY_BYTE")
             // The harness creates only the `default` profile.
             .env_remove("AGENT_OF_EMPIRES_PROFILE")
             // AoE reads the Claude store from this before `$HOME/.claude`.
