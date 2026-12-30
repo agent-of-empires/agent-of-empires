@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { CARD, FIELD_DESCRIPTION, FIELD_LABEL, INPUT } from "../../lib/surfaces";
 import type { SettingsSelectOption } from "../../lib/types";
 
@@ -403,20 +403,44 @@ export function SliderField({
   formatValue?: (v: number) => string;
   row: RowLabel;
 }) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [draft, setDraft] = useState<number | null>(null);
+  const displayed = draft ?? value;
+
+  // Native change commits a range adjustment; React's onChange fires on every input.
+  useEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+
+    const commit = () => {
+      const next = Number(input.value);
+      setDraft(null);
+      if (next !== value) onChange(next);
+    };
+
+    input.addEventListener("change", commit);
+    return () => input.removeEventListener("change", commit);
+  }, [value, onChange]);
+
   return (
     <div className="flex items-center gap-3">
       <input
+        ref={inputRef}
         type="range"
         {...rowInputProps(row)}
         min={min}
         max={max}
         step={step}
-        value={value}
-        onChange={(e) => onChange(Number(e.target.value))}
+        value={displayed}
+        onInput={(e) => {
+          const next = e.currentTarget.valueAsNumber;
+          setDraft(next === value ? null : next);
+        }}
+        onPointerCancel={() => setDraft(null)}
         className="w-36 accent-brand-600 h-1.5"
       />
       <span className="min-w-8 text-right text-sm font-mono text-text-primary">
-        {formatValue ? formatValue(value) : value}
+        {formatValue ? formatValue(displayed) : displayed}
       </span>
     </div>
   );

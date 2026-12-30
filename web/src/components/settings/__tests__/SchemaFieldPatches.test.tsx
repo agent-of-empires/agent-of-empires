@@ -173,13 +173,42 @@ describe("schema-driven settings field PATCH payloads", () => {
       expect(api.updateSettings).toHaveBeenLastCalledWith({ sound: { browser_idle_enabled: false } }, "main"),
     );
 
+    const browser = within(container).getByRole("slider", { name: "Browser volume" }) as HTMLInputElement;
+    vi.mocked(api.updateSettings).mockClear();
+
+    fireEvent.input(browser, { target: { value: "0.7" } });
+    expect(browser.value).toBe("0.7");
+    fireEvent.pointerCancel(browser);
+    expect(browser.value).toBe("1");
+
+    fireEvent.input(browser, { target: { value: "0.8" } });
+    fireEvent.input(browser, { target: { value: "1" } });
+    fireEvent.change(browser);
+    await Promise.resolve();
+    expect(api.updateSettings).not.toHaveBeenCalled();
+
     for (const [label, key, value] of [
       ["Browser volume", "browser_volume", 0.5],
       ["Server volume", "server_volume", 1.2],
     ] as const) {
       const range = within(container).getByRole("slider", { name: label });
-      fireEvent.change(range, { target: { value: String(value) } });
-      await waitFor(() => expect(api.updateSettings).toHaveBeenLastCalledWith({ sound: { [key]: value } }, "main"));
+      vi.mocked(api.updateSettings).mockClear();
+      for (const draft of [0.7, 0.9, value]) {
+        fireEvent.input(range, { target: { value: String(draft) } });
+        expect((range as HTMLInputElement).value).toBe(String(draft));
+      }
+      await Promise.resolve();
+      expect(api.updateSettings).not.toHaveBeenCalled();
+
+      fireEvent.change(range);
+      await waitFor(() => expect(api.updateSettings).toHaveBeenCalledWith({ sound: { [key]: value } }, "main"));
+      expect(api.updateSettings).toHaveBeenCalledTimes(1);
     }
+
+    vi.mocked(api.updateSettings).mockResolvedValueOnce("rejected");
+    fireEvent.input(browser, { target: { value: "0.9" } });
+    fireEvent.change(browser);
+    await screen.findByText("Failed to save, please try again");
+    await waitFor(() => expect(browser.value).toBe("1"));
   });
 });
