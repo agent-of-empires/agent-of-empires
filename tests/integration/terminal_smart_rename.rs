@@ -237,6 +237,19 @@ fn renames_civ_named_terminal_session_through_daemon() {
         ("Fix login redirect".to_owned(), true)
     );
     assert_eq!(pane_id(&renamed), pane);
+    let sessions = Command::new("tmux")
+        .arg("-S")
+        .arg(tmux_socket())
+        .args(["list-sessions", "-F", "#{session_name}"])
+        .output()
+        .unwrap();
+    assert!(sessions.status.success());
+    assert!(
+        !String::from_utf8_lossy(&sessions.stdout)
+            .lines()
+            .any(|session| session == name),
+        "the old tmux session name survived the rename"
+    );
 }
 
 #[test]
