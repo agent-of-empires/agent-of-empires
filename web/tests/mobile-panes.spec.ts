@@ -111,13 +111,23 @@ test.describe("Mobile session view tabs (#1452)", () => {
       slot: "row-badge",
       id: "page",
       session_id: "pinch-test",
-      payload: { items: [{ text: "", tooltip: "project page", href: "/plugins/acme.board/projects" }] },
+      payload: { items: [{ text: "", tooltip: "board settings", href: "/settings" }] },
     };
     await page.route("**/api/plugins/ui-state", (r) => r.fulfill({ json: { entries: [link], notifications: [] } }));
+    let documentRequests = 0;
+    page.on("request", (request) => {
+      if (request.resourceType() === "document" && new URL(request.url()).pathname === "/settings") {
+        documentRequests += 1;
+      }
+    });
     await openLiveTerminal(page, { mobile: true, settings: null });
     await page.locator("header").getByRole("button", { name: "More options" }).click();
-    await page.getByRole("menuitem", { name: "Open project page in Board" }).click();
-    await expect(page).toHaveURL(/\/plugins\/acme\.board\/projects$/);
+    const item = page.getByRole("menuitem", { name: "Open board settings in Board" });
+    await expect(item).toHaveAttribute("href", "/settings");
+    await item.click();
+    await expect(page).toHaveURL(/\/settings$/);
+    await expect(page.getByRole("heading", { name: "Settings" }).first()).toBeVisible();
+    expect(documentRequests).toBe(0);
   });
 
   test("adjusting selected chat text neither raises More nor opens the drawer", async ({ page }) => {

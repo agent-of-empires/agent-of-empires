@@ -82,7 +82,7 @@ export function OverflowMenu({ items, phoneFloating = false, openOn, label = "Mo
     if (!focusedItem.current || focusedItem.current.isConnected) return;
     focusedItem.current = null;
     if (document.activeElement && document.activeElement !== document.body) return;
-    menuRef.current?.querySelector<HTMLElement>('[role^="menuitem"]')?.focus({ preventScroll: true });
+    menuRef.current?.querySelector<HTMLElement>('[role^="menuitem"]')?.focus();
   });
   // Only the sidebar's opens inside a scrolling list.
   useFitInList(menuRef, open && phoneFloating);
