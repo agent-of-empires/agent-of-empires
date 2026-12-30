@@ -777,6 +777,15 @@ pub async fn lock_for_startup(
     if own_service(args).is_some() {
         record_service(args);
     }
+    // Keep an old report that proves serve.pid names another process. A failed start must not
+    // overwrite that proof and let a later stop signal the process.
+    if let Some(raw) = launch_file("serve.pid")?.read()? {
+        if let Some(pid) = parse_positive_pid(&raw) {
+            if let Some(birth) = crate::process::process_birth_identity(pid as u32)? {
+                verify_start_report(pid as u32, &birth)?;
+            }
+        }
+    }
     let starting = match announce.then(|| Starting::begin(args)) {
         Some(None) => return Ok(None),
         starting => starting.flatten(),
@@ -3636,14 +3645,15 @@ async fn stop_starting_daemon() -> Result<(Option<u32>, Option<String>)> {
         return Ok((None, None));
     };
     let Some(process) = process else {
-        return Ok((
-            None,
-            Some(
-                "Note: The starting daemon could not be verified, so its stop is unconfirmed. \
-                 If aoe starts again, stop it through its service manager."
-                    .into(),
-            ),
-        ));
+        let mut note =
+            "Note: The starting daemon could not be verified, so its stop is unconfirmed."
+                .to_owned();
+        if crate::daemon::serve_files::recorded_service().is_some() {
+            note.push_str(" If aoe starts again, stop it through its service manager.");
+        } else {
+            note.push_str(" Run `aoe serve --status` to check whether it is running.");
+        }
+        return Ok((None, Some(note)));
     };
     // Twice, because the last startup steps finish before the normal shutdown runs.
     let note = terminate(&process, pid, 2 * UNREADY_DAEMON_GRACE).await?;
@@ -3753,6 +3763,15 @@ fn check_lifetime_lock(
     Ok(())
 }
 
+fn verify_start_report(pid: u32, birth: &crate::process::ProcessBirthIdentity) -> Result<()> {
+    anyhow::ensure!(
+        !crate::daemon::lifecycle::startup_report_disowns(pid, birth),
+        "Could not confirm that PID {pid} is the daemon that was starting, so it was \
+         left running. Check it with `ps -p {pid}`, then stop it yourself."
+    );
+    Ok(())
+}
+
 /// Returns the note of [`terminate`], which `announce` prints.
 async fn stop_daemon_locked(
     transaction: &crate::daemon::lifecycle::Transaction,
@@ -3807,12 +3826,7 @@ async fn stop_daemon_locked(
     .await?;
     match identity {
         DaemonProcessIdentity::Verified => {
-            if crate::daemon::lifecycle::startup_report_disowns(pid as u32, &birth) {
-                bail!(
-                    "Could not confirm that PID {pid} is the daemon that was starting, so it was \
-                     left running. Check it with `ps -p {pid}`, then stop it yourself."
-                );
-            }
+            verify_start_report(pid as u32, &birth)?;
             if contradicts {
                 bail!(
                     "PID {} is an aoe serve process, but not the daemon recorded in \
@@ -4382,19 +4396,29 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn a_stop_leaves_a_process_that_the_start_report_disowns() {
+        use clap::Parser;
         use std::os::unix::process::CommandExt;
         let _home = crate::session::test_support::isolate_app_dir();
         let fixture = tempfile::tempdir().unwrap();
         let fifo = fixture.path().join("serve");
         nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
         // Blocks on the FIFO under the command line `aoe serve`.
-        let mut other = std::process::Command::new("cat")
-            .arg0("aoe")
-            .arg("serve")
-            .current_dir(fixture.path())
-            .spawn()
-            .unwrap();
-        let pid = other.id();
+        struct Child(std::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut other = Child(
+            std::process::Command::new("cat")
+                .arg0("aoe")
+                .arg("serve")
+                .current_dir(fixture.path())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = other.0.id();
         let birth = crate::process::process_birth_identity(pid)
             .unwrap()
             .unwrap();
@@ -4410,18 +4434,29 @@ mod tests {
             format!("{} {} elsewhere", birth.start_id, birth.boot_id),
         ] {
             let report = format!("x {pid} {fields} 1");
-            std::fs::write(socket.with_file_name("startup.progress"), report).unwrap();
+            std::fs::write(socket.with_file_name("startup.progress"), &report).unwrap();
+            let cli =
+                crate::cli::Cli::try_parse_from(["aoe", "serve", "--foreground", "--core-only"])
+                    .unwrap();
+            let Some(crate::cli::Commands::Serve(mut args)) = cli.command else {
+                unreachable!()
+            };
+            let start = lock_for_startup("", &mut args, true).await;
+            assert!(start.is_err(), "another process still holds the old PID");
+            assert_eq!(
+                std::fs::read_to_string(socket.with_file_name("startup.progress")).unwrap(),
+                report,
+                "a failed start lost the proof that this is another process"
+            );
             let stopped = stop_daemon().await;
-            let running = other.try_wait().unwrap().is_none();
+            let running = other.0.try_wait().unwrap().is_none();
             if !running {
                 break;
             }
             let error = stopped.expect_err("the stop is unconfirmed").to_string();
             assert!(error.contains("left running"), "{error}");
         }
-        let running = other.try_wait().unwrap().is_none();
-        let _ = other.kill();
-        let _ = other.wait();
+        let running = other.0.try_wait().unwrap().is_none();
         assert!(running, "an unrelated process was signalled");
     }
 
@@ -4442,6 +4477,14 @@ mod tests {
         assert!(error.is::<ServiceDown>(), "{error:#}");
         let name = record.file_name().unwrap().to_string_lossy();
         assert!(error.to_string().contains(&*name), "{error:#}");
+        for advice in [
+            crate::daemon::serve_files::start_advice(),
+            crate::daemon::serve_files::dashboard_start_advice(),
+        ] {
+            assert!(advice.contains(&*name), "{advice}");
+            assert!(!advice.contains("Start one with"), "{advice}");
+            assert!(!advice.contains("start one with"), "{advice}");
+        }
     }
 
     /// #8078: a replacement can hold the lifecycle lock for longer than a Client may wait, also one

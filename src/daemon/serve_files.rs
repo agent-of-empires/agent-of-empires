@@ -86,18 +86,20 @@ pub fn asked_start_advice() -> String {
 }
 
 fn start_advice_for(state: impl FnOnce(&Service) -> ServiceState) -> String {
-    recorded_service().map_or_else(
-        || "start one with `aoe serve --core-only`".into(),
-        |service| format!("the {}", service_advice(&service, &state(&service))),
-    )
+    match service_record() {
+        Ok(None) => "start one with `aoe serve --core-only`".into(),
+        Ok(Some(service)) => format!("the {}", service_advice(&service, &state(&service))),
+        Err(path) => unreadable_record(&path),
+    }
 }
 
 /// [`asked_start_advice`] for a CLI command about the dashboard.
 pub fn dashboard_start_advice() -> String {
-    recorded_service().map_or_else(
-        || "Start one with: aoe serve".into(),
-        |service| format!("The {}", service_advice(&service, &service.state())),
-    )
+    match service_record() {
+        Ok(None) => "Start one with: aoe serve".into(),
+        Ok(Some(service)) => format!("The {}", service_advice(&service, &service.state())),
+        Err(path) => unreadable_record(&path),
+    }
 }
 
 /// What to do when a Daemon that a service runs failed to start; `None` without a service.
