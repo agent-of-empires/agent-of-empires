@@ -7,46 +7,51 @@ use crate::acp::resolved_agent::{AcpAgentSource, ResolvedAcpAgent};
 use crate::acp::AgentRegistry;
 use crate::session::import::{ImportableList, Owned};
 
+/// What an import being created adds to its profile's settings.
+pub struct ImportLaunch {
+    pub project: std::path::PathBuf,
+    pub command_override: String,
+}
+
+/// Refuses a plugin agent whose launch would not run the adapter listed from, since another
+/// adapter can use another store. The launch is `import`'s, or the profile's own for the picker.
 pub async fn list_agent_sessions(
     agent: &str,
     profile: &str,
+    import: Option<ImportLaunch>,
     owned: &Owned,
 ) -> Result<ImportableList, ListSessionsError> {
     let profile_owned = profile.to_string();
-    let cfg = tokio::task::spawn_blocking(move || {
-        crate::session::config::profile_config::resolve_config_or_warn(&profile_owned)
+    let (cfg, launch_cfg, command_override) = tokio::task::spawn_blocking(move || {
+        use crate::session::config::{profile_config, repo_config};
+        let cfg = profile_config::resolve_config_or_warn(&profile_owned);
+        let Some(import) = import else {
+            return (cfg, None, String::new());
+        };
+        let launch_cfg =
+            repo_config::resolve_config_with_repo_or_warn(&profile_owned, &import.project);
+        (cfg, Some(launch_cfg), import.command_override)
     })
     .await
     .map_err(|e| ListSessionsError::Failed(format!("config load task failed: {e}")))?;
     let registry = AgentRegistry::with_defaults();
     let row = listable_row(&registry, agent)?;
-    if !launches_row(&registry, &row, agent, &cfg, "") {
+    let launch_cfg = launch_cfg.as_ref().unwrap_or(&cfg);
+    if !launches_row(&registry, &row, agent, launch_cfg, &command_override) {
         return Err(ListSessionsError::OtherAdapter);
     }
     // A pinned adapter is checked at spawn, against the profile's launch environment.
     if row.spec.adapter_ref().is_none() && !crate::acp::command_lookup::command_present(&row.spec) {
         return Err(ListSessionsError::NotInstalled);
     }
-    list_from_row(agent, row, &cfg, profile, owned).await
-}
-
-/// Refuses an import into `project` whose launch would not run the plugin adapter its session was
-/// listed from, since another adapter can use another store. Reads configuration.
-pub fn check_import_launch(
-    tool: &str,
-    profile: &str,
-    project: &std::path::Path,
-    command_override: &str,
-) -> Result<(), ListSessionsError> {
-    let cfg =
-        crate::session::config::repo_config::resolve_config_with_repo_or_warn(profile, project);
-    let registry = AgentRegistry::with_defaults();
-    let row = listable_row(&registry, tool)?;
-    if launches_row(&registry, &row, tool, &cfg, command_override) {
-        Ok(())
-    } else {
-        Err(ListSessionsError::OtherAdapter)
+    let list = list_from_row(agent, row.clone(), &cfg, profile, owned).await?;
+    // A plugin updated while its adapter answered may launch another one.
+    if row.source != AcpAgentSource::Builtin
+        && AgentRegistry::with_defaults().resolved(agent) != Some(&row)
+    {
+        return Err(ListSessionsError::PluginChanged);
     }
+    Ok(list)
 }
 
 /// Whether a session of `tool` runs plugin row `row` with its own command. Always true for a
@@ -211,6 +216,11 @@ mod tests {
             ("agent_acp_cmd = { omp = \"my-omp acp\" }", "", false),
             ("agent_detect_as = { omp = \"codex\" }", "", false),
             ("agent_command_override = { omp = \"/opt/omp\" }", "", false),
+            (
+                "agent_command_override = { omp = \"/opt/omp\" }",
+                "omp",
+                true,
+            ),
         ] {
             let cfg = crate::session::Config {
                 session: toml::from_str(settings).unwrap(),
@@ -246,34 +256,57 @@ mod tests {
         let row = listable_row(&AgentRegistry::with_defaults(), "zeta").unwrap();
         assert!(row.proxy.is_some());
 
-        let list = list_agent_sessions("zeta", "", &Owned::default())
-            .await
-            .unwrap();
-        assert_eq!(list.sessions.len(), 1);
-
+        let owned = Owned::default();
         let project = dir.path().join("project");
         std::fs::create_dir_all(project.join(".agent-of-empires")).unwrap();
-        check_import_launch("zeta", "", &project, "").unwrap();
+        let import = || {
+            Some(ImportLaunch {
+                project: project.clone(),
+                command_override: String::new(),
+            })
+        };
+        for launch in [None, import()] {
+            let list = list_agent_sessions("zeta", "", launch, &owned).await;
+            assert_eq!(list.unwrap().sessions.len(), 1);
+        }
         std::fs::write(
             project.join(".agent-of-empires/config.toml"),
             "[session]\nagent_detect_as = { zeta = \"codex\" }\n",
         )
         .unwrap();
         assert!(matches!(
-            check_import_launch("zeta", "", &project, ""),
+            list_agent_sessions("zeta", "", import(), &owned).await,
             Err(ListSessionsError::OtherAdapter)
         ));
 
-        install_agent_plugin(
-            "aoe.zeta",
-            "id = \"aoe.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\napi_version = 37\n",
+        // The adapter answers only after its plugin dropped the agent.
+        let (hold, listing) = (
+            adapter.with_extension("hold"),
+            adapter.with_extension("listing"),
         );
+        std::fs::write(&hold, "").unwrap();
+        let replace = async {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !listing.exists() && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(listing.exists(), "the adapter was never asked to list");
+            install_agent_plugin(
+                "aoe.zeta",
+                "id = \"aoe.zeta\"\nname = \"Zeta\"\nversion = \"1.0.0\"\napi_version = 37\n",
+            );
+            std::fs::remove_file(&hold).unwrap();
+        };
+        let (listed, ()) = tokio::join!(list_agent_sessions("zeta", "", None, &owned), replace);
+        assert!(matches!(listed, Err(ListSessionsError::PluginChanged)));
+
         let cfg = crate::session::Config::default();
-        let gone = list_from_row("zeta", row, &cfg, "", &Owned::default()).await;
-        assert!(gone.unwrap_err().to_string().contains("plugin changed"));
+        let gone = list_from_row("zeta", row, &cfg, "", &owned).await;
+        assert!(matches!(gone, Err(ListSessionsError::PluginChanged)));
     }
 
-    /// Lists one session: `$PI_ACP_PI_COMMAND` in `$PI_CODING_AGENT_DIR`.
+    /// Lists one session: `$PI_ACP_PI_COMMAND` in `$PI_CODING_AGENT_DIR`. While `<script>.hold`
+    /// exists it creates `<script>.listing` and waits.
     const LIST_ENV_STUB: &str = r#"#!/bin/sh
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -En 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
@@ -281,6 +314,7 @@ while IFS= read -r line; do
     *'"method":"initialize"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}}}}}\n' "$id" ;;
     *'"method":"session/list"'*)
+      while [ -e "$0.hold" ]; do : > "$0.listing"; sleep 0.02; done
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessions":[{"sessionId":"%s","cwd":"%s"}]}}\n' "$id" "${PI_ACP_PI_COMMAND:-s}" "${PI_CODING_AGENT_DIR:-/p}" ;;
   esac
 done

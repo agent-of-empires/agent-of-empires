@@ -40,6 +40,8 @@ pub enum ListSessionsError {
          does, so AoE can't import its sessions. Remove that setting to import them."
     )]
     OtherAdapter,
+    #[error("This agent's plugin changed while its sessions were listed. Try again.")]
+    PluginChanged,
     #[error("agent timed out during {0}")]
     Timeout(&'static str),
     #[error("{0}")]
@@ -71,9 +73,7 @@ async fn list_with_timeout(
     }
     super::check_admitted_plugin_adapter(&mut config).map_err(|e| {
         tracing::warn!(target: "acp.protocol.spawn", agent = %config.agent_key, error = %e, "native sessions not listed");
-        ListSessionsError::Failed(
-            "This agent's plugin changed while its sessions were listed. Try again.".into(),
-        )
+        ListSessionsError::PluginChanged
     })?;
     let (mut child, _, _prime_runtime, lease) =
         spawn_subprocess(&config).map_err(|e| ListSessionsError::Failed(e.to_string()))?;

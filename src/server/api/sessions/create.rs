@@ -2395,44 +2395,27 @@ pub(crate) async fn create_session_with(
                 "Importing a session cannot use scratch, a worktree, extra repos, or a sandbox",
             );
         }
+        let import_cwd = body.path.trim();
         let listed = match crate::server::api::acp::importable_sessions(
             &state,
             &body.tool,
             validation_profile,
+            Some(crate::acp::session_listing::ImportLaunch {
+                project: import_cwd.into(),
+                command_override: body.command_override.clone(),
+            }),
         )
         .await
         {
             Ok(list) => list.sessions,
             Err(e) => return crate::server::api::acp::list_error_response(e),
         };
-        let import_cwd = body.path.trim();
         let Some(imported) = listed
             .into_iter()
             .find(|session| session.session_id == import_id && session.cwd == import_cwd)
         else {
             return bad("Unknown session for this agent and directory");
         };
-        // The list read the profile alone; the launch also reads the project's config.
-        let (tool, profile) = (body.tool.clone(), validation_profile.to_string());
-        let project = std::path::PathBuf::from(&imported.cwd);
-        let command_override = body.command_override.clone();
-        let checked = tokio::task::spawn_blocking(move || {
-            crate::acp::session_listing::check_import_launch(
-                &tool,
-                &profile,
-                &project,
-                &command_override,
-            )
-        })
-        .await
-        .unwrap_or_else(|e| {
-            Err(crate::acp::acp_client::ListSessionsError::Failed(
-                e.to_string(),
-            ))
-        });
-        if let Err(e) = checked {
-            return crate::server::api::acp::list_error_response(e);
-        }
         import_binding = imported.conversation_binding;
         body.import_acp_session_id = Some(imported.session_id);
     }
