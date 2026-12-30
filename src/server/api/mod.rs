@@ -79,8 +79,8 @@ pub use plugins::{
     invoke_plugin_provider_call, list_plugins, mint_plugin_page_ticket, open_plugin_page_terminal,
     plugin_commands, plugin_details, plugin_discover, plugin_job_status, plugin_pane,
     plugin_sessions, plugin_ui_state, plugin_update_preview, plugin_updates,
-    preview_plugin_install, restart_plugin_worker, serve_plugin_icon, serve_plugin_page,
-    set_plugin_enabled, start_plugin_install, start_plugin_uninstall,
+    preview_plugin_install, restart_plugin_worker, search_plugin_page, serve_plugin_icon,
+    serve_plugin_page, set_plugin_enabled, start_plugin_install, start_plugin_uninstall,
 };
 pub use projects::{create_project, delete_project, list_projects, update_project};
 pub use replaced_binary::{report_replaced_binary, restart_daemon};

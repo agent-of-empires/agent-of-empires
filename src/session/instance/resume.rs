@@ -964,7 +964,7 @@ impl Instance {
     }
 
     /// The last launch, when its plugin reported that `sid` was never written.
-    pub(super) fn launch_reported_unwritten(&self, sid: &str) -> Option<&ActiveExecution> {
+    pub(crate) fn launch_reported_unwritten(&self, sid: &str) -> Option<&ActiveExecution> {
         let pin = self.unwritten_pin.as_ref()?;
         self.active_execution
             .as_ref()
@@ -1055,7 +1055,7 @@ impl Instance {
                         .conversation_target()
                         .and_then(|(_, binding, _)| binding)
                         .is_some_and(ConversationBinding::is_known);
-                if validate_target && !self.validate_prime_fork_handoff(&execution)? {
+                if validate_target && !self.validate_fork_handoff(&execution)? {
                     self.validate_conversation_target(
                         &execution.binding,
                         execution.target_session_id.as_deref(),

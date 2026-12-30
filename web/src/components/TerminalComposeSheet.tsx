@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { useDictation } from "../hooks/useDictation";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { useSwipeToClose } from "../hooks/useSwipeToClose";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
+import { BEFORE_GOING } from "../lib/phoneApp";
 import { PANE_BACKDROP, SHEET, SHEET_HANDLE } from "../lib/surfaces";
 import {
   clearComposeDraftIfHeld,
@@ -112,12 +113,37 @@ export function TerminalComposeSheet({
     { hints: [title], enabled: dictating },
   );
 
+  // A tapped notification ends the dictation as Stop does, and hears from here whether it may lead away. The first
+  // answer counts.
+  const leave = useRef<((may: boolean) => void) | null>(null);
+  const hold = useEffectEvent((event: Event) => {
+    if (!["listening", "finishing"].includes(dictation.current())) return;
+    // Another tap takes the place of an earlier one.
+    leave.current?.(false);
+    (event as CustomEvent<Promise<boolean>[]>).detail.push(new Promise((answer) => (leave.current = answer)));
+    dictation.stop();
+  });
+  useEffect(() => {
+    const onGoing = (event: Event) => hold(event);
+    window.addEventListener(BEFORE_GOING, onGoing);
+    return () => window.removeEventListener(BEFORE_GOING, onGoing);
+  }, []);
+  const ended = useEffectEvent(() => {
+    const { problem } = dictation;
+    // It stays for Try again, which closing would take away.
+    leave.current?.(active && !(problem?.retry && !problem.anew));
+  });
+  useEffect(() => {
+    if (dictation.phase === "idle") ended();
+  }, [dictation.phase]);
+
   // The terminal controls behind the sheet stay mounted, so Tab wraps instead of leaving.
   useFocusTrap(() => dialogRef.current);
   // Closing without Send's hardware chord drops the keyboard too; iOS can keep it up for an unmounted textarea.
   const dismiss = () => {
     textRef.current?.blur();
     onClose(false);
+    leave.current?.(true);
   };
   const swipe = useSwipeToClose(dialogRef, dismiss);
 
@@ -137,6 +163,7 @@ export function TerminalComposeSheet({
     if (readOnly || dictation.busy || !text.trim()) return;
     if (!onSubmit(text)) {
       setRefused(notSentReason);
+      leave.current?.(false);
       return;
     }
     dictation.sent(text);

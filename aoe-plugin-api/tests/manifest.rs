@@ -2390,6 +2390,7 @@ fn a_capability_is_gated_on_its_version() {
         ("speech.input", 74),
         ("suggestions.read", 75),
         ("suggestions.write", 75),
+        ("search.provide", 75),
     ] {
         let body = format!("capabilities = [\"{capability}\"]\n");
         let errors = invalid(version - 1, &body);
