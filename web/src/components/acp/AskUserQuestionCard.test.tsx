@@ -164,6 +164,23 @@ describe("AskUserQuestionCard submission", () => {
       ],
     ],
     [
+      "required yes/no cleared for Other",
+      [
+        q({ field_key: "agree", kind: "boolean", required: true, default: true }),
+        q({ field_key: "agree__other", title: "Other", other_for: "agree" }),
+      ],
+      [
+        [
+          () => {
+            fireEvent.click(screen.getByRole("button", { name: "Clear answer" }));
+            expect(document.activeElement).toBe(screen.getByRole("radio", { name: "Yes" }));
+            type("later");
+          },
+          { agree__other: "later" },
+        ],
+      ],
+    ],
+    [
       "Other alone answers a required choice",
       [
         q({ field_key: "color", title: "Color", kind: "single_select", options: COLORS, required: true }),

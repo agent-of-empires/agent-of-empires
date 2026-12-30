@@ -304,7 +304,7 @@ export function summarizeAnswers(elicitation: Elicitation, answers: Record<strin
   if (elicitation.mode === "url") return [];
   const out: ElicitationAnswer[] = [];
   for (const question of elicitation.questions) {
-    if (question.other_for) continue;
+    if (question.other_for != null) continue;
     const value = answers[question.field_key];
     const parts = [
       value === undefined ? undefined : renderAnswerValue(question, value),

@@ -266,7 +266,7 @@ export function AskUserQuestionCard({ elicitation, onResolve }: Props) {
           <p className="whitespace-pre-wrap break-words text-meta text-text-secondary">{elicitation.description}</p>
         )}
         {elicitation.questions
-          .filter((q) => !q.other_for)
+          .filter((q) => q.other_for == null)
           .map((q) => {
             const other = elicitation.questions.find((o) => o.other_for === q.field_key);
             return field(q, other && <div className="mt-2 pl-3">{field(other)}</div>);
@@ -418,12 +418,16 @@ function QuestionField({
               </div>
             );
           })}
-          {question.kind === "boolean" && !question.required && single !== "" && (
+          {question.kind === "boolean" && (!question.required || children) && single !== "" && (
             <button
               type="button"
               className="self-start text-meta text-text-secondary underline max-md:py-2"
               disabled={disabled}
-              onClick={() => onSetSingle("")}
+              onClick={(e) => {
+                // This button goes away with the answer, so keep focus in the question.
+                e.currentTarget.closest("fieldset")?.querySelector("input")?.focus();
+                onSetSingle("");
+              }}
             >
               Clear answer
             </button>
