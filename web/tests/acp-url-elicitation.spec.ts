@@ -1,11 +1,21 @@
 // Elicitation cards in a real browser. URL: "Open link" opens the URL in a new
 // tab and sends the accept, and nothing opens before the click. Form: keyboard focus and the phone tap target.
 
+import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
 import { iPhone13 } from "./helpers/viewports";
 
 const LINK = "https://auth.example.com/login?x=1";
+
+async function openForm(page: Page, questions: object[]) {
+  const form = { mode: "form", nonce: "n-form", message: "Before I start", questions, resolved: null };
+  const mock = await mockAcpSession(page, {
+    title: "form-elicitation",
+    reducedState: { pending_elicitations: [{ ...form, requested_at: new Date().toISOString() }] },
+  });
+  await openStructuredSession(page, mock);
+}
 
 test("Open link opens the URL in a new tab and accepts", async ({ page, context }) => {
   const mock = await mockAcpSession(page, {
@@ -45,31 +55,9 @@ test("Open link opens the URL in a new tab and accepts", async ({ page, context 
 });
 
 test("Clear answer from the keyboard keeps focus in its question", async ({ page }) => {
-  const mock = await mockAcpSession(page, {
-    title: "form-elicitation",
-    reducedState: {
-      pending_elicitations: [
-        {
-          mode: "form",
-          nonce: "n-form",
-          message: "Before I start",
-          questions: [
-            {
-              field_key: "cache",
-              title: "Add a cache?",
-              kind: "boolean",
-              required: false,
-              options: [],
-              default: true,
-            },
-          ],
-          requested_at: new Date().toISOString(),
-          resolved: null,
-        },
-      ],
-    },
-  });
-  await openStructuredSession(page, mock);
+  await openForm(page, [
+    { field_key: "cache", title: "Add a cache?", kind: "boolean", required: false, options: [], default: true },
+  ]);
   const clear = page.getByRole("button", { name: "Clear answer" });
   await expect(clear).toBeVisible({ timeout: 10_000 });
   await clear.focus();
@@ -85,34 +73,11 @@ test.describe("on a phone", () => {
 
   test("a choice with an Other box is cleared by keyboard or a 44px tap, keeping the typed text", async ({ page }) => {
     const field = { required: false, options: [] };
-    const mock = await mockAcpSession(page, {
-      title: "form-elicitation",
-      reducedState: {
-        pending_elicitations: [
-          {
-            mode: "form",
-            nonce: "n-form",
-            message: "Before I start",
-            questions: [
-              {
-                ...field,
-                field_key: "db",
-                title: "Database?",
-                kind: "single_select",
-                options: [
-                  { value: "pg", label: "Postgres" },
-                  { value: "lite", label: "SQLite" },
-                ],
-              },
-              { ...field, field_key: "db_custom", title: "Other", kind: "free_text", other_for: "db" },
-            ],
-            requested_at: new Date().toISOString(),
-            resolved: null,
-          },
-        ],
-      },
-    });
-    await openStructuredSession(page, mock);
+    const options = ["Postgres", "SQLite"].map((value) => ({ value, label: value }));
+    await openForm(page, [
+      { ...field, field_key: "db", title: "Database?", kind: "single_select", options },
+      { ...field, field_key: "db_custom", title: "Other", kind: "free_text", other_for: "db" },
+    ]);
     const card = page.getByRole("alertdialog", { name: "Question from the agent" });
     const postgres = card.getByRole("radio", { name: "Postgres" });
     const typed = card.getByPlaceholder("Type your answer");

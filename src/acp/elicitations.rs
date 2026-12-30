@@ -1170,7 +1170,7 @@ mod tests {
     }
 
     #[test]
-    fn a_form_keeps_its_wire_order_and_an_other_box_answers_its_question() {
+    fn a_form_keeps_its_wire_order_and_pairs_other_boxes() {
         let choice = serde_json::json!({"type": "string", "enum": ["pg", "sqlite"]});
         let free = serde_json::json!({"type": "string"});
         let params = serde_json::json!({
