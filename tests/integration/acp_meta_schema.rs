@@ -32,6 +32,8 @@ fn schema_and_runtime_agree_on_fields_by_version() {
             json!({"id": "w", "state": "ended", "status": "failed"}),
             true,
         ),
+        (4, "output_redacted", json!(true), false),
+        (5, "output_redacted", json!(true), true),
     ] {
         let frame = json!({"v": v, "key": "k", field: value});
         let meta = json!({"aoe": frame}).as_object().cloned().unwrap();

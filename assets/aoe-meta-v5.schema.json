@@ -250,6 +250,13 @@
               "type": "null"
             }
           ]
+        },
+        "output_redacted": {
+          "description": "Read on the frame that completes a tool call: its output was withheld from the\nclient, so the content is a placeholder.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "additionalProperties": false,
@@ -309,6 +316,9 @@
           },
           "then": {
             "properties": {
+              "output_redacted": {
+                "type": "null"
+              },
               "workflow_run": {
                 "properties": {
                   "status": {

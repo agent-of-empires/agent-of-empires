@@ -1210,6 +1210,9 @@ pub enum Event {
         completed_at: Timestamp,
         #[serde(default)]
         async_subagent: bool,
+        /// The agent withheld the output, so `content` and `output` are empty.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        output_redacted: bool,
     },
     ToolCallContent {
         tool_call_id: String,
@@ -3424,6 +3427,7 @@ mod tests {
             output: Vec::new(),
             completed_at: Timestamp::now(),
             async_subagent: false,
+            output_redacted: false,
         };
         assert!(
             applied([compact_tool()]).compacting,

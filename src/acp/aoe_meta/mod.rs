@@ -520,6 +520,10 @@ pub struct Envelope {
     pub rate_limit: Option<RateLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_error: Option<TurnError>,
+    /// Read on the frame that completes a tool call: its output was withheld from the
+    /// client, so the content is a placeholder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_redacted: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -592,6 +596,7 @@ impl Envelope {
             monitor,
             rate_limit,
             turn_error,
+            output_redacted: _,
         } = self;
         [
             (parent_tool_call.is_some(), Primitive::ParentToolCall),
@@ -641,6 +646,9 @@ impl Envelope {
             return Err(EnvelopeError::Malformed(
                 "rate_limit and turn_error need v 4".into(),
             ));
+        }
+        if self.v < 5 && self.output_redacted.is_some() {
+            return Err(EnvelopeError::Malformed("output_redacted needs v 5".into()));
         }
         if let Some(task) = &self.background_task {
             validate_run("background_task", &task.id, task.state, task.ttl_ms)?;
@@ -804,8 +812,8 @@ pub fn schema_json() -> String {
     out
 }
 
-/// Matches `Envelope::validate`: a v3 `tool_presentation` has no `role` and no limits,
-/// a v3 frame has no `rate_limit` or `turn_error`, and only v5 has `workflow_run.status`.
+/// Matches `Envelope::validate`: v3 has no presentation role, presentation limits,
+/// `rate_limit` or `turn_error`. v5 adds `output_redacted` and `workflow_run.status`.
 fn split_versions(schema: &mut serde_json::Value) {
     let defs = &mut schema["$defs"];
     let mut v3 = defs["ToolPresentation"].clone();
@@ -834,7 +842,10 @@ fn split_versions(schema: &mut serde_json::Value) {
     envelope["else"] = serde_json::json!({"properties": {"tool_presentation": v4}});
     envelope["allOf"] = serde_json::json!([{
         "if": {"properties": {"v": {"maximum": 4}}},
-        "then": {"properties": {"workflow_run": {"properties": {"status": {"type": "null"}}}}}
+        "then": {"properties": {
+            "output_redacted": {"type": "null"},
+            "workflow_run": {"properties": {"status": {"type": "null"}}}
+        }}
     }]);
 }
 

@@ -265,6 +265,7 @@ fn trash_retained_transcript_is_read_only() {
                 output: Vec::new(),
                 completed_at: agent_of_empires::time::Timestamp::now(),
                 async_subagent: false,
+                output_redacted: false,
             },
         )
         .unwrap();
@@ -292,6 +293,7 @@ fn trash_retained_transcript_is_read_only() {
                 output: Vec::new(),
                 completed_at: agent_of_empires::time::Timestamp::now(),
                 async_subagent: false,
+                output_redacted: false,
             },
         )
         .unwrap();
@@ -335,6 +337,7 @@ fn trash_retained_transcript_is_read_only() {
                 }],
                 completed_at: agent_of_empires::time::Timestamp::now(),
                 async_subagent: false,
+                output_redacted: false,
             },
         )
         .unwrap();

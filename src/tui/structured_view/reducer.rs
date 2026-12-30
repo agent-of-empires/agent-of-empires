@@ -177,6 +177,7 @@ pub struct ToolCompletion {
     /// Empty string when the agent didn't ship a content body; the
     /// view layer falls back to a status word in that case.
     pub content: String,
+    pub output_redacted: bool,
 }
 
 /// How a tool call ended. `Stopped` is not a failure: it is the turn-end
