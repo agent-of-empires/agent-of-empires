@@ -2564,6 +2564,7 @@ esac
             ("newer snapshot last", "a\n", 5000, "a\nb\n", 5000, "a\nb\n"),
             ("direct, then helper", "a\n", 5100, "a\nb\n", 5000, "a\nb\n"),
             ("host turn, then direct", "h\n", 5900, "a\nb\n", 5100, "h\n"),
+            ("host turn, same length", "h\n", 5000, "a\n", 5000, "h\n"),
         ] {
             let temp = tempfile::tempdir().unwrap();
             let target = AnchoredDir::open(&temp.path().canonicalize().unwrap()).unwrap();
