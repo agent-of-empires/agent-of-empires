@@ -1852,7 +1852,7 @@ mod tests {
             ("cccccccccccccccc.json", true),
             ("cccccccccccccccc.log", true),
             ("None.log", true),
-            ("__probe__claude.log", true),
+            ("__probe__copilot.log", true),
         ];
         let dir = workers_dir().unwrap();
         for (name, _) in files {
