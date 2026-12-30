@@ -292,11 +292,15 @@ impl Instance {
 
     /// Whether this session should render as "dormant" (worker auto-stopped
     /// for inactivity, resumable) rather than with its raw `status`. A
-    /// deliberate Stop also sets `idle_dormant_since`, and a deletion keeps
-    /// it, so both statuses win here. The reaper only ever marks structured
-    /// rows, so this is structured-only in practice. See #2250.
+    /// deliberate Stop also sets `idle_dormant_since`, and a deletion or a
+    /// failure keeps it, so these statuses win here. The reaper only ever
+    /// marks structured rows, so this is structured-only in practice. See #2250.
     pub fn is_shown_dormant(&self) -> bool {
-        self.is_idle_dormant() && !matches!(self.status, Status::Stopped | Status::Deleting)
+        self.is_idle_dormant()
+            && !matches!(
+                self.status,
+                Status::Stopped | Status::Deleting | Status::Error
+            )
     }
 
     /// Mark the session archived. Archived sessions sink below the active rows
@@ -719,13 +723,14 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_or_deleted_session_is_not_shown_as_dormant() {
+    fn a_stopped_deleted_or_failed_session_is_not_shown_as_dormant() {
         let mut i = inst();
         i.mark_idle_dormant();
         for (status, is_shown) in [
             (Status::Idle, true),
             (Status::Stopped, false),
             (Status::Deleting, false),
+            (Status::Error, false),
         ] {
             i.status = status;
             assert_eq!(i.is_shown_dormant(), is_shown, "{status:?}");

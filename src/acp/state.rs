@@ -3118,6 +3118,26 @@ mod tests {
                 Status::Idle,
             ),
             (
+                "failed prompt, then the worker sleeps and wakes",
+                vec![
+                    prompt("go"),
+                    stopped("prompt_failed"),
+                    stopped("idle_auto_stop"),
+                    assigned(),
+                ],
+                Status::Error,
+            ),
+            (
+                "failed prompt, then one that works",
+                vec![
+                    prompt("go"),
+                    stopped("prompt_failed"),
+                    prompt("again"),
+                    stopped("end_turn"),
+                ],
+                Status::Idle,
+            ),
+            (
                 "assignment mid-turn",
                 vec![prompt("go"), assigned()],
                 Status::Running,

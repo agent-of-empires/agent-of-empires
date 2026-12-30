@@ -852,6 +852,8 @@ fn a_sessions_palette_row_ends_with_its_state_and_is_found_by_it() {
             inst.title = title.into();
             inst.status = status;
             inst.idle_entered_at = (status == Status::Idle).then_some(hours_ago);
+            // Its agent went to sleep after the failure.
+            inst.idle_dormant_since = (status == Status::Error).then_some(hours_ago);
         });
     }
     let theme = crate::tui::styles::load_theme("empire");
