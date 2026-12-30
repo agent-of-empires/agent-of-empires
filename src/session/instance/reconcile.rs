@@ -331,9 +331,17 @@ mod tests {
                     Some("cursor-conversation-new"),
                 )
             },
+            Case {
+                want: SIDECAR_TEST_FRESH_UUID,
+                ..case(
+                    "opencode adopts a fresh sidecar",
+                    "opencode",
+                    Some(SIDECAR_TEST_FRESH_UUID),
+                )
+            },
             case(
                 "no identity sidecar backend",
-                "opencode",
+                "qwen",
                 Some(SIDECAR_TEST_FRESH_UUID),
             ),
             case("sidecar absent", "claude", None),

@@ -2374,10 +2374,15 @@ fn validate_agent_declaration(
                 AgentYoloDeclaration::Env { key, value } => {
                     declaration_env_name_ok(key) && declaration_value_ok(value)
                 }
-                AgentYoloDeclaration::EitherGeneration { legacy, current } => {
+                AgentYoloDeclaration::EitherGeneration {
+                    legacy_help_flag,
+                    legacy,
+                    current,
+                } => {
                     !nested
                         && !matches!(**legacy, AgentYoloDeclaration::EitherGeneration { .. })
                         && !matches!(**current, AgentYoloDeclaration::EitherGeneration { .. })
+                        && legacy_help_flag.as_deref().is_none_or(declaration_flag_ok)
                         && yolo_valid(legacy, true)
                         && yolo_valid(current, true)
                 }

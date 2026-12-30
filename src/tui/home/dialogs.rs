@@ -343,7 +343,9 @@ fn setting_notice_text(notice: &crate::session::config::SettingNotice) -> Option
     };
     if notice.key == crate::session::config::SettingNotice::OPENCODE_PREASSIGN {
         return Some(format!(
-            "OpenCode now captures its session id through its plugin; {} was removed in {}.",
+            "{} was removed in {}. Session capture requires the OpenCode integration plugin \
+             and its publishing extension; install and approve them by following the plugin's \
+             setup instructions.",
             notice.key, notice.version
         ));
     }

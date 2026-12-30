@@ -78,13 +78,13 @@ impl<'a> YoloMode<'a> {
         }
     }
 
-    /// Whether the agent runs in Yolo mode with no way to turn it off, whichever
-    /// generation is installed.
+    /// Whether an installed generation can run in Yolo mode with no way to
+    /// turn it off.
     pub fn always_on(&self) -> bool {
         match self {
             YoloMode::AlwaysYolo => true,
             YoloMode::EitherGeneration { legacy, current } => {
-                legacy.always_on() && current.always_on()
+                legacy.always_on() || current.always_on()
             }
             YoloMode::CliFlag(_) | YoloMode::EnvVar(..) => false,
         }
@@ -521,10 +521,12 @@ pub struct AgentDef<'a> {
     pub retired_binaries: &'a [&'a str],
     pub detection: DetectionMethod<'a>,
     pub yolo: Option<YoloMode<'a>>,
-    /// Set when this agent's `yolo` and `fork_strategy` each declare a legacy
-    /// and a current arm, so a launch resolves both against the installed
-    /// binary. Declaring it once keeps the two from disagreeing.
+    /// Set when the agent's `yolo` or `fork_strategy` spans a legacy and a
+    /// current arm, so a launch resolves against the installed binary.
     pub spans_agent_generations: bool,
+    /// The flag the legacy generation's `--help` lists and the current one does
+    /// not; `None` uses `--fork`.
+    pub legacy_help_flag: Option<&'a str>,
     pub instruction_flag: Option<&'a str>,
     /// One argv token placed before the prompt; never contains a `{}` placeholder.
     pub oneshot_flag: Option<&'a str>,
@@ -743,6 +745,7 @@ pub(crate) const fn agent(
         detection: DetectionMethod::Which(binary),
         yolo: None,
         spans_agent_generations: false,
+        legacy_help_flag: None,
         instruction_flag: None,
         oneshot_flag: None,
         oneshot_flag_takes_prompt: false,
@@ -1307,18 +1310,28 @@ pub fn agent_generation_for(agent: &AgentDef, command: &std::process::Command) -
     if !agent.spans_agent_generations {
         return AgentGeneration::Current;
     }
-    with_agent_help(command, false, agent_generation_from_help)
+    probe_agent_generation(command, agent.legacy_help_flag())
 }
 
-pub(crate) fn agent_generation_from_help(help: &str) -> AgentGeneration {
+/// Probe the installed binary's help under its explicit launch environment.
+pub fn probe_agent_generation(
+    command: &std::process::Command,
+    legacy_help_flag: &str,
+) -> AgentGeneration {
+    with_agent_help(command, false, |help| {
+        agent_generation_from_help(help, legacy_help_flag)
+    })
+}
+
+pub(crate) fn agent_generation_from_help(help: &str, legacy_help_flag: &str) -> AgentGeneration {
     // Late 1.x builds also advertise --auto; only --fork distinguishes them.
-    if help_advertises_flag(help, LEGACY_GENERATION_MARKER) {
+    if help_advertises_flag(help, legacy_help_flag) {
         return AgentGeneration::Legacy;
     }
     if help.trim().is_empty() {
         tracing::warn!(target: "session.create",
             "agent --help did not answer, so its generation cannot be established; \
-             launch features that depend on it are refused");
+             features that depend on it cannot be applied");
         return AgentGeneration::Unknown;
     }
     AgentGeneration::Current
@@ -1443,9 +1456,14 @@ const CODEX_VALUE_OPTIONS: &[&str] = &[
 const CODEX_VARIADIC_OPTIONS: &[&str] = &["-i", "--image"];
 
 /// A flag the older generation's help lists and the current one's does not.
-const LEGACY_GENERATION_MARKER: &str = "--fork";
+pub(crate) const LEGACY_GENERATION_MARKER: &str = "--fork";
 
 impl AgentDef<'_> {
+    /// The help marker that distinguishes this agent's generations.
+    pub(crate) fn legacy_help_flag(&self) -> &str {
+        self.legacy_help_flag.unwrap_or(LEGACY_GENERATION_MARKER)
+    }
+
     /// Probe the executable and environment AoE itself would launch.
     pub fn detected_generation(&self) -> AgentGeneration {
         if !self.spans_agent_generations {
@@ -2642,6 +2660,22 @@ mod tests {
     }
 
     #[test]
+    fn generation_marker_selects_the_legacy_arm() {
+        assert_eq!(
+            agent_generation_from_help("--legacy-auto", "--legacy-auto"),
+            AgentGeneration::Legacy
+        );
+        assert_eq!(
+            agent_generation_from_help("--auto", "--legacy-auto"),
+            AgentGeneration::Current
+        );
+        assert_eq!(
+            agent_generation_from_help("", "--legacy-auto"),
+            AgentGeneration::Unknown
+        );
+    }
+
+    #[test]
     fn always_yolo_follows_each_agents_declaration() {
         for agent in native_agents() {
             let declared = agent.yolo.as_ref().is_some_and(YoloMode::always_on);
@@ -2651,12 +2685,15 @@ mod tests {
             assert!(is_always_yolo(name), "{name}");
         }
         assert!(!is_always_yolo("not-an-agent"));
-        // A mode spanning two generations is always on only when both are.
+        // A mode spanning two generations is always on when either arm is.
         static ON: YoloMode = YoloMode::AlwaysYolo;
         static FLAG: YoloMode = YoloMode::CliFlag("--yolo");
-        for (legacy, current, expected) in
-            [(&ON, &ON, true), (&ON, &FLAG, false), (&FLAG, &ON, false)]
-        {
+        for (legacy, current, expected) in [
+            (&ON, &ON, true),
+            (&ON, &FLAG, true),
+            (&FLAG, &ON, true),
+            (&FLAG, &FLAG, false),
+        ] {
             assert_eq!(
                 YoloMode::EitherGeneration { legacy, current }.always_on(),
                 expected

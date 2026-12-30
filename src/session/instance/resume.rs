@@ -2599,7 +2599,7 @@ command = "prime-agent"
             ("copilot", true, false),
             ("vibe", true, false),
             ("claude", true, true),
-            ("opencode", true, false),
+            ("opencode", true, true),
         ];
 
         for (tool, resume_supported, poller_supported) in cases {

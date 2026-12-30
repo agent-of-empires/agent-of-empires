@@ -95,9 +95,9 @@ impl<'a> DefinitionData<'a> {
                 .launch
                 .as_ref()
                 .and_then(|launch| match launch.yolo.as_ref() {
-                    Some(AgentYoloDeclaration::EitherGeneration { legacy, current }) => {
-                        Some((single_yolo_mode(legacy), single_yolo_mode(current)))
-                    }
+                    Some(AgentYoloDeclaration::EitherGeneration {
+                        legacy, current, ..
+                    }) => Some((single_yolo_mode(legacy), single_yolo_mode(current))),
                     _ => None,
                 }),
             aliases: entry
@@ -173,6 +173,10 @@ impl<'a> DefinitionData<'a> {
             None => None,
         };
         let spans_agent_generations = matches!(yolo, Some(YoloMode::EitherGeneration { .. }));
+        let legacy_help_flag = launch
+            .yolo
+            .as_ref()
+            .and_then(AgentYoloDeclaration::legacy_help_flag);
         let support = launch.resume.as_ref().map(|resume| {
             let resume = match resume {
                 AgentResumeDeclaration::Flag { flag } => ResumeStrategy::Flag(flag),
@@ -219,6 +223,7 @@ impl<'a> DefinitionData<'a> {
             detection: DetectionMethod::Which(binary),
             yolo,
             spans_agent_generations,
+            legacy_help_flag,
             instruction_flag: launch.instruction_flag.as_deref(),
             oneshot_flag: launch.oneshot_flag.as_deref(),
             oneshot_flag_takes_prompt: launch.oneshot_flag_takes_prompt,

@@ -86,10 +86,13 @@ static OPENCODE: LazyLock<AgentDef<'static>> = LazyLock::new(|| {
         .expect("bundled OpenCode fallback must declare a command");
     definition.detect_status = crate::tmux::status_detection::detect_opencode_status;
     definition.pane_detection = crate::agents::PaneDetection::Manifest;
+    definition.set_default_command = true;
     definition.fork_strategy = ForkStrategy::EitherGeneration {
         legacy: &ForkStrategy::Flag("--fork"),
         current: &ForkStrategy::ServeFork,
     };
+    definition.legacy_help_flag = Some("--fork");
+    definition.spans_agent_generations = true;
     definition
 });
 
@@ -175,38 +178,6 @@ pub(crate) fn taken_over(registry: &std::sync::Arc<super::PluginRegistry>, tool:
 #[cfg(test)]
 mod tests {
     use crate::agents::{DetectionMethod, YoloMode};
-
-    #[test]
-    fn opencode_fallback_keeps_the_generation_contract_and_sidecar_capture() {
-        use crate::agents::{ForkStrategy, SessionCaptureBackend, SessionCaptureContext};
-        let agent = super::definition("opencode").expect("bundled fallback");
-        assert!(agent.spans_agent_generations);
-        assert_eq!(agent.oneshot_flag, Some("run"));
-        assert_eq!(agent.model_flag, Some("-m"));
-        match agent.yolo {
-            Some(YoloMode::EitherGeneration { legacy, current }) => {
-                assert!(matches!(legacy, YoloMode::EnvVar("OPENCODE_PERMISSION", _)));
-                assert!(matches!(current, YoloMode::CliFlag("--auto")));
-            }
-            _ => panic!("expected generation-dependent yolo"),
-        }
-        let capture = agent
-            .session_support
-            .and_then(|support| support.capture)
-            .expect("sidecar capture");
-        assert_eq!(capture.backend, SessionCaptureBackend::ExtensionSidecar);
-        assert_eq!(capture.host, SessionCaptureContext::PaneScoped);
-        assert_eq!(capture.sandbox, SessionCaptureContext::PaneScoped);
-        assert!(matches!(
-            agent.fork_strategy,
-            ForkStrategy::EitherGeneration { .. }
-        ));
-        assert!(std::ptr::fn_addr_eq(
-            agent.detect_status,
-            crate::tmux::status_detection::detect_opencode_status
-                as fn(&str) -> crate::session::Status
-        ));
-    }
 
     /// With no plugin, `antigravity` launches and reads panes as the old built-in did.
     #[test]

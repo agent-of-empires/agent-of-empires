@@ -2377,8 +2377,10 @@ impl Instance {
         let sidecar_backend =
             capture_backend == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar);
         // The per-agent namespace dispatch below has no entry for a plugin-provided
-        // tool, so a sidecar without a store skips it.
-        let storeless_sidecar = sidecar_backend && agent.native_store.is_none();
+        // tool, so a sidecar without a store skips it. OpenCode keeps its native
+        // database and configuration routing.
+        let storeless_sidecar =
+            sidecar_backend && agent.native_store.is_none() && agent.name != "opencode";
         let mut roots = if omp_backend || storeless_sidecar {
             Vec::new()
         } else if let Some(store) = agent.native_store {

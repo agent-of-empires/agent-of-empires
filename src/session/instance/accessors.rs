@@ -1293,14 +1293,12 @@ impl Instance {
         self.yolo_mode
             || (!self.is_structured()
                 && self.declared_agent().is_some_and(|agent| {
-                    matches!(
-                        agent
-                            .contribution()
-                            .launch
-                            .as_ref()
-                            .and_then(|launch| launch.yolo.as_ref()),
-                        Some(aoe_plugin_api::agent_integration::AgentYoloDeclaration::Always)
-                    )
+                    agent
+                        .contribution()
+                        .launch
+                        .as_ref()
+                        .and_then(|launch| launch.yolo.as_ref())
+                        .is_some_and(crate::plugin::agent_integration::yolo_always_on)
                 }))
     }
 

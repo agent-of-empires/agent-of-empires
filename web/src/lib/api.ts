@@ -1103,6 +1103,12 @@ export interface PluginAgentKey {
   value: string;
 }
 
+export type PluginAgentYolo =
+  | { kind: "flag"; flag: string }
+  | { kind: "always" }
+  | { kind: "env"; key: string; value: string }
+  | { kind: "either_generation"; legacy_help_flag?: string; legacy: PluginAgentYolo; current: PluginAgentYolo };
+
 export interface PluginAgentLaunch {
   aliases?: string[];
   oneshot_flag?: string;
@@ -1121,7 +1127,7 @@ export interface PluginAgentLaunch {
     hook_disabling_unless?: { option: string; contains: string }[];
   };
   fork?: { args: string };
-  yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
+  yolo?: PluginAgentYolo;
   container_env?: Record<string, string>;
   /** Environment the launch adds on the host and in a sandbox, templated over
    *  `cwd`, `home`, `instance_dir`, `instance_id` and `launch_id`. */

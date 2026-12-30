@@ -3,7 +3,7 @@
 //! turned the old preassignment on gets a one-time notice.
 
 use super::config_file;
-use super::setting_notices::register;
+use super::setting_notices::{is_registered, register};
 use crate::session::acquire_storage_flock;
 use crate::session::config::{
     profile_config::PROFILE_CONFIG_LOCK_FILENAME, SettingNotice, CONFIG_LOCK_FILENAME,
@@ -33,6 +33,7 @@ pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
             continue;
         }
         let mut registered = Ok(());
+        let mut notice_missing = false;
         config_file::rewrite(&path, |doc| {
             let Some(session) = doc.get_mut("session").and_then(|s| s.as_table_mut()) else {
                 return false;
@@ -50,6 +51,10 @@ pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
                 if registered.is_err() {
                     return false;
                 }
+                if !is_registered(&state, SettingNotice::OPENCODE_PREASSIGN) {
+                    notice_missing = true;
+                    return false;
+                }
             }
             let removed = session.remove(KEY).is_some();
             if removed {
@@ -58,6 +63,13 @@ pub(crate) fn run_in(app_dir: &Path) -> Result<()> {
             removed
         })?;
         registered?;
+        anyhow::ensure!(
+            !notice_missing,
+            "could not record the OpenCode preassign notice in {}; {} was left in {}",
+            state.display(),
+            KEY,
+            path.display()
+        );
     }
     Ok(())
 }
@@ -104,5 +116,19 @@ mod tests {
             notices[0].get("key").and_then(toml::Value::as_str),
             Some(SettingNotice::OPENCODE_PREASSIGN)
         );
+    }
+
+    #[test]
+    fn leaves_the_enabled_setting_when_the_notice_cannot_be_recorded() {
+        let app = tempfile::tempdir().unwrap();
+        let config = app.path().join("config.toml");
+        let state = app.path().join("state.toml");
+        let enabled = "[session]\nopencode_preassign_session_id = true\n";
+        std::fs::write(&config, enabled).unwrap();
+        std::fs::write(&state, "not = [toml").unwrap();
+        let error = run_in(app.path()).unwrap_err().to_string();
+        assert!(error.contains("could not record the OpenCode preassign notice"));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), enabled);
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), "not = [toml");
     }
 }

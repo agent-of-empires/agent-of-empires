@@ -1,4 +1,4 @@
-import type { PluginAgentIntegration, PluginAgentProfile } from "../../lib/api";
+import type { PluginAgentIntegration, PluginAgentProfile, PluginAgentYolo } from "../../lib/api";
 
 const DANGEROUS = /[\p{Cc}\p{Cf}]/u;
 
@@ -100,6 +100,19 @@ function profileDetails(profile: PluginAgentProfile): string[] {
 /** Disclosure lines for one declaration. `sandboxReportDir` is the container
  *  path the daemon reads a sandboxed provider's reports from, so the text here
  *  cannot drift from where the host actually looks. */
+function formatYolo(yolo: PluginAgentYolo): string {
+  switch (yolo.kind) {
+    case "flag":
+      return yolo.flag;
+    case "env":
+      return `${yolo.key}=${yolo.value}`;
+    case "always":
+      return "always";
+    case "either_generation":
+      return `${formatYolo(yolo.legacy)} (old) / ${formatYolo(yolo.current)} (new)`;
+  }
+}
+
 export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxReportDir: string): string[] {
   const details: string[] = [];
   const launch = agent.launch;
@@ -112,15 +125,7 @@ export function agentIntegrationDetails(agent: PluginAgentIntegration, sandboxRe
     if (launch.oneshot_cheap_model) flags.push(`cheap model ${launch.oneshot_cheap_model}`);
     if (launch.resume_command) flags.push(`resume command ${launch.resume_command}`);
     if (launch.oneshot_flag_takes_prompt) flags.push("oneshot flag takes the prompt");
-    if (launch.yolo) {
-      flags.push(
-        launch.yolo.kind === "flag"
-          ? `yolo ${launch.yolo.flag}`
-          : launch.yolo.kind === "env"
-            ? `yolo ${launch.yolo.key}=${launch.yolo.value}`
-            : "yolo always",
-      );
-    }
+    if (launch.yolo) flags.push(`yolo ${formatYolo(launch.yolo)}`);
     if (flags.length > 0) details.push(`launch flags: ${flags.join("; ")}`);
     if (launch.send_keys_enter_delay_ms !== undefined) {
       details.push(`enter delay: ${launch.send_keys_enter_delay_ms} ms`);

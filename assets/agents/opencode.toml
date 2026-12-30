@@ -25,6 +25,7 @@ switches = ["--auto", "--yolo", "--dangerously-skip-permissions", "--verbose"]
 # are declared and the launch resolves against the one the installed build speaks.
 [agent_integrations.launch.yolo]
 kind = "either_generation"
+legacy_help_flag = "--fork"
 
 [agent_integrations.launch.yolo.legacy]
 kind = "env"
@@ -41,7 +42,7 @@ flag = "--session"
 
 [agent_integrations.launch.capture]
 backend = "extension_sidecar"
-host = "pane_scoped"
+host = "unsupported"
 sandbox = "pane_scoped"
 
 [agent_integrations.reply_fallback]

@@ -627,13 +627,36 @@ impl DeclaredAgent {
             {
                 definition.fork_strategy = fallback.fork_strategy;
                 definition.fork_host_only = fallback.fork_host_only;
+                if definition.legacy_help_flag.is_none() {
+                    definition.legacy_help_flag = fallback.legacy_help_flag;
+                }
                 kept_fork_flags = fork_flags(fallback.fork_strategy);
             }
             definition.native_store = fallback.native_store;
             definition.argv_grammar = fallback.argv_grammar();
+            // Inherit session support (resume and capture) from the fallback when the
+            // plugin does not declare its own. The fallback covers pre-pinned releases
+            // like plugin-opencode 0.2.1 whose extension writes the sidecar but whose
+            // manifest does not yet declare [agent_integrations.launch.capture].
+            match definition.session_support {
+                None => definition.session_support = fallback.session_support,
+                Some(mut support) => {
+                    if support.capture.is_none() {
+                        support.capture = fallback.session_support.and_then(|s| s.capture);
+                        definition.session_support = Some(support);
+                    }
+                }
+            }
         } else {
             definition.native_store = None;
         }
+        definition.spans_agent_generations = matches!(
+            definition.yolo,
+            Some(crate::agents::YoloMode::EitherGeneration { .. })
+        ) || matches!(
+            definition.fork_strategy,
+            crate::agents::ForkStrategy::EitherGeneration { .. }
+        );
         // An undeclared table stays the bundled one, else the generic one. A declared table
         // replaces the switches, value options and refused subcommands; the bundled selector
         // and hook-disabling rules describe the binary, so declared ones only add to them.
@@ -1316,12 +1339,12 @@ pub fn runs_always_yolo(
     }
 }
 
-fn yolo_always_on(yolo: &AgentYoloDeclaration) -> bool {
+pub(crate) fn yolo_always_on(yolo: &AgentYoloDeclaration) -> bool {
     match yolo {
         AgentYoloDeclaration::Always => true,
-        AgentYoloDeclaration::EitherGeneration { legacy, current } => {
-            yolo_always_on(legacy) && yolo_always_on(current)
-        }
+        AgentYoloDeclaration::EitherGeneration {
+            legacy, current, ..
+        } => yolo_always_on(legacy) || yolo_always_on(current),
         AgentYoloDeclaration::Flag { .. } | AgentYoloDeclaration::Env { .. } => false,
     }
 }
@@ -1408,7 +1431,9 @@ fn yolo_description(yolo: &AgentYoloDeclaration) -> String {
         AgentYoloDeclaration::Env { key, value } => {
             format!("{}={}", display_command(key), display_command(value))
         }
-        AgentYoloDeclaration::EitherGeneration { legacy, current } => {
+        AgentYoloDeclaration::EitherGeneration {
+            legacy, current, ..
+        } => {
             format!(
                 "{} (old) / {} (new)",
                 yolo_description(legacy),
@@ -6306,6 +6331,24 @@ sandbox = "unsupported"
                 })
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn an_opencode_takeover_without_yolo_or_fork_keeps_generation_probing() {
+        use crate::agents::ForkStrategy;
+        let manifest = bundled_manifest("aoe.x", 75, "opencode", "launch command");
+        let registry = test_registry(&[(manifest, true)]);
+        declared_agent(registry, "opencode", std::iter::empty())
+            .unwrap()
+            .with_definition(|agent| {
+                assert!(agent.spans_agent_generations);
+                assert_eq!(agent.legacy_help_flag(), "--fork");
+                assert!(matches!(
+                    agent.fork_strategy,
+                    ForkStrategy::EitherGeneration { .. }
+                ));
+            })
+            .unwrap();
     }
 
     /// A declared resume or fork flag stays a selector when the table is inherited or generic.

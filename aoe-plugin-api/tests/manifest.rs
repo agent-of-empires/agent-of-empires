@@ -2730,6 +2730,7 @@ fn either_generation_yolo_requires_api_75_and_flat_arms() {
     let body = "[[agent_integrations]]\ntool = \"opencode\"\ncommand = \"opencode\"\n\
                 [agent_integrations.launch]\noneshot_flag = \"run\"\n\
                 [agent_integrations.launch.yolo]\nkind = \"either_generation\"\n\
+                legacy_help_flag = \"--fork\"\n\
                 [agent_integrations.launch.yolo.legacy]\nkind = \"env\"\nkey = \"PERM\"\nvalue = \"1\"\n\
                 [agent_integrations.launch.yolo.current]\nkind = \"flag\"\nflag = \"--auto\"\n";
     let manifest = parse(75, body);
@@ -2738,6 +2739,13 @@ fn either_generation_yolo_requires_api_75_and_flat_arms() {
         launch.yolo,
         Some(aoe_plugin_api::agent_integration::AgentYoloDeclaration::EitherGeneration { .. })
     ));
+    assert_eq!(
+        launch
+            .yolo
+            .as_ref()
+            .and_then(|yolo| yolo.legacy_help_flag()),
+        Some("--fork")
+    );
     assert_eq!(launch.oneshot_flag.as_deref(), Some("run"));
     assert!(invalid(74, body)
         .iter()
@@ -2747,6 +2755,13 @@ fn either_generation_yolo_requires_api_75_and_flat_arms() {
         "kind = \"either_generation\"\n[agent_integrations.launch.yolo.current.legacy]\nkind = \"flag\"\nflag = \"-a\"\n[agent_integrations.launch.yolo.current.current]\nkind = \"flag\"\nflag = \"--auto\"",
     );
     assert!(invalid(75, &nested)
+        .iter()
+        .any(|m| m.contains("launch.yolo is invalid")));
+    let bad_marker = body.replace(
+        "legacy_help_flag = \"--fork\"",
+        "legacy_help_flag = \"fork\"",
+    );
+    assert!(invalid(75, &bad_marker)
         .iter()
         .any(|m| m.contains("launch.yolo is invalid")));
     let bad_subcommand = body.replace("oneshot_flag = \"run\"", "oneshot_flag = \"run -x\"");
