@@ -16259,6 +16259,75 @@ async fn project_current(state: &Arc<AppState>) -> Vec<SessionResponse> {
     project_sessions(state, &workers).await
 }
 
+#[tokio::test]
+async fn subagent_rows_use_the_live_root_when_assignment_storage_fails() {
+    use crate::acp::state::Event;
+
+    let home = crate::session::test_support::isolate_app_dir();
+    let project = crate::session::test_support::project_dir(home.as_ref());
+    for prior_root in [None, Some("old-root")] {
+        let mut row = Instance::new("Subagents", &project);
+        row.view = crate::session::View::Structured;
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let assigned = |root: &str| Event::AcpSessionAssigned {
+            acp_session_id: root.into(),
+        };
+        if let Some(prior) = prior_root {
+            state
+                .acp_event_store
+                .record(&id, 1, &assigned(prior))
+                .unwrap();
+        }
+        state
+            .acp_supervisor
+            .test_insert_worker_with_native_handoff(&id, "live-root", None)
+            .await;
+        state.acp_event_store.test_set_writes_failing(true);
+        assert!(state
+            .acp_event_store
+            .record(&id, 2, &assigned("live-root"))
+            .is_err());
+        state.acp_event_store.test_set_writes_failing(false);
+        // The load announced this grandchild's parent without a state, so it has no row.
+        for (seq, child, parent) in [
+            (3, "direct", "live-root"),
+            (4, "grandchild", "unlogged-parent"),
+            (5, "old-child", "old-root"),
+        ] {
+            let event = Event::SubagentUpdated {
+                subagent: serde_json::from_value(serde_json::json!({
+                    "session_id": child, "parent_session_id": parent, "state": "running"
+                }))
+                .unwrap(),
+                at: crate::time::Timestamp::now(),
+            };
+            state.acp_event_store.record(&id, seq, &event).unwrap();
+        }
+        let rows = project_current(&state).await;
+        assert_eq!(rows[0].subagents_total, 1, "prior root: {prior_root:?}");
+        assert_eq!(
+            rows[0]
+                .subagents
+                .iter()
+                .map(|child| child.id.as_str())
+                .collect::<Vec<_>>(),
+            ["direct"]
+        );
+
+        // A running replacement with no assigned root must not revive the stored roster.
+        state
+            .acp_event_store
+            .record(&id, 6, &assigned("live-root"))
+            .unwrap();
+        state.acp_supervisor.test_remove_worker(&id).await;
+        state.acp_supervisor.test_insert_worker(&id).await;
+        let rows = project_current(&state).await;
+        assert_eq!(rows[0].subagents_total, 0);
+        assert!(rows[0].subagents.is_empty());
+    }
+}
+
 /// The list says how many messages each daemon queue holds and what it waits on, as a prompt
 /// sent now would be told, so a sidebar row shows both without the session being opened.
 #[tokio::test]
