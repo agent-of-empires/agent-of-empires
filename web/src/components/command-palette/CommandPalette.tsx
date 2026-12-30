@@ -115,12 +115,12 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
       // A focus primer only carried the tap's gesture so iOS would raise the keyboard; refocusing it reopens it.
       // It names the control that was tapped.
       const tapped = prev?.getAttribute("data-focus-primer");
-      if (tapped) document.querySelector<HTMLElement>(`[data-testid="${tapped}"]`)?.focus();
-      else if (prev?.isConnected) prev.focus();
+      const launcher = tapped ? document.querySelector<HTMLElement>(`[data-testid="${tapped}"]`) : prev;
+      if (launcher?.isConnected) launcher.focus();
       // An action can replace the pane its launcher lived in. Focus the surface that took its
       // place rather than dropping keyboard navigation on the page body. The dashboard keeps
       // other Sessions' views mounted and inert, so target the one that is not.
-      else if (!prev?.isConnected) {
+      else {
         const fallback = [...document.querySelectorAll<HTMLElement>("[data-focus-fallback]")].find(
           (element) => !element.closest("[inert]"),
         );
