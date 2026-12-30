@@ -1,5 +1,7 @@
 //! `aoe serve` command -- start a web dashboard for remote session access
 
+mod host_token;
+
 pub use crate::daemon::serve_files::{read_serve_urls, stdio_redirect_path, ServeUrl};
 use crate::daemon::serve_launch::{
     instance_is_live, launch_authorizes, launch_contradicts, launch_file,
@@ -29,7 +31,7 @@ use crate::server::exposure_auth::{
     host_is_localhost, validate_auth_combination, validate_remote_passphrase,
 };
 use crate::session::config::ServeConfig;
-use crate::tmux::env::SECRET_ENV;
+use crate::tmux::env::{SECRET_ENV, SERVE_TOKEN_ENV};
 use anyhow::{bail, Context, Result};
 use clap::builder::{EnumValueParser, TypedValueParser};
 use clap::{Args, ValueEnum};
@@ -73,7 +75,7 @@ pub struct ServeArgs {
     #[arg(long)]
     pub host: Option<String>,
 
-    /// Authentication mode: `token` (default, random URL token),
+    /// Authentication mode: `token` (default),
     /// `passphrase` (no token URL, passphrase login wall only),
     /// or `none` (no auth at all, requires --behind-proxy or --tailnet).
     /// Mutually exclusive with --no-auth (which aliases --auth=none).
@@ -83,6 +85,12 @@ pub struct ServeArgs {
         conflicts_with = "no_auth",
     )]
     pub auth: Option<AuthMode>,
+
+    /// Read a host-supplied bearer from a file instead of generating one.
+    /// Requires token auth and a foreground or supervised launch. Use either
+    /// this flag or the AOE_SERVE_TOKEN environment variable, not both.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["core_only", "stop", "status", "restart", "rollback", "daemon_child"])]
+    token_file: Option<PathBuf>,
 
     /// Disable authentication (requires --behind-proxy or --tailnet).
     /// Alias for --auth=none.
@@ -201,7 +209,7 @@ pub struct ServeArgs {
     ///
     /// `--status` is read-only and incompatible with every flag that
     /// would change daemon state (`--stop`, `--daemon`, `--foreground`, `--remote`, `--tailnet`) or
-    /// the bind config of a fresh daemon (`--no-auth`, `--auth`,
+    /// the bind config of a fresh daemon (`--no-auth`, `--auth`, `--token-file`,
     /// `--behind-proxy`, `--read-only`, `--passphrase`, `--passphrase-stdin`, `--port`,
     /// `--tunnel-name`, `--no-tailscale`, `--tunnel-url`, `--funnel-port`, `--no-open`,
     /// `--allowed-host`, `--allowed-origin`).
@@ -279,6 +287,9 @@ pub struct ServeArgs {
     /// [`BUNDLE_TOKEN_ENV`], held by [`ServeArgs::take_env_secrets`].
     #[arg(skip)]
     bundle_token: Option<String>,
+
+    #[arg(skip)]
+    host_token: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -288,27 +299,57 @@ enum LaunchMode {
 }
 
 impl ServeArgs {
-    /// In the process that will host the Daemon, unset `SECRET_ENV` so agents
-    /// do not inherit it, keeping the two values the Daemon itself uses. A
-    /// launching parent keeps its environment for the child to inherit.
+    /// Take startup credentials before they reach helpers or agent processes.
     ///
     /// # Safety
     /// Call before any other thread reads the environment.
-    pub unsafe fn take_env_secrets(&mut self) {
-        if !self.hosts_daemon(crate::process::supervisor()) {
-            return;
-        }
-        self.env_passphrase = std::env::var(PASSPHRASE_ENV).ok();
-        self.bundle_token = std::env::var(BUNDLE_TOKEN_ENV).ok();
-        for name in SECRET_ENV {
+    pub unsafe fn take_env_secrets(&mut self) -> Result<()> {
+        let supervisor = crate::process::supervisor();
+        let host_env = std::env::var_os(SERVE_TOKEN_ENV);
+        if self.hosts_daemon(supervisor) {
+            self.env_passphrase = std::env::var(PASSPHRASE_ENV).ok();
+            self.bundle_token = std::env::var(BUNDLE_TOKEN_ENV).ok();
+            for name in SECRET_ENV {
+                // SAFETY: forwarded to the caller.
+                unsafe { std::env::remove_var(name) };
+            }
+        } else {
             // SAFETY: forwarded to the caller.
-            unsafe { std::env::remove_var(name) };
+            unsafe { std::env::remove_var(SERVE_TOKEN_ENV) };
         }
+        self.host_token = self.read_host_token(host_env, supervisor)?;
+        Ok(())
+    }
+
+    fn is_control(&self) -> bool {
+        self.stop || self.status || self.restart || self.rollback
     }
 
     fn hosts_daemon(&self, supervisor: Option<&'static str>) -> bool {
-        let control = self.stop || self.status || self.restart || self.rollback;
-        !control && detaches(self, supervisor) != Ok(true)
+        !self.is_control() && detaches(self, supervisor) != Ok(true)
+    }
+
+    fn read_host_token(
+        &self,
+        env: Option<std::ffi::OsString>,
+        supervisor: Option<&'static str>,
+    ) -> Result<Option<String>> {
+        if self.is_control() || self.daemon_child || (env.is_none() && self.token_file.is_none()) {
+            return Ok(None);
+        }
+        if self.core_only || !matches!(resolve_auth_mode(self.auth, self.no_auth), AuthMode::Token)
+        {
+            anyhow::ensure!(
+                self.token_file.is_none(),
+                "--token-file requires token authentication."
+            );
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            detaches(self, supervisor) != Ok(true),
+            "A host-supplied token needs a foreground or supervised Daemon. Run `aoe serve --foreground`."
+        );
+        Ok(host_token::read(env, self.token_file.as_deref())?)
     }
 
     /// Consume CLI-only secret inputs before any daemon lock is taken.
@@ -833,6 +874,7 @@ fn to_serve_args(launch: &ServeLaunch, passphrase: Option<String>) -> ServeArgs 
         port: (!launch.core_only).then_some(launch.port),
         host: Some(launch.host.clone()),
         auth: (!launch.core_only).then_some(launch.auth_mode),
+        token_file: None,
         no_auth: false,
         behind_proxy: launch.behind_proxy,
         dangerously_allow_plaintext_remote: launch.allow_plaintext_remote,
@@ -859,6 +901,7 @@ fn to_serve_args(launch: &ServeLaunch, passphrase: Option<String>) -> ServeArgs 
         allowed_origin: launch.allowed_origin.clone(),
         env_passphrase: None,
         bundle_token: None,
+        host_token: None,
     }
 }
 
@@ -1267,6 +1310,7 @@ fn daemon_helper_command(exe: &std::path::Path) -> std::process::Command {
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(exe);
     cmd.env_remove(SERVE_INSTANCE_ENV)
+        .env_remove(SERVE_TOKEN_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1522,6 +1566,7 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
             host: &host,
             port: args.resolved_port(),
             auth_mode,
+            host_token: args.host_token.take(),
             read_only: args.read_only,
             remote: args.remote,
             tunnel_name: args.tunnel_name.as_deref(),
@@ -2036,7 +2081,8 @@ async fn start_daemon(
     let mut cmd = Command::new(exe);
     cmd.env(SERVE_INSTANCE_ENV, &instance_id);
     cmd.env_remove("AOE_CITYHALL_MODE")
-        .env_remove("AOE_SERVE_PASSPHRASE");
+        .env_remove("AOE_SERVE_PASSPHRASE")
+        .env_remove(SERVE_TOKEN_ENV);
     cmd.args(daemon_child_args(args, profile));
     if let Some(ref passphrase) = args.passphrase {
         // Pass via env var to avoid exposing the passphrase in the process list
@@ -3618,7 +3664,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn only_a_hosting_process_takes_the_secrets_out_of_the_environment() {
-        use super::{BUNDLE_TOKEN_ENV, PASSPHRASE_ENV, SECRET_ENV};
+        use super::{BUNDLE_TOKEN_ENV, PASSPHRASE_ENV, SECRET_ENV, SERVE_TOKEN_ENV};
         use clap::Parser;
         let parse = |argv: &[&str]| match crate::cli::Cli::try_parse_from(
             ["aoe", "serve"].iter().chain(argv),
@@ -3650,14 +3696,20 @@ mod tests {
             (&["--foreground", "--passphrase", "argv"], Some("argv")),
             (&["--foreground", "--core-only"], None),
         ] {
+            let token = "a".repeat(64);
             let _env =
                 crate::session::test_support::EnvGuard::set(&SECRET_ENV.map(|n| (n, "unused")))
                     .and_set(PASSPHRASE_ENV, "from-env")
-                    .and_set(BUNDLE_TOKEN_ENV, "bundle");
+                    .and_set(BUNDLE_TOKEN_ENV, "bundle")
+                    .and_set(SERVE_TOKEN_ENV, &token);
             let mut args = parse(argv);
             let from_argv = args.passphrase.is_some();
             // SAFETY: serial, and nextest runs each test in its own process.
-            unsafe { args.take_env_secrets() };
+            unsafe { args.take_env_secrets() }.unwrap();
+            assert_eq!(
+                args.host_token.as_deref(),
+                (!args.daemon_child && !args.core_only).then_some(token.as_str())
+            );
             for name in SECRET_ENV {
                 assert!(std::env::var_os(name).is_none(), "{argv:?} kept {name}");
             }
@@ -3674,6 +3726,62 @@ mod tests {
             };
             args.resolve_launch(Some(mode)).unwrap();
             assert_eq!(args.passphrase.as_deref(), passphrase, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn host_token_is_only_admitted_for_token_auth_in_the_host_process() {
+        use clap::Parser;
+
+        let parse = |argv: &[&str]| -> Result<_, clap::Error> {
+            match crate::cli::Cli::try_parse_from(["aoe", "serve"].iter().chain(argv))?.command {
+                Some(crate::cli::Commands::Serve(args)) => Ok(args),
+                _ => unreachable!(),
+            }
+        };
+        let token = "a".repeat(64);
+        let detached = parse(&[]).unwrap();
+        assert!(detached
+            .read_host_token(Some(token.clone().into()), None)
+            .is_err());
+        assert_eq!(
+            detached
+                .read_host_token(Some(token.clone().into()), Some("systemd"))
+                .unwrap()
+                .as_deref(),
+            Some(token.as_str())
+        );
+        for argv in [
+            &["--auth", "passphrase", "--foreground"][..],
+            &["--no-auth", "--foreground"],
+            &["--status"],
+            &["--daemon-child"],
+            &["--core-only", "--foreground"],
+        ] {
+            assert_eq!(
+                parse(argv)
+                    .unwrap()
+                    .read_host_token(Some(token.clone().into()), None)
+                    .unwrap(),
+                None
+            );
+        }
+        let file = "--token-file";
+        assert!(parse(&["--foreground", "--auth", "none", file, "unused"])
+            .unwrap()
+            .read_host_token(None, None)
+            .unwrap_err()
+            .to_string()
+            .contains("requires token"));
+        for flag in [
+            "--stop",
+            "--status",
+            "--restart",
+            "--rollback",
+            "--core-only",
+            "--daemon-child",
+        ] {
+            assert!(parse(&[flag, file, "unused"]).is_err());
         }
     }
 
