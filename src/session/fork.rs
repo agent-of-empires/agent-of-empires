@@ -130,6 +130,7 @@ pub enum ForkDenied {
     /// message rather than an assertion about a conversation that does not
     /// exist. `recorded` is the id the parent carries, and it is the value a
     /// qualification re-asserts.
+    /// `preallocated` is also true while the launching plugin reports the id unwritten.
     UnqualifiedParent {
         preallocated: bool,
         recorded: String,
@@ -658,6 +659,17 @@ pub fn terminal_fork_seed(
     let Some(agent) = agent else {
         return Err(unqualified(Some(parent), &parent.session_id));
     };
+    // An absence report leaves the binding known. An id pinned since is the user's assertion.
+    if !matches!(source.resume_intent, crate::session::ResumeIntent::Use(_))
+        && source
+            .launch_reported_unwritten(&parent.session_id)
+            .is_some()
+    {
+        return Err(ForkDenied::UnqualifiedParent {
+            preallocated: true,
+            recorded: parent.session_id.clone(),
+        });
+    }
     check_fork(source, Some(parent), agent)?;
     Ok(ForkSeed::Terminal {
         parent: Box::new(parent.clone()),
