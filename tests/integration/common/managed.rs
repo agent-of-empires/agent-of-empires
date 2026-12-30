@@ -2473,7 +2473,7 @@ socket.on('error', error => { console.error(error); process.exit(1); });
         assert_eq!(original.id, replacement.id);
         assert_ne!(original.lease, replacement.lease);
         let owner = original.lease.spawned_runner().expect("original runner");
-        assert_eq!(replacement.lease.previous_runner(), Some(owner));
+        assert_eq!(retirement.target.identity, Some(owner));
 
         tokio::time::timeout(
             Duration::from_secs(5),
