@@ -2974,7 +2974,7 @@ impl AcpState {
                         tool.parent_tool_call_id.clone_from(parent_tool_call_id);
                     }
                     if tool_name.is_some() {
-                        tool.tool_name = tool_name;
+                        tool.tool_name.clone_from(tool_name);
                     }
                     tool.tool_presentation = ToolPresentation::merged(
                         tool_presentation.as_ref(),

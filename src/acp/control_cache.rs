@@ -2209,6 +2209,7 @@ mod scoped_tests {
                 nonce: crate::acp::approvals::Nonce("n-1".into()),
                 tool_call: crate::acp::state::ToolCall {
                     prompt: None,
+                    tool_name: None,
                     tool_presentation: None,
                     id: "tc-1".into(),
                     name: "Edit".into(),
