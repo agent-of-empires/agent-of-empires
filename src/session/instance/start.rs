@@ -826,6 +826,9 @@ impl Instance {
                         && agent.is_some_and(|agent| agent.name == "claude")
                     {
                         this.ensure_host_folder_trust(agent);
+                        if required_root.is_none() {
+                            this.propagate_managed_skills();
+                        }
                     }
                 });
                 // The root may have disappeared while the hook writer was running.
@@ -3097,7 +3100,7 @@ preassign = true
         let Some(_tmux) = hook_launch_env(directory.path()) else {
             return;
         };
-        let old = directory.path().join("recorded");
+        let old = directory.path().join(".claude");
         std::fs::create_dir(&old).unwrap();
         let old = old.canonicalize().unwrap();
         let other = directory.path().join("configured");
@@ -3110,9 +3113,12 @@ preassign = true
         let _store =
             crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", old.clone())]);
         crate::session::config::update_config(|config| {
-            config.session.pre_trust_agent_folders = true
+            config.session.pre_trust_agent_folders = true;
+            config.skills.auto_propagate = true;
         })
         .unwrap();
+        let app = crate::session::get_app_dir().unwrap();
+        crate::session::skills_model::create_skill(&app, "review", Some("d")).unwrap();
         super::super::test_helpers::seed_disk_for_sidecar_test(&row.source_profile, &row);
         let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
         let claude = crate::agents::get_agent("claude").unwrap();
@@ -3170,6 +3176,7 @@ preassign = true
         std::fs::rename(&offline, &old).unwrap();
         let hooked = hooked_by_launch(&mut row, [&old, &other], |_| {}, || {});
         assert_eq!(hooked, [true, false]);
+        assert!(old.join("skills/review/SKILL.md").is_file());
         assert_eq!(row.agent_session_id.as_deref(), Some(sid.as_str()));
         assert_eq!(
             row.agent_session_binding
@@ -3186,7 +3193,12 @@ preassign = true
     #[test]
     #[serial_test::serial]
     fn fresh_launch_policy_does_not_require_the_previous_claude_store() {
-        for mode in ["restart-auto-off", "restart-failed-resume", "start-fresh"] {
+        for mode in [
+            "restart-auto-off",
+            "restart-failed-resume",
+            "start-fresh",
+            "restart-auto-off-same",
+        ] {
             let directory = tempfile::tempdir().unwrap();
             let (mut row, _env) = claude_row_in(directory.path());
             let Some(_tmux) = hook_launch_env(directory.path()) else {
@@ -3197,13 +3209,31 @@ preassign = true
                 "claude",
                 "#!/bin/sh\nexec sleep 60\n",
             );
-            let old = directory.path().join("recorded");
+            let old = directory.path().join(if mode == "restart-auto-off-same" {
+                ".claude"
+            } else {
+                "recorded"
+            });
             std::fs::create_dir(&old).unwrap();
             let old = old.canonicalize().unwrap();
+            if mode == "restart-auto-off-same" {
+                crate::session::config::update_config(|config| config.skills.auto_propagate = true)
+                    .unwrap();
+                crate::session::skills_model::create_skill(
+                    &crate::session::get_app_dir().unwrap(),
+                    "review",
+                    Some("d"),
+                )
+                .unwrap();
+            }
             launch_in(&mut row, Some(&old));
             let sid = row.agent_session_id.clone().unwrap();
             super::super::test_helpers::write_reserved_claude_transcript(&row, &sid);
-            let fresh = directory.path().join("fresh");
+            let fresh = if mode == "restart-auto-off-same" {
+                old.clone()
+            } else {
+                directory.path().join("fresh")
+            };
             let _store = crate::session::test_support::EnvGuard::set(&[(
                 "CLAUDE_CONFIG_DIR",
                 fresh.clone(),
@@ -3217,7 +3247,7 @@ preassign = true
                 &config,
                 format!(
                     "[session]\nauto_resume_on_restart = {}\npre_trust_agent_folders = true\n",
-                    mode != "restart-auto-off",
+                    !mode.starts_with("restart-auto-off"),
                 ),
             )
             .unwrap();
@@ -3231,13 +3261,25 @@ preassign = true
             let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(session.name());
             if mode == "start-fresh" {
                 row.force_fresh_next_launch = true;
-                row.start_with_size_opts(None, true).unwrap();
+                let _ = row.start_with_size_opts(None, true).unwrap();
             } else {
                 row.restart_with_size_opts(None, true).unwrap();
             }
             assert!(session.exists_live(), "{mode}");
-            assert!(!old.exists(), "{mode}: previous store recreated");
+            if fresh != old {
+                assert!(!old.exists(), "{mode}: previous store recreated");
+            }
+            assert!(
+                offline.join("projects").is_dir(),
+                "{mode}: previous transcript store preserved"
+            );
             assert!(fresh.join("settings.json").exists(), "{mode}");
+            if fresh == old {
+                assert!(
+                    fresh.join("skills/review/SKILL.md").is_file(),
+                    "{mode}: fresh propagation missing"
+                );
+            }
             assert!(
                 fresh.join(".claude.json").exists(),
                 "{mode}: pre-trust missing"

@@ -690,6 +690,16 @@ pub fn sync_skills_into(
     root_id: &str,
     options: &SyncOptions,
 ) -> Vec<SyncOutcome> {
+    sync_skills_into_with_parent_policy(target_dir, app_dir, root_id, options, true)
+}
+
+fn sync_skills_into_with_parent_policy(
+    target_dir: &Path,
+    app_dir: &Path,
+    root_id: &str,
+    options: &SyncOptions,
+    create_parents: bool,
+) -> Vec<SyncOutcome> {
     let managed_root = app_dir.join("skills");
     recover_abandoned(target_dir, ABANDONED_AFTER);
     let scoped = !options.only.is_empty();
@@ -706,6 +716,7 @@ pub fn sync_skills_into(
             root_id,
             &skill,
             options.replace.contains(&skill),
+            create_parents,
         ));
     }
     // A scoped sync must not withdraw another skill's copies: the user asked
@@ -753,6 +764,7 @@ fn sync_one(
     root_id: &str,
     directory: &str,
     replace: bool,
+    create_parents: bool,
 ) -> SyncOutcome {
     let outcome = |status, message: Option<String>| SyncOutcome {
         root: root_id.to_string(),
@@ -772,7 +784,15 @@ fn sync_one(
     let owned = ownership(&dest, root_id, directory);
     // The user asked for this one by name, so take it over.
     if replace && matches!(owned, Ownership::Foreign | Ownership::Drifted) {
-        return match install(&src, &dest, target_dir, root_id, directory, &src_digest) {
+        return match install(
+            &src,
+            &dest,
+            target_dir,
+            root_id,
+            directory,
+            &src_digest,
+            create_parents,
+        ) {
             Ok(()) => outcome(SyncStatus::Updated, Some("replaced on request".to_string())),
             Err(e) => outcome(SyncStatus::Error, Some(describe(e))),
         };
@@ -788,13 +808,29 @@ fn sync_one(
         ),
         Ownership::Clean { digest } if digest == src_digest => outcome(SyncStatus::Unchanged, None),
         Ownership::Clean { .. } => {
-            match install(&src, &dest, target_dir, root_id, directory, &src_digest) {
+            match install(
+                &src,
+                &dest,
+                target_dir,
+                root_id,
+                directory,
+                &src_digest,
+                create_parents,
+            ) {
                 Ok(()) => outcome(SyncStatus::Updated, None),
                 Err(e) => outcome(SyncStatus::Error, Some(describe(e))),
             }
         }
         Ownership::Absent => {
-            match install(&src, &dest, target_dir, root_id, directory, &src_digest) {
+            match install(
+                &src,
+                &dest,
+                target_dir,
+                root_id,
+                directory,
+                &src_digest,
+                create_parents,
+            ) {
                 Ok(()) => outcome(SyncStatus::Created, None),
                 Err(e) => outcome(SyncStatus::Error, Some(describe(e))),
             }
@@ -810,9 +846,14 @@ fn install(
     root_id: &str,
     directory: &str,
     digest: &str,
+    create_parents: bool,
 ) -> Result<(), SkillError> {
     validate_skill_md_at(src, directory)?;
-    std::fs::create_dir_all(target_dir)?;
+    if create_parents {
+        std::fs::create_dir_all(target_dir)?;
+    } else {
+        create_single_dir(target_dir)?;
+    }
     let staging = new_staging_dir(target_dir)?;
     let build = (|| -> Result<(), SkillError> {
         copy_tree_no_symlinks(src, &staging).map_err(SkillError::Io)?;
@@ -965,14 +1006,26 @@ pub fn sync_all_roots(home: &Path, app_dir: &Path, options: &SyncOptions) -> Vec
 
 /// Reconcile the managed store into the one root `agent` is the primary consumer of.
 pub fn sync_for_agent(home: &Path, app_dir: &Path, agent: &str) -> Option<Vec<SyncOutcome>> {
+    sync_for_agent_with_parent_policy(home, app_dir, agent, true)
+}
+
+/// A pending recorded-store launch may create a skills child, but never the
+/// store or its ancestors. Ordinary explicit syncs keep their existing policy.
+pub(crate) fn sync_for_agent_with_parent_policy(
+    home: &Path,
+    app_dir: &Path,
+    agent: &str,
+    create_parents: bool,
+) -> Option<Vec<SyncOutcome>> {
     let root = primary_root_for_agent(agent)?;
     // Never replaces: a session launching must not overwrite a skill the user
     // wrote by hand, no matter what the managed store contains.
-    Some(sync_skills_into(
+    Some(sync_skills_into_with_parent_policy(
         &home.join(root.relative_path),
         app_dir,
         root.id,
         &SyncOptions::default(),
+        create_parents,
     ))
 }
 
@@ -1164,6 +1217,14 @@ struct CopyBudget {
     files: usize,
 }
 
+fn create_single_dir(path: &Path) -> std::io::Result<()> {
+    match std::fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Recursively copy `src` into `dst`, refusing links, special files, and
 /// packages large enough to exhaust disk or memory through an adoption request.
 fn copy_tree_no_symlinks(src: &Path, dst: &Path) -> Result<(), anyhow::Error> {
@@ -1180,7 +1241,9 @@ fn copy_tree_bounded(
     if depth > limits.depth {
         bail!("skill package exceeds the maximum directory depth");
     }
-    std::fs::create_dir_all(dst)?;
+    // The staging directory already exists; every descendant is created one at
+    // a time. Never recreate a disappeared staging parent during the copy.
+    create_single_dir(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let ft = entry.file_type()?;

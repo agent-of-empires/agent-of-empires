@@ -603,7 +603,7 @@ impl Instance {
     /// conflicting skill is logged and never blocks the launch. A sandboxed
     /// session gets its own copy from `build_container_config`, which reconciles
     /// into the sandbox dir rather than relying on this host pass.
-    fn propagate_managed_skills(&self) {
+    pub(super) fn propagate_managed_skills(&self) {
         // Read the global config, not the profile chain.
         let config = crate::session::config::Config::load_or_warn();
         if !config.skills.auto_propagate {
@@ -613,9 +613,27 @@ impl Instance {
             tracing::warn!(target: "session.skills", "skipping skill propagation: no home or app dir");
             return;
         };
-        let Some(outcomes) =
+        // Auto-propagation uses the agent's default skills directory, not the
+        // recorded launch route. Never recursively create its ancestors while a
+        // native recorded Claude target is still being decided.
+        let protect_recorded = !self.is_sandboxed()
+            && self.resume_intent != ResumeIntent::Cleared
+            && self
+                .conversation_target()
+                .and_then(|(_, binding, _)| binding)
+                .is_some_and(|binding| {
+                    binding.execution.as_ref().is_some_and(|execution| {
+                        execution.agent == "claude" && execution.filesystem == "host"
+                    }) && self.recorded_store_decides(binding)
+                });
+        let outcomes = if protect_recorded {
+            crate::session::skills_model::sync_for_agent_with_parent_policy(
+                &home, &app_dir, &self.tool, false,
+            )
+        } else {
             crate::session::skills_model::sync_for_agent(&home, &app_dir, &self.tool)
-        else {
+        };
+        let Some(outcomes) = outcomes else {
             tracing::debug!(target: "session.skills", agent = %self.tool, "no skills location known for agent");
             return;
         };
@@ -790,7 +808,7 @@ impl Instance {
     /// if it disappeared between the launch check and the installer. Compare
     /// both the named parent and the destination of a possibly dangling link.
     fn recorded_hook_parent(&self, agent: &crate::agents::AgentDef<'_>, path: &Path) -> bool {
-        if agent.name != "claude" {
+        if agent.name != "claude" || self.resume_intent == ResumeIntent::Cleared {
             return false;
         }
         let target = crate::hooks::resolved_config_target(path);
@@ -989,9 +1007,9 @@ impl Instance {
                     hook_cfg,
                     &path,
                     events,
-                    routed_root.is_some()
-                        || self.recorded_hook_parent(agent, &path)
-                        || pinned_root.is_some(),
+                    pinned_root.is_some()
+                        || (self.resume_intent != ResumeIntent::Cleared
+                            && (routed_root.is_some() || self.recorded_hook_parent(agent, &path))),
                 )
             }
         };
