@@ -25,7 +25,7 @@ static REDACTORS: LazyLock<[Regex; 8]> = LazyLock::new(|| {
         r#"(?i)((?:\w*token|passphrase|api[_-]?key|\w*password|\w*secret|\w*ticket|vapid\w*key|private_pem)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:bearer\s+)?[^\s&"',;]+)"#,
         // An env entry serialized as `{"name": ..., "value": ...}`.
         r#"(?i)("name"\s*:\s*"[^"]*(?:token|api[_-]?key|access[_-]?key|private[_-]?key|passphrase|password|secret)[^"]*"\s*,\s*"value"\s*:\s*)"(?:\\.|[^"\\])*""#,
-        r#"(?i)(\bbearer\s+)(?:[A-Za-z0-9._~+/-]{16,}=*|[A-Za-z._~+/-]*[0-9][A-Za-z0-9._~+/-]*=*)"#,
+        r#"(?i)(\bbearer\s+)(?:[A-Za-z0-9._~+/=-]{16,}|[A-Za-z._~+/-]*[0-9][A-Za-z0-9._~+/-]*=*)"#,
         r#"()(?:(?i:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)|\bsk-[A-Za-z0-9_-]{16,}|\bAKIA[0-9A-Z]{16}\b)"#,
     ]
     .map(|p| Regex::new(p).expect("static redaction pattern"))
@@ -1284,6 +1284,7 @@ mod tests {
             ("id AKIAIOSFODNN7EXAMPLE.", "id [REDACTED]."),
             ("sent Bearer abc123", "sent Bearer [REDACTED]"),
             ("Bearer abcdefghijklmnop", "Bearer [REDACTED]"),
+            ("Bearer YWJjZGVmZWhpag==", "Bearer [REDACTED]"),
             ("token=Bearer abc next", "token=[REDACTED] next"),
             ("Invalid bearer token", "Invalid bearer token"),
             (
