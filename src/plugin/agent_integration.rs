@@ -5009,6 +5009,49 @@ oneshot_flag = "-p"
         );
     }
 
+    /// The declaration has no pane rules, so only the sandbox fallback can hand the
+    /// status back to the pane here (#5406).
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_sandboxed_session_shows_its_launch_report_and_otherwise_keeps_the_pane() {
+        let (_base, _, _tmp) = crate::hooks::test_support::BaseGuard::ready();
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        install_test_integration("acme.sandboxed", "helper");
+        super::super::reload_registry();
+
+        let mut instance = Instance::new("sandboxed-status", "/tmp");
+        instance.tool = "helper".into();
+        instance.status = crate::session::Status::Running;
+        instance.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+        instance.sandbox_launch = Some(crate::session::test_support::sandbox_launch_record(
+            temp.path(),
+            "launch-a",
+        ));
+        assert_eq!(owned_status(&instance, false), None, "no report yet");
+
+        let dir = dir_guard::open_instance_dir(&instance.id).unwrap();
+        let mut report = snapshot();
+        report.instance_id = instance.id.clone();
+        // A container pid names no host process.
+        report.writer_pid = i32::MAX as u32;
+        for (launch, expected) in [
+            ("launch-a", Some((crate::session::Status::Waiting, true))),
+            ("launch-b", None),
+        ] {
+            report.launch_id = Some(launch.into());
+            dir_guard::write_atomic(
+                dir.as_fd(),
+                "integration-acme.sandboxed.json",
+                &serde_json::to_vec(&report).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(owned_status(&instance, false), expected, "{launch}");
+        }
+    }
+
     /// A dead pane outranks a declared fallback, as it does every other signal:
     /// the last screen can still show a status the ended pane cannot mean.
     #[test]

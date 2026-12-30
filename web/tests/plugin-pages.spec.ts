@@ -1305,6 +1305,54 @@ parent.postMessage({ kind: "referrer", value: document.referrer }, "*");
     await expect.poll(() => linkReports(page)).toEqual(["context:ab12"]);
   });
 
+  test("a search result and a tapped notification each open their card once in the page that is open", async ({
+    page,
+  }) => {
+    await mockApis(page, [{ ...PAGE, deep_link: true, search: true }]);
+    await page.route(`**${PAGE.url}`, (r) =>
+      r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: LINK_FIXTURE }),
+    );
+    await page.route(`**${PAGE.url}/search?*`, (r) =>
+      r.fulfill({ json: { results: [{ title: "Card one", link: "one" }], total: 1 } }),
+    );
+    const found = page.getByRole("option", { name: /Card one/ });
+    const search = async () => {
+      await page.keyboard.press("ControlOrMeta+k");
+      await page.getByPlaceholder("Search actions, sessions, settings…").fill("card");
+    };
+    const tap = (link: string, seq: number) => {
+      const detail = `/plugins/acme.kit/board?link=${link}&push=${seq}`;
+      window.dispatchEvent(
+        new CustomEvent("aoe-app-open", { cancelable: true, detail: window.location.origin + detail }),
+      );
+    };
+
+    await page.goto("/plugins/acme.kit/board");
+    const seen = ["context:null"];
+    await expect.poll(() => linkReports(page)).toEqual(seen);
+    for (const open of ["search", "tap", "search"]) {
+      if (open === "tap") await page.evaluate(`(${tap})("one", 1)`);
+      else {
+        await search();
+        await found.click();
+      }
+      seen.push("link:one");
+      await expect.poll(() => linkReports(page)).toEqual(seen);
+    }
+    await page.evaluate(`(${tap})("two", 2)`);
+    await expect.poll(() => linkReports(page)).toEqual([...seen, "link:two"]);
+
+    // Right after one another: the later one opens, and the search does not stay over it.
+    await search();
+    await found.evaluate((option, tap) => {
+      (option as HTMLElement).click();
+      window.eval(`(${tap})("three", 3)`);
+    }, tap.toString());
+    await expect.poll(() => linkReports(page)).toEqual([...seen, "link:two", "link:three"]);
+    await expect(page).toHaveURL(/link=three/);
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+  });
+
   test("a danger notification with a link goes to the error bar and opens the page on that item", async ({ page }) => {
     const seed = { seq: 1, plugin_id: "acme.kit", tone: "info", title: "seed" };
     const alert = {

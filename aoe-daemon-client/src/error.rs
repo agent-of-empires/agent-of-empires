@@ -32,6 +32,8 @@ pub enum ApiErrorCode {
     /// No installed plugin declares the page or its terminal view.
     PluginTerminalNotFound,
     PluginTerminalFailed,
+    /// The page takes no links, or not this one.
+    PluginLinkInvalid,
     /// No running worker for a plugin command's plugin.
     NoWorker,
     /// No active plugin command matches the requested id.
@@ -252,6 +254,7 @@ impl ApiErrorCode {
             Self::PluginInactive => "plugin_inactive",
             Self::PluginTerminalNotFound => "plugin_terminal_not_found",
             Self::PluginTerminalFailed => "terminal_failed",
+            Self::PluginLinkInvalid => "invalid_link",
             Self::NoWorker => "no_worker",
             Self::UnknownCommand => "unknown_command",
             Self::PluginCliUnsupported => "plugin_cli_unsupported",
@@ -526,6 +529,7 @@ impl ApiErrorCode {
             | Self::McpServerNotOwned
             | Self::McpProjectRequired
             | Self::McpLoginInvalid
+            | Self::PluginLinkInvalid
             | Self::SpeechAddressRefused
             | Self::AmbiguousSession
             | Self::SurfaceUnavailable => StatusCode::BAD_REQUEST,
@@ -621,6 +625,7 @@ impl ApiErrorCode {
             b"plugin_inactive" => Self::PluginInactive,
             b"plugin_terminal_not_found" => Self::PluginTerminalNotFound,
             b"terminal_failed" => Self::PluginTerminalFailed,
+            b"invalid_link" => Self::PluginLinkInvalid,
             b"no_worker" => Self::NoWorker,
             b"unknown_command" => Self::UnknownCommand,
             b"plugin_cli_unsupported" => Self::PluginCliUnsupported,
@@ -1192,6 +1197,7 @@ mod tests {
             PluginInactive,
             PluginTerminalNotFound,
             PluginTerminalFailed,
+            PluginLinkInvalid,
             NoWorker,
             UnknownCommand,
             PluginCliUnsupported,

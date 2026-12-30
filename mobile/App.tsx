@@ -1,9 +1,10 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { StatusBar } from "expo-status-bar";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Appearance,
+  AppState,
   Keyboard,
   KeyboardAvoidingView,
   Pressable,
@@ -11,6 +12,7 @@ import {
   StyleSheet,
   Text,
   View,
+  useColorScheme,
   useWindowDimensions,
   type KeyboardMetrics,
 } from "react-native";
@@ -18,20 +20,54 @@ import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { ScanScreen, type Found } from "./src/ScanScreen";
 import { askToLoad, Failed, ServerPage, type ServerPageHandle } from "./src/ServerPage";
 import { AddServer, Initial, ServerSheet, type Panel } from "./src/ServerSheet";
+import { Sized, SizeProvider } from "./src/Sized";
 import { keyboardState, type KeyboardState } from "./src/keyboard.ts";
+import { clearServer, coverPages, forgetMicrophone, onMac, setWindowTitle } from "./src/mac.ts";
+import { lookAt } from "./src/lookAt.ts";
+import { appEdges } from "./src/macPage.ts";
+import { Opening } from "./src/OpeningCover";
+import { COVER_LIMIT_MS, openingView, readStoredOrigins, wasOpened, type Shell } from "./src/opening.ts";
+import { push } from "./src/push.ts";
+import { forgetPush, tapTarget, type Tapped } from "./src/pushCalls.ts";
 import { parseServer, serverList, type Server } from "./src/servers.ts";
 import type { ServerState } from "./src/sessions.ts";
+import {
+  EACH_ITS_THEME,
+  keepSwitches,
+  leavesTheme,
+  lookOf,
+  readStoredTheming,
+  themeFor,
+  type AppTheme,
+  type Theming,
+} from "./src/sharedTheme.ts";
+import { EACH_ITS_OWN, keepListed, readStoredSharing, SpeechDesk, type PageState, type Sharing } from "./src/speech.ts";
 import { ColorsContext, DEFAULT_LOOK, readStoredLooks, type Colors, type Look } from "./src/theme.ts";
 import { loadAgain } from "./src/unsaved.ts";
 
 const SERVERS_KEY = "servers";
 const LAST_KEY = "last-server";
 const LOOKS_KEY = "looks";
+const SWITCHERS_KEY = "switchers";
+const SPEECH_KEY = "speech";
+const SPEECH_DAYS_KEY = "speechDays";
+const THEME_KEY = "theme";
+
+const PAGE_STATE: Record<ServerState["kind"], PageState> = {
+  connecting: "loading",
+  "sign-in": "signed-out",
+  unreachable: "no-answer",
+  ready: "ready",
+};
 
 export default function App() {
   return (
     <SafeAreaProvider>
-      <Home />
+      <SizeProvider>
+        <Sized>
+          <Home />
+        </Sized>
+      </SizeProvider>
     </SafeAreaProvider>
   );
 }
@@ -54,18 +90,39 @@ function Home() {
   const keyboard = useKeyboard();
   const [servers, setServers] = useState<Server[] | null>(null);
   const [states, setStates] = useState<Record<string, ServerState>>({});
-  const [switchers, setSwitchers] = useState<Record<string, boolean>>({});
+  const [shells, setShells] = useState<Record<string, Shell>>({});
   const [away, setAway] = useState<Record<string, boolean>>({});
+  // Servers whose dashboard has its own button for the list. Kept for the next start.
+  const [switchers, setSwitchers] = useState<string[]>([]);
+  const [late, setLate] = useState(false);
   // Kept for the next start, or the app would be dark until a light page has loaded.
   const [looks, setLooks] = useState<Record<string, Look>>({});
   const [last, setLast] = useState<string | null>(null);
   const [panel, setPanel] = useState<Panel | null>(null);
+  useEffect(() => coverPages(panel !== null), [panel]);
   const [scanning, setScanning] = useState(false);
+  const [sharing, setSharing] = useState<Sharing>(EACH_ITS_OWN);
+  const [theming, setTheming] = useState<Theming>(EACH_ITS_THEME);
   // Part of a page's key: the dashboard reads a code only while it loads.
   const [scans, setScans] = useState<Record<string, number>>({});
   const pages = useRef<Record<string, ServerPageHandle | null>>({});
   // These may carry a code or a token, so they are never stored, and go once their page has loaded.
   const [links, setLinks] = useState<Record<string, string>>({});
+  const [active, setActive] = useState(AppState.currentState !== "background");
+  // iOS also starts the app for a message without a text (modules/aoe-push/ios/PushDelegate.swift). Until someone opens
+  // it, nothing is read and no page loads: to a server that would be a visit.
+  const [opened, setOpened] = useState(wasOpened(false, AppState.currentState));
+  useEffect(() => {
+    const changed = AppState.addEventListener("change", (state) => {
+      setActive(state === "active");
+      setOpened((before) => wasOpened(before, state));
+    });
+    // It can have changed since the first drawing.
+    setOpened((before) => wasOpened(before, AppState.currentState));
+    return () => changed.remove();
+  }, []);
+  const [tapped, setTapped] = useState<Tapped | null>(null);
+  useEffect(() => push?.onTap(setTapped), []);
 
   const [list] = useState(() =>
     serverList(setServers, (json) =>
@@ -75,33 +132,105 @@ function Home() {
     ),
   );
   const [unread, setUnread] = useState<"failed" | "damaged" | null>(null);
+  // All or nothing: what could not be read would be taken for empty, and then written over.
   const read = () => {
     setUnread(null);
-    void Promise.all([SERVERS_KEY, LAST_KEY, LOOKS_KEY].map((key) => AsyncStorage.getItem(key))).then(
-      ([stored, used, looked]) => {
+    const keys = [SERVERS_KEY, LAST_KEY, LOOKS_KEY, SPEECH_KEY, SPEECH_DAYS_KEY, THEME_KEY, SWITCHERS_KEY];
+    void Promise.all(keys.map((key) => AsyncStorage.getItem(key))).then(
+      ([stored, used, looked, speech, speechDays, theme, buttons]) => {
         if (!list.read(stored ?? null)) return setUnread("damaged");
         setLooks(readStoredLooks(looked ?? null));
+        setSwitchers(readStoredOrigins(buttons ?? null));
         setLast(used ?? null);
+        const store = (json: string) => void AsyncStorage.setItem(SPEECH_KEY, json).catch(() => {});
+        setSharing(readStoredSharing(speech ?? null, list.now(), store));
+        desk.remember(speechDays ?? null);
+        setTheming(readStoredTheming(theme ?? null));
       },
       () => setUnread("failed"),
     );
   };
-  useEffect(read, []);
+  useEffect(() => {
+    if (opened) read();
+  }, [opened]);
+
+  const saveSetting = (key: string, value: object) =>
+    AsyncStorage.setItem(key, JSON.stringify(value)).catch(() =>
+      Alert.alert("Not saved", "This setting could not be saved on this phone. It counts until the app closes."),
+    );
+  const saveSharing = (next: Sharing) => {
+    setSharing(next);
+    void saveSetting(SPEECH_KEY, next);
+  };
+  const saveTheming = (next: Theming) => {
+    setTheming(next);
+    void saveSetting(THEME_KEY, next);
+  };
+  const listThemes = (found: (themes: AppTheme[]) => void) =>
+    Promise.all(
+      (servers ?? [])
+        .filter(({ origin }) => states[origin]?.kind === "ready")
+        .map(({ origin }) => pages.current[origin]?.listThemes().then(found)),
+    );
+
+  // The newest, for what the speech desk reads at the moment a page asks, and for what follows a question.
+  const now = useRef({ sharing, theming, servers: servers ?? [], shown: null as string | null });
+  const [desk] = useState(
+    () =>
+      new SpeechDesk({
+        sharing: () => now.current.sharing,
+        servers: () => now.current.servers,
+        shown: () => now.current.shown,
+        inFront: () =>
+          new Promise((resolve) => {
+            // iOS says "inactive" while it asks for the microphone, over the app.
+            if (AppState.currentState !== "background") return resolve();
+            const back = AppState.addEventListener("change", (state) => {
+              if (state === "background") return;
+              back.remove();
+              resolve();
+            });
+          }),
+        lend: (origin, id, request) => pages.current[origin]?.lend(id, request),
+        retry: (origin) => pages.current[origin]?.retry(),
+        storeDays: (json) => void AsyncStorage.setItem(SPEECH_DAYS_KEY, json).catch(() => {}),
+      }),
+  );
+  const [lookAtSpeech] = useState(() => (origin: string) => desk.look(origin));
+  useEffect(() => {
+    const gone = AppState.addEventListener("change", (state) => state === "background" && desk.left());
+    return () => gone.remove();
+  }, [desk]);
 
   const onState = useCallback(
-    (origin: string, state: ServerState) => setStates((all) => ({ ...all, [origin]: state })),
+    (origin: string, state: ServerState) => {
+      setStates((all) => ({ ...all, [origin]: state }));
+      // aoe sends nothing to a device that signed out, so nothing would correct the number on the icon.
+      if (state.kind === "sign-in") void push?.phone.clearCount(origin).catch(() => {});
+      desk.pageIs(origin, PAGE_STATE[state.kind]);
+    },
+    [desk],
+  );
+  const hadSwitcher = useCallback(
+    (origin: string, had: boolean) =>
+      setSwitchers((all) =>
+        all.includes(origin) === had ? all : had ? [...all, origin] : all.filter((o) => o !== origin),
+      ),
     [],
   );
-  const onSwitcher = useCallback(
-    (origin: string, shown: boolean) => setSwitchers((all) => ({ ...all, [origin]: shown })),
-    [],
-  );
+  const onShell = useCallback((origin: string, shell: Shell) => {
+    setShells((all) => ({ ...all, [origin]: shell }));
+    if (shell === "switcher") hadSwitcher(origin, true);
+  }, []);
   const onAway = useCallback((origin: string, is: boolean) => setAway((all) => ({ ...all, [origin]: is })), []);
   const onLook = useCallback((origin: string, look: Look) => setLooks((all) => ({ ...all, [origin]: look })), []);
   // Neither before the stored ones are read.
   useEffect(() => {
     if (servers) void AsyncStorage.setItem(LOOKS_KEY, JSON.stringify(looks)).catch(() => {});
   }, [looks]);
+  useEffect(() => {
+    if (servers) void AsyncStorage.setItem(SWITCHERS_KEY, JSON.stringify(switchers)).catch(() => {});
+  }, [switchers]);
   useEffect(() => {
     if (!servers) return;
     void (last === null ? AsyncStorage.removeItem(LAST_KEY) : AsyncStorage.setItem(LAST_KEY, last)).catch(() => {});
@@ -115,34 +244,67 @@ function Home() {
     pages.current[origin]?.retry();
   };
 
+  /** Host names of removed servers, until their sign-in is cleared: that goes by host and would take a new one with it. */
+  const clearing = useRef(new Map<string, Promise<boolean>>());
   const remove = async (server: Server) => {
     const unsaved = (await pages.current[server.origin]?.unsaved()) ? "Something there may not be saved yet. " : "";
-    Alert.alert(
-      `Remove ${server.name}?`,
-      `${unsaved}This phone keeps the sign-in and drafts of its page. To end the sign-in, sign out in its dashboard first.`,
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Remove",
-          style: "destructive",
-          onPress: () => {
-            list.change((all) => all.filter((s) => s.origin !== server.origin));
-            setStates(({ [server.origin]: _, ...rest }) => rest);
-            setSwitchers(({ [server.origin]: _, ...rest }) => rest);
-            setAway(({ [server.origin]: _, ...rest }) => rest);
-            setLooks(({ [server.origin]: _, ...rest }) => rest);
-            dropLink(server.origin);
-            setLast((used) => (used === server.origin ? null : used));
-            if (list.now().length === 0) setPanel(null);
-          },
+    const speech =
+      sharing.from === server.origin && sharing.on.length > 0
+        ? " The servers that use its speech go back to their own."
+        : "";
+    const pushed = (await push?.phone.load(server.origin).catch(() => null)) ?? null;
+    const tells = states[server.origin]?.kind === "ready";
+    const ends = !pushed
+      ? ""
+      : tells
+        ? " Its notifications end."
+        : " It can't be told now to end its notifications. They still arrive then, but without their text.";
+    const theme = leavesTheme(theming, server.origin)
+      ? " The theme you picked from it stays until you pick another."
+      : "";
+    const kept = "Its sign-in to aoe on this device ends, and messages you have not sent there are lost.";
+    Alert.alert(`Remove ${server.name}?`, `${unsaved}${kept}${ends}${speech}${theme}`, [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "Remove",
+        style: "destructive",
+        onPress: async () => {
+          const gone = !pushed || !tells || (await pages.current[server.origin]?.signOff(pushed.endpoint));
+          list.change((all) => all.filter((s) => s.origin !== server.origin));
+          saveSharing(keepListed(now.current.sharing, list.now()));
+          saveTheming(keepSwitches(now.current.theming, list.now()));
+          desk.forget(server.origin);
+          setStates(({ [server.origin]: _, ...rest }) => rest);
+          setShells(({ [server.origin]: _, ...rest }) => rest);
+          setAway(({ [server.origin]: _, ...rest }) => rest);
+          hadSwitcher(server.origin, false);
+          setLooks(({ [server.origin]: _, ...rest }) => rest);
+          dropLink(server.origin);
+          setLast((used) => (used === server.origin ? null : used));
+          if (list.now().length === 0) setPanel(null);
+          // After its page has gone, which could sign the phone up again.
+          if (push) void forgetPush(push.phone, server.origin).catch(() => {});
+          forgetMicrophone(server.origin);
+          const others = list.now().map((s) => s.origin);
+          const clear = clearServer(server.origin, others);
+          clearing.current.set(new URL(server.origin).hostname, clear);
+          const cleared = await clear;
+          const left = [
+            ...(gone ? [] : ["It did not end its notifications. They may still arrive, but without their text."]),
+            ...(cleared ? [] : ["Its sign-in could not be cleared from this device."]),
+          ];
+          if (left.length > 0) Alert.alert(`${server.name} is removed`, left.join(" "));
         },
-      ],
-    );
+      },
+    ]);
   };
 
-  const add = (address: string, name: string): string | null => {
+  const add = async (address: string, name: string, left: AbortSignal): Promise<string | null> => {
     const parsed = parseServer(address, name, list.now());
     if (!parsed.ok) return parsed.error;
+    await clearing.current.get(new URL(parsed.server.origin).hostname);
+    const problem = await lookAt(parsed.server.origin, left);
+    if (left.aborted || problem) return problem;
     setLinks((all) => ({ ...all, [parsed.server.origin]: parsed.firstUrl }));
     list.change((all) => [...all, parsed.server]);
     show(parsed.server.origin);
@@ -151,18 +313,52 @@ function Home() {
 
   const mountAgain = (origin: string) => setScans((all) => ({ ...all, [origin]: (all[origin] ?? 0) + 1 }));
 
-  const acceptScan = async ({ server, known, firstUrl }: Found) => {
+  const acceptScan = async ({ server, known, firstUrl }: Found, left: AbortSignal): Promise<string | null> => {
+    if (!known) {
+      await clearing.current.get(new URL(server.origin).hostname);
+      const problem = await lookAt(server.origin, left);
+      if (left.aborted || problem) return problem;
+    }
     setScanning(false);
     show(server.origin);
-    if (states[server.origin]?.kind === "ready") return;
+    if (states[server.origin]?.kind === "ready") return null;
     const signIn = () => {
       setLinks((all) => ({ ...all, [server.origin]: firstUrl }));
       if (!known) list.change((all) => [...all, server]);
       mountAgain(server.origin);
     };
     const ask = askToLoad(`Sign in to ${server.name} again?`, "Signing in with the code", "Sign in");
-    await loadAgain(pages.current[server.origin], ask, signIn);
+    void loadAgain(pages.current[server.origin], ask, signIn);
+    return null;
   };
+
+  const go = async (origin: string, link: string) => {
+    const page = pages.current[origin];
+    const answer = (await page?.go(link)) ?? "ended";
+    if (answer === "went") return;
+    const open = () => {
+      if (answer !== "ended" && states[origin]?.kind === "ready") return pages.current[origin]?.open(link);
+      setLinks((all) => ({ ...all, [origin]: link }));
+      mountAgain(origin);
+    };
+    const name = servers?.find((s) => s.origin === origin)?.name;
+    if (answer === "unsaved") askToLoad(`Open the notification in ${name}?`, "Opening it", "Open")(open);
+    else open();
+  };
+
+  useEffect(() => {
+    if (!tapped || !servers) return;
+    const target = tapTarget(tapped, servers);
+    if (target && (last !== target.origin || scanning)) {
+      // The page asks about a file edit itself, which only the one in front may.
+      setScanning(false);
+      return show(target.origin);
+    }
+    setTapped(null);
+    if (!target) return;
+    show(target.origin);
+    if (target.link) void go(target.origin, target.link);
+  }, [tapped, servers, last, scanning]);
 
   const scan = () => {
     setPanel(null);
@@ -175,10 +371,41 @@ function Home() {
   };
 
   const current = servers?.find((s) => s.origin === last) ?? servers?.[0];
-  const look = (current && looks[current.origin]) ?? DEFAULT_LOOK;
+  useLayoutEffect(() => {
+    now.current = { sharing, theming, servers: servers ?? [], shown: (!scanning && current?.origin) || null };
+  });
+  // Whether speech is set up for the page in front can change with it. The others look when they come to the front.
+  useEffect(() => {
+    if (now.current.shown) pages.current[now.current.shown]?.lookAgain();
+  }, [sharing]);
+  // The name from the list, never one that the page gives itself.
+  useEffect(() => setWindowTitle(current?.name ?? "aoe"), [current?.name]);
+  const phoneIsLight = useColorScheme() === "light";
+  // The app has the colors of the page in front, also of a server that keeps its own theme.
+  const shared = themeFor(theming, current?.origin, phoneIsLight);
+  const own = (current && looks[current.origin]) ?? DEFAULT_LOOK;
+  const look = useMemo(() => (shared && lookOf(shared)) ?? own, [shared, own]);
   const styles = useMemo(() => makeStyles(look.colors), [look]);
   // iOS colors the keyboard and its own dialogs by this, also in the page.
-  useEffect(() => Appearance.setColorScheme(look.light ? "light" : "dark"), [look.light]);
+  // Not while it follows the phone: whatever is set here also hides what the phone says.
+  const scheme = theming.how === "phone" ? "unspecified" : look.light ? "light" : "dark";
+  useEffect(() => Appearance.setColorScheme(scheme), [scheme]);
+
+  const shell = current && shells[current.origin];
+  const state = current && states[current.origin]?.kind;
+  const { opening, row, cover } = openingView(shell, state, !!current && switchers.includes(current.origin), late);
+  useEffect(() => {
+    if (!current || !opening) return;
+    const timer = setTimeout(() => setLate(true), COVER_LIMIT_MS);
+    return () => {
+      clearTimeout(timer);
+      setLate(false);
+    };
+  }, [opening, current?.origin]);
+  // An older dashboard was put back.
+  useEffect(() => {
+    if (current && opening && late && state === "ready") hadSwitcher(current.origin, false);
+  }, [late, state]);
 
   if (unread === "failed") {
     const text = "The app could not read what it stored on this phone. Nothing was changed.";
@@ -186,21 +413,19 @@ function Home() {
   }
   if (unread === "damaged") {
     const text = "The list on this phone is damaged. Add your servers again. Their sign-ins are still on this phone.";
-    const empty = () => {
-      list.read(null);
-      setUnread(null);
-    };
+    const empty = () =>
+      void AsyncStorage.removeItem(SERVERS_KEY)
+        .catch(() => {})
+        .then(read);
     return <Failed title="Can't read your servers" text={text} button="Start with an empty list" onPress={empty} />;
   }
   if (!servers) return <View style={styles.screen} />;
-  // The sign-in page has no sidebar, and so no switcher. A page that has one keeps clear of the clock itself, as it does
-  // when installed from Safari.
-  const left = !!current && !!away[current.origin];
-  const switcher = !!current && !!switchers[current.origin] && states[current.origin]?.kind !== "sign-in" && !left;
-  const underClock = switcher && !scanning;
+  const hasBar = !!current && row && !scanning && keyboard !== "cramped";
+  // A page with its own button keeps clear of the clock itself, as it does when installed from Safari.
+  const underClock = !!current && !row && !scanning;
 
   const page = (
-    <SafeAreaView style={styles.screen} edges={underClock ? ["left", "right"] : ["top", "left", "right"]}>
+    <SafeAreaView style={styles.screen} edges={appEdges(onMac, underClock)}>
       <StatusBar style={look.light ? "dark" : "light"} />
       {current && keyboard === "cramped" && (
         // Behind the page, so it takes the taps on the empty edges beside it.
@@ -210,9 +435,9 @@ function Home() {
           onPress={() => pages.current[current.origin]?.closeKeyboard()}
         />
       )}
-      {current && !switcher && !scanning && keyboard !== "cramped" && (
+      {hasBar && (
         <View style={styles.top}>
-          {left && (
+          {away[current.origin] && (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`Back to ${current.name}`}
@@ -226,7 +451,7 @@ function Home() {
             accessibilityRole="button"
             accessibilityLabel={`${current.name}, switch server`}
             hitSlop={{ top: 4 }}
-            style={styles.bar}
+            style={[styles.bar, away[current.origin] && styles.besideBack]}
             onPress={() => {
               pages.current[current.origin]?.closeKeyboard();
               openServers();
@@ -252,7 +477,7 @@ function Home() {
           <View
             key={server.origin}
             style={[StyleSheet.absoluteFill, { zIndex: server === current ? 2 : 0 }]}
-            aria-hidden={server !== current}
+            aria-hidden={server !== current || cover}
           >
             <ServerPage
               key={scans[server.origin] ?? 0}
@@ -262,19 +487,25 @@ function Home() {
               server={server}
               servers={servers}
               inFront={server === current && !scanning}
+              active={active}
               link={links[server.origin]}
               onLoaded={dropLink}
               onAgain={mountAgain}
               onState={onState}
-              onSwitcher={onSwitcher}
+              onShell={onShell}
               onAway={onAway}
+              theme={themeFor(theming, server.origin, phoneIsLight)}
               onLook={onLook}
               onOpenServers={openServers}
               onSwitch={show}
+              onStart={(origin) => desk.pageIs(origin, "loading")}
+              onSpeech={(origin, request) => desk.handle(origin, request)}
+              onSpeechAnswer={(origin, id, answer) => desk.answered(origin, id, answer)}
               keyboard={server === current && panel === null ? keyboard : "closed"}
             />
           </View>
         ))}
+        {current && cover && !scanning && <Opening key={current.origin} name={current.name} />}
         {!current && !scanning && (
           <KeyboardAvoidingView behavior="padding" style={[StyleSheet.absoluteFill, styles.cover]}>
             <ScrollView contentContainerStyle={styles.welcome} keyboardShouldPersistTaps="handled">
@@ -310,8 +541,18 @@ function Home() {
         onPick={show}
         onAdd={add}
         onScan={scan}
-        onRename={(origin, name) => list.change((all) => all.map((s) => (s.origin === origin ? { ...s, name } : s)))}
+        onRename={(origin, name) => {
+          list.change((all) => all.map((s) => (s.origin === origin ? { ...s, name } : s)));
+          void push?.phone.rename(origin, name).catch(() => {});
+        }}
         onRemove={remove}
+        sharing={sharing}
+        onSharing={saveSharing}
+        onLookAtSpeech={lookAtSpeech}
+        theming={theming}
+        look={look}
+        onTheming={saveTheming}
+        onListThemes={listThemes}
       />
     </SafeAreaView>
   );
@@ -322,7 +563,16 @@ const makeStyles = (colors: Colors) =>
   StyleSheet.create({
     screen: { flex: 1, backgroundColor: colors.surface },
     body: { flex: 1 },
-    bar: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, minHeight: 40 },
+    bar: {
+      flex: 1,
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 8,
+      minHeight: 40,
+      paddingHorizontal: 16,
+    },
+    besideBack: { paddingLeft: 0 },
     barText: { flexShrink: 1 },
     barName: { color: colors.text, fontSize: 16, fontWeight: "500" },
     barAddress: { color: colors.dim, fontSize: 12 },

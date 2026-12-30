@@ -4006,12 +4006,12 @@ mod tests {
         let marker = format!("aoe_orphan_scan_marker_{}", std::process::id());
         let absent = format!("aoe_absent_scan_marker_{}", std::process::id());
 
-        // The marker rides as `$0` of a compound list so sh does not exec it away.
+        // The marker rides as `$0`. sh waits in its own `read`, so killing it leaves no child.
         let mut child = Command::new("sh")
             .arg("-c")
-            .arg("sleep 30; true")
+            .arg("read line")
             .arg(&marker)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

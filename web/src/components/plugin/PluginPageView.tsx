@@ -25,7 +25,8 @@ import { pageBackRef } from "../../lib/pageBackFocus";
 import { isDeepLinkValue } from "../../lib/pluginHref";
 import { usePluginPages, usePluginUiRead } from "../../lib/pluginUiContext";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
-import { openSessionTab, requestOpenSession } from "../../lib/sessionRoute";
+import { NAVIGATE_EVENT, openSessionTab, requestOpenSession } from "../../lib/sessionRoute";
+import { pluginPagePath } from "../../lib/pluginPages";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { getResolvedTheme, subscribeTheme, type ResolvedTheme } from "../../lib/theme";
 import { feedDrawerSwipe, subscribeDrawerEngage } from "../../hooks/useDrawerSwipe";
@@ -47,8 +48,6 @@ interface Props {
   theme: ResolvedTheme | null;
   /** The `?link=` value of the dashboard URL; forwarded only to a page that declares `deep_link`. */
   link: string | null;
-  /** The `?push=` value: which notification the link came from. */
-  push?: string | null;
   /** The split pane's pending session, `?session=`; the pane may not show it, such as on a page without split view. */
   selectedSessionId: string | null;
   onSelectSession: (id: string | null) => void;
@@ -218,7 +217,6 @@ export function PluginPageView({
   cityhall,
   theme,
   link: rawLink,
-  push,
   selectedSessionId,
   onSelectSession,
   renderSession,
@@ -362,13 +360,24 @@ export function PluginPageView({
       }),
     [readOnly, cityhall, pageUpdated, pluginId, pageId, webLinks, webImages, speech],
   );
-  // A second link while the page is open arrives here instead of remounting it. So does the same one from a later
-  // notification, as the page may have moved on.
-  const tapped = link && push;
+  // A second link while the page is open arrives here instead of remounting it.
   useEffect(() => {
     linkRef.current = link;
     port.current?.postMessage(bridgePush("link", { link }));
-  }, [link, tapped]);
+  }, [link]);
+  // Opening the same link again changes no URL, but the user may have moved on in the page.
+  useEffect(() => {
+    const openedAgain = (event: Event) => {
+      const { path } = (event as CustomEvent<{ path: string }>).detail;
+      const target = new URL(path, window.location.origin);
+      const here = target.pathname === pluginPagePath({ plugin_id: pluginId, id: pageId });
+      if (link && here && target.searchParams.get("link") === link) {
+        port.current?.postMessage(bridgePush("link", { link }));
+      }
+    };
+    window.addEventListener(NAVIGATE_EVENT, openedAgain);
+    return () => window.removeEventListener(NAVIGATE_EVENT, openedAgain);
+  }, [link, pluginId, pageId]);
 
   // The tabs the open channel asked for; closing it drops them.
   const [tabs, setTabs] = useState<PageTabList | null>(null);

@@ -40,6 +40,27 @@ pub fn label(zone: &TimeZone, at: Timestamp, now: Timestamp) -> String {
     }
 }
 
+/// How long ago, for the end of a row: `now`, `5m`, `3h`, `2d`, then the date. `shortAge` in the
+/// web dashboard says the same.
+pub fn age(zone: &TimeZone, at: Timestamp, now: Timestamp) -> String {
+    let minutes = (now.as_unix_secs() - at.as_unix_secs()).div_euclid(60);
+    match minutes {
+        ..1 => "now".into(),
+        1..60 => format!("{minutes}m"),
+        60..1440 => format!("{}h", minutes / 60),
+        1440..10_080 => format!("{}d", minutes / 1440),
+        _ => {
+            let (at, now) = (zoned(zone, at), zoned(zone, now));
+            let format = if at.year() == now.year() {
+                "%b %-d"
+            } else {
+                "%b %-d, %Y"
+            };
+            at.strftime(format).to_string()
+        }
+    }
+}
+
 /// The day labels are built for; they read differently once it changes.
 pub fn day(zone: &TimeZone, now: Timestamp) -> jiff::civil::Date {
     zoned(zone, now).date()
@@ -80,6 +101,15 @@ mod tests {
             ("2025-11-03T20:00:00Z", "Nov 3, 2025, 12:00"),
         ] {
             assert_eq!(label(&zone, at(when), now), want, "{when}");
+        }
+        for (when, want) in [
+            ("2026-12-16T22:05:00Z", "now"),
+            ("2026-12-16T19:00:00Z", "3h"),
+            ("2026-12-12T22:00:00Z", "4d"),
+            ("2026-12-01T07:00:00Z", "Nov 30"),
+            ("2025-11-03T20:00:00Z", "Nov 3, 2025"),
+        ] {
+            assert_eq!(age(&zone, at(when), now), want, "{when}");
         }
         // Midnight in Los Angeles is 08:00 UTC.
         assert_eq!(

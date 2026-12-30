@@ -1,4 +1,10 @@
 .expo/
+/android/
 dist/
 /ios/
 expo-env.d.ts
+targets/aoe-push/PushCount.swift
+targets/aoe-push/PushKeys.swift
+targets/aoe-push/PushStore.swift
+modules/aoe-push/.build/
+modules/aoe-push/Package.resolved
