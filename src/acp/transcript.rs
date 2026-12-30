@@ -1862,9 +1862,6 @@ pub fn prepend_transcript_rows(rows: &mut Vec<TranscriptRow>, older: Vec<Transcr
         // The placeholder carries the completion time, which would zero the duration.
         let mut merged = merge_tool_start(prev_tool, start);
         merged.started_at = start.started_at;
-        if prev_tool.tool_name.is_some() {
-            merged.tool_name.clone_from(&prev_tool.tool_name);
-        }
         // The newer header wins; the older page's start is the earlier frame.
         merged.tool_presentation = ToolPresentation::merged(
             prev_tool.tool_presentation.as_ref(),

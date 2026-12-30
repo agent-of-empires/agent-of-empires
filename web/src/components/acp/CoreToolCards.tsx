@@ -59,7 +59,6 @@ export function ExecuteToolCard({ tool, result }: ToolCardProps) {
 
   return (
     <CardChrome
-      header={tool.tool_presentation}
       status={status}
       startedAt={tool.started_at}
       endedAt={result?.at}
@@ -129,19 +128,15 @@ export function ReadToolCard({ tool, result }: ToolCardProps) {
       ? fileRefSession?.id
       : undefined;
   const [open, setOpen] = useToolCardExpansion(status);
-  const header = tool.tool_presentation;
-  const target = <ClickableFilePath rawPath={rawPath} display={path} />;
 
   return (
     <CardChrome
-      header={header}
-      target={target}
       status={status}
       startedAt={tool.started_at}
       endedAt={result?.at}
       icon={<FileText className={ICON} />}
       label="read"
-      primary={target}
+      primary={<ClickableFilePath rawPath={rawPath} display={path} />}
       meta={
         <>
           {range && <span className="text-[11px] md:text-meta text-text-dim">{range}</span>}
@@ -149,9 +144,7 @@ export function ReadToolCard({ tool, result }: ToolCardProps) {
         </>
       }
       expanded={open}
-      onToggle={
-        status === "err" || content || fetchFrom || media || header?.primary ? () => setOpen((v) => !v) : undefined
-      }
+      onToggle={status === "err" || content || fetchFrom || media ? () => setOpen((v) => !v) : undefined}
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
           {content && status !== "err" && <HighlightedBlock text={content} language={ext} maxLines={16} />}
@@ -204,21 +197,19 @@ export function EditToolCard({ tool, result }: ToolCardProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tool.args_preview, legacyOld, legacyNew]);
 
-  const header = tool.tool_presentation;
-  const target = (
-    <ClickableFilePath rawPath={rawPath} display={multiFile ? `${path} +${structuredDiffs.length - 1} more` : path} />
-  );
-
   return (
     <CardChrome
-      header={header}
-      target={target}
       status={status}
       startedAt={tool.started_at}
       endedAt={result?.at}
       icon={<Pencil className={ICON} />}
       label={isEdit ? "edit" : "write"}
-      primary={target}
+      primary={
+        <ClickableFilePath
+          rawPath={rawPath}
+          display={multiFile ? `${path} +${structuredDiffs.length - 1} more` : path}
+        />
+      }
       // No diff summary on failure: nothing landed.
       meta={
         status !== "err" &&
@@ -230,7 +221,7 @@ export function EditToolCard({ tool, result }: ToolCardProps) {
         )
       }
       expanded={open}
-      onToggle={status === "err" || hasDiff || header?.primary ? () => setOpen((v) => !v) : undefined}
+      onToggle={status === "err" || hasDiff ? () => setOpen((v) => !v) : undefined}
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
           {hasStructuredDiffs ? (
@@ -265,20 +256,16 @@ export function DeleteToolCard({ tool, result }: ToolCardProps) {
   const path = useFilePath(rawPath);
   const [open, setOpen] = useToolCardExpansion(status);
   const failed = status === "err";
-  const header = tool.tool_presentation;
-  const target = <span title={rawPath}>{path}</span>;
   return (
     <CardChrome
-      header={header}
-      target={target}
       status={status}
       startedAt={tool.started_at}
       endedAt={result?.at}
       icon={<Trash2 className={`${ICON} text-rose-400`} />}
       label="delete"
-      primary={target}
+      primary={<span title={rawPath}>{path}</span>}
       expanded={open}
-      onToggle={failed || header?.primary ? () => setOpen((v) => !v) : undefined}
+      onToggle={failed ? () => setOpen((v) => !v) : undefined}
       body={
         failed ? (
           <ToolErrorBody status={status} errorText={result?.text}>
@@ -306,12 +293,8 @@ export function SearchToolCard({ tool, result, provenance }: ToolCardProps & { p
   const lines = output ? output.split("\n").filter(Boolean) : [];
   const [open, setOpen] = useToolCardExpansion(status);
 
-  const header = tool.tool_presentation;
-
   return (
     <CardChrome
-      header={header}
-      target={path ? `${query} in ${path}` : query}
       status={status}
       startedAt={tool.started_at}
       endedAt={result?.at}
@@ -329,7 +312,7 @@ export function SearchToolCard({ tool, result, provenance }: ToolCardProps & { p
         </>
       }
       expanded={open}
-      onToggle={status === "err" || lines.length > 0 || header?.primary ? () => setOpen((v) => !v) : undefined}
+      onToggle={status === "err" || lines.length > 0 ? () => setOpen((v) => !v) : undefined}
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
           {lines.length > 0 && status !== "err" && (
@@ -362,12 +345,8 @@ export function FetchToolCard({ tool, result }: ToolCardProps) {
   const [open, setOpen] = useToolCardExpansion(status);
   const hasInput = Boolean(args && Object.keys(args).some((k) => !isAcpBookkeepingKey(k) && !FETCH_OMIT.includes(k)));
 
-  const header = tool.tool_presentation;
-
   return (
     <CardChrome
-      header={header}
-      target={url}
       status={status}
       startedAt={tool.started_at}
       endedAt={result?.at}
@@ -375,7 +354,7 @@ export function FetchToolCard({ tool, result }: ToolCardProps) {
       label="fetch"
       primary={url}
       expanded={open}
-      onToggle={status === "err" || output || hasInput || header?.primary ? () => setOpen((v) => !v) : undefined}
+      onToggle={status === "err" || output || hasInput ? () => setOpen((v) => !v) : undefined}
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
           {hasInput && <ToolInputBlock rawText={tool.args_preview} omit={FETCH_OMIT} />}

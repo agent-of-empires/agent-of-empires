@@ -2292,52 +2292,19 @@ mod tests {
         let mut model = crate::acp::transcript::TranscriptModel::new();
         let mut start = AcpToolCall::new("tc-5", "Remove a schedule");
         start.name = Some("Cron\u{7}Delete".into());
-        let updates = [
-            SessionUpdate::ToolCall(start),
-            tool_update(
-                "tc-5",
-                ToolCallUpdateFields::new()
-                    .title("Remove the nightly schedule")
-                    .raw_input(json!({"id": "nightly"})),
-            ),
-        ];
+        let input = ToolCallUpdateFields::new().raw_input(json!({"id": "nightly"}));
+        let updates = [SessionUpdate::ToolCall(start), tool_update("tc-5", input)];
         for (seq, update) in (1..).zip(updates) {
             let restored = restore_presentation(&cache, table, &update);
             let mut events =
                 map_update_to_events(update, &agent_profiles::CLAUDE, Handled::default(), table);
             apply_restored_presentation(&mut events, restored);
-            assert_eq!(events.len(), 1, "{events:?}");
             model.apply_event(seq, &events[0]);
         }
         let tool = model.rows().iter().find_map(|r| r.tool.as_ref()).unwrap();
-        assert_eq!(tool.name, "Remove the nightly schedule");
         assert_eq!(tool.tool_name.as_deref(), Some("CronDelete"));
         let header = tool.tool_presentation.as_ref().expect("header");
         assert_eq!(header.primary.as_deref(), Some("nightly"));
-        // A rename takes the new name's header, or none when it is not declared.
-        for (seq, name, label) in [
-            (3, "CronList", Some("cron schedules")),
-            (4, "Undeclared", None),
-        ] {
-            let mut rename = ToolCallUpdateFields::new();
-            rename.name = Some(name.into());
-            let update = tool_update("tc-5", rename);
-            let restored = restore_presentation(&cache, table, &update);
-            let mut events =
-                map_update_to_events(update, &agent_profiles::CLAUDE, Handled::default(), table);
-            apply_restored_presentation(&mut events, restored);
-            model.apply_event(seq, &events[0]);
-            let renamed = model.rows().iter().find_map(|r| r.tool.as_ref()).unwrap();
-            assert_eq!(renamed.tool_name.as_deref(), Some(name));
-            let header = renamed.tool_presentation.as_ref().unwrap();
-            assert_eq!(header.label.as_deref(), label);
-        }
-        // The title wins when both are declared.
-        let both = agent_profiles::tool_presentation(table, "CronList", Some("CronDelete"), None);
-        assert_eq!(
-            both.and_then(|h| h.label).as_deref(),
-            Some("cron schedules")
-        );
     }
 
     #[test]

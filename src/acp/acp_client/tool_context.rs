@@ -222,31 +222,26 @@ pub(super) fn restore_presented_title(
     update: &SessionUpdate,
 ) -> Option<String> {
     let mut cache = cache.lock().expect("tool context cache mutex poisoned");
-    let mut remember_name = |id: &str, name: Option<&str>| {
-        if let Some(name) = clean_tool_name(name) {
-            if presentations.contains_key(&name) {
-                cache.presented_names.insert(id.to_string(), name);
-            } else {
-                cache.presented_names.remove(id);
-            }
-        }
-    };
+    let declared_name =
+        |name: Option<&str>| clean_tool_name(name).filter(|name| presentations.contains_key(name));
     match update {
         SessionUpdate::ToolCall(tc) => {
             let id = tc.tool_call_id.0.as_ref();
-            remember_name(id, tc.name.as_deref());
+            if let Some(name) = declared_name(tc.name.as_deref()) {
+                cache.presented_names.insert(id.to_string(), name);
+            }
             if presentations.contains_key(&tc.title) {
                 cache
                     .presented_titles
                     .insert(id.to_string(), tc.title.clone());
-            } else {
-                cache.presented_titles.remove(id);
             }
             None
         }
         SessionUpdate::ToolCallUpdate(u) => {
             let id = u.tool_call_id.0.as_ref();
-            remember_name(id, u.fields.name.as_deref());
+            if let Some(name) = declared_name(u.fields.name.as_deref()) {
+                cache.presented_names.insert(id.to_string(), name);
+            }
             let restored = match &u.fields.title {
                 None => cache
                     .presented_titles
@@ -275,47 +270,18 @@ pub(super) fn restore_presented_title(
 }
 
 /// The header an update's input fills in for a call declared by an earlier frame.
-/// An update without input yields none, so it cannot erase a header already built, unless it
-/// renames the call to an undeclared tool: an empty header then replaces the old name's.
+/// An update without input yields none, so it cannot erase a header already built.
 pub(super) fn restore_presentation(
     cache: &ToolContextCache,
     presentations: &crate::acp::agent_profiles::ToolPresentations,
     update: &SessionUpdate,
 ) -> Option<crate::acp::state::ToolPresentation> {
-    let had_name = match update {
-        SessionUpdate::ToolCallUpdate(u) => {
-            let cache = cache.lock().expect("tool context cache mutex poisoned");
-            cache.presented_names.get(&u.tool_call_id.0).is_some()
-        }
-        _ => false,
-    };
-    let title = restore_presented_title(cache, presentations, update);
+    let title = restore_presented_title(cache, presentations, update)?;
     let SessionUpdate::ToolCallUpdate(u) = update else {
         return None;
     };
-    let declared = |key: &str| presentations.contains_key(key);
-    let Some(title) = title else {
-        let renamed_away = had_name
-            && clean_tool_name(u.fields.name.as_deref()).is_some_and(|name| !declared(&name))
-            && !u.fields.title.as_deref().is_some_and(declared);
-        return renamed_away.then(|| crate::acp::state::ToolPresentation {
-            synthesized: true,
-            ..Default::default()
-        });
-    };
-    let cached;
-    let input = match u.fields.raw_input.as_ref().filter(|v| !v.is_null()) {
-        Some(input) => Some(input),
-        None if u.fields.name.is_some() => {
-            cached = cache
-                .lock()
-                .expect("tool context cache mutex poisoned")
-                .get(&u.tool_call_id.0);
-            cached.as_ref()
-        }
-        None => return None,
-    };
-    crate::acp::agent_profiles::tool_presentation(presentations, &title, None, input)
+    let input = u.fields.raw_input.as_ref()?;
+    crate::acp::agent_profiles::tool_presentation(presentations, &title, None, Some(input))
 }
 
 /// Gives each header-less update event the restored header.

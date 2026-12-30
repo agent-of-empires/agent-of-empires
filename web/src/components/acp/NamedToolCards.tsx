@@ -5,7 +5,22 @@
 import { useMemo } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Brain, Plug, Sparkles, Workflow, Wrench } from "lucide-react";
+import {
+  Activity,
+  Brain,
+  Calendar,
+  CalendarPlus,
+  CalendarX,
+  Clock,
+  Plug,
+  Search,
+  Send,
+  Sparkles,
+  Square,
+  Workflow,
+  Wrench,
+  type LucideIcon,
+} from "lucide-react";
 
 import { useSkillIndex } from "../../hooks/useSkillIndex";
 import { parseJsonObject, pickStr } from "../../lib/acpArgs";
@@ -418,41 +433,51 @@ export function MemoryRecallCard({ tool, result }: ToolCardProps) {
   );
 }
 
+const PRESENTATION_ICONS: Record<string, LucideIcon> = {
+  activity: Activity,
+  brain: Brain,
+  calendar: Calendar,
+  "calendar-plus": CalendarPlus,
+  "calendar-x": CalendarX,
+  clock: Clock,
+  plug: Plug,
+  search: Search,
+  send: Send,
+  sparkles: Sparkles,
+  square: Square,
+  workflow: Workflow,
+};
+
 /** A generic header the agent or its profile described, for tools no dedicated card covers. */
 export function PresentedToolCard({ tool, result }: ToolCardProps) {
   const status = statusFor(result);
   const [open, setOpen] = useToolCardExpansion(status);
   const args = useToolArgs(tool);
   const output = result?.text ?? "";
-  const header = tool.tool_presentation;
-  const omit = header?.omit_args;
-  // Outside "other" the title is the call's own text, such as a thought, so the card keeps it.
-  const ownText = tool.kind === "other" ? "" : tool.name;
-  const label = tool.tool_name || (ownText && tool.kind) || tool.name;
-  const titled = (ownText || !header?.label) && label !== tool.name;
+  const { icon, label, primary, chips, omit_args: omit } = tool.tool_presentation ?? {};
+  const Icon = (icon && Object.hasOwn(PRESENTATION_ICONS, icon) ? PRESENTATION_ICONS[icon] : undefined) ?? Wrench;
   const hasRawInput = args
     ? Object.keys(args).some((k) => !isAcpBookkeepingKey(k) && !omit?.includes(k))
     : Boolean(tool.args_preview);
-  const hasBody = hasRawInput || Boolean(ownText || output) || status === "err";
+  const hasBody = hasRawInput || Boolean(output) || status === "err";
 
   return (
     <CardChrome
-      header={header}
       status={status}
-      icon={<Wrench className={ICON} />}
-      label={label}
-      primary={titled ? tool.name : undefined}
+      icon={<Icon className={ICON} />}
+      label={label ?? tool.tool_name ?? tool.name}
+      primary={primary ?? (!label && tool.tool_name && tool.tool_name !== tool.name ? tool.name : undefined)}
+      meta={chips?.map((chip, i) => (
+        <span key={`${i}-${chip}`} className={TABULAR_META}>
+          {chip}
+        </span>
+      ))}
       expanded={open}
       onToggle={hasBody ? () => setOpen((v) => !v) : undefined}
       startedAt={tool.started_at}
       endedAt={result?.at}
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
-          {ownText && (
-            <div className="whitespace-pre-wrap break-words border-t border-surface-800 px-3 py-1 text-xs md:text-meta text-text-secondary">
-              {ownText}
-            </div>
-          )}
           {hasRawInput && <ToolInputBlock rawText={tool.args_preview} omit={omit} />}
           {output && status !== "err" && <ToolOutputBlock text={output} />}
         </ToolErrorBody>

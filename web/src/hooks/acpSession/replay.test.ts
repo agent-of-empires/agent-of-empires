@@ -126,17 +126,16 @@ describe("rows recovery for a cached cursor without history", () => {
 
 describe("fetchTail", () => {
   it("merges a tool start split across the page seam into the tail placeholder", async () => {
-    const toolStart = (id: string, name: string, startedAt: string, toolName: string): TranscriptRow => ({
+    const toolStart = (id: string, name: string, startedAt: string, label: string): TranscriptRow => ({
       ...row(id, "tool_start"),
       tool_call_id: "c1",
       tool: {
         id: "c1",
         name,
-        tool_name: toolName,
         kind: "read",
         args_preview: "",
         started_at: startedAt,
-        tool_presentation: { label: toolName },
+        tool_presentation: { label },
       },
     });
     mockReplay({
@@ -157,7 +156,6 @@ describe("fetchTail", () => {
     expect(starts[0]!.tool).toMatchObject({
       name: "Read",
       started_at: "2026-01-01T00:00:00Z",
-      tool_name: "newer",
       tool_presentation: { label: "newer" },
     });
   });
