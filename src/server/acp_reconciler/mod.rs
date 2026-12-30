@@ -424,7 +424,9 @@ pub async fn reconcile_acp_workers(
             instances
                 .iter()
                 .filter(|i| is_resumable(i) && i.status != crate::session::Status::Stopped)
-                .filter_map(|i| PendingPrompts::for_session(i, now).map(|work| (i.id.clone(), work)))
+                .filter_map(|i| {
+                    PendingPrompts::for_session(i, now).map(|work| (i.id.clone(), work))
+                })
                 .collect(),
         )
     };
@@ -1236,11 +1238,13 @@ mod tests {
             if scheduled {
                 rows[0].scheduled_prompts[0].due_at = Some(Timestamp::now());
             } else {
-                rows[0].queued_prompts.push(crate::daemon::QueuedPromptEntry {
-                    id: "q-2".into(),
-                    seq: 2,
-                    ..test_fixtures::queued_prompt()
-                });
+                rows[0]
+                    .queued_prompts
+                    .push(crate::daemon::QueuedPromptEntry {
+                        id: "q-2".into(),
+                        seq: 2,
+                        ..test_fixtures::queued_prompt()
+                    });
             }
             drop(rows);
             fixtures::seed_native_rows_for_test(&state).await;

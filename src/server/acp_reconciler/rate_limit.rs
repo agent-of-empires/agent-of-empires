@@ -406,10 +406,8 @@ async fn reap_rate_limit_resumes_at(
                 skip("not enabled for this profile");
                 continue;
             }
-            // The held slot keeps the resume pass off; a queued prompt has no other route to a worker.
+            // Keep `attempted` so the reconciler can check for work outside an exhausted recovery.
             if auto_resume && has_queued_prompts {
-                tracing::info!(target: "acp.supervisor", session = %id, "rate-limit auto-resume: releasing the redelivery-cap park for a queued prompt");
-                attempted.remove(&id);
                 released.insert(id.clone(), ParkRelease::Ordinary);
             } else if scheduled_due
                 && retry_after.is_none_or(|at| now >= at)
@@ -1107,7 +1105,7 @@ mod tests {
     /// queued prompt (nothing else would deliver it) and hold it otherwise.
     #[tokio::test]
     #[serial_test::serial]
-    async fn cap_park_releases_attempted_for_a_prompt_already_on_the_queue() {
+    async fn cap_park_allows_a_queued_prompt_to_wake_the_worker() {
         for has_queue in [true, false] {
             let id = "sess-3688-cap-queue";
             let (_home, state, _project) = test_state(id);
@@ -1125,20 +1123,56 @@ mod tests {
 
             let mut tick = Tick::default();
             tick.attempted.insert(id.to_string());
-            reap_rate_limit_resumes(&state, &mut tick.attempted, &HashSet::new()).await;
-            assert_eq!(
-                !tick.attempted.contains(id),
-                has_queue,
-                "has_queue={has_queue}"
-            );
-
-            tick.run(&state).await;
+            tick.run_with_rate_limit_pass_due(&state).await;
             assert_eq!(
                 startup_errors(&state, id) > 0,
                 has_queue,
                 "has_queue={has_queue}"
             );
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn capped_park_only_wakes_an_exhausted_recovery_for_new_queue_work() {
+        use super::super::{InitializeRetry, PendingPrompts};
+
+        let id = "cap-park-exhausted-initialize";
+        let (_home, state, _project) = test_state(id);
+        enable_auto_resume(true);
+        assert!(state.acp_supervisor.publish_stopped_if_seq(
+            id,
+            RATE_LIMIT_EXHAUSTED_RETRIES_REASON,
+            0
+        ));
+
+        let mut rows = state.instances.write().await;
+        rows[0].queued_prompts.push(queued_prompt());
+        let exhausted = PendingPrompts::for_session(&rows[0], Timestamp::now()).unwrap();
+        let generation = rows[0].lifecycle_generation;
+        drop(rows);
+        let mut tick = Tick::default();
+        tick.attempted.insert(id.into());
+        tick.respawn_history.initialize_retries.insert(
+            id.into(),
+            (generation, InitializeRetry::Exhausted(exhausted)),
+        );
+
+        for _ in 0..2 {
+            tick.run_with_rate_limit_pass_due(&state).await;
+            assert!(tick.attempted.contains(id));
+            assert_eq!(startup_errors(&state, id), 0);
+        }
+
+        state.instances.write().await[0]
+            .queued_prompts
+            .push(crate::daemon::QueuedPromptEntry {
+                id: "q-2".into(),
+                seq: 2,
+                ..queued_prompt()
+            });
+        tick.run_with_rate_limit_pass_due(&state).await;
+        assert_eq!(startup_errors(&state, id), 1);
     }
 
     enum Setup {
