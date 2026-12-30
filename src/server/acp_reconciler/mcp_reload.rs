@@ -424,7 +424,9 @@ mod tests {
     use crate::acp::establishment::NativeOperationCorrelation;
     use crate::acp::event_sender::{EventMetadata, EventScope};
     use crate::acp::mcp_rewrite::test_support::SlotGuard;
-    use crate::acp::mcp_rewrite::{McpRewriteContext, McpRewriter, RewriteError, RewriteFuture};
+    use crate::acp::mcp_rewrite::{
+        set_rewriter, McpRewriteContext, McpRewriter, RewriteError, RewriteFuture,
+    };
     use crate::acp::protocol::{
         AcpOperationMetadata, AcpOriginalRequestResult, AcpPromptObservation, AcpPromptWindowId,
     };
@@ -626,7 +628,7 @@ mod tests {
             .unwrap();
             let asked = Arc::new(AtomicBool::new(false));
             let _rewriter = SlotGuard::clear_on_drop();
-            mcp_rewrite::set_rewriter(Some(Arc::new(Overtaking(
+            set_rewriter(Some(Arc::new(Overtaking(
                 state.clone(),
                 meanwhile,
                 asked.clone(),
@@ -689,10 +691,7 @@ mod tests {
                 let asked = Arc::new(AtomicBool::new(false));
                 let next = {
                     let _rewriter = SlotGuard::clear_on_drop();
-                    mcp_rewrite::set_rewriter(Some(Arc::new(Signalling(
-                        state.clone(),
-                        asked.clone(),
-                    ))));
+                    set_rewriter(Some(Arc::new(Signalling(state.clone(), asked.clone()))));
                     advance(state, id, check).await
                 };
 
@@ -1176,10 +1175,6 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn an_incomplete_comparison_leaves_the_worker_running() {
-        use crate::acp::mcp_rewrite::test_support::SlotGuard;
-        use crate::acp::mcp_rewrite::{self, McpRewriteContext, RewriteError, RewriteFuture};
-        use crate::session::mcp::project_mcp::ProjectMcpServer;
-
         struct Silent;
 
         impl mcp_rewrite::McpRewriter for Silent {
@@ -1219,7 +1214,7 @@ mod tests {
             }
             let _slot = SlotGuard::clear_on_drop();
             if cause == "plugin" {
-                mcp_rewrite::set_rewriter(Some(Arc::new(Silent)));
+                set_rewriter(Some(Arc::new(Silent)));
             } else if cause == "definitions" {
                 std::fs::write(app_dir.join("mcp.json"), "{").unwrap();
             } else if cause == "settings" {

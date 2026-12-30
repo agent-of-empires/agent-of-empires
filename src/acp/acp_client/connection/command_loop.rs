@@ -1845,6 +1845,7 @@ impl Session {
                                             response.config_options.as_deref(),
                                         );
                                         shared.terminal_claim.clear_failed_outcome();
+                                        shared.background_jobs.clear();
                                         shared.connection_state.record_usable();
                                     },
                                 ),

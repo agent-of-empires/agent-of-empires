@@ -2,14 +2,16 @@
 //! and the `session/update` handler itself.
 
 use super::subagents::BackgroundReport;
-use crate::acp::acp_client::aoe_ingress::{AoeIngress, Ingested};
+use crate::acp::acp_client::aoe_ingress::{
+    received_at, received_ms, AoeIngress, Delivered, Ingested,
+};
 use crate::acp::acp_client::between_prompt::BetweenPromptTracker;
 use crate::acp::acp_client::control::{
     publish_adopted_completion, AdoptedCompletionPublication, DaemonControlClient,
 };
 use crate::acp::acp_client::lifecycle::{
-    classify_lifecycle_signal, forward_lifecycle_signals, LifecycleEnvelope, LifecycleSignal,
-    TerminalClaim,
+    classify_lifecycle_signal, forward_lifecycle_signals, BackgroundJobs, LifecycleEnvelope,
+    LifecycleSignal, TerminalClaim,
 };
 use crate::acp::acp_client::rate_limit::{
     captured_rate_limit_reset, classify_rate_limit_error, clear_captured_rejections,
@@ -55,6 +57,7 @@ use agent_client_protocol::v1::schema::{
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::{debug, info};
 
@@ -90,19 +93,6 @@ pub(super) struct NativeIdleSignals {
     pub(super) scope: Option<Arc<NativeRequestContext>>,
     pub(super) text: AgentTurnText,
     pub(super) rate_limit: CapturedWindows,
-}
-
-/// The runner's receipt stamp on a frame, in epoch ms.
-fn received_at(meta: &Option<agent_client_protocol::v1::schema::Meta>) -> Option<i64> {
-    meta.as_ref()?
-        .get(crate::acp::aoe_meta::RECEIVED_AT_META)?
-        .as_i64()
-}
-
-/// The stamp, or `now_ms` when there is none. Capped: with no runner to overwrite
-/// it, the stamp is the agent's text.
-fn received_ms(received_at: Option<i64>, now_ms: i64) -> i64 {
-    received_at.map_or(now_ms, |at| at.min(now_ms))
 }
 
 /// How long a rejected window with no reset, reported between turns, waits for one.
@@ -152,6 +142,7 @@ pub(super) struct Shared {
     lifecycle_tx: mpsc::Sender<LifecycleEnvelope>,
     pub(super) between_prompt: BetweenPromptTracker,
     pub(super) native_idle: std::sync::Mutex<NativeIdleSignals>,
+    pub(super) background_jobs: BackgroundJobs,
     pub(super) turns: Arc<TurnTracker>,
     /// SDK quota windows, cleared at each prompt. Native captures belong to
     /// their admitted original and Written window in ingress.
@@ -249,6 +240,7 @@ impl Shared {
             lifecycle_tx,
             between_prompt: BetweenPromptTracker::default(),
             native_idle: Default::default(),
+            background_jobs: Default::default(),
             rate_limit_rejections: state.rate_limit_rejections.clone(),
             unowned_windows: state.unowned_windows.clone(),
             window_set_at: state.window_set_at.clone(),
@@ -1104,6 +1096,7 @@ impl Shared {
         &self,
         update: IngressUpdate,
         live_current: bool,
+        replayed_history: bool,
         renewal: bool,
     ) {
         let IngressUpdate {
@@ -1235,7 +1228,7 @@ impl Shared {
             .physical_source
             .map(|source| source.witness)
             .filter(|origin| {
-                !suppress_replay
+                !replayed_history
                     && !renewal
                     && root_update
                     && !self.ingress.autonomous_negotiated()
@@ -1298,7 +1291,7 @@ impl Shared {
         });
         // Only an authenticated root update from this locally written turn
         // may drive the watchdog. Retained replay and foreign windows cannot.
-        if !suppress_replay && root_update {
+        if !replayed_history && root_update {
             if let (Some(_), Some(AcpPromptObservation::Written { window_id })) =
                 (&history, evidence.prompt_observation)
             {
@@ -1636,7 +1629,15 @@ impl Shared {
     /// `local_prompt_signals` is false for a replayed update committed with
     /// the session: it belongs to no local prompt, so it must not reach the
     /// per-prompt watchdog.
-    async fn ingest_notification(&self, notification: IngressUpdate, local_prompt_signals: bool) {
+    async fn ingest_notification(
+        &self,
+        mut notification: IngressUpdate,
+        local_prompt_signals: bool,
+    ) {
+        // Native already froze this bit when the callback captured its original.
+        if self.control.is_none() {
+            notification.suppress_replay = self.suppress_history_replay.load(Ordering::Relaxed);
+        }
         // A frame the contract consumes without delivering (a lease renewal)
         // still proves the agent is alive.
         self.last_event_at.store(now_ms(), Ordering::Relaxed);
@@ -1697,7 +1698,7 @@ impl Shared {
                     if !self.ingress.capture_original_proxy_signals(
                         &frame.notification,
                         envelope,
-                        received_ms(received_at(&frame.notification.notification.meta), now_ms()),
+                        frame.received_ms,
                     ) {
                         continue;
                     }
@@ -1726,6 +1727,7 @@ impl Shared {
             if frame.ephemeral {
                 continue;
             }
+            self.observe_background_jobs(&frame).await;
             let (ends, events): (Vec<_>, Vec<_>) = frame
                 .lifecycle
                 .iter()
@@ -1748,6 +1750,7 @@ impl Shared {
                 self.handle_native_notification(
                     frame.notification,
                     frame.local_prompt_signals,
+                    frame.replayed_history,
                     renewal,
                 )
                 .await;
@@ -1755,7 +1758,9 @@ impl Shared {
                 self.handle_adapter_notification(
                     frame.notification.notification,
                     frame.local_prompt_signals,
+                    frame.replayed_history,
                     frame.epoch,
+                    frame.received_ms,
                     renewal,
                 )
                 .await;
@@ -1781,15 +1786,67 @@ impl Shared {
         }
     }
 
-    fn capture_proxy_sign_in(
-        &self,
-        frame: &super::super::aoe_ingress::Delivered,
-        error: &TurnError,
-    ) {
+    /// An admitted job hint affects watchdog timing only, never turn or wake authority.
+    async fn observe_background_jobs(&self, frame: &Delivered) {
+        let update = &frame.notification;
+        let notification = &update.notification;
+        if !self.profile.reports_background_jobs
+            || self.aoe.handled().contains(Primitive::BackgroundTask)
+            || !frame.local_prompt_signals
+            || frame.replayed_history
+            || !matches!(
+                notification.update,
+                SessionUpdate::ToolCallUpdate(_) | SessionUpdate::UsageUpdate(_)
+            )
+            || update.child_route.is_some()
+            || !self.ingress.is_current_stable(&notification.session_id)
+        {
+            return;
+        }
+        let observe = || {
+            let age = u64::try_from(now_ms().saturating_sub(frame.received_ms)).unwrap_or(0);
+            self.background_jobs
+                .observe(&notification.update, Duration::from_millis(age));
+        };
+        if self.control.is_none() {
+            observe();
+            return;
+        }
+        let (Some(scope), Some(source)) = (
+            update.current_scope.as_deref(),
+            update.evidence.physical_source,
+        ) else {
+            return;
+        };
+        if update.original_source != Some(source.witness)
+            || scope.origin() != Some(source.witness)
+            || scope
+                .receipt
+                .as_ref()
+                .and_then(|receipt| receipt.session_id())
+                != Some(notification.session_id.0.as_ref())
+        {
+            return;
+        }
+        let _ = super::command_loop::current_effect_wait(
+            Some(scope),
+            true,
+            &self.connection_state,
+            || {
+                // A Fresh result can activate ingress before the reset commits.
+                if self.connection_state.ready() {
+                    observe();
+                }
+            },
+        )
+        .await;
+    }
+
+    fn capture_proxy_sign_in(&self, frame: &Delivered, error: &TurnError) {
         let update = &frame.notification;
         if !self.aoe.is_proxied()
             || !frame.local_prompt_signals
-            || update.suppress_replay
+            || frame.replayed_history
             || update.child_route.is_some()
             || frame.epoch != self.prompt_epoch.load(Ordering::Acquire)
         {
@@ -1829,10 +1886,11 @@ impl Shared {
         &self,
         mut notification: SessionNotification,
         local_prompt_signals: bool,
+        replayed_history: bool,
         epoch: u64,
+        received_ms: i64,
         renewal: bool,
     ) {
-        let received_ms = received_ms(received_at(&notification.meta), now_ms());
         // Subagent traffic never feeds the root session's dedup or compaction
         // state; it only proves the parent's turn is still live.
         let from_child = self
@@ -1991,7 +2049,7 @@ impl Shared {
             restored_title.as_deref(),
             self.profile,
             handled,
-            suppressing,
+            suppressing || replayed_history,
         );
         if lifecycle.is_some() || wakeup.is_some() {
             self.first_event_after_attach.store(true, Ordering::Relaxed);
@@ -2488,7 +2546,15 @@ mod tests {
         .unwrap()
         .0
     }
+
     fn echo_shared(
+        prompt_in_flight: bool,
+    ) -> (Shared, mpsc::Receiver<crate::acp::event_sender::SdkEvent>) {
+        shared_for(&crate::acp::agent_profiles::CLAUDE, prompt_in_flight)
+    }
+
+    fn shared_for(
+        profile: &'static AgentProfile,
         prompt_in_flight: bool,
     ) -> (Shared, mpsc::Receiver<crate::acp::event_sender::SdkEvent>) {
         let (event_tx, event_rx) = mpsc::channel(8);
@@ -2496,7 +2562,7 @@ mod tests {
         let shared = Shared::new(
             event_tx.into(),
             "s-echo".to_string(),
-            &crate::acp::agent_profiles::CLAUDE,
+            profile,
             lifecycle_tx,
             Arc::new(SessionState::default()),
             Arc::new(AtomicBool::new(prompt_in_flight)),
@@ -2569,6 +2635,33 @@ mod tests {
             }
         }
         store.awaits_background_wake("s", 0)
+    }
+
+    /// An imported history's `running` report that the ordering gate holds past the load
+    /// installs no job hold.
+    #[tokio::test]
+    async fn a_report_held_past_a_load_installs_no_job_hold() {
+        use serde_json::json;
+        let (shared, _event_rx) = shared_for(&crate::acp::agent_profiles::OMP, false);
+        let report = |meta: serde_json::Value| {
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "_meta": meta,
+                "rawOutput": {"details": {"async": {"state": "running", "jobId": "j"}}}})
+        };
+        let send = |update: serde_json::Value| {
+            let update: SessionUpdate = serde_json::from_value(update).unwrap();
+            shared.handle_notification(decoded(SessionNotification::new("native", update)), true)
+        };
+        shared.aoe.set_loading_history(true);
+        send(report(
+            json!({"aoe": {"v": 4, "key": "k", "after_adapter_sequence": 1}}),
+        ))
+        .await;
+        shared.aoe.set_loading_history(false);
+        // Adapter frame 1 releases the held report.
+        send(json!({"sessionUpdate": "usage_update", "used": 1, "size": 2})).await;
+        assert!(!shared.background_jobs.running());
+        send(report(json!(null))).await;
+        assert!(shared.background_jobs.running(), "a live report holds");
     }
 
     /// A proxy that claims `rate_limit` replaces core's Claude meta reading; either way the

@@ -6,7 +6,7 @@ use crate::acp::aoe_meta::lease::{derived_op, LeaseNamespace, LeaseTable, LeaseT
 use crate::acp::aoe_meta::ordering::{Arrival, ArrivalOrder};
 use crate::acp::aoe_meta::{self, Envelope, Handled, Primitive};
 use crate::acp::state::{Event, IntegrationLostReason};
-use agent_client_protocol::v1::schema::SessionUpdate;
+use agent_client_protocol::v1::schema::{Meta, SessionUpdate};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -14,10 +14,12 @@ use std::sync::{Arc, Mutex};
 struct Frame {
     notification: IngressUpdate,
     local_prompt_signals: bool,
-    /// Whether its lease may be taken: live, not replayed history. Decided on
-    /// arrival, as a held frame is released after the load ends.
+    /// Whether its lease may be taken: live, outside the load replay.
     admit_leases: bool,
     live_original: bool,
+    /// Replay status and receipt time are fixed before the ordering gate.
+    replayed_history: bool,
+    received_ms: i64,
     /// The prompt epoch when the frame arrived, not when it is released.
     epoch: u64,
     /// The last turn a report on this frame may count for, taken on arrival too.
@@ -37,6 +39,8 @@ pub(super) struct Lifecycle {
 pub(super) struct Delivered {
     pub(super) notification: IngressUpdate,
     pub(super) local_prompt_signals: bool,
+    pub(super) replayed_history: bool,
+    pub(super) received_ms: i64,
     pub(super) epoch: u64,
     pub(super) turn: u64,
     /// Set when its lifecycle primitives may be applied: live, not replayed
@@ -57,6 +61,17 @@ pub(super) enum Ingested {
     /// The break came partway through a released batch: the frames before it
     /// arrived first, so they are processed before the loss.
     DeliverThenLost(Vec<Delivered>, IntegrationLostReason, Vec<Event>),
+}
+
+/// The runner's receipt stamp on a frame, in epoch ms.
+pub(super) fn received_at(meta: &Option<Meta>) -> Option<i64> {
+    meta.as_ref()?.get(aoe_meta::RECEIVED_AT_META)?.as_i64()
+}
+
+/// The stamp, or `now_ms` when there is none. Capped: with no runner to overwrite
+/// it, the stamp is the agent's text.
+pub(super) fn received_ms(received_at: Option<i64>, now_ms: i64) -> i64 {
+    received_at.map_or(now_ms, |at| at.min(now_ms))
 }
 
 /// What the proxy owns. Held in `SessionState`, so the client can answer for it.
@@ -173,7 +188,9 @@ impl AoeIngress {
     ) -> Ingested {
         let native = notification.evidence.physical_source.is_some();
         let local_prompt_signals = live && (!native || notification.current_scope.is_some());
-        let live_original = native && !notification.suppress_replay;
+        let loading_history = self.is_loading_history();
+        let replayed_history = loading_history || notification.suppress_replay;
+        let received_ms = received_ms(received_at(&notification.notification.meta), now_ms);
         let update = serde_json::to_value(&notification.notification.update);
         // A tailer frame carries an anchor even when its envelope is invalid,
         // and takes no adapter frame number.
@@ -205,6 +222,8 @@ impl AoeIngress {
                 return Ingested::Deliver(vec![Delivered {
                     notification,
                     local_prompt_signals,
+                    replayed_history,
+                    received_ms,
                     epoch,
                     turn,
                     lifecycle: None,
@@ -234,12 +253,13 @@ impl AoeIngress {
             key: envelope.as_ref().map(|e| e.key.as_str()),
             after_adapter_sequence: envelope.as_ref().and_then(|e| e.after_adapter_sequence),
         };
-        let loading_history = self.loading_history.load(Ordering::Relaxed);
         let frame = Frame {
             notification,
             local_prompt_signals,
             admit_leases: local_prompt_signals && !loading_history,
-            live_original: live_original && !loading_history,
+            live_original: native && !replayed_history,
+            replayed_history,
+            received_ms,
             epoch,
             turn,
             envelope: envelope.clone(),
@@ -252,6 +272,8 @@ impl AoeIngress {
             return Ingested::Deliver(vec![Delivered {
                 notification: frame.notification,
                 local_prompt_signals,
+                replayed_history,
+                received_ms,
                 epoch,
                 turn,
                 lifecycle: None,
@@ -307,6 +329,8 @@ impl AoeIngress {
             deliver.push(Delivered {
                 notification: frame.notification,
                 local_prompt_signals: frame.local_prompt_signals,
+                replayed_history: frame.replayed_history,
+                received_ms: frame.received_ms,
                 epoch: frame.epoch,
                 turn: frame.turn,
                 lifecycle,
@@ -677,9 +701,15 @@ mod tests {
         let held = lease("held", Some(3));
         assert!(ids(i.ingest(frame("h2", held), true, 0, 0)).is_empty());
         i.set_loading_history(false);
+        let mut replayed = Vec::new();
         for n in 0..2 {
-            ids(i.ingest(frame("f", json!(null)), true, 0, n));
+            let Ingested::Deliver(frames) = i.ingest(frame("f", json!(null)), true, 0, n) else {
+                panic!("expected delivery");
+            };
+            replayed.extend(frames.into_iter().map(|d| d.replayed_history));
         }
+        // Two live frames, then the held one, still marked as history.
+        assert_eq!(replayed, [false, false, true]);
         assert!(!i.leases.holds_reset(1), "no historical lease is taken");
         ids(i.ingest(frame("live", lease("new", None)), true, 0, 1));
         assert!(i.leases.working(2), "a live lease after the load applies");

@@ -1396,20 +1396,21 @@ impl Session {
 
         let required_epoch = self.control.is_some().then_some(turn.epoch);
         let subagents_active = self.shared.subagent_working_for(now_ms(), required_epoch);
+        let work_running = subagents_active || self.shared.background_jobs.running();
         let fire = turn
             .watchdog
-            .should_fire(Instant::now(), turn.cfg, subagents_active)
+            .should_fire(Instant::now(), turn.cfg, work_running)
             && !self.shared.aoe.leases.working(now_ms());
         let off_protocol = turn.watchdog.off_protocol_work_seen();
         let grace_secs = turn
             .watchdog
-            .effective_grace(turn.cfg, subagents_active)
+            .effective_grace(turn.cfg, work_running)
             .as_secs();
         if fire
             && self.control.is_none()
             && turn.watchdog.cost_seen()
             && off_protocol.is_none()
-            && !subagents_active
+            && !work_running
         {
             // The turn finished but the PromptResponse never came: end cleanly
             // as prompt_complete with no flag set (#2237).

@@ -387,6 +387,160 @@ async fn rejected_window_parks_without_waiting_for_a_wakeup() {
     actor.task.abort();
 }
 
+/// OMP can hold a later prompt open for a job started by an earlier turn (#8459).
+#[tokio::test(start_paused = true)]
+async fn a_running_background_job_holds_later_turns_until_it_ends() {
+    use crate::acp::{
+        acp_client::commands::ClientCmd,
+        aoe_meta::{Primitive, RECEIVED_AT_META},
+        event_sender::SdkEvent,
+    };
+    use agent_client_protocol::v1::schema::{ContentBlock, TextContent};
+    use serde_json::{json, Value};
+
+    async fn send(peer: &mut tokio::io::DuplexStream, message: Value) {
+        peer.write_all(format!("{message}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn prompt(actor: &mut LocalActor) -> Value {
+        actor
+            .commands
+            .send(QueuedClientCmd {
+                command: ClientCmd::Prompt(vec![ContentBlock::Text(TextContent::new("hi"))].into()),
+                scope: None,
+                correlation: None,
+            })
+            .await
+            .unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            BufReader::new(&mut actor.peer).read_line(&mut line),
+        )
+        .await
+        .expect("prompt reaches the peer")
+        .unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["method"], "session/prompt");
+        request["id"].clone()
+    }
+
+    async fn event(events: &mut mpsc::Receiver<SdkEvent>) -> Arc<Event> {
+        let SdkEvent::Data(data) = events.recv().await.expect("connection must stay open") else {
+            panic!("unexpected control event from local actor");
+        };
+        data.event
+    }
+
+    async fn progress(actor: &mut LocalActor, text: &str) {
+        send(
+            &mut actor.peer,
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "local-orphan", "update": {
+                    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}
+                }
+            }}),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match event(&mut actor.events).await.as_ref() {
+                    Event::AgentMessageChunk { text: got, .. } if got == text => break,
+                    Event::Stopped { reason, .. } => {
+                        panic!("turn stopped before progress: {reason}")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("turn shows progress");
+    }
+
+    async fn stopped(events: &mut mpsc::Receiver<SdkEvent>) -> String {
+        loop {
+            if let Event::Stopped { reason, .. } = event(events).await.as_ref() {
+                return reason.clone();
+            }
+        }
+    }
+
+    let _app = crate::session::test_support::isolate_app_dir();
+    let job = |state: &str, age_minutes: i64| {
+        let at = crate::time::Timestamp::now().as_millis() - age_minutes * 60_000;
+        json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "local-orphan",
+            "update": {"sessionUpdate": "tool_call_update", "toolCallId": "c1",
+                "rawOutput": {"details": {"async": {"state": state, "jobId": "j"}}}},
+            "_meta": {RECEIVED_AT_META: at}
+        }})
+    };
+    // A local command ends its turn without usage. Only the end of a run reports usage.
+    for (case, age, usage, idle_minutes, proxy_owns_tasks, holds) in [
+        ("live job", 0, false, 0, false, true),
+        ("run ended with costless usage", 0, true, 0, false, false),
+        ("expired between turns", 0, false, 31, false, false),
+        ("queued while daemon was away", 31, false, 0, false, false),
+        ("proxy owns background tasks", 0, false, 0, true, false),
+    ] {
+        let mut actor = local_actor(Arc::default(), false, false, |shared| {
+            shared.profile = &crate::acp::agent_profiles::OMP;
+            if proxy_owns_tasks {
+                shared
+                    .aoe
+                    .begin_connection(true, [Primitive::BackgroundTask].into_iter().collect());
+            }
+        })
+        .await;
+        let id = prompt(&mut actor).await;
+        send(&mut actor.peer, job("running", age)).await;
+        if usage {
+            send(
+                &mut actor.peer,
+                json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": "local-orphan",
+                    "update": {"sessionUpdate": "usage_update", "used": 1, "size": 2}
+                }}),
+            )
+            .await;
+        }
+        progress(&mut actor, "first turn").await;
+        send(
+            &mut actor.peer,
+            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
+        )
+        .await;
+        let first = tokio::time::timeout(Duration::from_secs(10), stopped(&mut actor.events))
+            .await
+            .expect("the first prompt response settles the turn");
+        assert_eq!(first, "prompt_complete", "{case}");
+
+        if idle_minutes > 0 {
+            tokio::time::sleep(Duration::from_secs(idle_minutes * 60)).await;
+        }
+        prompt(&mut actor).await;
+        progress(&mut actor, "waiting").await;
+        let early =
+            tokio::time::timeout(Duration::from_secs(20 * 60), stopped(&mut actor.events)).await;
+        if holds {
+            assert!(early.is_err(), "{case}: stopped with {early:?}");
+            send(&mut actor.peer, job("completed", 0)).await;
+            // Still under the hold's floor, so only the completion makes the watchdog fire.
+            let reason =
+                tokio::time::timeout(Duration::from_secs(8 * 60), stopped(&mut actor.events))
+                    .await
+                    .expect("the finished job no longer holds the turn");
+            assert_eq!(reason, "prompt_orphaned", "{case}");
+        } else {
+            assert_eq!(early.expect(case), "prompt_orphaned", "{case}");
+        }
+        actor.task.abort();
+        let _ = actor.task.await;
+    }
+}
+
 fn proxy_update() -> (
     Arc<Shared>,
     mpsc::Receiver<crate::acp::event_sender::SdkEvent>,

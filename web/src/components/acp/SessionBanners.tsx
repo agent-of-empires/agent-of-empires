@@ -258,7 +258,7 @@ function NativeChannelNotice({
 }) {
   return (
     <div
-      className="border-b border-status-warning/30 bg-status-warning/10 px-4 py-2 text-xs text-status-warning"
+      className="border-b border-status-warning/30 bg-status-warning/10 px-4 py-2 text-xs text-status-warning-text"
       data-testid={current ? "native-channel-unavailable" : "native-channel-diagnostic"}
     >
       <div className="font-medium">{current ? "Cannot send messages to the agent" : "Earlier connection problem"}</div>
