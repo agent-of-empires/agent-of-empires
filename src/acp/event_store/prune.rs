@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use super::{
     prune_completed_pairs, prune_superseded_turn_starts, transcript_checkpoint,
@@ -98,7 +98,7 @@ impl EventStore {
     /// Returns how many events were deleted.
     pub fn prune_before(&self, session_id: &str, before_ms: i64) -> Result<usize> {
         let mut conn = self.conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(cutoff) = prune_cutoff(&tx, &self.schema, session_id, before_ms)? else {
             return Ok(0);
         };

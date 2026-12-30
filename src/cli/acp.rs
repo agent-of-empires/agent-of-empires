@@ -369,6 +369,7 @@ async fn prune(before: &str, yes: bool) -> Result<()> {
     let (daemon, info) =
         super::maintenance_daemon("history pruning", |info| info.cli_acp_prune).await?;
     let body = PruneHistoryBody { before_ms };
+    eprintln!("Checking the stored history...");
     let plan = daemon
         .plan_prune_history(&body, &info.epoch)
         .await
@@ -387,6 +388,7 @@ async fn prune(before: &str, yes: bool) -> Result<()> {
         println!("Nothing was deleted.");
         return Ok(());
     }
+    eprintln!("Working. A large file can take a few minutes.");
     let outcome = daemon
         .apply_prune_history(&body, &info.epoch)
         .await
@@ -396,7 +398,14 @@ async fn prune(before: &str, yes: bool) -> Result<()> {
 
 fn counted(count: u64, noun: &str) -> String {
     let plural = if count == 1 { "" } else { "s" };
-    format!("{count} {noun}{plural}")
+    let digits = count.to_string();
+    let groups: Vec<&str> = digits
+        .as_bytes()
+        .rchunks(3)
+        .rev()
+        .map(|group| std::str::from_utf8(group).expect("ASCII digits"))
+        .collect();
+    format!("{} {noun}{plural}", groups.join(","))
 }
 
 /// Above what the write-ahead log of a healthy store may hold.
