@@ -282,7 +282,11 @@ mod tests {
     fn sensitive_settings_require_local_access_or_web_step_up() {
         use super::super::WebWritePolicy;
 
-        for (section, field) in [("acp", "node_path"), ("acp", "allow_agent_install")] {
+        for (section, field) in [
+            ("acp", "node_path"),
+            ("acp", "allow_agent_install"),
+            ("acp", "auto_install_adapters"),
+        ] {
             let d = descriptor(section, field).unwrap_or_else(|| panic!("{section}.{field}"));
             assert!(
                 matches!(d.web_write, WebWritePolicy::LocalOnly { .. }),
