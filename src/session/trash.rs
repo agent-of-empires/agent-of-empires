@@ -3508,7 +3508,11 @@ mod tests {
                 restore_worktree_location(&mut inst),
                 RestoreOutcome::Failed { .. }
             ));
-            assert_eq!(Path::new(&inst.project_path), moved);
+            // Git records resolved paths, and the temp directory can be a symlink.
+            assert_eq!(
+                Path::new(&inst.project_path).canonicalize().unwrap(),
+                moved.canonicalize().unwrap()
+            );
         }
     }
 
@@ -3652,6 +3656,8 @@ mod tests {
         // Divergence: the row now points back at the (gone) pre-move original,
         // while git's registered path for the still-locked entry is `holding`.
         inst.project_path = original;
+        // The notice names the path as git records it, with symlinks resolved.
+        let recorded = holding.canonicalize().unwrap();
         // Holding checkout gone without git: it may have been moved, so purge must keep the branch.
         std::fs::remove_dir_all(&holding).unwrap();
         let git = GitWorktree::new(main_repo.clone()).unwrap();
@@ -3681,7 +3687,7 @@ mod tests {
                 result
                     .messages
                     .iter()
-                    .any(|m| m.contains(holding.to_str().unwrap())),
+                    .any(|m| m.contains(recorded.to_str().unwrap())),
                 "{delete_branch}: {:?}",
                 result.messages
             );
