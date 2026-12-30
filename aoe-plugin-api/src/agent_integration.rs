@@ -138,7 +138,7 @@ pub const TOOL_PRESENTATION_OMIT_ARG_MAX: usize = 48;
 
 /// The only `compat.capability_min_versions` key the host enforces: it floors `_session/steering`.
 pub const ACP_STEERING_CAPABILITY: &str = "steering";
-pub const ACP_PRIMITIVE_SCHEMA_VERSION: u32 = 4;
+pub const ACP_PRIMITIVE_SCHEMA_VERSION: u32 = 5;
 
 /// How a plugin supplies an agent's ACP adapter and proxy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

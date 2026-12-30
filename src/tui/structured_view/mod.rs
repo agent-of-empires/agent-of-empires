@@ -3118,6 +3118,7 @@ mod tests {
             minimum: None,
             maximum: None,
             default: None,
+            other_for: None,
         }
     }
 

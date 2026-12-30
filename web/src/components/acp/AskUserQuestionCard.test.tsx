@@ -149,16 +149,46 @@ describe("AskUserQuestionCard submission", () => {
         [() => typeNumber("4"), { count: 4 }],
       ],
     ],
-    // A checkbox always has a definite value.
+    ["unanswered yes/no", [q({ field_key: "agree", kind: "boolean" })], [[() => {}, {}]]],
     [
-      "unchecked boolean",
-      [q({ field_key: "agree", title: "Agree?", kind: "boolean" })],
-      [[() => {}, { agree: false }]],
+      "cleared yes/no",
+      [q({ field_key: "agree", kind: "boolean", default: true })],
+      [[() => fireEvent.click(screen.getByRole("button", { name: "Clear answer" })), {}]],
     ],
     [
-      "checked boolean",
-      [q({ field_key: "agree", title: "Agree?", kind: "boolean" })],
-      [[() => check("Agree?"), { agree: true }]],
+      "required yes/no",
+      [q({ field_key: "agree", title: "Agree?", kind: "boolean", required: true })],
+      [
+        [() => {}, "Please answer: Agree?"],
+        [() => radio(/No/), { agree: false }],
+      ],
+    ],
+    [
+      "required yes/no cleared for Other",
+      [
+        q({ field_key: "agree", kind: "boolean", required: true, default: true }),
+        q({ field_key: "agree__other", title: "Other", other_for: "agree" }),
+      ],
+      [
+        [
+          () => {
+            fireEvent.click(screen.getByRole("button", { name: "Clear answer" }));
+            type("later");
+          },
+          { agree__other: "later" },
+        ],
+      ],
+    ],
+    [
+      "Other alone answers a required choice",
+      [
+        q({ field_key: "color", title: "Color", kind: "single_select", options: COLORS, required: true }),
+        q({ field_key: "color__other", title: "Other", other_for: "color" }),
+      ],
+      [
+        [() => type("  "), "Please answer: Color"],
+        [() => type("teal"), { color__other: "teal" }],
+      ],
     ],
     [
       "every kind in one form",
@@ -176,7 +206,7 @@ describe("AskUserQuestionCard submission", () => {
             radio(/blue/);
             check("x");
             typeNumber("2");
-            check("Agree");
+            radio(/Yes/);
           },
           { name: "Grace", color: "blue", tags: ["x"], qty: 2, agree: true },
         ],
@@ -209,7 +239,7 @@ describe("AskUserQuestionCard submission", () => {
     expect((screen.getByRole("radio", { name: "green" }) as HTMLInputElement).checked).toBe(true);
     expect((screen.getByRole("checkbox", { name: "c" }) as HTMLInputElement).checked).toBe(true);
     expect((screen.getByPlaceholderText("Enter a number") as HTMLInputElement).value).toBe("7");
-    expect((screen.getByRole("checkbox", { name: "On" }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole("radio", { name: "Yes" }) as HTMLInputElement).checked).toBe(true);
     submit();
     expect(onResolve).toHaveBeenCalledWith({
       action: "accept",
