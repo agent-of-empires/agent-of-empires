@@ -4,7 +4,7 @@ Status: proposed. Decides [#4509](https://github.com/agent-of-empires/agent-of-e
 
 The Web dashboard already consumes the Daemon's API. Today `aoe serve` can also publish the dashboard files from the same binary. A dashboard release should not require rebuilding the Daemon, and an API-only deployment should not need a dashboard bundle. Neither change requires a second Session API or a change to the default local startup.
 
-Hosting the dashboard does not change how any Client uses settings. The CLI, TUI and dashboard all need an endpoint and any required credentials before they can read or change the selected Daemon's settings through its API, subject to their permissions. A Client can discover or keep its connection details, such as a selected endpoint or list of Daemons, without storing a copy of the Daemon's settings.
+Hosting does not change settings ownership. To use centralized settings, any Client first connects to the selected Daemon and authenticates as required. It then reads or changes those settings through the Daemon's API, subject to its permissions. A Client may discover or keep connection details, such as a selected endpoint or list of Daemons. This decision does not migrate local diagnostics: `aoe settings explain` reads local configuration even when a remote Daemon is selected.
 
 ## Decision
 
