@@ -656,6 +656,7 @@ async fn admit_and_create(
         idempotency_key: None,
         profile: deps.profile.clone(),
         created_by_plugin: None,
+        created_from: Default::default(),
         plugin_create_idempotency: None,
         suggestion: None,
         pending_initial_turn: req.initial_turn.as_ref().map(|t| {

@@ -4718,6 +4718,11 @@ fn user_tmux_config_sets_any(options: &[&str]) -> bool {
     })
 }
 
+/// Whether the user's tmux config colors its windows, which aoe then leaves alone.
+pub(crate) fn user_sets_window_style() -> bool {
+    user_tmux_config_sets_any(&["window-style", "window-active-style"])
+}
+
 pub fn config_path() -> Result<PathBuf> {
     Ok(get_app_dir()?.join("config.toml"))
 }
