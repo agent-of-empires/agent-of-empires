@@ -1172,6 +1172,23 @@ impl Shared {
             )
     }
 
+    /// Whether the proxy sent a `turn_error` of kind `auth_required`; message text never counts.
+    pub(super) fn proxy_reported_sign_in(&self) -> bool {
+        self.turn_error
+            .lock()
+            .expect("turn error mutex poisoned")
+            .as_ref()
+            .is_some_and(|turn_error| turn_error.kind == TurnErrorKind::AuthRequired)
+    }
+
+    /// Whether a sign-in the proxy reported outlives its lost control channel; a completed
+    /// stored-session reset takes precedence.
+    pub(super) fn sign_in_survives_control_loss(&self) -> bool {
+        self.aoe.is_proxied()
+            && self.proxy_reported_sign_in()
+            && !self.context_reset_emitted.load(Ordering::Relaxed)
+    }
+
     /// Whether a failed prompt reports a missing login, naming it as one for text consumers.
     pub(super) fn mark_sign_in_failure(&self, error: &mut agent_client_protocol::Error) -> bool {
         let auth_required = self.prompt_needs_auth(error);
@@ -1608,6 +1625,53 @@ mod tests {
         assert!(matches!(
             ready_rx.await,
             Ok(Err(crate::acp::acp_client::AcpError::AuthRequired(_)))
+        ));
+    }
+
+    /// A reported sign-in survives a lost control channel unless a stored-session reset ran.
+    #[tokio::test]
+    async fn a_stored_session_reset_outranks_a_reported_sign_in_on_control_loss() {
+        let (shared, _event_rx) = echo_shared(false);
+        shared
+            .aoe
+            .begin_connection(true, Handled::from_iter([Primitive::TurnError]));
+        assert!(!shared.sign_in_survives_control_loss());
+        *shared.turn_error.lock().unwrap() = Some(TurnError {
+            kind: TurnErrorKind::AuthRequired,
+            message: None,
+        });
+        assert!(shared.sign_in_survives_control_loss());
+        shared.context_reset_emitted.store(true, Ordering::Relaxed);
+        assert!(!shared.sign_in_survives_control_loss());
+    }
+
+    /// A proxy that reported a sign-in and then exited ends as the sign-in error, not a lost
+    /// integration; an exit without that signal stays a lost integration.
+    #[tokio::test]
+    async fn a_proxy_exit_after_a_sign_in_report_is_a_sign_in_error() {
+        let (shared, mut event_rx) = echo_shared(false);
+        shared
+            .aoe
+            .begin_connection(true, Handled::from_iter([Primitive::TurnError]));
+        shared.transport_closed.store(true, Ordering::Relaxed);
+        let mut error = agent_client_protocol::Error::internal_error();
+        error.message = "Authentication required".into();
+        super::super::report_connection_error(&error, &shared, &Default::default(), false).await;
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            Event::IntegrationLost { .. }
+        ));
+        *shared.turn_error.lock().unwrap() = Some(TurnError {
+            kind: TurnErrorKind::AuthRequired,
+            message: None,
+        });
+        super::super::report_connection_error(&error, &shared, &Default::default(), false).await;
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            Event::AgentStartupError {
+                cause: Some(crate::acp::state::StartupCause::AuthRequired),
+                ..
+            }
         ));
     }
 
