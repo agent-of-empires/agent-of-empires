@@ -160,6 +160,7 @@ fn start(name: &str, command: &str, size: Option<(u16, u16)>, config: &Config) -
     args.push(command.to_owned());
     let target = format!("={name}:");
     append_session_setup_args(&mut args, &target, config, None);
+    crate::tmux::theme_background::append_launch_args(&mut args, &target);
     append_session_kind_args(&mut args, &target, SessionKind::Page);
     let output = run_tmux_command_with_timeout(crate::tmux::tmux_command().args(&args))?;
     if !output.status.success() {

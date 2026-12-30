@@ -204,7 +204,6 @@ pub(crate) fn append_session_setup_args(
         append_default_shell_args(args, target, shell);
     }
     append_tmux_setting_args(args, target, config);
-    super::theme_background::append_launch_args(args, target, config);
 }
 
 /// Outcome of one `#{pane_dead}` probe against a session's agent pane.

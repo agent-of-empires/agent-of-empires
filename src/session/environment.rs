@@ -6,6 +6,7 @@
 use super::config::SandboxConfig;
 use super::instance::SandboxInfo;
 use crate::containers::container_interface::EnvEntry;
+use crate::daemon::live::LiveOwnerKind;
 
 /// Process essentials shared by host agent launchers.
 pub(crate) const HOST_BASE_ENV_KEYS: &[&str] = &[
@@ -227,14 +228,18 @@ fn passthrough_denyreason(key: &str) -> Option<&'static str> {
 ///
 /// `profile` selects the config layer, so a profile override wins over global.
 pub(crate) fn inherited_host_env(profile: &str) -> Vec<(String, String)> {
+    inherited_host_env_in(profile, LiveOwnerKind::Tui)
+}
+
+/// [`inherited_host_env`] for a program that starts with the theme of `view`.
+pub(crate) fn inherited_host_env_in(profile: &str, view: LiveOwnerKind) -> Vec<(String, String)> {
     let config = super::config::profile_config::resolve_config_or_warn(
         &super::config::effective_profile(profile),
     );
     let mut env = inherited_host_env_for(&config);
     // For agents that read `COLORFGBG` rather than ask the terminal.
     if !env.iter().any(|(key, _)| key == "COLORFGBG") {
-        let theme = crate::tmux::theme_background::launch_theme_name();
-        let appearance = crate::theme::resolve_theme(&theme).appearance;
+        let appearance = crate::tmux::theme_background::appearance(view);
         env.push((
             "COLORFGBG".to_string(),
             colorfgbg_for(appearance).to_string(),

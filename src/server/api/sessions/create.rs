@@ -2628,6 +2628,7 @@ pub(crate) async fn create_session_with(
         // Never decoded from the request body: only the plugin host path
         // stamps these, through create_structured_session (#2897).
         created_by_plugin: None,
+        created_from: body_prompt_origin,
         plugin_create_idempotency: None,
         suggestion: body.suggestion,
         pending_initial_turn: initial_turn,
@@ -2674,7 +2675,6 @@ pub(crate) async fn create_session_with(
     if let (Some((claimed, _, _)), Some(origin)) = (link.as_ref(), spec.suggestion.as_mut()) {
         origin.source_url = claimed.source_url.clone();
     }
-    crate::tmux::theme_background::follow_client(body_prompt_origin);
 
     // Detached so a client that drops the connection mid-create (a backgrounded
     // mobile tab) cannot cancel it between persisting and publishing. The guard

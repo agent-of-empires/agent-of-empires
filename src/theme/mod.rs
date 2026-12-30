@@ -8,7 +8,6 @@ mod resolved;
 mod themes;
 
 pub use contrast::has_min_contrast;
-pub(crate) use resolved::resolved_appearance;
 pub use resolved::{resolve_theme, ResolvedTheme};
 pub use themes::ThemeAppearance;
 pub use themes::{idle_decay_window, Theme};
