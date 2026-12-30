@@ -985,6 +985,7 @@ mod tests {
         const OLD: &str = "fake://old";
         const HERE: &str = "fake://here";
         const ALIAS: &str = "fake://alias";
+        const THIRD: &str = "fake://third";
         const ASIDE: &str = "set aside";
         // Set aside, with a container "new" under the usual name.
         const BOTH: &str = "set aside next to another";
@@ -1044,7 +1045,7 @@ mod tests {
                 }
             }
             let (state, store) = native(&instance).await;
-            let exclusion = LaunchExclusion::acquire(state, &instance.id, false)
+            let exclusion = LaunchExclusion::acquire(state.clone(), &instance.id, false)
                 .await
                 .unwrap();
             let native = store.clone();
@@ -1061,7 +1062,7 @@ mod tests {
             })
             .await
             .unwrap();
-            ensure_container_for_session(store, instance, exclusion)
+            ensure_container_for_session(store.clone(), instance, exclusion)
                 .await
                 .unwrap();
 
@@ -1099,6 +1100,40 @@ mod tests {
                 );
                 assert!(!text.contains("To go back"), "{case}: {text}");
                 assert!(!text.contains(ALIAS), "{case}: {text}");
+                if left.is_some_and(|(at, _)| at == ALIAS) {
+                    // Remove the named guest, then restart through an address neither pin records.
+                    let container = crate::containers::DockerContainer::from_session_id(&row.id);
+                    let parked_id = row.left_sandbox_pins[0].container_id.clone();
+                    let expected = parked_name.clone();
+                    let root = runtime.path().to_path_buf();
+                    tokio::task::spawn_blocking(move || {
+                        assert_eq!(
+                            std::fs::read_to_string(
+                                root.join("resources").join(&parked_id).join("name")
+                            )
+                            .unwrap(),
+                            expected
+                        );
+                        container.runtime().remove(&expected, true).unwrap();
+                        assert!(container.runtime().does_container_exist("new").unwrap());
+                    })
+                    .await
+                    .unwrap();
+                    let _third =
+                        crate::session::test_support::EnvGuard::set(&[("DOCKER_HOST", THIRD)]);
+                    let exclusion = LaunchExclusion::acquire(state, &row.id, false)
+                        .await
+                        .unwrap();
+                    ensure_container_for_session(store, row, exclusion)
+                        .await
+                        .unwrap();
+                    let row =
+                        crate::server::test_support::load_instances_from_disk_for_test("default")
+                            .remove(0);
+                    assert!(row.left_sandbox_pins.is_empty());
+                    assert!(row.left_container_warning().is_none());
+                    assert_eq!(row.sandbox_pin.unwrap().container_id, "new");
+                }
             } else {
                 // The address of the session's container is never one to go back to.
                 let now = row.sandbox_pin.as_ref().map(|pin| &*pin.runtime.endpoint);

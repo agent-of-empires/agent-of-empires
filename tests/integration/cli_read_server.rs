@@ -456,15 +456,20 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
 
     let home = tempfile::tempdir()?;
     let xdg = home.path().join(".config");
-    let store = xdg
-        .join(agent_of_empires::session::APP_DIR_NAME_XDG)
-        .join("profiles/work/sessions.json");
+    let app = xdg.join(agent_of_empires::session::APP_DIR_NAME_XDG);
+    let store = app.join("profiles/work/sessions.json");
     std::fs::create_dir_all(store.parent().unwrap())?;
+    std::fs::write(
+        app.join(".schema_version"),
+        agent_of_empires::migrations::current_schema_version().to_string(),
+    )?;
     let decoy = b"not a local session store";
     std::fs::write(&store, decoy)?;
 
     for (view, mode, text, success, posts) in [
         ("terminal", "ok", "Restarted session", true, 1),
+        ("terminal", "moved", "Restarted session", true, 1),
+        ("terminal", "move_refused", "Error:", false, 1),
         (
             "terminal",
             "fresh",
@@ -528,31 +533,40 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
     ] {
         let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
         let requests = captured.clone();
+        let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let snapshot_moved = moved.clone();
         let server = axum::Router::new()
             .route("/api/sessions", get(|| async { StatusCode::OK }))
             .route("/api/runtime", get(|| async {
                 Json(json!({
                     "protocol_version": agent_of_empires::daemon::RUNTIME_PROTOCOL_VERSION,
                     "epoch": "epoch", "namespace": "fixture", "local_owner": false,
-                    "profiles": ["default", "work"], "read_only": false, "cityhall_mode": false,
+                    "profiles": ["default", "work", "archive"], "read_only": false, "cityhall_mode": false,
                     "health": {"state": "healthy"},
                     "interaction_capabilities": {"mutations": true, "native_interaction": false},
                 }))
             }))
-            .route("/api/runtime/snapshot", get(move || async move {
-                Json(json!({
+            .route("/api/runtime/snapshot", get(move || {
+                let left = snapshot_moved.load(std::sync::atomic::Ordering::SeqCst);
+                let moved = left && mode == "moved";
+                async move { Json(json!({
                     "cursor": {"epoch": "epoch", "revision": 1}, "health": {"state": "healthy"},
                     "capabilities": {"mutations": true, "native_interaction": false},
                     "default_profile": "default",
-                    "profiles": [{"name": "default", "groups": [], "projects": []}, {"name": "work", "groups": [], "projects": []}],
+                    "profiles": [{"name": "default", "groups": [], "projects": []}, {"name": "work", "groups": [], "projects": []}, {"name": "archive", "groups": [], "projects": []}],
                     "workspace_ordering": [], "global_projects": [],
                     "sessions": [
                         {"id": "decoy", "title": "Shared", "profile": "default", "view": "terminal"},
-                        {"id": "selected", "title": "Shared", "profile": "work", "view": view}
+                        {"id": "destination-decoy", "title": "Shared", "profile": "archive", "view": "terminal", "left_container_count": 9, "left_container": "not the selected Session"},
+                        {"id": "selected", "title": "Shared", "profile": if moved { "archive" } else { "work" }, "view": view,
+                         "left_container_count": u64::from(left), "left_container": left.then_some("The old sandbox container is still on fake://old and holds files.")}
                     ],
-                }))
+                })) }
             }))
             .route("/api/sessions/{id}/restart", post(move |axum::extract::Path(id): axum::extract::Path<String>, headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                if mode.starts_with("move") {
+                    moved.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 requests.lock().unwrap().push((id, headers[RUNTIME_EPOCH_HEADER].clone(), body));
                 let mut receipt = axum::response::Response::builder()
                     .header(RUNTIME_EPOCH_HEADER, "epoch")
@@ -579,9 +593,10 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
                         let sid = if mode == "resume_failed" { "prior-id" } else { "never print this\n" };
                         json!({"resume_session_id": sid, "message": "never print this"}).to_string()
                     }
-                    "launch_indeterminate" | "session_archived" | "session_trashed" => {
+                    "launch_indeterminate" | "session_archived" | "session_trashed" | "move_refused" => {
+                        let code = if mode == "move_refused" { "session_archived" } else { mode };
                         receipt = receipt.status(StatusCode::CONFLICT)
-                            .header(agent_of_empires::daemon::ERROR_CODE_HEADER, mode);
+                            .header(agent_of_empires::daemon::ERROR_CODE_HEADER, code);
                         "{}".to_owned()
                     }
                     _ => json!({"outcome": {
@@ -598,12 +613,11 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
         let path = home.path().to_owned();
         let child_xdg = xdg.clone();
         let result = tokio::task::spawn_blocking(move || {
-            run_cli(
-                &path,
-                &child_xdg,
-                address,
-                &["--profile", "work", "session", "restart", "Shared"],
-            )
+            let mut args = vec!["--profile", "work", "session", "restart", "Shared"];
+            if mode.starts_with("move") {
+                args.extend(["--to-profile", "archive"]);
+            }
+            run_cli(&path, &child_xdg, address, &args)
         })
         .await?;
         task.abort();
@@ -633,8 +647,18 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
         if let Some((id, epoch, body)) = requests.first() {
             assert_eq!(id, "selected");
             assert_eq!(epoch, "epoch");
-            assert_eq!(body["expected_terminal_profile"], "work");
-            assert!(body["tool"].is_null() && body["profile"].is_null());
+            if mode.starts_with("move") {
+                assert_eq!(body["profile"], "archive");
+                assert!(result.stderr.contains("fake://old"), "{}", result.stderr);
+                assert!(
+                    !result.stderr.contains("not the selected Session"),
+                    "{}",
+                    result.stderr
+                );
+            } else {
+                assert_eq!(body["expected_terminal_profile"], "work");
+                assert!(body["tool"].is_null() && body["profile"].is_null());
+            }
         }
         assert_eq!(std::fs::read(&store)?, decoy);
     }

@@ -13848,6 +13848,19 @@ async fn a_refused_agent_switch_leaves_the_session_on_its_agent() -> anyhow::Res
         if fault == "one aside" {
             std::fs::write(containers.join(format!("old-{name}")), "false")?;
         }
+        let _endpoint = crate::session::test_support::EnvGuard::set(&[
+            ("DOCKER_CONTEXT", ""),
+            ("DOCKER_HOST", "unix:///var/run/docker.sock"),
+        ]);
+        let protects_left = runtime == Docker && fault == "no image";
+        if protects_left {
+            let (mut pin, _) =
+                crate::session::test_support::fake_sandbox_pin(root.path(), &name, 0, "");
+            pin.runtime = crate::containers::RuntimeExecutionSnapshot::capture(
+                &crate::containers::get_container_runtime(),
+            )?;
+            row.left_sandbox_pins = vec![pin];
+        }
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
@@ -13893,8 +13906,34 @@ async fn a_refused_agent_switch_leaves_the_session_on_its_agent() -> anyhow::Res
         assert_eq!(untouched, runtime == AppleContainer, "{case}: refused late");
         let container = containers.join(&name);
         assert!(container.exists(), "{case}: the container is gone");
-        let state = std::fs::read_to_string(container).ok();
+        let state = std::fs::read_to_string(&container).ok();
         assert_eq!(state.as_deref(), left, "{case}: the container");
+        if protects_left {
+            assert_eq!(stored.left_sandbox_pins, row.left_sandbox_pins, "{case}");
+            let saved = stored.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut saved = saved;
+                let storage = Storage::open_unwatched("default").unwrap();
+                let generation = saved.lifecycle_generation;
+                saved
+                    .clear_reserved_restart_container(
+                        &storage,
+                        generation,
+                        crate::session::OldContainer::Discard,
+                    )
+                    .unwrap();
+            })
+            .await?;
+            assert!(
+                container.exists(),
+                "{case}: first Recreate removed the protected guest"
+            );
+            assert!(Storage::open_unwatched("default")?
+                .load()?
+                .remove(0)
+                .left_sandbox_pins
+                .is_empty());
+        }
     }
     Ok(())
 }

@@ -1193,12 +1193,26 @@ async fn restart_session_dispatch(profile: &str, args: RestartArgs) -> Result<()
             profile: args.to_profile,
             ..Default::default()
         };
-        let row = with_left_container_warning(
-            Some(profile),
-            Some(&identifier),
-            restart_through_daemon(Some(profile), &identifier, body, |_| Ok(())),
-        )
-        .await?;
+        let (daemon, info, row) =
+            daemon_row(Some(profile), pick_by_identifier(&identifier)).await?;
+        let outcome = daemon.restart_session(&row.id, &body, &info.epoch).await;
+        // Every profile: a move changes the row's, and a refused one does not.
+        if let Ok((_, Some(after))) = snapshot_row(&daemon, &info, None, |rows| {
+            Ok(rows.iter().find(|after| after.id == row.id).cloned())
+        })
+        .await
+        {
+            if after.left_container_count != row.left_container_count {
+                if let Some(warning) = after.left_container {
+                    eprintln!(
+                        "Warning: {}: {}",
+                        super::terminal_text(&after.title),
+                        super::terminal_text(&warning)
+                    );
+                }
+            }
+        }
+        outcome?;
         println!("✓ Restarted session: {}", row.title);
         return Ok(());
     }

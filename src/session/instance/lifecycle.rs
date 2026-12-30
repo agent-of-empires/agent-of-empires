@@ -382,6 +382,7 @@ impl Instance {
                 }
             };
         }
+        let restoring_switch = before.tool != admitted.tool && self.tool == admitted.tool;
         restore_group!(
             tool,
             account_pinned,
@@ -407,6 +408,10 @@ impl Instance {
             fork_pending,
             agent_name,
         );
+        if restoring_switch && self.tool == before.tool && before.is_sandboxed() {
+            self.sandbox_pin.clone_from(&before.sandbox_pin);
+            self.left_sandbox_pins.clone_from(&before.left_sandbox_pins);
+        }
         restore_group!(command);
         restore_group!(extra_args);
         restore_group!(last_accessed_at);

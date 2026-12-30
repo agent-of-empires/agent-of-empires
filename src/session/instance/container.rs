@@ -676,14 +676,10 @@ impl Instance {
         container: &containers::DockerContainer,
         check: LeftContainerCheck,
     ) -> Result<bool> {
-        let mut warning_pin = self
-            .sandbox_pin
-            .as_mut()
-            .filter(|_| check == LeftContainerCheck::Start);
-        if let Some(pin) = &mut warning_pin {
-            pin.parked_for_warning.clear();
-        }
         if self.left_sandbox_pins.is_empty() {
+            if let Some(pin) = &mut self.sandbox_pin {
+                pin.parked_for_warning.clear();
+            }
             return Ok(false);
         }
         let here =
@@ -693,18 +689,19 @@ impl Instance {
                      container. Check that the engine is running, then try again.",
                 )?;
         let (usual, asides) = container.every_container().context(UNCHECKED_CONTAINERS)?;
-        // The usual name must resolve to the new pin. Only protected asides survive settlement.
-        if let Some(pin) = warning_pin.filter(|pin| usual.as_ref() == Some(&pin.container_id)) {
-            pin.parked_for_warning.extend(
-                asides
-                    .iter()
-                    .filter(|(_, id)| container.keep.contains(id))
-                    .map(|(name, id)| ParkedSandboxContainer {
-                        id: id.clone(),
-                        name: name.clone(),
-                    }),
-            );
-        }
+        // Docker and Podman IDs identify a guest across aliases. Apple IDs are names.
+        let verified = self.sandbox_pin.as_ref().filter(|pin| {
+            usual.as_ref() == Some(&pin.container_id)
+                && pin.runtime.kind == here.kind
+                && (here.kind != crate::session::ContainerRuntimeName::AppleContainer
+                    || pin.runtime == here)
+        });
+        let missing: Vec<_> = verified
+            .into_iter()
+            .flat_map(|pin| &pin.parked_for_warning)
+            .filter(|parked| crate::session::worktree_edit::confirmed_gone(container, &parked.id))
+            .map(|parked| parked.id.as_str())
+            .collect();
         let parked = self.parked_left_container(&asides);
         let recreate = check == LeftContainerCheck::Recreate;
         if let (true, Some(_), Some(name)) = (recreate, &usual, parked) {
@@ -712,21 +709,38 @@ impl Instance {
         }
         // A set-aside one stays listed until it has the usual name again.
         let stays = |left: &crate::session::SandboxPin| {
-            asides.iter().any(|(_, id)| *id == left.container_id)
-                || usual.as_ref() != Some(&left.container_id) && !left.runtime.same_endpoint(&here)
+            !missing.contains(&left.container_id.as_str())
+                && (asides.iter().any(|(_, id)| *id == left.container_id)
+                    || usual.as_ref() != Some(&left.container_id)
+                        && !left.runtime.same_endpoint(&here))
         };
-        if self.left_sandbox_pins.iter().all(stays) {
-            // Recreate must not remove the set-aside one: the start may take it back.
-            return Ok(recreate && parked.is_some());
+        let changed = !self.left_sandbox_pins.iter().all(stays);
+        if changed {
+            self.left_sandbox_pins.retain(stays);
+            store.update(|rows, _| {
+                if let Some(row) = rows.iter_mut().find(|row| row.id == self.id) {
+                    row.left_sandbox_pins.retain(stays);
+                }
+                Ok(())
+            })?;
         }
-        self.left_sandbox_pins.retain(stays);
-        store.update(|rows, _| {
-            if let Some(row) = rows.iter_mut().find(|row| row.id == self.id) {
-                row.left_sandbox_pins.retain(stays);
+        if check == LeftContainerCheck::Start {
+            if let Some(pin) = &mut self.sandbox_pin {
+                pin.parked_for_warning.clear();
+                if usual.as_ref() == Some(&pin.container_id) {
+                    pin.parked_for_warning.extend(
+                        asides
+                            .iter()
+                            .filter(|(_, id)| container.keep.contains(id))
+                            .map(|(name, id)| ParkedSandboxContainer {
+                                id: id.clone(),
+                                name: name.clone(),
+                            }),
+                    );
+                }
             }
-            Ok(())
-        })?;
-        Ok(true)
+        }
+        Ok(changed || recreate && parked.is_some())
     }
 
     /// The name of a left container that is set aside.
@@ -771,16 +785,16 @@ impl Instance {
             } else {
                 let local = left.runtime.endpoint.starts_with("local://");
                 places.push(format!(
-                    "{}{}",
+                    "{}{} (container ID {})",
                     if local { "local " } else { "" },
-                    left.runtime.place()
+                    left.runtime.place(),
+                    left.container_id
                 ));
             }
         }
-        let name = DockerContainer::generate_name(&self.id);
         let elsewhere = match places.as_slice() {
             [] => None,
-            [place] => Some((format!("its old one was built on {place}"), place.as_str())),
+            [place] => Some((format!("its old one was built on {place}"), "that address")),
             _ => Some((
                 format!("its old ones were built on {}", places.join(" and ")),
                 "one of those addresses",
@@ -789,14 +803,15 @@ impl Instance {
         .map(|(built, again)| {
             format!(
                 "This session now runs in another sandbox container: {built}, which AoE no \
-                 longer uses. A container named {name} may still be running there, and holds any \
+                 longer uses. The old container may still be running there, and holds any \
                  files saved outside the mounted folders. To go back to it, set AoE to use \
-                 {again} again, then restart this session. If you don't need it, remove it there."
+                 {again} again, then restart this session. If you don't need it, remove it there \
+                 by its container ID."
             )
         });
         let set_aside = match parked.as_slice() {
             [] if !unnamed_here => None,
-            [] => Some(format!("under a name that ends in {name}")),
+            [] => Some("under an unverified name".to_owned()),
             _ => Some(format!(
                 "under the name{} {}",
                 if parked.len() == 1 { "" } else { "s" },
@@ -809,10 +824,14 @@ impl Instance {
             } else {
                 ("an earlier sandbox container", "It holds", "it")
             };
+            let action = if parked.is_empty() {
+                "AoE could not verify its name. Check the container engine before removing anything.".to_owned()
+            } else {
+                format!("If you don't need {them}, remove {them}, then restart this session.")
+            };
             format!(
                 "AoE kept {container} of this session next to the one it uses now, {names}. \
-                 {they} any files saved outside the mounted folders. If you don't need {them}, \
-                 remove {them}, then restart this session."
+                 {they} any files saved outside the mounted folders. {action}"
             )
         });
         match (elsewhere, set_aside) {
