@@ -2313,6 +2313,126 @@ async fn approvals_are_listed_and_settled_by_nonce() {
     assert_eq!(error_code(&again), Some("not_found"), "{again}");
 }
 
+/// A pane approval accepts one decision and retries its delivery, even after a failed wake.
+#[tokio::test]
+#[serial_test::serial]
+async fn pane_approvals_are_listed_and_settled_by_nonce() {
+    if !crate::tmux::test_helpers::tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    let mut fixture = crate::server::api::PaneApprovalFixture::new();
+    fixture.start_pane();
+    let app = test_support::build_router_for_test(fixture.state.clone());
+    let (id, nonce) = (fixture.id.clone(), fixture.nonce.clone());
+    let list = json!({"session_id": id});
+
+    let listed = call(&app, "list_approvals", list.clone()).await;
+    assert_eq!(listed["approvals"][0]["nonce"], nonce.as_str(), "{listed}");
+    assert_eq!(listed["approvals"][0]["tool_name"], "Run command?");
+    let waited = call(&app, "wait_for", json!({"session_id": id, "timeout_s": 0})).await;
+    assert_eq!(waited["pending_approvals"], listed["approvals"], "{waited}");
+
+    let approve = |nonce: &str, decision: &str| json!({"session_id": id, "nonce": nonce, "decision": decision});
+    for (nonce, decision, code) in [
+        (nonce.as_str(), "option", "invalid_request"),
+        ("n-unknown", "allow", "not_found"),
+        (
+            "pane-0123456789abcdef0123456789abcdef",
+            "allow",
+            "not_found",
+        ),
+    ] {
+        let refused = call_result(&app, "approve", approve(nonce, decision)).await;
+        assert_eq!(error_code(&refused), Some(code), "{decision}: {refused}");
+    }
+    assert!(!fixture.reply_path.exists(), "a refusal writes no reply");
+
+    let approved = call(&app, "approve", approve(&nonce, "allow")).await;
+    assert_eq!(approved["approved"], true);
+    let first = fixture.reply();
+    assert_eq!(first["response"]["choice"], "allow");
+    let first_response_id = first["response_id"].as_str().unwrap();
+    let retried = call(&app, "approve", approve(&nonce, "allow")).await;
+    assert_eq!(retried["approved"], true);
+    let reply = fixture.reply();
+    assert_eq!(reply["response"]["choice"], "allow");
+    let retry_response_id = reply["response_id"].as_str().unwrap();
+    assert_ne!(retry_response_id, first_response_id);
+
+    let title = fixture.state.instances.read().await[0].title.clone();
+    crate::tmux::Session::new(&id, &title)
+        .unwrap()
+        .kill()
+        .unwrap();
+    let failed = call_result(&app, "approve", approve(&nonce, "allow")).await;
+    assert_eq!(
+        error_code(&failed),
+        Some("approval_wake_failed"),
+        "{failed}"
+    );
+    let reply = fixture.reply();
+    assert_eq!(reply["response"]["choice"], "allow");
+    let competing = call_result(&app, "approve", approve(&nonce, "deny")).await;
+    assert_eq!(error_code(&competing), Some("approval_refused"));
+    let listed = call(&app, "list_approvals", list.clone()).await;
+    assert_eq!(listed["approvals"][0]["nonce"], nonce.as_str());
+    assert_eq!(listed["approvals"][0]["accepted_decision"], "allow");
+    let retried = call_result(&app, "approve", approve(&nonce, "allow")).await;
+    assert_eq!(
+        error_code(&retried),
+        Some("approval_wake_failed"),
+        "{retried}"
+    );
+    assert_eq!(fixture.reply()["response"]["choice"], "allow");
+}
+
+/// Hidden Sessions and an unavailable report must never publish an answer for a pane nonce.
+#[tokio::test]
+#[serial_test::serial]
+async fn pane_approvals_refuse_hidden_sessions_and_unavailable_reports() {
+    let fixture = crate::server::api::PaneApprovalFixture::new();
+    let app = test_support::build_router_for_test(fixture.state.clone());
+    let id = &fixture.id;
+    let list = json!({"session_id": id});
+    let approve = json!({"session_id": id, "nonce": fixture.nonce, "decision": "allow"});
+    let original = fixture.state.instances.read().await[0].clone();
+    let listed = call(&app, "list_approvals", list.clone()).await;
+    assert_eq!(listed["approvals"][0]["nonce"], fixture.nonce.as_str());
+
+    for archived in [true, false] {
+        let mut hidden = original.clone();
+        let code = if archived {
+            hidden.archive();
+            "session_archived"
+        } else {
+            hidden.trash();
+            "session_trashed"
+        };
+        fixture.state.instances.write().await[0] = hidden;
+        let listed = call(&app, "list_approvals", list.clone()).await;
+        assert_eq!(listed["approvals"], json!([]), "{code}: {listed}");
+        let refused = call_result(&app, "approve", approve.clone()).await;
+        assert_eq!(error_code(&refused), Some(code), "{refused}");
+        assert!(!fixture.reply_path.exists(), "{code} writes no reply");
+    }
+
+    fixture.state.instances.write().await[0] = original;
+    std::fs::remove_dir_all(fixture.reply_path.parent().unwrap()).unwrap();
+    let listed = call(&app, "list_approvals", list).await;
+    assert_eq!(listed["approvals"], json!([]), "{listed}");
+    let refused = call_result(&app, "approve", approve).await;
+    assert_eq!(
+        error_code(&refused),
+        Some("approval_unverifiable"),
+        "{refused}"
+    );
+    assert!(
+        !fixture.reply_path.exists(),
+        "an unavailable report writes no reply"
+    );
+}
+
 /// [`seeded_app`] with a session-credential secret, so a test can call as a seeded session.
 async fn seeded_app_with_secret(
     prior: Vec<Instance>,

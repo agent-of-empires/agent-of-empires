@@ -1121,91 +1121,60 @@ pub async fn resolve_approval(
         Ok(j) => j,
         Err(rej) => return rej.into_response(),
     };
-    // A pane runtime answers through its plugin transport, so the nonce's
-    // prefix decides which broker owns the answer. Only the pane route needs
-    // the Session's instance lock: it is held across the answer so a restart
-    // cannot swap the launch mid-delivery. A worker approval must not wait
-    // behind a same-Session adapter install, which holds that lock for up to
-    // 180 s while the native request's deadline is 15 s.
-    if nonce_str.starts_with(crate::plugin::agent_integration::PANE_NONCE_PREFIX) {
-        let lock = state.instance_lock(&id).await;
-        let instance_guard = lock.lock_owned().await;
-        if let Some(instance) = crate::server::api::find_instance(&state, &id).await {
-            if !instance.is_structured() {
-                if let Err(blocked) = instance.ensure_startable() {
-                    return crate::server::api::start_blocked_response(blocked);
-                }
-                let approvals = state.pane_approvals.clone();
-                let nonce_for_pane = nonce_str.clone();
-                let decision = req.decision;
-                let option_id = req.option_id.clone();
-                let answered = tokio::task::spawn_blocking(move || {
-                    let _instance_guard = instance_guard;
-                    super::pane_answer(&instance, &approvals, &nonce_for_pane, decision, option_id)
-                })
-                .await;
-                match answered {
-                    Ok(super::PaneAnswer::NotPane) => {}
-                    Ok(super::PaneAnswer::Answered) => {
-                        // The accepted choice stays published while the report still
-                        // names the prompt, so refresh the row with its retry state.
-                        state.runtime.bump_projection();
-                        return StatusCode::NO_CONTENT.into_response();
-                    }
-                    Ok(super::PaneAnswer::Gone(message)) => {
-                        return (
-                            StatusCode::NOT_FOUND,
-                            crate::daemon::ApiErrorCode::PendingTargetGone.header(),
-                            message.to_string(),
-                        )
-                            .into_response()
-                    }
-                    Ok(super::PaneAnswer::Unverifiable(message)) => {
-                        return (
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            crate::daemon::ApiErrorCode::ApprovalUnverifiable.header(),
-                            axum::Json(serde_json::json!({
-                                "error": "approval_unverifiable",
-                                "message": message,
-                            })),
-                        )
-                            .into_response()
-                    }
-                    Ok(super::PaneAnswer::WakeFailed(message)) => {
-                        // The decision is accepted but the pane still awaits its keys, so
-                        // the row now carries the accepted choice and its retry state.
-                        state.runtime.bump_projection();
-                        return (
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            crate::daemon::ApiErrorCode::ApprovalWakeFailed.header(),
-                            axum::Json(serde_json::json!({
-                                "error": "approval_wake_failed",
-                                "message": format!(
-                                    "the decision is recorded but the pane was not woken: {message}"
-                                ),
-                            })),
-                        )
-                            .into_response();
-                    }
-                    Ok(super::PaneAnswer::Refused(message)) => {
-                        return (
-                            StatusCode::CONFLICT,
-                            crate::daemon::ApiErrorCode::ApprovalRefused.header(),
-                            axum::Json(serde_json::json!({
-                                "error": "approval_refused",
-                                "message": message,
-                            })),
-                        )
-                            .into_response()
-                    }
-                    Err(error) => {
-                        tracing::error!(target: "http.api.acp", session = %id, %error,
-                            "pane approval task failed");
-                        return (StatusCode::INTERNAL_SERVER_ERROR, "pane approval failed")
-                            .into_response();
-                    }
-                }
-            }
+    // A pane runtime answers through its plugin transport.
+    match super::answer_pane_approval(&state, &id, &nonce_str, req.decision, req.option_id.clone())
+        .await
+    {
+        Ok(super::PaneAnswer::NotPane) => {}
+        Ok(super::PaneAnswer::Answered) => return StatusCode::NO_CONTENT.into_response(),
+        Ok(super::PaneAnswer::Gone(message)) => {
+            return (
+                StatusCode::NOT_FOUND,
+                crate::daemon::ApiErrorCode::PendingTargetGone.header(),
+                message.to_string(),
+            )
+                .into_response()
+        }
+        Ok(super::PaneAnswer::Unverifiable(message)) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                crate::daemon::ApiErrorCode::ApprovalUnverifiable.header(),
+                axum::Json(serde_json::json!({
+                    "error": "approval_unverifiable",
+                    "message": message,
+                })),
+            )
+                .into_response()
+        }
+        Ok(super::PaneAnswer::WakeFailed(message)) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                crate::daemon::ApiErrorCode::ApprovalWakeFailed.header(),
+                axum::Json(serde_json::json!({
+                    "error": "approval_wake_failed",
+                    "message": message,
+                })),
+            )
+                .into_response()
+        }
+        Ok(super::PaneAnswer::Refused(message)) => {
+            return (
+                StatusCode::CONFLICT,
+                crate::daemon::ApiErrorCode::ApprovalRefused.header(),
+                axum::Json(serde_json::json!({
+                    "error": "approval_refused",
+                    "message": message,
+                })),
+            )
+                .into_response()
+        }
+        Err(super::PaneDispatchError::Blocked(blocked)) => {
+            return crate::server::api::start_blocked_response(blocked)
+        }
+        Err(super::PaneDispatchError::Task(error)) => {
+            tracing::error!(target: "http.api.acp", session = %id, %error,
+                "pane approval task failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "pane approval failed").into_response();
         }
     }
     let nonce = Nonce(nonce_str.clone());
@@ -1271,4 +1240,4 @@ pub async fn resolve_elicitation(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

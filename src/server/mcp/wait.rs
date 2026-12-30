@@ -13,8 +13,12 @@ use super::control::{not_found, transcript_page};
 use super::{caller_session_id, read_only_refusal, scoped_caller_id, tool_error, McpServer};
 use crate::acp::acp_client::AcpError;
 use crate::acp::approvals::{ApprovalDecision, ApprovalOption, Nonce};
+use crate::acp::protocol::ApprovalDecisionWire;
 use crate::acp::supervisor::SupervisorError;
 use crate::server::api::sessions::settleable_approvals;
+use crate::server::api::{
+    answer_pane_approval, pane_published_approval, PaneAnswer, PaneDispatchError,
+};
 use crate::server::push::StatusChange;
 use crate::session::{Status, View};
 use rmcp::service::{RequestContext, RoleServer};
@@ -103,6 +107,10 @@ pub(super) struct PendingApproval {
     /// The options are a list of answers, so `approve` must name one with `option`.
     choice: bool,
     options: Vec<ApprovalOption>,
+    /// Terminal session: the decision already sent while the prompt stays up. `approve`
+    /// takes only this one again, as a retry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accepted_decision: Option<Decision>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -115,7 +123,7 @@ pub(super) struct SessionParams {
     session_id: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum Decision {
     /// Allow this call once.
@@ -138,6 +146,8 @@ pub(super) struct ApproveParams {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub(super) struct Approved {
+    /// Terminal session: the reply was written and the wake keys reached the pane,
+    /// not confirmation that the provider consumed it.
     approved: bool,
 }
 
@@ -225,8 +235,8 @@ impl McpServer {
     }
 
     #[rmcp::tool(
-        description = "A structured session's pending approvals, to settle with `approve`. \
-            Always empty for a terminal session."
+        description = "A session's pending approvals, to settle with `approve`. A terminal \
+            session lists the one its agent plugin reports, with the prompt in `tool_name`."
     )]
     async fn list_approvals(
         &self,
@@ -240,7 +250,7 @@ impl McpServer {
     }
 
     #[rmcp::tool(
-        description = "Settle a structured session's pending approval by its nonce: `allow` once, \
+        description = "Settle a session's pending approval by its nonce: `allow` once, \
             `always` (allow and remember), `deny`, or `option` with an `option_id`. An approval \
             whose `choice` is true takes only `option`."
     )]
@@ -252,22 +262,45 @@ impl McpServer {
             return Err(refusal);
         }
         let id = params.session_id;
-        match self.view_of(&id).await {
-            None => return Err(not_found(&id)),
-            Some(View::Terminal) => {
-                return Err(tool_error(
+        let view = self.view_of(&id).await.ok_or_else(|| not_found(&id))?;
+        if view == View::Terminal {
+            let decision = match params.decision {
+                Decision::Allow => ApprovalDecisionWire::Allow,
+                Decision::Always => ApprovalDecisionWire::AllowAlways,
+                Decision::Deny => ApprovalDecisionWire::Deny,
+                Decision::Option => return Err(tool_error(
                     "invalid_request",
-                    "A terminal session has no approvals to settle",
-                ))
-            }
-            Some(View::Structured) => {}
-        }
-        let unknown = || {
-            tool_error(
-                "not_found",
-                format!("No pending approval {} on session {id}", params.nonce),
+                    "A terminal session's approval has no options: pass `allow`, `always` or `deny`",
+                )),
+            };
+            return match answer_pane_approval(
+                &self.state,
+                &id,
+                &params.nonce,
+                decision,
+                params.option_id,
             )
-        };
+            .await
+            {
+                Ok(PaneAnswer::Answered) => Ok(Json(Approved { approved: true })),
+                Ok(PaneAnswer::NotPane) => Err(no_approval(&id, &params.nonce)),
+                Ok(PaneAnswer::Gone(message)) => Err(tool_error("not_found", message)),
+                Ok(PaneAnswer::Unverifiable(message)) => {
+                    Err(tool_error("approval_unverifiable", message))
+                }
+                Ok(PaneAnswer::Refused(message)) => Err(tool_error("approval_refused", message)),
+                Ok(PaneAnswer::WakeFailed(message)) => {
+                    Err(tool_error("approval_wake_failed", message))
+                }
+                Err(PaneDispatchError::Blocked(blocked)) => {
+                    Err(tool_error(blocked.code(), blocked.to_string()))
+                }
+                Err(PaneDispatchError::Task(error)) => {
+                    Err(tool_error("internal", error.to_string()))
+                }
+            };
+        }
+        let unknown = || no_approval(&id, &params.nonce);
         let approval = self
             .state
             .acp_event_store
@@ -392,9 +425,38 @@ impl McpServer {
         }
     }
 
+    /// The prompt a pane Session's plugin reports, as the Session row publishes it.
+    async fn pane_approvals(&self, id: &str) -> Vec<PendingApproval> {
+        let Some(instance) = crate::server::api::find_instance(&self.state, id)
+            .await
+            .filter(|i| !i.is_archived() && !i.is_trashed())
+        else {
+            return Vec::new();
+        };
+        pane_published_approval(&instance, &self.state.pane_approvals)
+            .map(|approval| PendingApproval {
+                nonce: approval.nonce,
+                tool_name: approval.tool_name,
+                summary: approval.target,
+                destructive: approval.destructive,
+                choice: approval.choice,
+                options: Vec::new(),
+                accepted_decision: approval.accepted_decision.and_then(|sent| {
+                    match sent.as_str() {
+                        "Allow" => Some(Decision::Allow),
+                        "AllowAlways" => Some(Decision::Always),
+                        "Deny" => Some(Decision::Deny),
+                        _ => None,
+                    }
+                }),
+            })
+            .into_iter()
+            .collect()
+    }
+
     async fn pending_approvals(&self, id: &str, view: View) -> Vec<PendingApproval> {
         if view != View::Structured {
-            return Vec::new();
+            return self.pane_approvals(id).await;
         }
         let worker = self.state.acp_supervisor.worker_state(id).await;
         settleable_approvals(&self.state, id, worker)
@@ -415,10 +477,18 @@ impl McpServer {
                     destructive: approval.destructive,
                     choice: approval.choice,
                     options: approval.options,
+                    accepted_decision: None,
                 }
             })
             .collect()
     }
+}
+
+fn no_approval(id: &str, nonce: &str) -> CallToolResult {
+    tool_error(
+        "not_found",
+        format!("No pending approval {nonce} on session {id}"),
+    )
 }
 
 fn wait_timeout(timeout_s: Option<u64>) -> Duration {

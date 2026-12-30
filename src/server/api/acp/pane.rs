@@ -18,7 +18,8 @@ use aoe_plugin_api::agent_integration::{
 use crate::acp::protocol::ApprovalDecisionWire;
 use crate::daemon::PendingApproval;
 use crate::plugin::agent_integration::{self, PANE_NONCE_PREFIX};
-use crate::session::Instance;
+use crate::server::AppState;
+use crate::session::{Instance, StartBlocked};
 
 /// What the Daemon did with an answer posted to the approval endpoint.
 pub(crate) enum PaneAnswer {
@@ -285,6 +286,58 @@ pub(crate) fn published(instance: &Instance, approvals: &PaneApprovals) -> Optio
         choice: false,
         accepted_decision,
         retry,
+    })
+}
+
+/// Why an answer never reached the broker.
+pub(crate) enum PaneDispatchError {
+    Blocked(StartBlocked),
+    Task(tokio::task::JoinError),
+}
+
+/// [`resolve`] for the Session `id` the Daemon serves, `NotPane` when it is structured or gone.
+///
+/// The nonce's prefix decides which broker owns the answer. Only the pane route takes the
+/// Session's instance lock, held across the answer so a restart cannot swap the launch
+/// mid-delivery. A worker approval must not wait behind a same-Session adapter install,
+/// which holds that lock for up to 180 s while the native request's deadline is 15 s.
+pub(crate) async fn answer(
+    state: &Arc<AppState>,
+    id: &str,
+    nonce: &str,
+    decision: ApprovalDecisionWire,
+    option_id: Option<String>,
+) -> Result<PaneAnswer, PaneDispatchError> {
+    if !nonce.starts_with(PANE_NONCE_PREFIX) {
+        return Ok(PaneAnswer::NotPane);
+    }
+    let instance_guard = state.instance_lock(id).await.lock_owned().await;
+    let Some(instance) = crate::server::api::find_instance(state, id)
+        .await
+        .filter(|instance| !instance.is_structured())
+    else {
+        return Ok(PaneAnswer::NotPane);
+    };
+    instance
+        .ensure_startable()
+        .map_err(PaneDispatchError::Blocked)?;
+    let approvals = state.pane_approvals.clone();
+    let nonce = nonce.to_string();
+    let answer = tokio::task::spawn_blocking(move || {
+        let _instance_guard = instance_guard;
+        resolve(&instance, &approvals, &nonce, decision, option_id)
+    })
+    .await
+    .map_err(PaneDispatchError::Task)?;
+    // Either way the decision is accepted, so the row now carries it and its retry state.
+    if matches!(answer, PaneAnswer::Answered | PaneAnswer::WakeFailed(_)) {
+        state.runtime.bump_projection();
+    }
+    Ok(match answer {
+        PaneAnswer::WakeFailed(error) => PaneAnswer::WakeFailed(format!(
+            "the decision is recorded but the pane was not woken: {error}"
+        )),
+        answer => answer,
     })
 }
 

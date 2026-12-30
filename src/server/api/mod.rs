@@ -36,7 +36,8 @@ pub(crate) mod suggestions_tests;
 pub(crate) mod system;
 mod telemetry;
 
-pub(crate) use acp::PaneApprovals;
+#[cfg(test)]
+pub(crate) use acp::PaneApprovalFixture;
 pub use acp::{
     acp_attachment, acp_cancel, acp_cancel_subagent, acp_cancel_turn, acp_context_primer,
     acp_disable, acp_enable, acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments,
@@ -50,6 +51,9 @@ pub(crate) use acp::{
     admit_startup_error, publish_startup_error_if_current,
     publish_startup_error_with_cause_if_current, recover_pending_terminal_handoffs,
     HandoffRecovery,
+};
+pub(crate) use acp::{
+    answer_pane_approval, pane_published_approval, PaneAnswer, PaneApprovals, PaneDispatchError,
 };
 pub(crate) use acp::{structured_spawn_error_message, MAX_ATTACHMENTS, MAX_TOTAL_ATTACHMENT_BYTES};
 
