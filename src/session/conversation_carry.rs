@@ -12,7 +12,7 @@
 //! its transcripts sit. A different agent cannot read them, and `Instance::swap_tool`
 //! parks the outgoing ids for it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Seek};
@@ -20,7 +20,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use aoe_plugin_api::agent_integration::{AgentStoreDeclaration, TranscriptLayout};
@@ -75,9 +76,10 @@ exec 3<"$best" || exit 1
 kill $! 2>/dev/null
 trap - TERM
 [ -f /proc/self/fd/3 ] && [ "$(readlink /proc/self/fd/3)" = "$best" ] || exit 11
+modified=$(stat -L -c %Y /proc/self/fd/3) || exit 1
 size=$(stat -L -c %s /proc/self/fd/3) || exit 1
 [ "$size" -le "$max" ] || exit 12
-printf '\0%s\0%s\0' "${best#"$root"/}" "$size" >&2
+printf '\0%s\0%s\0%s\0' "${best#"$root"/}" "$size" "$modified" >&2
 exec head -c "$size" <&3
 "#;
 
@@ -1199,18 +1201,7 @@ fn relocate_known_bindings(
             continue;
         }
         let execution = binding.execution.as_ref().expect("known execution");
-        anyhow::ensure!(
-            execution.filesystem == "host" && execution.stores.len() == 1,
-            "conversation carry requires one host-accessible store"
-        );
-        anyhow::ensure!(
-            destination.stores.len() == 1,
-            "the incoming launch records no conversation store"
-        );
-        anyhow::ensure!(
-            Instance::execution_matches_destination(execution, destination),
-            "incoming execution context differs from the attested destination"
-        );
+        ensure_relocatable(execution, destination)?;
     }
     let mut relocated = false;
     for binding in bindings.iter_mut().flatten() {
@@ -1262,6 +1253,22 @@ fn relocate_known_bindings(
     Ok(relocated)
 }
 
+fn ensure_relocatable(execution: &ExecutionBinding, destination: &ExecutionBinding) -> Result<()> {
+    anyhow::ensure!(
+        execution.filesystem == "host" && execution.stores.len() == 1,
+        "conversation carry requires one host-accessible store"
+    );
+    anyhow::ensure!(
+        destination.stores.len() == 1,
+        "the incoming launch records no conversation store"
+    );
+    anyhow::ensure!(
+        Instance::execution_matches_destination(execution, destination),
+        "incoming execution context differs from the attested destination"
+    );
+    Ok(())
+}
+
 /// Put a terminal fork's parent conversation on the store the child launches
 /// on. The fork resumes the parent's id there, and the child's binding is
 /// recorded from that launch, so a parent bound to another account's store
@@ -1269,28 +1276,10 @@ fn relocate_known_bindings(
 /// launch cannot be attested as a host one of the parent's agent carries nothing:
 /// the launch resolves the same execution and refuses it with its own message.
 pub(crate) fn carry_fork_parent(instance: &mut Instance) -> Result<()> {
-    let mut binding = [instance.resume_binding.clone()];
-    let parent = binding[0]
-        .as_ref()
-        .filter(|binding| binding.is_known())
-        .and_then(|binding| binding.execution.as_ref())
-        .and_then(|execution| {
-            Some((
-                execution.agent.clone(),
-                transcript_layout(&execution.agent)?,
-            ))
-        });
-    let Some((parent_agent, layout)) = parent else {
+    let Some((destination, layout)) = fork_parent_destination(instance) else {
         return Ok(());
     };
-    let destination = match instance.attested_carry_destination() {
-        Ok(destination) if destination.agent == parent_agent => destination,
-        Ok(_) => return Ok(()),
-        Err(error) => {
-            tracing::debug!(target: "session.store", error = %error, "fork child has no attestable destination; leaving the conversation to the launch checks");
-            return Ok(());
-        }
-    };
+    let mut binding = [instance.resume_binding.clone()];
     if relocate_known_bindings(&destination, &mut binding, layout)? {
         let [mut resume] = binding;
         if let Some(execution) = resume
@@ -1304,30 +1293,148 @@ pub(crate) fn carry_fork_parent(instance: &mut Instance) -> Result<()> {
     Ok(())
 }
 
-/// Why a sandboxed fork did not get its parent's conversation, in the user's words.
-#[derive(Debug, thiserror::Error)]
-enum ForkCopyRefusal {
-    #[error("This fork didn't start, because the source session's conversation id can't be used as a file name, so it wasn't copied into the sandbox. Delete this fork and start a new session.")]
+/// [`carry_fork_parent`] for a host child whose parent ran in a sandbox of `source_image`. It can
+/// wait on a container, so call it without the session identity lock.
+pub(crate) fn copy_sandboxed_fork_parent(
+    instance: &mut Instance,
+    source_image: &str,
+) -> Result<()> {
+    let Some((destination, layout)) = fork_parent_destination(instance) else {
+        return Ok(());
+    };
+    let relabel = selinux_relabel(instance);
+    let parent = instance.resume_binding.as_mut().expect("a fork parent");
+    let execution = parent.execution.as_mut().expect("known execution");
+    ensure_relocatable(execution, &destination)?;
+    let recorded = &execution.stores[0];
+    let source = recorded.canonicalize().unwrap_or_else(|_| recorded.clone());
+    let target = destination.stores[0].clone();
+    if source == target {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&target).context(ForkCopyRefusal::Failed)?;
+    copy_conversation(
+        &source,
+        &target,
+        layout,
+        &parent.session_id,
+        source_image,
+        relabel,
+        Existing::ReplaceOlder,
+    )?;
+    execution.stores[0] = target;
+    execution.exported_default_store = None;
+    Ok(())
+}
+
+/// Where the host launch of a terminal fork reads its known parent, and that agent's layout.
+fn fork_parent_destination(
+    instance: &Instance,
+) -> Option<(ExecutionBinding, TranscriptLayout<'static>)> {
+    let parent = instance
+        .resume_binding
+        .as_ref()
+        .filter(|binding| binding.is_known())?
+        .execution
+        .as_ref()?;
+    let layout = transcript_layout(&parent.agent)?;
+    match instance.attested_carry_destination() {
+        Ok(destination) => (destination.agent == parent.agent).then_some((destination, layout)),
+        Err(error) => {
+            tracing::debug!(target: "session.store", error = %error, "fork child has no attestable destination; leaving the conversation to the launch checks");
+            None
+        }
+    }
+}
+
+/// Why a fork did not get its parent's conversation, in the user's words. It reads as said of a
+/// fork that is kept; [`ForkCopyRefusal::not_created`] says it of one that never existed.
+#[derive(Debug)]
+pub enum ForkCopyRefusal {
     UnsafeId,
-    #[error("This fork didn't start, because the source session's conversation folder no longer exists. Delete this fork and fork a session that still has the conversation.")]
     StoreGone,
-    #[error("This fork didn't start, because the source session's sandbox has no file for this conversation. Delete this fork and fork a session that still has the conversation.")]
     Missing,
-    #[error("This fork didn't start, because the source session's conversation file is a link or not a regular file, so it wasn't copied. Delete this fork and start a new session.")]
     NotRegular,
-    #[error("This fork didn't start, because the source session's conversation is over the 2 GiB copy limit. Delete this fork and start a new session.")]
     TooBig,
-    #[error("This fork didn't start, because the source session's conversation has no complete line yet. The fork is kept, so start it again after the source session replies.")]
     NoCompleteLine,
-    #[error("This fork didn't start, because {0} couldn't read the source session's conversation. The fork is kept. Check that {0} is running and has the sandbox image, then start it again.")]
     Helper(&'static str),
-    #[error("This fork didn't start, because only the sandbox can read the source session's conversation, and AoE can't do that with {0}. Delete this fork and start a new session.")]
     NoHelper(&'static str),
-    #[error("This fork didn't start, because the source session's folder has ':' in its path, so its conversation can't be read. Delete this fork and start a new session.")]
     ColonInPath,
-    #[error("This fork didn't start, because the source session's conversation couldn't be copied. The fork is kept, so you can start it again.")]
     Failed,
 }
+
+impl ForkCopyRefusal {
+    fn cause(&self) -> String {
+        match self {
+            Self::UnsafeId => "the source session's conversation id can't be used as a file name, so it wasn't copied".into(),
+            Self::StoreGone => "the source session's conversation folder no longer exists".into(),
+            Self::Missing => "the source session's sandbox has no file for this conversation".into(),
+            Self::NotRegular => "the source session's conversation file is a link or not a regular file, so it wasn't copied".into(),
+            Self::TooBig => "the source session's conversation is over the 2 GiB copy limit".into(),
+            Self::NoCompleteLine => "the source session's conversation has no complete line yet".into(),
+            Self::Helper(runtime) => format!("{runtime} couldn't read the source session's conversation"),
+            Self::NoHelper(runtime) => format!("only the sandbox can read the source session's conversation, and AoE can't do that with {runtime}"),
+            Self::ColonInPath => "the source session's folder has ':' in its path, so its conversation can't be read".into(),
+            Self::Failed => "the source session's conversation couldn't be copied".into(),
+        }
+    }
+
+    /// What to do next, for a fork that is kept and for one that was not created.
+    fn advice(&self) -> (String, String) {
+        let (kept, not_created) = match self {
+            Self::StoreGone | Self::Missing => (
+                "Delete this fork and fork a session that still has the conversation.",
+                "Fork a session that still has the conversation.",
+            ),
+            Self::UnsafeId
+            | Self::NotRegular
+            | Self::TooBig
+            | Self::NoHelper(_)
+            | Self::ColonInPath => (
+                "Delete this fork and start a new session.",
+                "Start a new session instead.",
+            ),
+            Self::NoCompleteLine => (
+                "The fork is kept, so start it again after the source session replies.",
+                "Fork again after the source session replies.",
+            ),
+            Self::Helper(runtime) => {
+                let check =
+                    format!("Check that {runtime} is running and has the sandbox image, then");
+                return (
+                    format!("The fork is kept. {check} start it again."),
+                    format!("{check} fork again."),
+                );
+            }
+            Self::Failed => (
+                "The fork is kept, so you can start it again.",
+                "You can try the fork again.",
+            ),
+        };
+        (kept.into(), not_created.into())
+    }
+
+    pub fn not_created(&self) -> String {
+        format!(
+            "No session was created, because {}. {}",
+            self.cause(),
+            self.advice().1
+        )
+    }
+}
+
+impl std::fmt::Display for ForkCopyRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "This fork didn't start, because {}. {}",
+            self.cause(),
+            self.advice().0
+        )
+    }
+}
+
+impl std::error::Error for ForkCopyRefusal {}
 
 /// The native agent whose store a structured fork of the sandboxed `instance` reads or writes,
 /// and that store.
@@ -1344,11 +1451,58 @@ fn fork_store(instance: &Instance) -> Option<(&'static AgentDef<'static>, PathBu
     Some((agent, store))
 }
 
+const FORK_SOURCE_UNCHECKED: &str = "This fork wasn't created, because AoE couldn't check the source session's sandbox. The Daemon's log says why.";
+const FORK_SOURCE_RESETTING: &str = "This fork wasn't created, because the source session's conversation is waiting to be reset. Start the source session once, then fork it again.";
+
+fn ensure_fork_source_moved(source: &Instance) -> Result<(), &'static str> {
+    const NOT_MOVED: &str = "This fork wasn't created, because the source session's sandbox hasn't moved to its own folder yet. Stop the other sandboxed sessions of this agent, stop the Daemon (`aoe serve --stop`, or systemd or launchd if they run it), run `aoe migrate`, start the Daemon again, then fork again.";
+    let ready = crate::migrations::v033_isolate_sandbox_content::instance_ready(source)
+        .map_err(|error| {
+            tracing::warn!(target: "session.store", session = %source.id, error = %format_args!("{error:#}"), "could not check the fork source's store");
+            FORK_SOURCE_UNCHECKED
+        })?;
+    if ready {
+        Ok(())
+    } else {
+        Err(NOT_MOVED)
+    }
+}
+
+/// Why the sandboxed `source` can't get a sandboxed Terminal view fork that runs `tool` in
+/// `path`, or in a `new_folder` such as a worktree, in the user's words.
+pub fn terminal_fork_source_refusal(
+    source: &Instance,
+    tool: &str,
+    path: &Path,
+    new_folder: bool,
+) -> Result<(), &'static str> {
+    if source.tool != tool {
+        return Err("This fork wasn't created, because a fork of a sandboxed session runs that session's agent, and another one was picked. Pick the source session's agent and fork again.");
+    }
+    ensure_fork_source_moved(source)?;
+    let execution =
+        crate::session::fork::named_conversation_execution(source).ok_or(FORK_SOURCE_UNCHECKED)?;
+    if crate::migrations::v033_isolate_sandbox_content::terminal_reset_pending(
+        source,
+        &execution.agent,
+    ) {
+        return Err(FORK_SOURCE_RESETTING);
+    }
+    if execution.filesystem != "host" || execution.stores.len() != 1 {
+        return Err("This fork wasn't created, because the source session's conversation isn't stored on this machine, so AoE can't copy it. Start a new session instead.");
+    }
+    if new_folder {
+        return Err("This fork wasn't created, because the conversation belongs to the source session's folder, so this fork can't use a worktree or a scratch folder. Turn that off and fork again.");
+    }
+    if !Instance::paths_match(path, Path::new(&source.project_path), "host") {
+        return Err("This fork wasn't created, because the conversation belongs to the source session's folder, and this fork would start in another one. Fork it in the source session's folder.");
+    }
+    Ok(())
+}
+
 /// The store a structured fork of the sandboxed `source` copies from, or why it can't be forked,
 /// in the user's words.
 pub fn fork_source_store(source: &Instance) -> Result<PathBuf, &'static str> {
-    const NOT_MOVED: &str = "This fork wasn't created, because the source session's sandbox hasn't moved to its own folder yet. Stop the other sandboxed sessions of this agent, stop the Daemon (`aoe serve --stop`, or systemd or launchd if they run it), run `aoe migrate`, start the Daemon again, then fork again.";
-    const UNCHECKED: &str = "This fork wasn't created, because AoE couldn't check the source session's sandbox. The Daemon's log says why.";
     let profile = source.effective_profile();
     let agent_name = source.agent_name.as_deref();
     let path = source.repo_config_path();
@@ -1360,18 +1514,11 @@ pub fn fork_source_store(source: &Instance) -> Result<PathBuf, &'static str> {
     {
         return Err(reason);
     }
-    let ready = crate::migrations::v033_isolate_sandbox_content::instance_ready(source)
-        .map_err(|error| {
-            tracing::warn!(target: "session.store", session = %source.id, error = %format_args!("{error:#}"), "could not check the fork source's store");
-            UNCHECKED
-        })?;
-    if !ready {
-        return Err(NOT_MOVED);
-    }
-    let (agent, store) = fork_store(source).ok_or(UNCHECKED)?;
+    ensure_fork_source_moved(source)?;
+    let (agent, store) = fork_store(source).ok_or(FORK_SOURCE_UNCHECKED)?;
     if crate::migrations::v033_isolate_sandbox_content::structured_reset_pending(source, agent.name)
     {
-        return Err("This fork wasn't created, because the source session's conversation is waiting to be reset. Start the source session once, then fork it again.");
+        return Err(FORK_SOURCE_RESETTING);
     }
     Ok(store)
 }
@@ -1383,8 +1530,61 @@ pub fn copy_fork_conversation(
     child: &Instance,
     session_id: &str,
 ) -> Result<()> {
-    try_copy_fork_conversation(source_store, child, session_id).map_err(|error| {
-        if error.downcast_ref::<ForkCopyRefusal>().is_some() {
+    let (layout, child_store, image) = (|| -> Result<_> {
+        let (agent, store) = fork_store(child).context("the fork has no sandbox store")?;
+        let layout = agent
+            .native_store
+            .and_then(AgentStoreDeclaration::transcript_layout)
+            .context("the fork's agent names no conversation file")?;
+        let sandbox = child
+            .sandbox_info
+            .as_ref()
+            .context("the fork has no sandbox")?;
+        Ok((layout, store, &sandbox.image))
+    })()
+    .context(ForkCopyRefusal::Failed)?;
+    copy_conversation(
+        source_store,
+        &child_store,
+        layout,
+        session_id,
+        image,
+        selinux_relabel(child),
+        Existing::Keep,
+    )
+}
+
+/// What a copy does with a file its destination already has for the conversation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Existing {
+    Keep,
+    /// For a store that outlives the fork, where an earlier fork left its copy.
+    ReplaceOlder,
+}
+
+/// Put the newest file `layout` names for `session_id` in `source_store` at the same path in
+/// `target_store`, up to its last complete line. A source AoE is denied is read by a container
+/// of `helper_image`.
+pub(crate) fn copy_conversation(
+    source_store: &Path,
+    target_store: &Path,
+    layout: TranscriptLayout,
+    session_id: &str,
+    helper_image: &str,
+    relabel: bool,
+    existing: Existing,
+) -> Result<()> {
+    try_copy_conversation(
+        source_store,
+        target_store,
+        layout,
+        session_id,
+        helper_image,
+        relabel,
+        existing,
+    )
+    .map_err(|error| {
+        if error.is::<ForkCopyRefusal>() {
             error
         } else {
             error.context(ForkCopyRefusal::Failed)
@@ -1392,43 +1592,70 @@ pub fn copy_fork_conversation(
     })
 }
 
-fn try_copy_fork_conversation(
+pub(crate) fn selinux_relabel(instance: &Instance) -> bool {
+    resolve_config_or_warn(&instance.effective_profile())
+        .sandbox
+        .selinux_relabel
+}
+
+fn try_copy_conversation(
     source_store: &Path,
-    child: &Instance,
+    target_store: &Path,
+    layout: TranscriptLayout,
     session_id: &str,
+    helper_image: &str,
+    relabel: bool,
+    existing: Existing,
 ) -> Result<()> {
     // The id names a file, and an ACP id can be any string.
     anyhow::ensure!(is_valid_session_id(session_id), ForkCopyRefusal::UnsafeId);
-    let (agent, child_store) = fork_store(child).context("the fork has no sandbox store")?;
-    let layout = agent
-        .native_store
-        .and_then(AgentStoreDeclaration::transcript_layout)
-        .context("the fork's agent names no conversation file")?;
-    let target = AnchoredDir::open(&child_store)?;
-    let (kept, _) = transcripts_by_id(layout, &target, session_id)?;
-    // A lookup that can't tell is left to the publish below, which never replaces.
-    if !regular_transcripts(kept).0.is_empty() {
-        return Ok(());
+    let target = AnchoredDir::open(target_store)?;
+    if existing == Existing::Keep {
+        let (kept, _) = transcripts_by_id(layout, &target, session_id)?;
+        // A lookup that can't tell is left to the publish below, which then never replaces.
+        if !regular_transcripts(kept).0.is_empty() {
+            return Ok(());
+        }
     }
 
-    let (relative, file, len) = match read_directly(source_store, layout, session_id) {
-        Err(error) if is_errno(&error, &[Errno::EACCES, Errno::EPERM]) => {
-            read_through_helper(source_store, child, &child_store, layout, session_id)?
-        }
+    let SourceFile {
+        relative,
+        file,
+        len,
+        modified,
+    } = match read_directly(source_store, layout, session_id) {
+        Err(error) if is_errno(&error, &[Errno::EACCES, Errno::EPERM]) => read_through_helper(
+            source_store,
+            helper_image,
+            relabel,
+            target_store,
+            layout,
+            session_id,
+        )?,
         read => read?,
     };
     anyhow::ensure!(len <= TRANSCRIPT_MAX_BYTES as u64, ForkCopyRefusal::TooBig);
     let mut lines = complete_lines(file, len)?;
-    if let Some(folder) = relative.parent() {
-        target.ensure_dir(folder)?;
-    }
-    let published = target.publish_file(
-        &relative,
-        &mut std::io::BufReader::with_capacity(1 << 20, &mut lines),
-        std::fs::Permissions::from_mode(0o600),
-        false,
-        None,
-    )?;
+    let published = match existing {
+        Existing::Keep => {
+            if let Some(folder) = relative.parent() {
+                target.ensure_dir(folder)?;
+            }
+            target.publish_file(
+                &relative,
+                &mut std::io::BufReader::with_capacity(1 << 20, &mut lines),
+                std::fs::Permissions::from_mode(0o600),
+                false,
+                None,
+            )?
+        }
+        Existing::ReplaceOlder => {
+            let time = CopyTime::Source {
+                len: lines.0.limit(),
+            };
+            publish_newer(&target, &relative, &mut lines, Some(modified), time)?
+        }
+    };
     anyhow::ensure!(published, "the fork's store already has {relative:?}");
     Ok(())
 }
@@ -1439,13 +1666,18 @@ fn is_errno(error: &anyhow::Error, any: &[Errno]) -> bool {
         .is_some_and(|errno| any.contains(errno))
 }
 
-/// The newest regular file `layout` names for `session_id` in `store`, with its path there
-/// and its size when opened. No link below `store` is followed.
-fn read_directly(
-    store: &Path,
-    layout: TranscriptLayout,
-    session_id: &str,
-) -> Result<(PathBuf, File, u64)> {
+/// A conversation file as it was when opened.
+struct SourceFile {
+    /// Its path in the store.
+    relative: PathBuf,
+    file: File,
+    len: u64,
+    modified: std::time::SystemTime,
+}
+
+/// The newest regular file `layout` names for `session_id` in `store`. No link below `store` is
+/// followed.
+fn read_directly(store: &Path, layout: TranscriptLayout, session_id: &str) -> Result<SourceFile> {
     let root = match AnchoredDir::open(store) {
         Err(error) if is_errno(&error, &[Errno::ENOENT]) => {
             return Err(error.context(ForkCopyRefusal::StoreGone))
@@ -1472,7 +1704,7 @@ fn read_directly(
             Err(error) => return Err(error),
         }
     }
-    let Some((_, relative, file)) = newest else {
+    let Some((modified, relative, file)) = newest else {
         anyhow::bail!(if irregular {
             ForkCopyRefusal::NotRegular
         } else {
@@ -1480,18 +1712,24 @@ fn read_directly(
         });
     };
     let len = file.metadata()?.len();
-    Ok((relative, file, len))
+    Ok(SourceFile {
+        relative,
+        file,
+        len,
+        modified,
+    })
 }
 
 /// [`read_directly`] for a store AoE is denied: a one-shot container finds and reads the file
 /// as root, into an unnamed file beside the copy's destination.
 fn read_through_helper(
     store: &Path,
-    child: &Instance,
-    child_store: &Path,
+    image: &str,
+    relabel: bool,
+    target_store: &Path,
     layout: TranscriptLayout,
     session_id: &str,
-) -> Result<(PathBuf, File, u64)> {
+) -> Result<SourceFile> {
     let runtime = crate::containers::get_container_runtime();
     let runtime_name = runtime.display_name();
     anyhow::ensure!(
@@ -1502,16 +1740,8 @@ fn read_through_helper(
         !store.as_os_str().as_bytes().contains(&b':'),
         ForkCopyRefusal::ColonInPath
     );
-    let image = &child
-        .sandbox_info
-        .as_ref()
-        .context("the fork has no sandbox")?
-        .image;
     anyhow::ensure!(!image.starts_with('-'), "invalid sandbox image {image:?}");
-    let relabel = resolve_config_or_warn(&child.effective_profile())
-        .sandbox
-        .selinux_relabel
-        && runtime.base.supports_selinux_relabel;
+    let relabel = relabel && runtime.base.supports_selinux_relabel;
     let mut mount = store.as_os_str().to_os_string();
     mount.push(format!(
         ":{HELPER_MOUNT}:ro{}",
@@ -1521,7 +1751,7 @@ fn read_through_helper(
     let leaf = transcript_name(layout, session_id)?;
     let name = format!("aoe-fork-copy-{}", uuid::Uuid::new_v4().simple());
 
-    let mut content = tempfile::tempfile_in(child_store)?;
+    let mut content = tempfile::tempfile_in(target_store)?;
     let mut report = tempfile::tempfile()?;
     let mut helper = runtime
         .base
@@ -1580,9 +1810,18 @@ fn read_through_helper(
         .context("the fork helper reported no path the layout names")?
         .to_path_buf();
     // The size before the read, so a file cut during it is refused like a direct read's.
-    let len = std::str::from_utf8(reported.next().unwrap_or_default())?.parse()?;
+    let mut number = || -> Result<u64> {
+        Ok(std::str::from_utf8(reported.next().unwrap_or_default())?.parse()?)
+    };
+    let len = number()?;
+    let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(number()?);
     content.rewind()?;
-    Ok((relative, content, len))
+    Ok(SourceFile {
+        relative,
+        file: content,
+        len,
+        modified,
+    })
 }
 
 /// Fails when the file ends before the limit, so a file cut mid-copy is never published.
@@ -1759,14 +1998,79 @@ fn copy_file_confirmed(
         return Ok(false);
     };
     let incoming = source.regular_modified(relative)?;
+    publish_newer(target, relative, &mut reader, incoming, CopyTime::Now)
+}
+
+/// The modification time a copy gets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyTime {
+    Now,
+    /// The source's, read before the copy, so a source written during it still counts as newer.
+    /// `len` is the copy's length.
+    Source {
+        len: u64,
+    },
+}
+
+/// Whether a copy of `len` bytes modified at `modified` is newer than the `existing` one.
+/// The helper reports whole seconds, and conversations only grow, so a tie goes to the longer.
+fn is_newer_copy(modified: SystemTime, len: u64, existing: SystemTime, existing_len: u64) -> bool {
+    let since_epoch = |time: SystemTime| {
+        time.duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+    };
+    let (modified, existing) = (since_epoch(modified), since_epoch(existing));
+    let order = if modified.subsec_nanos() == 0 || existing.subsec_nanos() == 0 {
+        modified.as_secs().cmp(&existing.as_secs())
+    } else {
+        modified.cmp(&existing)
+    };
+    order.then(len.cmp(&existing_len)).is_gt()
+}
+
+/// The lock for one conversation in one store, whose copies share a staging name.
+fn publishing_lock(target: &AnchoredDir, relative: &Path) -> Result<Arc<Mutex<()>>> {
+    type Key = ((nix::libc::dev_t, nix::libc::ino_t), PathBuf);
+    static LOCKS: LazyLock<Mutex<HashMap<Key, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+    let key = (target.identity()?, relative.to_path_buf());
+    let mut locks = LOCKS.lock().unwrap_or_else(PoisonError::into_inner);
+    locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+    Ok(locks.entry(key).or_default().clone())
+}
+
+/// Publish `reader` as `relative` unless `target` has a copy that `incoming` doesn't show to be
+/// older, and report whether a readable conversation is there afterward.
+fn publish_newer(
+    target: &AnchoredDir,
+    relative: &Path,
+    reader: &mut impl Read,
+    incoming: Option<std::time::SystemTime>,
+    time: CopyTime,
+) -> Result<bool> {
+    let publishing = publishing_lock(target, relative)?;
+    let _publishing = publishing.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(parent) = relative.parent() {
         target.ensure_dir(parent)?;
     }
-    let replace = match (target.regular_modified(relative)?, incoming) {
+    let existing = match target.open_regular(relative, usize::MAX)? {
+        Some(file) => {
+            let metadata = file.metadata()?;
+            Some((metadata.modified()?, metadata.len()))
+        }
+        None => None,
+    };
+    let replace = match (existing, incoming) {
         // Nothing there, or nothing readable there: publish without replacing,
         // so a writer that lands one first keeps it.
         (None, _) => None,
-        (Some(existing), Some(incoming)) if incoming > existing => Some(existing),
+        (Some((existing, existing_len)), Some(incoming))
+            if match time {
+                CopyTime::Now => incoming > existing,
+                CopyTime::Source { len } => is_newer_copy(incoming, len, existing, existing_len),
+            } =>
+        {
+            Some(existing)
+        }
         // Current, or two timestamps that cannot be ordered. Either way the
         // destination is not provably stale, so leave it.
         (Some(_), _) => return Ok(target.regular_exists(relative)),
@@ -1778,8 +2082,12 @@ fn copy_file_confirmed(
     let Some(mut writer) = target.create_new_regular(&staging)? else {
         return Ok(false);
     };
-    let copied = std::io::copy(&mut reader, &mut writer)
-        .and_then(|_| writer.sync_all())
+    let copied = std::io::copy(reader, &mut writer)
+        .and_then(|_| match (time, incoming) {
+            (CopyTime::Source { .. }, Some(incoming)) => writer.set_modified(incoming),
+            _ => Ok(()),
+        })
+        .and_then(|()| writer.sync_all())
         .map_err(anyhow::Error::from)
         .and_then(|()| target.publish_staged(&staging, relative, replace));
     match copied {
@@ -2178,6 +2486,101 @@ esac
             wrong.extend(stuck_helper_problem(bin, argv.as_deref().unwrap_or("")));
         }
         wrong
+    }
+
+    /// The host's store keeps the copy an earlier fork left, unlike a new sandbox's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::serial]
+    fn a_later_host_fork_gets_what_its_sandboxed_source_wrote_since() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let _app = crate::session::test_support::isolate_app_dir();
+        let bin = tempfile::tempdir().unwrap();
+        use crate::session::test_support::install_login_shell_path_command as install;
+        let _docker = install(bin.path(), "docker", FAKE_DOCKER);
+        let _claude = install(bin.path(), "claude", "#!/bin/sh\nexit 1\n");
+        let project = bin.path().canonicalize().unwrap();
+        let source = project.join("source");
+        let mut child = Instance::new("fork", project.to_str().unwrap());
+        child.tool = "claude".into();
+        let destination = child.attested_carry_destination().unwrap();
+        let mut parent = ConversationBinding::unknown(FORK_SID);
+        parent.provenance = crate::session::ConversationProvenance::Observed;
+        parent.execution = Some(ExecutionBinding {
+            stores: vec![source.clone()],
+            ..destination.clone()
+        });
+        child.resume_intent = crate::session::ResumeIntent::Fork {
+            from: FORK_SID.into(),
+        };
+        child.resume_binding = Some(parent);
+        let copy = destination.stores[0].join(format!("projects/real/{FORK_SID}.jsonl"));
+        let fork_reads = |locked: bool| {
+            let _restore = locked.then(|| lock(&bin.path().join("bin"), source.join("projects")));
+            let mut fork = child.clone();
+            copy_sandboxed_fork_parent(&mut fork, "aoe-sandbox:test")
+                .unwrap_or_else(|error| panic!("{error:#}"));
+            let execution = fork.resume_binding.unwrap().execution.unwrap();
+            assert_eq!(execution.stores, destination.stores);
+            std::fs::read_to_string(&copy).unwrap()
+        };
+
+        // Written before the first copy is made, as during it. The first forks run together.
+        set_age(&seed_transcript(&source, "real", FORK_SID, "a\n"), 3600);
+        let layout = transcript_layout("claude").unwrap();
+        let store = &destination.stores[0];
+        std::fs::create_dir_all(store).unwrap();
+        let first = || {
+            let existing = Existing::ReplaceOlder;
+            copy_conversation(&source, store, layout, FORK_SID, "none", false, existing)
+        };
+        std::thread::scope(|scope| {
+            let forks: Vec<_> = (0..8).map(|_| scope.spawn(first)).collect();
+            for fork in forks {
+                fork.join().unwrap().unwrap();
+            }
+        });
+        assert_eq!(fork_reads(false), "a\n");
+        for (locked, written, age, read) in [
+            (false, "a\nb\n{\"cut", 1800, "a\nb\n"),
+            (true, "a\nb\nc\n{\"cut", 900, "a\nb\nc\n"),
+            (true, "a\nb\nc\nd\n", 600, "a\nb\nc\nd\n"),
+        ] {
+            set_age(&seed_transcript(&source, "real", FORK_SID, written), age);
+            assert_eq!(fork_reads(locked), read, "locked: {locked}");
+        }
+
+        std::fs::write(&copy, "continued on the host\n").unwrap();
+        assert_eq!(fork_reads(true), "continued on the host\n");
+    }
+
+    #[test]
+    fn a_copy_in_the_same_second_keeps_the_longer_conversation() {
+        let relative = Path::new("projects/real/sid.jsonl");
+        for (case, copied, copied_ms, incoming, incoming_ms, kept) in [
+            ("older snapshot last", "a\nb\n", 5000, "a\n", 5000, "a\nb\n"),
+            ("newer snapshot last", "a\n", 5000, "a\nb\n", 5000, "a\nb\n"),
+            ("direct, then helper", "a\n", 5100, "a\nb\n", 5000, "a\nb\n"),
+            ("host turn, then direct", "h\n", 5900, "a\nb\n", 5100, "h\n"),
+            ("host turn, same length", "h\n", 5000, "a\n", 5000, "h\n"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let target = AnchoredDir::open(&temp.path().canonicalize().unwrap()).unwrap();
+            for (body, ms) in [(copied, copied_ms), (incoming, incoming_ms)] {
+                let modified = std::time::UNIX_EPOCH + Duration::from_millis(ms);
+                let time = CopyTime::Source {
+                    len: body.len() as u64,
+                };
+                let mut reader = body.as_bytes();
+                let published =
+                    publish_newer(&target, relative, &mut reader, Some(modified), time).unwrap();
+                assert!(published, "{case}");
+            }
+            let read = std::fs::read_to_string(temp.path().join(relative)).unwrap();
+            assert_eq!(read, kept, "{case}");
+        }
     }
 
     #[test]

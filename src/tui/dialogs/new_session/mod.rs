@@ -397,8 +397,8 @@ pub struct NewSessionDialog {
     pub(super) confirm_create_dir: Option<bool>,
     /// A Structured view fork runs on the host although this path's sessions start sandboxed.
     fork_leaves_sandbox: bool,
-    /// A Structured view fork of a sandboxed session, which the Daemon sandboxes too.
-    fork_source_sandboxed: bool,
+    /// The agent of the sandboxed session this fork copies, whose sandbox it keeps.
+    fork_source_sandboxed: Option<String>,
     /// Inline confirm for that, with the Yes/No selection.
     pub(super) confirm_host_fork: Option<bool>,
     /// What would have launched when the user was last asked, or submitted.
@@ -925,7 +925,7 @@ impl NewSessionDialog {
             group_ghost: None,
             confirm_create_dir: None,
             fork_leaves_sandbox: false,
-            fork_source_sandboxed: false,
+            fork_source_sandboxed: None,
             confirm_host_fork: None,
             confirmed_launch: None,
             form_registry: crate::plugin::registry(),
@@ -1051,16 +1051,38 @@ impl NewSessionDialog {
         self.wanted = self.protections();
     }
 
-    /// Call after [`Self::set_fork_from`] for a sandboxed source of a Structured view fork.
+    /// Call after [`Self::set_fork_from`] for a sandboxed source whose sandbox the fork keeps.
     pub fn keep_fork_sandboxed(&mut self) {
-        self.fork_source_sandboxed = true;
-        self.fork_leaves_sandbox = false;
-        self.set_sandbox_enabled(true);
+        self.fork_source_sandboxed = Some(self.selected_tool().to_string());
+        self.leave_worktree_off_for_terminal_fork();
+        // Without a runtime the Sandbox row is hidden, so a Terminal view fork could never
+        // be turned back to the host.
+        if !self.terminal_fork() || self.docker_available {
+            self.fork_leaves_sandbox = false;
+            self.sandbox_dirty = true;
+            self.set_sandbox_enabled(true);
+        }
         self.wanted = self.protections();
     }
 
     pub fn set_fork_agent_name(&mut self, agent_name: Option<String>) {
         self.fork_agent_name = agent_name;
+    }
+
+    /// The conversation belongs to the source's folder, so the Daemon refuses this fork in a
+    /// worktree, which the config may turn on.
+    fn leave_worktree_off_for_terminal_fork(&mut self) {
+        if self.terminal_fork() {
+            self.worktree_enabled = false;
+            self.worktree_dirty = true;
+        }
+    }
+
+    /// The Daemon fills in the source's image and env here, and refuses a request with its own.
+    fn takes_source_sandbox(&self) -> bool {
+        self.terminal_fork()
+            && self.sandbox_enabled
+            && self.fork_source_sandboxed.as_deref() == Some(self.selected_tool())
     }
 
     /// A terminal fork resumes through the agent CLI; a structured child would
@@ -1167,7 +1189,8 @@ impl NewSessionDialog {
     fn protections(&self) -> [bool; 4] {
         let host_only = self.selected_tool_host_only();
         [
-            self.fork_source_sandboxed
+            // A Terminal view fork's sandbox can be turned off; a Structured one's cannot.
+            self.structured_fork() && self.fork_source_sandboxed.is_some()
                 || self.sandbox_enabled && (!host_only || self.sandbox_required),
             self.worktree_enabled && !self.scratch && !host_only,
             !(self.effective_yolo() || self.selected_tool_always_yolo()),
@@ -1719,7 +1742,8 @@ impl NewSessionDialog {
                 && !self.selected_tool_host_only();
         if self.structured_fork() {
             // With the sandbox required, the Daemon refuses a host fork and names the setting.
-            self.fork_leaves_sandbox = on && !self.sandbox_required && !self.fork_source_sandboxed;
+            self.fork_leaves_sandbox =
+                on && !self.sandbox_required && self.fork_source_sandboxed.is_none();
             return;
         }
         if on != self.sandbox_enabled {
@@ -2019,6 +2043,13 @@ impl NewSessionDialog {
         self.tool_dirty = false;
         self.worktree_dirty = false;
         self.sandbox_dirty = false;
+        if self.fork_source_sandboxed.is_some() && !self.selected_tool_host_only() {
+            if self.docker_available || !self.terminal_fork() {
+                self.sandbox_enabled = true;
+                self.sandbox_dirty = true;
+            }
+            self.leave_worktree_off_for_terminal_fork();
+        }
 
         self.sandbox_image = Input::new(config.sandbox.effective_image());
         self.prefill.image = config.sandbox.effective_image();
@@ -2150,7 +2181,7 @@ impl NewSessionDialog {
             group_ghost: None,
             confirm_create_dir: None,
             fork_leaves_sandbox: false,
-            fork_source_sandboxed: false,
+            fork_source_sandboxed: None,
             prefill: Prefill::default(),
             confirm_host_fork: None,
             confirmed_launch: None,
@@ -2265,7 +2296,7 @@ impl NewSessionDialog {
             group_ghost: None,
             confirm_create_dir: None,
             fork_leaves_sandbox: false,
-            fork_source_sandboxed: false,
+            fork_source_sandboxed: None,
             prefill: Prefill::default(),
             confirm_host_fork: None,
             confirmed_launch: None,
@@ -2676,7 +2707,10 @@ impl NewSessionDialog {
                 self.error_message = None;
                 return DialogResult::Continue;
             }
-            if self.focused_field == fields.sandbox && self.sandbox_enabled {
+            if self.focused_field == fields.sandbox
+                && self.sandbox_enabled
+                && !self.takes_source_sandbox()
+            {
                 self.refresh_inherited_sandbox_settings();
                 self.sandbox_config_mode = true;
                 self.sandbox_focused_field = 0;
@@ -3600,6 +3634,8 @@ impl NewSessionDialog {
             } else {
                 None
             };
+        let takes_source_sandbox = self.takes_source_sandbox();
+        let own_sandbox = self.sandbox_enabled && !takes_source_sandbox;
         DialogResult::Submit(NewSessionData {
             plugin_revision: None,
             profile: self.selected_profile().to_string(),
@@ -3624,15 +3660,19 @@ impl NewSessionDialog {
             },
             workspace: !self.scratch && self.worktree_enabled && self.workspace_effective(),
             sandbox: self.sandbox_enabled,
-            sandbox_image: self.sandbox_image.value().trim().to_string(),
+            sandbox_image: if takes_source_sandbox {
+                String::new()
+            } else {
+                self.sandbox_image.value().trim().to_string()
+            },
             yolo_mode: self.effective_yolo(),
             mcp_access: self.mcp_access,
-            extra_env: if self.sandbox_enabled && self.extra_env_overridden {
+            extra_env: if own_sandbox && self.extra_env_overridden {
                 self.extra_env.clone()
             } else {
                 Vec::new()
             },
-            hook_env: if self.sandbox_enabled {
+            hook_env: if own_sandbox {
                 self.hook_env.entries.clone()
             } else {
                 Vec::new()

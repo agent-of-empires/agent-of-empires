@@ -23,7 +23,12 @@ use crate::tui::components::set_prefixed_input_cursor_position;
 use crate::tui::home::bindings::{self, ActionId};
 use crate::tui::message_time::{self, MessageClock};
 use crate::tui::plugin_ui::tone_style;
+use crate::tui::session_state::SessionState;
 use crate::tui::styles::Theme;
+
+/// What a session's row starts with, unless the window is narrow.
+pub const JUMP_TO_SESSION: &str = "Jump to session: ";
+const NARROW_COLS: usize = 50;
 
 const SEARCH_PAUSE: Duration = Duration::from_millis(200);
 const SEARCH_MIN_CHARS: usize = 2;
@@ -116,6 +121,8 @@ pub struct PaletteCommand {
     pub keywords: Vec<&'static str>,
     /// Hotkey shown on the right, empty when unbound.
     pub hotkey: String,
+    /// What a session's row shows on the right instead.
+    pub state: Option<SessionState>,
     pub payload: PaletteAction,
 }
 
@@ -136,6 +143,7 @@ pub fn builtin_commands(strict_hotkeys: bool) -> Vec<PaletteCommand> {
                 group: meta.group,
                 keywords: meta.keywords.to_vec(),
                 hotkey: bindings::label(b.id, strict_hotkeys),
+                state: None,
                 payload: PaletteAction::Invoke(b.id),
             })
         })
@@ -147,6 +155,7 @@ pub fn builtin_commands(strict_hotkeys: bool) -> Vec<PaletteCommand> {
         group: PaletteGroup::Actions,
         keywords: vec!["open", "enter"],
         hotkey: "Enter".to_string(),
+        state: None,
         payload: PaletteAction::Activate,
     });
     cmds.push(PaletteCommand {
@@ -164,6 +173,7 @@ pub fn builtin_commands(strict_hotkeys: bool) -> Vec<PaletteCommand> {
             "interrupt",
         ],
         hotkey: "Tab".to_string(),
+        state: None,
         payload: PaletteAction::LiveSend,
     });
 
@@ -673,7 +683,9 @@ impl CommandPaletteDialog {
             last = Some(row);
             let selected = display_idx == self.selected;
             let row_lines = match row {
-                Row::Entry(entry) => vec![entry_line(&self.entries[entry], selected, width, theme)],
+                Row::Entry(entry) => {
+                    vec![self.entry_line(&self.entries[entry], selected, width, theme)]
+                }
                 Row::Hit(page, hit) => {
                     let found = self.answers[page].found();
                     let result = found.map(|found| &found.results[hit]);
@@ -746,6 +758,45 @@ impl CommandPaletteDialog {
         frame.render_widget(Paragraph::new(footer_left), chunks[3]);
     }
 
+    /// A command with its key, or a session with its state and the typed words marked. A title that
+    /// needs the room takes the place of the state's age.
+    fn entry_line(
+        &self,
+        cmd: &PaletteCommand,
+        selected: bool,
+        width: usize,
+        theme: &Theme,
+    ) -> Line<'static> {
+        let style = title_style(selected, theme);
+        let (title, right) = match &cmd.state {
+            Some(state) => {
+                let name = cmd.title.strip_prefix(JUMP_TO_SESSION);
+                let name = name.filter(|_| width < NARROW_COLS).unwrap_or(&cmd.title);
+                let mut text = self.with_age(Some(state.text), state.at);
+                // The mark before the title and the gap after it take two columns each.
+                if name.width() + text.width() + 4 > width {
+                    text = state.text.into();
+                }
+                (
+                    marked(name, self.query(), style),
+                    Span::styled(text, Style::default().fg(state.color(theme))),
+                )
+            }
+            None => (
+                vec![Span::styled(cmd.title.clone(), style)],
+                Span::styled(cmd.hotkey.clone(), Style::default().fg(theme.hint)),
+            ),
+        };
+        spread(vec![prefix(selected, theme)], title, right, width)
+    }
+
+    /// `state` and how long ago it began, as in `Idle · 3h`.
+    fn with_age(&self, state: Option<&str>, at: Option<Timestamp>) -> String {
+        let age = at.map(|at| message_time::age(&self.clock.zone(), at, Timestamp::now()));
+        let parts: Vec<&str> = state.into_iter().chain(age.as_deref()).collect();
+        parts.join(" · ")
+    }
+
     /// The title with its state and age, and below it the matching text with where it is from.
     fn hit_lines(
         &self,
@@ -756,17 +807,14 @@ impl CommandPaletteDialog {
     ) -> Vec<Line<'static>> {
         let dimmed = Style::default().fg(theme.dimmed);
         let tone = result.status.as_ref().and_then(|status| status.tone);
-        let age = result
-            .at
-            .map(|at| message_time::age(&self.clock.zone(), at, Timestamp::now()));
-        let status = result.status.as_ref().map(|status| status.text.clone());
-        let state: Vec<String> = status.into_iter().chain(age).collect();
+        let status = result.status.as_ref().map(|status| &*status.text);
+        let state = self.with_age(status, result.at);
         let mark = result.status.as_ref().map_or(" ", |_| tone_mark(tone));
         let left = vec![
             prefix(selected, theme),
             Span::styled(format!("{mark} "), tone_style(tone, theme)),
         ];
-        let state = Span::styled(state.join(" · "), tone_style(tone, theme));
+        let state = Span::styled(state, tone_style(tone, theme));
         let title = marked(&result.title, self.query(), title_style(selected, theme));
         let mut lines = vec![spread(left, title, state, width)];
         if result.detail.is_some() || result.meta.is_some() {
@@ -800,12 +848,6 @@ fn tone_mark(tone: Option<Tone>) -> &'static str {
         Some(Tone::Warn) => "!",
         Some(Tone::Danger) => "✗",
     }
-}
-
-fn entry_line(cmd: &PaletteCommand, selected: bool, width: usize, theme: &Theme) -> Line<'static> {
-    let title = Span::styled(cmd.title.clone(), title_style(selected, theme));
-    let hotkey = Span::styled(cmd.hotkey.clone(), Style::default().fg(theme.hint));
-    spread(vec![prefix(selected, theme)], vec![title], hotkey, width)
 }
 
 /// `left` and `text`, cut to what `right` leaves, and `right` at the end of the row. A `right`
@@ -850,19 +892,23 @@ fn haystack(cmd: &PaletteCommand) -> String {
 fn marked(text: &str, query: &str, style: Style) -> Vec<Span<'static>> {
     use unicode_normalization::char::is_combining_mark;
     use unicode_normalization::UnicodeNormalization;
+    use unicode_segmentation::UnicodeSegmentation;
 
-    let fold = |c: char| {
-        c.nfd()
+    let fold = |letter: &str| {
+        letter
+            .nfd()
             .filter(|c| !is_combining_mark(*c))
             .flat_map(char::to_lowercase)
             .collect::<String>()
     };
-    let query: String = query.chars().map(fold).collect();
+    let query = fold(query);
     let words: Vec<&str> = query
         .split_whitespace()
         .filter(|word| word.chars().count() > 1)
         .collect();
-    let folded: Vec<(usize, String)> = text.char_indices().map(|(at, c)| (at, fold(c))).collect();
+    // Whole letters: an accent in a span of its own isn't drawn.
+    let letters = text.grapheme_indices(true);
+    let folded: Vec<(usize, String)> = letters.map(|(at, letter)| (at, fold(letter))).collect();
     let word_len = |start: usize| {
         let ends = words.iter().filter_map(|word| {
             let mut rest = *word;
@@ -970,6 +1016,7 @@ mod tests {
             group: PaletteGroup::Sessions,
             keywords: vec!["session"],
             hotkey: String::new(),
+            state: None,
             payload: PaletteAction::JumpToSession("s7".into()),
         }];
         match CommandPaletteDialog::new(entries).handle_key(key(KeyCode::Enter)) {
@@ -1064,9 +1111,12 @@ mod tests {
 
     #[test]
     fn typed_words_are_marked_whatever_their_case_and_accents() {
-        let marked = marked("Caf\u{e9}, CACHE", "cafe cache", Style::default());
-        let marked: Vec<&str> = marked.iter().map(|span| &*span.content).collect();
-        assert_eq!(marked, ["Caf\u{e9}", ", ", "CACHE"]);
+        // An accent can also be a character of its own.
+        for cafe in ["Caf\u{e9}", "Cafe\u{301}"] {
+            let marked = marked(&format!("{cafe}, CACHE"), "cafe cache", Style::default());
+            let marked: Vec<&str> = marked.iter().map(|span| &*span.content).collect();
+            assert_eq!(marked, [cafe, ", ", "CACHE"]);
+        }
     }
 
     #[test]

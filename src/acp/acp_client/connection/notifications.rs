@@ -42,7 +42,9 @@ use crate::acp::acp_client::update_events::{
 };
 use crate::acp::acp_client::watchdog::classify_watchdog_notification_signals;
 use crate::acp::acp_client::SessionState;
-use crate::acp::aoe_meta::{OverageStatus, Primitive, RateLimitStatus, TurnError, TurnErrorKind};
+use crate::acp::aoe_meta::{
+    OverageStatus, Primitive, RateLimitStatus, RunState, TurnError, TurnErrorKind,
+};
 use crate::acp::control_protocol::PromptOutcome;
 
 /// Keyed, so repeated refusals replace the same notice.
@@ -514,10 +516,21 @@ impl Shared {
             for event in events {
                 self.emit(event).await;
             }
+            // A task or run renews its lease by sending `started` again on an empty
+            // update: that is not agent activity, so it must not open a turn.
+            let renewal = frame.lifecycle.as_ref().is_some_and(|l| {
+                let e = &l.envelope;
+                e.background_task.as_ref().map(|t| t.state) == Some(RunState::Started)
+                    || e.workflow_run.as_ref().map(|r| r.state) == Some(RunState::Started)
+            }) && matches!(
+                &frame.admitted.notification.update,
+                SessionUpdate::ToolCallUpdate(u) if u.fields == Default::default()
+            );
             self.handle_adapter_notification(
                 frame.admitted,
                 frame.local_prompt_signals,
                 frame.epoch,
+                renewal,
             )
             .await;
             for event in ends {
@@ -543,6 +556,7 @@ impl Shared {
         admitted: Admitted,
         local_prompt_signals: bool,
         epoch: u64,
+        renewal: bool,
     ) {
         // Subagent traffic never feeds the root session's dedup or compaction
         // state; it only proves the parent's turn is still live.
@@ -682,6 +696,7 @@ impl Shared {
         let failed_main_turn = !prompt_active && self.terminal_claim.failed();
         let adopted = self.adopted_turn_active.load(Ordering::Relaxed);
         if !prompt_active
+            && !renewal
             && self.between_prompt.observe(
                 lifecycle.as_ref(),
                 wakeup.as_ref(),
@@ -1755,6 +1770,44 @@ mod tests {
             ends,
             [("b".to_string(), Some(BackgroundTaskStatus::Failed), Some(2))]
         );
+    }
+
+    /// A lease renewal rides on an empty `tool_call_update`; while idle it opens no turn
+    /// (#8468). A real tool update still does.
+    #[tokio::test]
+    async fn a_lease_renewal_opens_no_turn_between_prompts() {
+        use serde_json::json;
+        for (primitive, field) in [
+            (Primitive::BackgroundTask, "background_task"),
+            (Primitive::WorkflowRun, "workflow_run"),
+        ] {
+            let (shared, _event_rx) = echo_shared(false);
+            shared
+                .aoe
+                .begin_connection(true, Handled::from_iter([primitive]));
+            let frame = |key: &str, mut update: serde_json::Value| {
+                update["sessionUpdate"] = json!("tool_call_update");
+                update["toolCallId"] = json!("call");
+                update["_meta"] = json!({"aoe": {"v": 4, "key": key,
+                    field: {"id": "r", "state": "started", "ttl_ms": 60_000}}});
+                Admitted {
+                    notification: SessionNotification::new(
+                        "native",
+                        serde_json::from_value(update).unwrap(),
+                    ),
+                    from_child: false,
+                    announced: false,
+                    delegation: None,
+                }
+            };
+            let opened = || shared.turns_opened.load(Ordering::Relaxed);
+            let renewal = frame("k1", json!({}));
+            shared.handle_notification(renewal, true).await;
+            assert_eq!(opened(), 0, "{field} renewal");
+            let update = frame("k2", json!({"status": "in_progress"}));
+            shared.handle_notification(update, true).await;
+            assert_eq!(opened(), 1, "{field} tool update");
+        }
     }
 
     /// Claude's private results reach the Worker with and without a proxy. Behind one, the typed
