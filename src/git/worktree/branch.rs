@@ -314,7 +314,13 @@ impl GitWorktree {
     /// Every registered checkout path holding `branch`; `worktree add --force`
     /// can register one branch more than once.
     fn worktree_paths_for_branch(&self, branch: &str) -> Result<Vec<PathBuf>> {
-        let output = run_git(&self.repo_path, ["worktree", "list", "--porcelain", "-z"])?;
+        let mut output = run_git(&self.repo_path, ["worktree", "list", "--porcelain", "-z"])?;
+        let mut separator = 0;
+        if !output.status.success() {
+            // Git older than 2.36 has no `-z`.
+            output = run_git(&self.repo_path, ["worktree", "list", "--porcelain"])?;
+            separator = b'\n';
+        }
         if !output.status.success() {
             return Err(GitError::WorktreeCommandFailed(format!(
                 "git worktree list --porcelain: {}",
@@ -324,7 +330,7 @@ impl GitWorktree {
         let wanted = format!("refs/heads/{branch}");
         let mut raw_path: Option<&[u8]> = None;
         let mut paths = Vec::new();
-        for field in output.stdout.split(|byte| *byte == 0) {
+        for field in output.stdout.split(|byte| *byte == separator) {
             if let Some(bytes) = field.strip_prefix(b"worktree ") {
                 raw_path = Some(bytes);
             } else if field.strip_prefix(b"branch ") == Some(wanted.as_bytes()) {

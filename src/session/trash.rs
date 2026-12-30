@@ -278,9 +278,10 @@ pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
             reason: format!(
                 "aoe cannot confirm that {} holds this session's checkout, so Trash did not move \
                  anything. A permanent delete keeps the files there and the branch. If Trash is \
-                 unfinished, move anything there somewhere else (a worktree with `git worktree \
-                 move`) and retry Trash",
-                current.display()
+                 unfinished, move anything there somewhere else with `mv` (for a worktree, then run \
+                 `git -C {} worktree repair '<new path>'`) and retry Trash",
+                current.display(),
+                main_repo_arg(inst)
             ),
         };
     }
@@ -667,9 +668,10 @@ fn unproven_checkout_advice(inst: &Instance, holding: &Path, retry_with: Retry) 
         && (occupied || holding.exists())
     {
         return format!(
-            "{why}. Move the files at {original} and {} somewhere else (a worktree with `git \
-             worktree move`) and retry Trash",
-            holding.display()
+            "{why}. Move the files at {original} and {} somewhere else with `mv` (for a worktree, \
+             then run `git -C {} worktree repair '<new path>'`) and retry Trash",
+            holding.display(),
+            main_repo_arg(inst)
         );
     }
     if occupied && matches!(holding_record(inst), Ok(None)) {
@@ -2814,24 +2816,32 @@ mod tests {
             "precondition: branch still held by the surviving locked entry"
         );
 
-        let result = crate::session::deletion::perform_deletion(
-            &crate::session::deletion::DeletionRequest {
-                session_id: inst.id.clone(),
-                instance: inst.clone(),
-                delete_worktree: true,
-                delete_branch: true,
-                delete_sandbox: false,
-                force_delete: true,
-                detach_hooks: true,
-                keep_scratch: false,
-            },
-        );
-        assert!(
-            result.success,
-            "the hourly purge must not fail on it again (#3171): {:?}",
-            result.errors
-        );
-        assert!(git.branch_exists(&branch).unwrap());
+        for delete_branch in [false, true] {
+            let result = crate::session::deletion::perform_deletion(
+                &crate::session::deletion::DeletionRequest {
+                    session_id: inst.id.clone(),
+                    instance: inst.clone(),
+                    delete_worktree: true,
+                    delete_branch,
+                    delete_sandbox: false,
+                    force_delete: true,
+                    detach_hooks: true,
+                    keep_scratch: false,
+                },
+            );
+            // The hourly purge must not fail on it again (#3171).
+            assert!(result.success, "{:?}", result.errors);
+            assert!(git.branch_exists(&branch).unwrap());
+            // Git's record locks the branch, so the user needs the command that drops it.
+            assert!(
+                result
+                    .messages
+                    .iter()
+                    .any(|m| m.contains("worktree remove -f -f")),
+                "{delete_branch}: {:?}",
+                result.messages
+            );
+        }
     }
 
     /// Regression (#the-d-key): trashing must run the sandbox container-stop
