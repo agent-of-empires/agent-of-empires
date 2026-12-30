@@ -400,8 +400,9 @@ describe("turnActive: daemon truth plus an optimistic overlay (#3417)", () => {
     const progress = (run_id: string, completed: number, label = "step"): AcpEvent => ({
       WorkflowRunProgress: { run_id, progress: { label, completed, total: 3 } },
     });
-    const finished = (run_id: string): AcpEvent => ({ WorkflowRunFinished: { run_id } });
+    const finished = (run_id: string): AcpEvent => ({ WorkflowRunFinished: { run_id, status: "failed" } });
     const ids = (s: AcpState) => s.lifecycleRuns.map((r) => r.runId);
+    const openIds = (s: AcpState) => s.lifecycleRuns.filter((r) => !r.finished).map((r) => r.runId);
 
     it("tracks start, progress and finish, and a repeated start keeps the progress", () => {
       let s = fold(emptyAcpState(), started("a"), progress("a", 1), started("a"), started("b"));
@@ -413,9 +414,15 @@ describe("turnActive: daemon truth plus an optimistic overlay (#3417)", () => {
       expect(s.lifecycleRuns[0]!.progress?.completed).toBe(2);
       expect(ids(s)).toEqual(["a", "b", "c"]);
 
-      s = fold(s, finished("a"), finished("zzz"));
-      expect(ids(s)).toEqual(["b", "c"]);
+      s = fold(s, finished("a"), finished("zzz"), progress("a", 3));
+      expect(openIds(s)).toEqual(["b", "c"]);
+      expect(s.lifecycleRuns[0]).toMatchObject({ finished: true, status: "failed", progress: { completed: 2 } });
       expect(isVisiblyBusy(fold(s, finished("b"), finished("c")))).toBe(false);
+
+      // A reused run id replaces its finished row.
+      s = fold(s, started("a"));
+      expect(ids(s)).toEqual(["b", "c", "a"]);
+      expect(openIds(s)).toEqual(["b", "c", "a"]);
     });
   });
 

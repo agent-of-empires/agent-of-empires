@@ -377,7 +377,10 @@ fn finish_events(open: Vec<(LeaseNamespace, String)>) -> Vec<Event> {
                 exit_code: None,
                 ended_at: None,
             }),
-            LeaseNamespace::WorkflowRun => Some(Event::WorkflowRunFinished { run_id: id }),
+            LeaseNamespace::WorkflowRun => Some(Event::WorkflowRunFinished {
+                run_id: id,
+                status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
+            }),
             LeaseNamespace::Explicit => None,
         })
         .collect()
@@ -653,7 +656,7 @@ mod tests {
             .iter()
             .map(|e| match e {
                 Event::BackgroundTaskFinished { task_id, .. } => format!("task:{task_id}"),
-                Event::WorkflowRunFinished { run_id } => format!("run:{run_id}"),
+                Event::WorkflowRunFinished { run_id, .. } => format!("run:{run_id}"),
                 _ => panic!("unexpected event"),
             })
             .collect();

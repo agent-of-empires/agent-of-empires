@@ -555,7 +555,7 @@ export type AcpEvent =
     }
   | { WorkflowRunStarted: { run_id: string; started_at?: string | null } }
   | { WorkflowRunProgress: { run_id: string; progress: WorkflowProgress } }
-  | { WorkflowRunFinished: { run_id: string } }
+  | { WorkflowRunFinished: { run_id: string; status?: BackgroundTaskStatus } }
   | { PromptRejected: { reason: string; text: string; attachments?: PromptAttachmentRefWire[] } }
   | { PromptHandoffFailed: FailedHandoff }
   | { AgentSwitched: { from: string; to: string; reason: string } }
@@ -676,8 +676,13 @@ export interface ReducedState {
     ended_at?: string | null;
     workflow?: boolean;
   }[];
-  /** Open `_meta.aoe` workflow runs; omitted when there are none. */
-  lifecycle_runs?: { run_id: string; progress?: WorkflowProgress | null }[];
+  /** `_meta.aoe` workflow runs, open and recently finished; omitted when there are none. */
+  lifecycle_runs?: {
+    run_id: string;
+    progress?: WorkflowProgress | null;
+    finished?: boolean;
+    status?: BackgroundTaskStatus;
+  }[];
   /** The subagent roster, kept for children older than the replay tail. */
   subagents?: SubagentRecord[];
   /** Background agents, finished ones capped by the daemon; a cold field, so `unchanged` may omit it. */
@@ -871,7 +876,7 @@ export interface AcpState {
   backgroundTasks: BackgroundTask[];
   /** Workflow runs by the `Workflow` tool call that launched them. */
   workflowRuns: Record<string, WorkflowRun>;
-  /** Open workflow runs reported through `_meta.aoe`, oldest first. */
+  /** Workflow runs reported through `_meta.aoe`, open and recently finished, oldest first. */
   lifecycleRuns: LifecycleRun[];
   /** Agent-pushed advisories for the current turn, oldest first. */
   sessionNotices: SessionNotice[];
@@ -890,10 +895,13 @@ export interface WorkflowProgress {
   total?: number | null;
 }
 
-/** An open workflow run reported through `_meta.aoe`, with its latest progress. */
+/** A workflow run reported through `_meta.aoe`, with its latest progress. */
 export interface LifecycleRun {
   runId: string;
   progress: WorkflowProgress | null;
+  finished: boolean;
+  /** Null on a finished run whose end reported no outcome. */
+  status: BackgroundTaskStatus | null;
 }
 
 /** Wire mirror of the Rust `SessionNotice` (src/acp/state.rs). */
@@ -1551,7 +1559,7 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
       next.lastError = null;
       next.lastErrorEvidence = null;
       next.interactionError = null;
-      next.lifecycleRuns = [];
+      next.lifecycleRuns = next.lifecycleRuns.filter((r) => r.finished);
     }
     return next;
   }
@@ -1844,7 +1852,7 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
     return next;
   }
   if ("SessionContextReset" in event) {
-    next.lifecycleRuns = [];
+    next.lifecycleRuns = next.lifecycleRuns.filter((r) => r.finished);
     next.sessionUsage = null;
     next.usageBaseline = null;
     // A session/load failure before any prompt is expected; no primer to offer.
@@ -2045,21 +2053,29 @@ function reduceRawEvent(state: AcpState, frame: AcpFrame): AcpState {
   }
   if ("WorkflowRunStarted" in event) {
     const { run_id: runId } = event.WorkflowRunStarted;
-    if (!next.lifecycleRuns.some((r) => r.runId === runId)) {
-      next.lifecycleRuns = [...next.lifecycleRuns, { runId, progress: null }];
-    }
+    // A reused run id replaces its finished row.
+    const runs = next.lifecycleRuns.filter((r) => !(r.finished && r.runId === runId));
+    next.lifecycleRuns = runs.some((r) => r.runId === runId)
+      ? runs
+      : [...runs, { runId, progress: null, finished: false, status: null }];
     return next;
   }
   if ("WorkflowRunProgress" in event) {
     const { run_id: runId, progress } = event.WorkflowRunProgress;
     next.lifecycleRuns = next.lifecycleRuns.some((r) => r.runId === runId)
-      ? next.lifecycleRuns.map((r) => (r.runId === runId ? { ...r, progress } : r))
-      : [...next.lifecycleRuns, { runId, progress }];
+      ? next.lifecycleRuns.map((r) => (r.runId === runId && !r.finished ? { ...r, progress } : r))
+      : [...next.lifecycleRuns, { runId, progress, finished: false, status: null }];
     return next;
   }
   if ("WorkflowRunFinished" in event) {
-    const { run_id: runId } = event.WorkflowRunFinished;
-    next.lifecycleRuns = next.lifecycleRuns.filter((r) => r.runId !== runId);
+    const { run_id: runId, status } = event.WorkflowRunFinished;
+    let drop = -MAX_FINISHED_BACKGROUND_TASKS;
+    const runs = next.lifecycleRuns.map((r) => {
+      const ended = r.runId === runId && !r.finished ? { ...r, finished: true, status: status ?? null } : r;
+      if (ended.finished) drop++;
+      return ended;
+    });
+    next.lifecycleRuns = drop > 0 ? runs.filter((r) => !(r.finished && drop-- > 0)) : runs;
     return next;
   }
   // Remaining events carry no client control state.
@@ -2235,7 +2251,12 @@ export function applyReducedState(
       seq !== undefined && seq < state.lastSeq,
     ),
     workflowRuns: restoreWorkflowRuns(state.workflowRuns, reduced.workflow_runs ?? []),
-    lifecycleRuns: (reduced.lifecycle_runs ?? []).map((r) => ({ runId: r.run_id, progress: r.progress ?? null })),
+    lifecycleRuns: (reduced.lifecycle_runs ?? []).map((r) => ({
+      runId: r.run_id,
+      progress: r.progress ?? null,
+      finished: r.finished ?? false,
+      status: r.status ?? null,
+    })),
     subagents,
     backgroundAgents: holds("background_agents")
       ? state.backgroundAgents
@@ -2388,7 +2409,7 @@ export function hasActiveBackgroundAgent(
 ): boolean {
   return (
     state.backgroundTasks.some((t) => t.status === "running") ||
-    state.lifecycleRuns.length > 0 ||
+    state.lifecycleRuns.some((r) => !r.finished) ||
     state.backgroundAgents.some((a) => a.endedAt === null) ||
     state.subagents.some((s) => s.state === "running" || s.state === "requires_action")
   );

@@ -442,7 +442,7 @@ impl AcpTranscript {
                 .background_tasks
                 .iter()
                 .any(|t| t.status == crate::acp::state::BackgroundTaskStatus::Running)
-            || !state.lifecycle_runs.is_empty()
+            || state.lifecycle_runs.iter().any(|r| !r.finished)
             || state.subagents.iter().any(|s| s.state.is_active());
         self.background_task_count = state
             .background_tasks
@@ -450,6 +450,7 @@ impl AcpTranscript {
             .filter(|t| t.status == crate::acp::state::BackgroundTaskStatus::Running)
             .count();
         self.lifecycle_runs = state.lifecycle_runs;
+        self.lifecycle_runs.retain(|r| !r.finished);
         self.pending_wakeup = state.pending_wakeup;
         self.armed_monitor = state.armed_monitor;
         self.set_subagents(state.subagents);
@@ -789,7 +790,17 @@ mod tests {
         );
         assert!(t.background_agent_active);
 
-        t.apply_reduced_state(2, reduced(&[]), &[]);
+        let ended = reduced(&[
+            Event::WorkflowRunStarted {
+                run_id: "r".into(),
+                started_at: None,
+            },
+            Event::WorkflowRunFinished {
+                run_id: "r".into(),
+                status: None,
+            },
+        ]);
+        t.apply_reduced_state(2, ended, &[]);
         assert_eq!(t.background_task_count, 0);
         assert!(t.lifecycle_runs.is_empty());
         assert!(t.pending_wakeup.is_none() && t.armed_monitor.is_none());

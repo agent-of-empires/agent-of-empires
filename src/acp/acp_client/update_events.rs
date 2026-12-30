@@ -84,7 +84,10 @@ pub(super) fn lifecycle_events(lifecycle: &Lifecycle) -> Vec<Event> {
                     });
                 }
             }
-            RunState::Ended => events.push(Event::WorkflowRunFinished { run_id }),
+            RunState::Ended => events.push(Event::WorkflowRunFinished {
+                run_id,
+                status: run.status.map(Into::into),
+            }),
         }
     }
     if let Some(wakeup) = &envelope.wakeup {
@@ -2071,16 +2074,20 @@ mod tests {
         assert_eq!(events.len(), 5);
 
         let ended = lifecycle_events(&envelope(json!({
-            "v": 4, "key": "k",
+            "v": 5, "key": "k",
             "background_task": {"id": "b", "state": "ended", "status": "failed", "exit_code": 2},
-            "workflow_run": {"id": "w", "state": "ended"},
+            "workflow_run": {"id": "w", "state": "ended", "status": "failed"},
         })));
         assert!(matches!(
             &ended[0],
             Event::BackgroundTaskFinished { task_id, status: Some(crate::acp::state::BackgroundTaskStatus::Failed), exit_code: Some(2), .. }
                 if task_id == "b"
         ));
-        assert!(matches!(&ended[1], Event::WorkflowRunFinished { run_id } if run_id == "w"));
+        assert!(matches!(
+            &ended[1],
+            Event::WorkflowRunFinished { run_id, status: Some(BackgroundTaskStatus::Failed) }
+                if run_id == "w"
+        ));
         let ended = lifecycle_events(&envelope(json!({
             "v": 4, "key": "k", "background_task": {"id": "b", "state": "ended"},
         })));

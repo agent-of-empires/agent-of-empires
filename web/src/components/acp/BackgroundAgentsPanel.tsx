@@ -16,6 +16,7 @@ import {
   shellTasks,
   type BackgroundAgent,
   type BackgroundAgentStatus,
+  type BackgroundTaskStatus,
   type LifecycleRun,
   type SubagentRecord,
 } from "../../lib/acpTypes";
@@ -177,8 +178,13 @@ function PanelBody({ sessionId, readOnly, focus, onShowThread }: Omit<PanelProps
     showShells ? shells.filter((s) => (s.status !== "running") === finished).reverse() : [];
   const runs = showAgents ? lifecycleRuns : [];
   const groups = [
-    { label: "Running", runs, shells: shellsBy(false), entries: all.filter(live) },
-    { label: "Recent", runs: [], shells: shellsBy(true), entries: all.filter((e) => !live(e)) },
+    { label: "Running", runs: runs.filter((r) => !r.finished), shells: shellsBy(false), entries: all.filter(live) },
+    {
+      label: "Recent",
+      runs: runs.filter((r) => r.finished).reverse(),
+      shells: shellsBy(true),
+      entries: all.filter((e) => !live(e)),
+    },
   ];
   const opened = shells.find((s) => s.taskId === openShell);
   const chip = (value: Kind, label: string) => (
@@ -340,20 +346,32 @@ function AgentDetailView({
   );
 }
 
+/** A finished run's dot and label; `running` stands for an end that reported no outcome. */
+const RUN_OUTCOMES: Record<BackgroundTaskStatus, { dot: BackgroundAgentStatus; label: string }> = {
+  running: { dot: "unknown", label: "ended" },
+  completed: { dot: "completed", label: "done" },
+  failed: { dot: "error", label: "failed" },
+  stopped: { dot: "stopped", label: "stopped" },
+  killed: { dot: "error", label: "killed" },
+};
+
 /** A `_meta.aoe` workflow run: its label (else run id) and progress when the agent reports it. */
 function LifecycleRunRow({ run }: { run: LifecycleRun }) {
   const { label, completed, total } = run.progress ?? {};
   const count = completed == null ? null : total == null ? `${completed}` : `${completed}/${total}`;
-  const percent = completed != null && total ? Math.min(100, Math.round((completed / total) * 100)) : null;
+  const percent =
+    !run.finished && completed != null && total ? Math.min(100, Math.round((completed / total) * 100)) : null;
+  const outcome = run.finished ? RUN_OUTCOMES[run.status ?? "running"] : null;
   return (
     <div className="border-b border-surface-800 px-3 py-2">
       <div className="flex items-center gap-2">
-        <StatusDot status="running" />
+        <StatusDot status={outcome?.dot ?? "running"} />
         <Workflow className="h-3.5 w-3.5 shrink-0 text-text-dim" />
         <span className="min-w-0 flex-1 truncate text-xs md:text-meta text-text-secondary" title={label || run.runId}>
           {label || run.runId}
         </span>
         {count && <span className="shrink-0 text-[11px] md:text-meta tabular-nums text-text-dim">{count}</span>}
+        {outcome && <span className="shrink-0 text-[11px] md:text-meta text-text-dim">{outcome.label}</span>}
       </div>
       <span className="sr-only" role="status" aria-live="polite">
         {label || run.runId}

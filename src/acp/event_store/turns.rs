@@ -764,6 +764,11 @@ impl EventStore {
         )
     }
 
+    pub fn has_unresolved_workflow_runs(&self, session_id: &str) -> bool {
+        self.try_has_unresolved_workflow_runs(session_id)
+            .unwrap_or(false)
+    }
+
     /// `None` when the query failed.
     fn try_has_unresolved_workflow_runs(&self, session_id: &str) -> Option<bool> {
         logged(
@@ -941,7 +946,7 @@ impl EventStore {
         self.has_unhandled_finish(session_id)
     }
 
-    /// A background task or agent finished after the latest `Stopped`, so the
+    /// A background task, workflow run or agent finished after the latest `Stopped`, so the
     /// agent's follow-up turn is still pending. Old finishes expire so a turn
     /// that never came cannot hold the runner forever.
     fn has_unhandled_finish(&self, session_id: &str) -> Option<bool> {
@@ -952,7 +957,8 @@ impl EventStore {
                 "SELECT EXISTS (
                      SELECT 1 FROM acp_events
                      WHERE session_id = ?1
-                       AND discriminant IN ('BackgroundTaskFinished', 'BackgroundAgentCompleted')
+                       AND discriminant IN ('BackgroundTaskFinished', 'WorkflowRunFinished',
+                                            'BackgroundAgentCompleted')
                        AND created_at >= ?2
                        AND seq > COALESCE((SELECT MAX(seq) FROM acp_events
                                            WHERE session_id = ?1
@@ -1353,7 +1359,10 @@ mod tests {
             run_id: "w".into(),
             started_at: None,
         };
-        let run_finished = Event::WorkflowRunFinished { run_id: "w".into() };
+        let run_finished = Event::WorkflowRunFinished {
+            run_id: "w".into(),
+            status: None,
+        };
         // (events, holds live work)
         let cases = [
             (vec![], false),
@@ -1373,7 +1382,7 @@ mod tests {
                     stopped("prompt_complete"),
                     run_finished,
                 ],
-                false,
+                true,
             ),
             (
                 vec![

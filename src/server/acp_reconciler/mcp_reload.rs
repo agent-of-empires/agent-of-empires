@@ -206,14 +206,14 @@ async fn advance(state: &Arc<AppState>, id: &str, mut check: McpCheck) -> Option
     };
     // A restart would end what the agent left running or scheduled. A sandboxed command's end is
     // not seen, so it shows as a wake-up.
-    if runs_background_task(state, id).await || awaits_wake(state, id).await {
+    if runs_background_work(state, id).await || awaits_wake(state, id).await {
         if !check.announced {
             check.announced = supervisor.publish_notice(
                 &fence,
                 id,
                 "info",
                 "MCP change pending",
-                "The agent restarts once its background commands and scheduled wake-ups are done. Restart the session to apply the change now.",
+                "The agent restarts once its background work and scheduled wake-ups are done. Restart the session to apply the change now.",
             );
         }
         return Some(check);
@@ -330,13 +330,13 @@ async fn has_conversation(state: &Arc<AppState>, id: &str) -> bool {
 }
 
 /// A failed probe counts as one.
-async fn runs_background_task(state: &Arc<AppState>, id: &str) -> bool {
+async fn runs_background_work(state: &Arc<AppState>, id: &str) -> bool {
     query_flushed(
         &state.acp_supervisor,
         &state.acp_event_store,
         id,
-        "MCP reload background task",
-        |s, id| s.has_unresolved_background_tasks(id),
+        "MCP reload background work",
+        |s, id| s.has_unresolved_background_tasks(id) || s.has_unresolved_workflow_runs(id),
     )
     .await
     .unwrap_or(true)
@@ -501,6 +501,7 @@ mod tests {
             Idle,
             Turn,
             BackgroundTask,
+            WorkflowRun,
             ExpiredMonitor,
             Loaded,
             Admitted,
@@ -522,6 +523,13 @@ mod tests {
             (
                 true,
                 Work::BackgroundTask,
+                true,
+                true,
+                Some("MCP change pending"),
+            ),
+            (
+                true,
+                Work::WorkflowRun,
                 true,
                 true,
                 Some("MCP change pending"),
@@ -671,6 +679,13 @@ mod tests {
                 Work::Turn => {
                     supervisor.publish_user_prompt("s-mcp", "go".into()).await;
                 }
+                Work::WorkflowRun => {
+                    let started = Event::WorkflowRunStarted {
+                        run_id: "run".into(),
+                        started_at: None,
+                    };
+                    publish(supervisor, "s-mcp", &started);
+                }
                 Work::BackgroundTask => {
                     publish(
                         supervisor,
@@ -762,6 +777,10 @@ mod tests {
                 Work::Turn => Event::Stopped {
                     reason: "prompt_complete".into(),
                     initiator: None,
+                },
+                Work::WorkflowRun => Event::WorkflowRunFinished {
+                    run_id: "run".into(),
+                    status: None,
                 },
                 Work::BackgroundTask => Event::BackgroundTaskFinished {
                     task_id: "server".into(),

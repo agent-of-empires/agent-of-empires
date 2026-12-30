@@ -706,8 +706,7 @@ pub struct WorkflowProgress {
     pub total: Option<u64>,
 }
 
-/// An open workflow run a `_meta.aoe` primitive reported, with its latest
-/// progress.
+/// A workflow run a `_meta.aoe` primitive reported, with its latest progress.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LifecycleRunRecord {
     pub run_id: String,
@@ -715,6 +714,11 @@ pub struct LifecycleRunRecord {
     pub progress: Option<WorkflowProgress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub finished: bool,
+    /// `None` on a finished run whose end reported no outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<BackgroundTaskStatus>,
 }
 
 /// The latest `ScheduleWakeup`; a client hides it once `at` has passed.
@@ -735,7 +739,7 @@ pub struct ArmedMonitor {
     worked: bool,
 }
 
-/// Finished background tasks, and finished background agents, kept for the
+/// Finished background tasks, workflow runs and background agents, each kept for the
 /// Background panel's Recent group.
 pub const MAX_FINISHED_BACKGROUND_TASKS: usize = 20;
 
@@ -985,7 +989,8 @@ pub struct AcpState {
     pub background_tasks: Vec<BackgroundTaskRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflow_runs: Vec<WorkflowRunRecord>,
-    /// Open workflow runs reported through `_meta.aoe`, not a Claude `Workflow`.
+    /// Workflow runs reported through `_meta.aoe`, not a Claude `Workflow`,
+    /// open and recently finished, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lifecycle_runs: Vec<LifecycleRunRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1031,7 +1036,7 @@ pub struct AcpState {
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
-pub const FOLD_VERSION: u32 = 5;
+pub const FOLD_VERSION: u32 = 6;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
 #[derive(Serialize)]
@@ -1573,6 +1578,8 @@ pub enum Event {
     },
     WorkflowRunFinished {
         run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<BackgroundTaskStatus>,
     },
     /// A turn began, whoever started it. Its seq is the token for cancelling
     /// exactly that turn.
@@ -1606,7 +1613,7 @@ impl AcpState {
         self.background_tasks
             .iter()
             .any(|t| t.status == BackgroundTaskStatus::Running)
-            || !self.lifecycle_runs.is_empty()
+            || self.lifecycle_runs.iter().any(|r| !r.finished)
             || self.background_agents.iter().any(|a| a.ended_at.is_none())
             || self.subagents.iter().any(|s| s.state.is_active())
     }
@@ -1903,7 +1910,7 @@ impl AcpState {
             }
             Event::RateLimitAutoResumed { .. } => self.heal_sidebar_phase(),
             Event::SessionContextReset { .. } => {
-                self.lifecycle_runs.clear();
+                self.lifecycle_runs.retain(|r| r.finished);
                 self.pending_wakeup = None;
                 self.armed_monitor = None;
                 self.usage = None;
@@ -1911,7 +1918,7 @@ impl AcpState {
             // Clears the conversation; adapter-scoped commands, modes and
             // selectors are never re-announced, so they stay.
             Event::SessionCleared => {
-                self.lifecycle_runs.clear();
+                self.lifecycle_runs.retain(|r| r.finished);
                 self.pending_wakeup = None;
                 self.armed_monitor = None;
                 self.usage = None;
@@ -2089,26 +2096,49 @@ impl AcpState {
                 }
             }
             Event::WorkflowRunStarted { run_id, started_at } => {
+                // A reused run id replaces its finished row.
+                self.lifecycle_runs
+                    .retain(|r| !(r.finished && r.run_id == run_id));
                 if !self.lifecycle_runs.iter().any(|r| r.run_id == run_id) {
                     self.lifecycle_runs.push(LifecycleRunRecord {
                         run_id,
                         progress: None,
                         started_at,
+                        finished: false,
+                        status: None,
                     });
                 }
             }
             Event::WorkflowRunProgress { run_id, progress } => {
                 match self.lifecycle_runs.iter_mut().find(|r| r.run_id == run_id) {
+                    Some(run) if run.finished => {}
                     Some(run) => run.progress = Some(progress),
                     None => self.lifecycle_runs.push(LifecycleRunRecord {
                         run_id,
                         progress: Some(progress),
                         started_at: None,
+                        finished: false,
+                        status: None,
                     }),
                 }
             }
-            Event::WorkflowRunFinished { run_id } => {
-                self.lifecycle_runs.retain(|r| r.run_id != run_id);
+            Event::WorkflowRunFinished { run_id, status } => {
+                if let Some(run) = self
+                    .lifecycle_runs
+                    .iter_mut()
+                    .find(|r| r.run_id == run_id && !r.finished)
+                {
+                    run.finished = true;
+                    run.status = status;
+                    let finished = self.lifecycle_runs.iter().filter(|r| r.finished).count();
+                    let mut excess = finished.saturating_sub(MAX_FINISHED_BACKGROUND_TASKS);
+                    self.lifecycle_runs.retain(|r| {
+                        !(r.finished && excess > 0 && {
+                            excess -= 1;
+                            true
+                        })
+                    });
+                }
             }
             Event::WakeupScheduled { at, reason, .. } => {
                 self.pending_wakeup = Some(PendingWakeup { at, reason });
@@ -3698,6 +3728,42 @@ mod tests {
         )
         .unwrap();
         assert!(bare.pending_wakeup.is_none() && bare.armed_monitor.is_none());
+    }
+
+    #[test]
+    fn finished_workflow_runs_stay_listed_with_their_outcome() {
+        let started = |id: &str| Event::WorkflowRunStarted {
+            run_id: id.into(),
+            started_at: None,
+        };
+        let finished = |id: &str| Event::WorkflowRunFinished {
+            run_id: id.into(),
+            status: Some(BackgroundTaskStatus::Failed),
+        };
+        let view = |s: &AcpState| {
+            s.lifecycle_runs
+                .iter()
+                .map(|r| (r.run_id.clone(), r.finished, r.status))
+                .collect::<Vec<_>>()
+        };
+
+        let mut s = applied([started("a"), finished("a"), Event::SessionCleared]);
+        assert_eq!(
+            view(&s),
+            [("a".into(), true, Some(BackgroundTaskStatus::Failed))]
+        );
+        assert!(!s.has_active_background_agent());
+        s.apply_event(s.last_seq + 1, started("a")).unwrap();
+        assert_eq!(view(&s), [("a".into(), false, None)], "a reused id");
+
+        for i in 0..MAX_FINISHED_BACKGROUND_TASKS + 1 {
+            for event in [started(&i.to_string()), finished(&i.to_string())] {
+                s.apply_event(s.last_seq + 1, event).unwrap();
+            }
+        }
+        assert_eq!(s.lifecycle_runs.len(), MAX_FINISHED_BACKGROUND_TASKS + 1);
+        assert_eq!(s.lifecycle_runs[0].run_id, "a", "open runs are not evicted");
+        assert_eq!(s.lifecycle_runs[1].run_id, "1", "the oldest finished is");
     }
 
     #[test]

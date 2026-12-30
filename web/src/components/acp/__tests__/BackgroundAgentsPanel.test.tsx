@@ -371,11 +371,18 @@ describe("BackgroundAgentsPanel", () => {
 });
 
 describe("BackgroundAgentsPanel generic workflow runs", () => {
+  const open = (runId: string, progress: LifecycleRun["progress"]): LifecycleRun => ({
+    runId,
+    progress,
+    finished: false,
+    status: null,
+  });
+
   it.each<[string, LifecycleRun, string, string | null]>([
-    ["label with counts", { runId: "r1", progress: { label: "Indexing", completed: 1, total: 4 } }, "Indexing", "1/4"],
-    ["run id and no count without progress", { runId: "run-7", progress: null }, "run-7", null],
-    ["count without a total", { runId: "r2", progress: { label: "Scan", completed: 2 } }, "Scan", "2"],
-    ["run id for an empty label", { runId: "r3", progress: { label: "", completed: 0, total: 2 } }, "r3", "0/2"],
+    ["label with counts", open("r1", { label: "Indexing", completed: 1, total: 4 }), "Indexing", "1/4"],
+    ["run id and no count without progress", open("run-7", null), "run-7", null],
+    ["count without a total", open("r2", { label: "Scan", completed: 2 }), "Scan", "2"],
+    ["run id for an empty label", open("r3", { label: "", completed: 0, total: 2 }), "r3", "0/2"],
   ])("shows %s", (_name, run, title, count) => {
     agentsMock.mockReturnValue([]);
     lifecycleMock.mockReturnValue([run]);
@@ -388,5 +395,17 @@ describe("BackgroundAgentsPanel generic workflow runs", () => {
     if (count) expect(text).toContain(count);
     const bar = container.querySelector('[role="progressbar"]');
     expect(bar === null).toBe(!run.progress?.total);
+  });
+
+  it.each<[LifecycleRun["status"], string]>([
+    ["failed", "failed"],
+    [null, "ended"],
+  ])("lists a finished run with status %s under Recent", (status, label) => {
+    agentsMock.mockReturnValue([]);
+    lifecycleMock.mockReturnValue([{ runId: "r1", progress: { completed: 1, total: 4 }, finished: true, status }]);
+    const { container } = render(<BackgroundAgentsPanel sessionId="s-1" />);
+    expect(container.textContent).toContain("Recent · 1");
+    expect(container.textContent).toContain(label);
+    expect(container.querySelector('[role="progressbar"]')).toBeNull();
   });
 });

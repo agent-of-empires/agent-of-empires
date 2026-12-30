@@ -2555,6 +2555,8 @@ pub(crate) fn status_policy(event: &crate::acp::Event) -> Option<StatusPolicy> {
         }
         | Event::BackgroundAgentCompleted { .. }
         | Event::BackgroundTaskFinished { .. }
+        | Event::WorkflowRunStarted { .. }
+        | Event::WorkflowRunFinished { .. }
         | Event::SubagentUpdated { .. } => Some(StatusPolicy::Background),
         Event::RateLimitAutoResumed { .. } => Some(StatusPolicy::Heal),
         _ => None,
@@ -2975,6 +2977,49 @@ mod tests {
         listener.abort();
         let _ = listener.await;
         assert_eq!(row.status, Status::Error);
+    }
+
+    /// A run's end may be the last event of a session, so it alone must settle the row.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn acp_event_listener_settles_the_row_when_a_workflow_run_ends() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _app_dir = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let mut inst = Instance::new("acp-run-end", "/tmp/acp");
+        inst.view = crate::session::View::Structured;
+        inst.status = Status::Running;
+        let id = inst.id.clone();
+        let state = test_support::build_test_app_state(vec![inst]);
+        let finished = crate::acp::Event::WorkflowRunFinished {
+            run_id: "w".into(),
+            status: None,
+        };
+        state
+            .acp_event_store
+            .record(&id, 1, &finished)
+            .expect("record");
+
+        let listener = tokio::spawn(acp_event_listener(state.clone()));
+        state
+            .acp_events_tx
+            .send(AcpBroadcastFrame {
+                session_id: id.clone(),
+                seq: 1,
+                event: Arc::new(finished),
+                worker_generation: None,
+                sidebar_status: None,
+                recorded_at: None,
+            })
+            .expect("listener is subscribed");
+
+        await_row(
+            &state,
+            &id,
+            |i| i.status == Status::Idle,
+            "the ended run must leave the row Idle",
+        )
+        .await;
+        listener.abort();
     }
 
     /// #5671: a Retry's `Starting` ignores the retired worker's trailing frames and moves on the
