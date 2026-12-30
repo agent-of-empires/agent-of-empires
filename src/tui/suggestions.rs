@@ -541,7 +541,9 @@ fn spawn_worker() -> Worker<Req, Res> {
     })
 }
 
-/// Setup advice for providers that are off or not installed.
+/// The empty pane's setup advice for the plugin providers' `enabled` flags.
+/// `offered` says whether the dashboard shows Set up suggestions, which it
+/// does only while a featured plugin offers them.
 fn setup_lines(enabled: &[bool], offered: bool) -> Option<&'static [&'static str]> {
     if enabled.contains(&true) {
         None
@@ -558,7 +560,7 @@ fn setup_lines(enabled: &[bool], offered: bool) -> Option<&'static [&'static str
             "  suggest_session tool, or run: aoe suggest \"<title>\" --prompt \"<prompt>\"",
             "",
             "Suggestions stay until you start or dismiss them. For GitHub issues and",
-            "PRs too, install the featured provider:",
+            "PRs too, use Set up suggestions on the web dashboard's homepage, or run:",
             "",
             "  aoe plugin install gh:agent-of-empires/plugin-github",
             "",
@@ -3019,7 +3021,6 @@ mod tests {
             stale: false,
             criterion: "assigned".into(),
             auto_note: None,
-            variables: Default::default(),
         }
     }
 

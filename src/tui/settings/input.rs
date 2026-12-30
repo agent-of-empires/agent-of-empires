@@ -27,10 +27,9 @@ impl SettingsView {
         self.mouse_pos = None;
 
         if self.current_category() == SettingsCategory::SUGGESTIONS
-            && (self.suggestions.has_overlay()
-                || (self.focus == SettingsFocus::Fields
-                    && self.search_input.is_none()
-                    && !self.show_help))
+            && self.focus == SettingsFocus::Fields
+            && self.search_input.is_none()
+            && !self.show_help
             && self.suggestions.handle_key(key)
         {
             return SettingsAction::Continue;
@@ -718,10 +717,6 @@ impl SettingsView {
     }
 
     pub fn handle_paste(&mut self, text: &str) {
-        if self.current_category() == SettingsCategory::SUGGESTIONS && self.search_input.is_none() {
-            self.suggestions.handle_paste(text);
-            return;
-        }
         if let Some(ref mut dialog) = self.custom_instruction_dialog {
             dialog.handle_paste(text);
             return;
@@ -752,10 +747,6 @@ impl SettingsView {
     /// either way). Overlays own the click; inline text editing ignores it so
     /// a stray click cannot drop a half-typed value.
     pub fn handle_click(&mut self, col: u16, row: u16) -> Option<SettingsAction> {
-        if self.suggestions.has_overlay() {
-            self.suggestions.handle_click(col, row);
-            return Some(SettingsAction::Continue);
-        }
         if let Some(dialog) = self.custom_instruction_dialog.as_mut() {
             let result = dialog.handle_click(col, row)?;
             self.finish_custom_instruction(result);
@@ -882,9 +873,6 @@ impl SettingsView {
     /// hover never moves the keyboard cursor; editing and help modes clear it
     /// so it cannot bleed behind the overlay.
     pub fn handle_hover(&mut self, col: u16, row: u16) -> bool {
-        if self.suggestions.has_overlay() {
-            return self.suggestions.handle_hover(col, row);
-        }
         if let Some(dialog) = self.custom_instruction_dialog.as_mut() {
             return dialog.handle_hover(col, row);
         }

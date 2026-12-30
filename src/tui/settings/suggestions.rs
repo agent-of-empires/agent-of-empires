@@ -1,223 +1,159 @@
-//! Profile-scoped suggestion switches, templates and Project links.
+//! The Profile's suggestion source switches. Each change saves through the Daemon at once.
 
 use std::sync::mpsc::TryRecvError;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     prelude::*,
-    widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap},
 };
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
-use crate::daemon::suggestions::{Mapping, MappingProject, PresetEntry, Snapshot};
-use crate::tui::components::{ListPicker, ListPickerResult};
-use crate::tui::dialogs::{CustomInstructionDialog, DialogResult};
+use crate::daemon::suggestions::{Provider, Snapshot};
+use crate::plugin::suggestions::AGENT_PROVIDER_ID;
+use crate::tui::components::text::{rendered_width, wrapped_line_count};
 use crate::tui::styles::Theme;
 use crate::tui::suggestions::{ago_label, plain_line};
 use crate::tui::worker::Worker;
 
-const CHANGED: &str = "The daemon or Profile changed. Press r to reload.";
+/// The refresh intervals the Daemon accepts.
 const INTERVALS: [u32; 5] = [5, 15, 30, 60, 120];
+const KIND_INDENT: u16 = 4;
 
-struct Data {
-    snapshot: Snapshot,
-    presets: Vec<PresetEntry>,
-    mappings: Vec<Mapping>,
-    projects: Vec<MappingProject>,
-    daemon: String,
+#[derive(Debug, Clone, PartialEq)]
+enum Change {
+    Prefs(Value),
+    Source(Value),
+    Fix(String),
 }
 
-#[derive(Clone)]
-struct Origin {
-    daemon: String,
-    profile: String,
-}
-#[derive(Clone, Copy)]
-enum Endpoint {
-    Prefs,
-    Source,
-    Fix,
-    Preset,
-    Mapping,
-}
-struct Mutation {
-    endpoint: Endpoint,
-    body: Value,
-}
 struct Request {
     profile: String,
-    origin: Option<Origin>,
-    mutation: Option<Mutation>,
-}
-struct Response {
-    profile: String,
-    saved: bool,
-    result: Result<Data, String>,
+    /// The Daemon the change was chosen on; a write goes nowhere else.
+    daemon: Option<String>,
+    change: Option<Change>,
 }
 
-fn bound(origin: Option<&Origin>, profile: &str, daemon: &str) -> Result<(), String> {
-    match origin {
-        Some(o) if o.profile == profile && o.daemon == daemon => Ok(()),
-        _ => Err(format!("{CHANGED} Nothing saved.")),
+struct Response {
+    profile: String,
+    result: Result<Snapshot, String>,
+    /// Shown over the reloaded values when a change had no effect.
+    notice: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Item {
+    Homepage,
+    Sidebar,
+    Provider(String),
+    Kinds(String),
+    Refresh,
+    Dismissed,
+}
+
+impl Item {
+    fn key(&self) -> String {
+        match self {
+            Item::Homepage => "homepage".into(),
+            Item::Sidebar => "sidebar".into(),
+            Item::Provider(id) => format!("provider:{id}"),
+            Item::Kinds(id) => format!("kinds:{id}"),
+            Item::Refresh => "refresh".into(),
+            Item::Dismissed => "dismissed".into(),
+        }
     }
 }
 
 #[cfg(not(test))]
-fn refusal(error: crate::daemon::DaemonClientError) -> String {
+fn failed(error: crate::daemon::DaemonClientError, writing: bool) -> String {
     use crate::daemon::{ApiErrorCode, DaemonClientError};
+    tracing::warn!(target: "tui.settings", error = %error, "suggestion settings request failed");
     match error {
-        DaemonClientError::Status {
-            code: Some(ApiErrorCode::ReadOnly),
-            ..
-        } => "This daemon is read-only. Nothing saved.".into(),
-        DaemonClientError::Status {
-            code: Some(ApiErrorCode::CityhallMode),
-            ..
-        } => "CityHall does not allow this change. Nothing saved.".into(),
         DaemonClientError::Status {
             code: Some(ApiErrorCode::ProfileMismatch),
             ..
-        } => format!("{CHANGED} Nothing saved."),
-        error @ DaemonClientError::Status { .. } => format!(
-            "The daemon refused this change: {}",
-            plain_line(&error.to_string())
-        ),
-        _ => {
-            "Could not confirm whether the change was saved. Press r to reload before trying again."
-                .into()
-        }
+        } => "The Daemon now serves another Profile. Nothing was saved.".into(),
+        error @ DaemonClientError::Status { .. } => plain_line(&error.to_string()),
+        _ if writing => "Could not confirm the change was saved. Press r to check.".into(),
+        _ => "Could not load suggestion settings. Press r to try again.".into(),
     }
 }
 
 #[cfg(not(test))]
-async fn execute(request: &Request, saved: &mut bool) -> Result<Data, String> {
+async fn execute(request: &Request) -> Result<(Snapshot, Option<String>), String> {
+    let unreachable = |error: &dyn std::fmt::Display| {
+        tracing::warn!(target: "tui.settings", error = %error, "no daemon for suggestion settings");
+        String::from("Could not reach the Daemon. Press r to try again.")
+    };
     let located = crate::acp::client::locate_daemon()
         .await
-        .map_err(|e| e.to_string())?;
-    if request.mutation.is_some() {
-        bound(request.origin.as_ref(), &request.profile, &located.base_url)?;
-    }
-    let client = located.daemon_client().map_err(|e| e.to_string())?;
-    if let Some(mutation) = &request.mutation {
-        let body = &mutation.body;
-        match mutation.endpoint {
-            Endpoint::Prefs => client.set_suggestion_prefs(body).await,
-            Endpoint::Source => client.set_suggestion_source(body).await,
-            Endpoint::Fix => client.run_suggestion_fix(body.clone()).await,
-            Endpoint::Preset => client.set_suggestion_preset(body).await,
-            Endpoint::Mapping if body["projects"].as_array().is_some_and(Vec::is_empty) => {
-                client
-                    .delete_suggestion_mapping(
-                        Some(&request.profile),
-                        body["provider_id"].as_str().unwrap_or_default(),
-                        body["mapping_key"].as_str().unwrap_or_default(),
-                    )
-                    .await
-            }
-            Endpoint::Mapping => client.set_suggestion_mapping(body).await,
+        .map_err(|e| unreachable(&e))?;
+    let client = located.daemon_client().map_err(|e| unreachable(&e))?;
+    let mut notice = None;
+    if let Some(change) = &request.change {
+        if request.daemon.as_deref() != Some(located.base_url.as_str()) {
+            return Err("The Daemon changed. Nothing was saved. Press r to reload.".into());
         }
-        .map_err(refusal)?;
-        *saved = true;
-    }
-    let snapshot = client.suggestions().await.map_err(|e| e.to_string())?;
-    if snapshot.profile.as_deref() != Some(request.profile.as_str()) {
-        return Err(CHANGED.into());
-    }
-    let presets = client
-        .suggestion_presets()
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut mappings = client
-        .suggestion_mappings()
-        .await
-        .map_err(|e| e.to_string())?;
-    let projects = client
-        .suggestion_projects()
-        .await
-        .map_err(|e| e.to_string())?;
-    for item in &snapshot.items {
-        if let Some(key) = &item.mapping_key {
-            if !mappings
-                .iter()
-                .any(|m| m.provider_id == item.provider_id && m.mapping_key == *key)
-            {
-                mappings.push(Mapping {
-                    provider_id: item.provider_id.clone(),
-                    mapping_key: key.clone(),
-                    projects: Vec::new(),
-                });
-            }
+        match change {
+            Change::Prefs(body) => client.set_suggestion_prefs(body).await,
+            Change::Source(body) => client.set_suggestion_source(body).await,
+            Change::Fix(provider) => client
+                .run_suggestion_fix(provider, &request.profile)
+                .await
+                .map(|reached| {
+                    if !reached {
+                        notice = Some(
+                            "The plugin is not running, so the fix did not start. \
+                             Check it under Plugins."
+                                .into(),
+                        );
+                    }
+                }),
         }
+        .map_err(|e| failed(e, true))?;
     }
-    mappings
-        .sort_by(|a, b| (&a.mapping_key, &a.provider_id).cmp(&(&b.mapping_key, &b.provider_id)));
-    Ok(Data {
-        snapshot,
-        presets,
-        mappings,
-        projects,
-        daemon: located.base_url,
-    })
+    let mut snapshot = client.suggestions().await.map_err(|e| failed(e, false))?;
+    if snapshot
+        .profile
+        .as_deref()
+        .is_some_and(|served| served != request.profile)
+    {
+        return Err("The Daemon serves another Profile's suggestions.".into());
+    }
+    snapshot.daemon = Some(located.base_url);
+    Ok((snapshot, notice))
 }
 
+#[cfg(not(test))]
 fn worker() -> Worker<Request, Response> {
-    #[cfg(not(test))]
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
     Worker::spawn("aoe-suggestion-settings", move |request: Request| {
-        #[cfg(not(test))]
-        let mut saved = false;
-        #[cfg(test)]
-        let saved = false;
-        #[cfg(not(test))]
-        let result = match &runtime {
-            Ok(runtime) => runtime.block_on(execute(&request, &mut saved)),
+        let outcome = match &runtime {
+            Ok(runtime) => runtime.block_on(execute(&request)),
             Err(error) => Err(error.to_string()),
         };
-        #[cfg(test)]
-        let result = {
-            drop((
-                request.origin,
-                request.mutation.map(|m| (m.endpoint, m.body)),
-            ));
-            Err("No daemon in unit tests".into())
+        let (result, notice) = match outcome {
+            Ok((snapshot, notice)) => (Ok(snapshot), notice),
+            Err(error) => (Err(error), None),
         };
         Response {
             profile: request.profile,
-            saved,
             result,
+            notice,
         }
     })
 }
 
-#[derive(Clone, Copy)]
-enum Action {
-    Note,
-    Pref(&'static str),
-    Refresh,
-    Dismissed,
-    Summary,
-    Provider(usize),
-    Kinds(usize),
-    Template(usize),
-    Mapping(usize),
-    Add,
-}
-struct Row {
-    key: String,
-    label: String,
-    action: Action,
-    error: bool,
-}
-enum Choice {
-    Source(usize),
-    Project(usize, String),
-    Clear(usize),
-}
-enum Overlay {
-    Template(String, String, Box<CustomInstructionDialog>),
-    Picker(Box<ListPicker>, Vec<(String, Choice)>),
+/// Unit tests never reach a Daemon.
+#[cfg(test)]
+fn worker() -> Worker<Request, Response> {
+    Worker::spawn("aoe-suggestion-settings", |request: Request| Response {
+        profile: request.profile,
+        result: Err("No Daemon in unit tests".into()),
+        notice: None,
+    })
 }
 
 pub(super) struct SuggestionsSettings {
@@ -225,15 +161,13 @@ pub(super) struct SuggestionsSettings {
     worker: Worker<Request, Response>,
     busy: bool,
     reload: bool,
-    writable: bool,
-    data: Option<Data>,
+    data: Option<Snapshot>,
     error: Option<String>,
-    rows: Vec<Row>,
-    selected: usize,
+    selected: Item,
     kind: usize,
     scroll: usize,
-    area: Rect,
-    overlay: Option<Overlay>,
+    /// Where the last frame drew each item, kinds before their row.
+    hits: Vec<(Rect, Item, Option<usize>)>,
     dismissed: bool,
 }
 
@@ -244,15 +178,12 @@ impl SuggestionsSettings {
             worker: worker(),
             busy: false,
             reload: true,
-            writable: false,
             data: None,
             error: None,
-            rows: Vec::new(),
-            selected: 0,
+            selected: Item::Homepage,
             kind: 0,
             scroll: 0,
-            area: Rect::default(),
-            overlay: None,
+            hits: Vec::new(),
             dismissed: false,
         };
         pane.tick();
@@ -260,18 +191,17 @@ impl SuggestionsSettings {
     }
 
     pub(super) fn set_profile(&mut self, profile: &str) {
-        if self.profile == profile {
-            return;
+        if self.profile != profile {
+            self.profile = profile.into();
+            self.data = None;
+            self.error = None;
+            self.selected = Item::Homepage;
+            self.hits.clear();
+            self.reload = true;
         }
-        self.profile = profile.into();
-        self.data = None;
-        self.rows.clear();
-        self.error = None;
-        self.overlay = None;
-        self.writable = false;
-        self.selected = 0;
-        self.scroll = 0;
-        self.dismissed = false;
+    }
+
+    pub(super) fn reload(&mut self) {
         self.reload = true;
     }
 
@@ -283,680 +213,351 @@ impl SuggestionsSettings {
                 changed = true;
                 if response.profile == self.profile {
                     match response.result {
-                        Ok(data) => {
-                            let keep_draft = matches!(&self.overlay, Some(Overlay::Template(provider, criterion, _))
-                                if data.snapshot.providers.iter().any(|p| p.id == *provider)
-                                && data.presets.iter().any(|p| p.provider_id == *provider && p.criterion == *criterion));
-                            if response.saved || !keep_draft {
-                                self.overlay = None;
+                        Ok(snapshot) => {
+                            self.data = Some(snapshot);
+                            self.error = response.notice;
+                            if !self.items().contains(&self.selected) {
+                                self.selected = Item::Homepage;
                             }
-                            self.data = Some(data);
-                            self.error = None;
-                            self.writable = true;
-                            self.rebuild();
                         }
-                        Err(error) => {
-                            tracing::warn!(target: "tui.settings", error = %error, "suggestion settings request failed");
-                            if response.saved || error.starts_with(CHANGED) {
-                                self.overlay = None;
-                            }
-                            self.writable = false;
-                            self.error = Some(if response.saved {
-                                format!(
-                                    "Saved, but could not reload: {} Press r to reload.",
-                                    plain_line(&error)
-                                )
-                            } else {
-                                plain_line(&error)
-                            });
-                        }
+                        Err(error) => self.error = Some(error),
                     }
                 }
             }
             Err(TryRecvError::Disconnected) if self.busy => {
                 self.busy = false;
-                self.writable = false;
-                self.error =
-                    Some("Settings could not be loaded. Close Settings and try again.".into());
+                self.error = Some("Suggestion settings stopped. Reopen Settings.".into());
                 changed = true;
             }
             _ => {}
         }
         if self.reload && !self.busy {
             self.reload = false;
-            self.busy = true;
-            self.worker.request(Request {
-                profile: self.profile.clone(),
-                origin: None,
-                mutation: None,
-            });
+            self.send(None);
             changed = true;
         }
         changed
     }
 
-    pub(super) fn available(&self) -> bool {
-        self.data
-            .as_ref()
-            .is_some_and(|d| d.snapshot.providers.iter().any(|p| p.id != "builtin.agent"))
-            || crate::plugin::registry()
-                .active()
-                .any(|p| p.manifest.runtime.is_some() && p.manifest.suggestions.is_some())
-    }
-
-    fn write(&mut self, endpoint: Endpoint, mut body: Value) {
-        if self.busy || !self.writable {
-            return;
-        }
-        let Some(data) = &self.data else {
-            return;
-        };
-        let origin = Origin {
-            daemon: data.daemon.clone(),
-            profile: data.snapshot.profile.clone().unwrap_or_default(),
-        };
-        if let Err(error) = bound(Some(&origin), &self.profile, &data.daemon) {
-            self.error = Some(error);
-            return;
-        }
-        body["expected_profile"] = self.profile.clone().into();
+    fn send(&mut self, change: Option<Change>) {
         self.busy = true;
         self.worker.request(Request {
             profile: self.profile.clone(),
-            origin: Some(origin),
-            mutation: Some(Mutation { endpoint, body }),
+            daemon: self.data.as_ref().and_then(|d| d.daemon.clone()),
+            change,
         });
     }
 
-    fn rebuild(&mut self) {
-        let Some(d) = &self.data else {
-            return;
-        };
-        let selected_key = self.rows.get(self.selected).map(|r| r.key.clone());
-        let mut rows = Vec::new();
-        let mut add = |key: String, label: String, action, error| {
-            rows.push(Row {
-                key,
-                label,
-                action,
-                error,
-            })
-        };
-        for (key, label, enabled) in [
-            ("homepage", "Show on homepage", d.snapshot.prefs.homepage),
-            ("sidebar", "Show in sidebar", d.snapshot.prefs.sidebar),
-            (
-                "show_source_ref",
-                "Show source reference",
-                d.snapshot.prefs.show_source_ref,
-            ),
-        ] {
-            add(
-                key.into(),
-                format!("{label}: {}", on(enabled)),
-                Action::Pref(key),
-                false,
-            );
+    /// Whether a provider plugin is installed, as the Daemon last said.
+    pub(super) fn available(&self) -> bool {
+        match &self.data {
+            Some(data) => data.providers.iter().any(|p| p.id != AGENT_PROVIDER_ID),
+            None => crate::plugin::registry()
+                .active()
+                .any(|p| p.manifest.suggestions.is_some()),
         }
-        add(
-            "homepage-note".into(),
-            "  Up to 3 suggestions between the status line and the cards.".into(),
-            Action::Note,
-            false,
-        );
-        add(
-            "sidebar-note".into(),
-            "  Suggested Group at the bottom of the Session list. Off by default.".into(),
-            Action::Note,
-            false,
-        );
-        add(
-            "refresh".into(),
-            format!(
-                "Refresh every (minutes): {}",
-                d.snapshot.prefs.refresh_minutes
-            ),
-            Action::Refresh,
-            false,
-        );
-        add(
-            "dismissed".into(),
-            format!(
-                "Dismissed suggestions: {} hidden for this Profile. Enter to show them.",
-                d.snapshot.items.iter().filter(|i| i.dismissed).count()
-            ),
-            Action::Dismissed,
-            false,
-        );
-        add(
-            "templates".into(),
-            format!(
-                "Prompt templates: {} kinds · {} Project mappings",
-                d.presets.len(),
-                d.mappings.iter().filter(|m| !m.projects.is_empty()).count()
-            ),
-            Action::Summary,
-            false,
-        );
-        add(
-            "template-note".into(),
-            "  Scroll down to edit, or press / and type template.".into(),
-            Action::Note,
-            false,
-        );
-        add(
-            "providers-heading".into(),
-            "Providers   Ctrl+↑/↓ reorder · Space on/off · Enter fix".into(),
-            Action::Note,
-            false,
-        );
-        for (i, provider) in d.snapshot.providers.iter().enumerate() {
-            let status = if let Some(error) = &provider.error {
-                format!(
-                    "{}{}",
-                    plain_line(error),
-                    provider
-                        .fix
-                        .as_ref()
-                        .map(|f| format!(" · Enter: {}", plain_line(&f.label)))
-                        .unwrap_or_default()
-                )
-            } else if provider.refreshing {
-                "refreshing…".into()
-            } else {
-                provider
-                    .updated_at
-                    .map(|at| {
-                        format!(
-                            "updated {}",
-                            ago_label(crate::time::Timestamp::now().as_unix_secs() - at)
-                        )
-                    })
-                    .unwrap_or_else(|| "not updated yet".into())
-            };
-            add(
-                format!("provider:{}", provider.id),
-                format!(
-                    "{}. {}  {}  {status}{}",
-                    i + 1,
-                    plain_line(&provider.name),
-                    on(provider.enabled),
-                    if provider.uses_agent {
-                        " · uses agent"
-                    } else {
-                        ""
-                    }
-                ),
-                Action::Provider(i),
-                provider.error.is_some(),
-            );
+    }
+
+    fn items(&self) -> Vec<Item> {
+        let Some(data) = &self.data else {
+            return Vec::new();
+        };
+        let mut items = vec![Item::Homepage, Item::Sidebar];
+        for provider in &data.providers {
+            items.push(Item::Provider(provider.id.clone()));
             if !provider.sources.is_empty() {
-                add(
-                    format!("kinds:{}", provider.id),
-                    format!(
-                        "  Show: {}",
-                        provider
-                            .sources
-                            .iter()
-                            .enumerate()
-                            .map(|(n, s)| format!(
-                                "{}[{}] {}{}",
-                                if n == self.kind { "›" } else { "" },
-                                if s.enabled { "x" } else { " " },
-                                plain_line(&s.label),
-                                if n == self.kind { "‹" } else { "" }
-                            ))
-                            .collect::<Vec<_>>()
-                            .join("  ")
-                    ),
-                    Action::Kinds(i),
-                    false,
-                );
+                items.push(Item::Kinds(provider.id.clone()));
             }
         }
-        add(
-            "template-heading".into(),
-            "Prompt templates   Enter edit · Space show/hide".into(),
-            Action::Note,
-            false,
-        );
-        add(
-            "template-help".into(),
-            "  One per kind. Edits apply to new Sessions only.".into(),
-            Action::Note,
-            false,
-        );
-        for (i, preset) in d.presets.iter().enumerate() {
-            let enabled = d
-                .snapshot
-                .providers
-                .iter()
-                .find(|p| p.id == preset.provider_id)
-                .and_then(|p| p.sources.iter().find(|s| s.criterion == preset.criterion))
-                .is_some_and(|s| s.enabled);
-            let prompt = preset.preset.get("prompt").and_then(Value::as_str);
-            let shown = prompt.or_else(|| {
-                d.snapshot
-                    .items
-                    .iter()
-                    .find(|item| {
-                        item.provider_id == preset.provider_id && item.criterion == preset.criterion
-                    })
-                    .map(|item| item.draft.prompt.as_str())
-            });
-            let label = match shown {
-                Some("") => "(empty prompt)".into(),
-                Some(text) => plain_line(&text.chars().take(72).collect::<String>()),
-                None => "(provider prompt)".into(),
-            };
-            let provider = d
-                .snapshot
-                .providers
-                .iter()
-                .find(|p| p.id == preset.provider_id)
-                .map_or(preset.provider_id.as_str(), |p| p.name.as_str());
-            add(
-                format!("template:{}:{}", preset.provider_id, preset.criterion),
+        items.extend([Item::Refresh, Item::Dismissed]);
+        items
+    }
+
+    fn provider(&self, id: &str) -> Option<(usize, &Provider)> {
+        let providers = &self.data.as_ref()?.providers;
+        providers.iter().enumerate().find(|(_, p)| p.id == id)
+    }
+
+    fn label(&self, item: &Item) -> String {
+        let Some(data) = &self.data else {
+            return String::new();
+        };
+        let on = |value| if value { "on" } else { "off" };
+        match item {
+            Item::Homepage => format!(
+                "Show on homepage: {}\n    Up to 3 suggestions between the status line and the cards.",
+                on(data.prefs.homepage)
+            ),
+            Item::Sidebar => format!(
+                "Show in sidebar: {}\n    A collapsed Suggested Group at the bottom of the session list. \
+                 Off by default.",
+                on(data.prefs.sidebar)
+            ),
+            Item::Provider(id) => self.provider(id).map_or_else(String::new, |(i, p)| {
+                let status = match (&p.error, p.updated_at) {
+                    (Some(error), _) => match &p.fix {
+                        Some(fix) => format!(
+                            "{} · Enter: {}",
+                            plain_line(error),
+                            plain_line(&fix.label)
+                        ),
+                        None => plain_line(error),
+                    },
+                    _ if p.refreshing => "refreshing…".into(),
+                    (None, Some(at)) => format!(
+                        "updated {}",
+                        ago_label(crate::time::Timestamp::now().as_unix_secs() - at)
+                    ),
+                    (None, None) => "not updated yet".into(),
+                };
+                let usage = if p.uses_agent {
+                    " · uses your Agent's usage"
+                } else {
+                    ""
+                };
                 format!(
-                    "{} / {}  {}  {label}  {}",
-                    plain_line(provider),
-                    plain_line(&preset.criterion),
-                    on(enabled),
-                    if prompt.is_some() {
-                        "edited"
-                    } else {
-                        "default"
-                    }
-                ),
-                Action::Template(i),
-                false,
-            );
+                    "{}. {}  {}  {status}{usage}",
+                    i + 1,
+                    plain_line(&p.name),
+                    on(p.enabled)
+                )
+            }),
+            Item::Kinds(id) => self.provider(id).map_or_else(String::new, |(_, p)| {
+                let kinds: Vec<_> = p.sources.iter().map(|s| plain_line(&s.label)).collect();
+                format!("{} shows {}", plain_line(&p.name), kinds.join(", "))
+            }),
+            Item::Refresh => format!(
+                "Refresh every (minutes): {}\n    Providers can refresh less often if they need to.",
+                data.prefs.refresh_minutes
+            ),
+            Item::Dismissed => format!(
+                "Dismissed suggestions: {} hidden for this Profile. Enter to show them.",
+                data.items.iter().filter(|i| i.dismissed).count()
+            ),
         }
-        add(
-            "mapping-heading".into(),
-            "Project mapping   Enter change · a add".into(),
-            Action::Note,
-            false,
-        );
-        for (i, m) in d.mappings.iter().enumerate() {
-            let names = m
-                .projects
-                .iter()
-                .map(|path| {
-                    plain_line(
-                        d.projects
-                            .iter()
-                            .find(|p| p.path == *path)
-                            .map_or(path.as_str(), |p| p.name.as_str()),
-                    )
-                })
-                .collect::<Vec<_>>();
-            add(
-                format!("mapping:{}:{}", m.provider_id, m.mapping_key),
-                format!(
-                    "{} → {}",
-                    plain_line(&m.mapping_key),
-                    if names.is_empty() {
-                        "no mapping: the dialog asks".into()
-                    } else {
-                        names.join(" + ")
-                    }
-                ),
-                Action::Mapping(i),
-                false,
-            );
+    }
+
+    fn select(&mut self, item: Item) {
+        if self.selected != item {
+            self.selected = item;
+            self.kind = 0;
         }
-        add(
-            "mapping-add".into(),
-            "Add mapping from a known source key…".into(),
-            Action::Add,
-            false,
-        );
-        self.selected = selected_key
-            .and_then(|key| rows.iter().position(|r| r.key == key))
-            .unwrap_or(self.selected.min(rows.len().saturating_sub(1)));
-        self.rows = rows;
     }
 
     fn move_row(&mut self, up: bool) {
-        let next = if up {
-            (0..self.selected)
-                .rev()
-                .find(|&i| !matches!(self.rows[i].action, Action::Note))
+        let mut items = self.items();
+        let at = items.iter().position(|i| *i == self.selected).unwrap_or(0);
+        let to = if up {
+            at.saturating_sub(1)
         } else {
-            (self.selected + 1..self.rows.len())
-                .find(|&i| !matches!(self.rows[i].action, Action::Note))
+            (at + 1).min(items.len().saturating_sub(1))
         };
-        if let Some(next) = next {
-            self.selected = next;
-            self.kind = 0;
-            self.rebuild();
+        if to < items.len() {
+            self.select(items.swap_remove(to));
         }
     }
 
+    fn change(&mut self, mut change: Change) {
+        if self.busy {
+            return;
+        }
+        if let Change::Prefs(body) | Change::Source(body) = &mut change {
+            body["expected_profile"] = self.profile.clone().into();
+        }
+        self.send(Some(change));
+    }
+
+    fn reorder(&mut self, up: bool) {
+        let (Some(data), Item::Provider(id)) = (&self.data, &self.selected) else {
+            return;
+        };
+        let mut order: Vec<&str> = data.providers.iter().map(|p| p.id.as_str()).collect();
+        let Some(at) = order.iter().position(|p| p == id) else {
+            return;
+        };
+        let to = if up {
+            at.checked_sub(1)
+        } else {
+            Some(at + 1).filter(|to| *to < order.len())
+        };
+        if let Some(to) = to {
+            order.swap(at, to);
+            let body = json!({ "provider_order": order });
+            self.change(Change::Prefs(body));
+        }
+    }
+
+    fn step_interval(&mut self, back: bool) {
+        let Some(data) = &self.data else {
+            return;
+        };
+        let current = data.prefs.refresh_minutes;
+        let next = if back {
+            INTERVALS.iter().rev().find(|v| **v < current)
+        } else {
+            INTERVALS.iter().find(|v| **v > current)
+        };
+        let wrapped = INTERVALS[if back { INTERVALS.len() - 1 } else { 0 }];
+        let body = json!({ "refresh_minutes": next.copied().unwrap_or(wrapped) });
+        self.change(Change::Prefs(body));
+    }
+
+    /// Space switches the selected thing; Enter also runs a provider's fix.
+    fn activate(&mut self, space: bool) {
+        let Some(data) = &self.data else {
+            return;
+        };
+        let change = match &self.selected {
+            Item::Homepage => Change::Prefs(json!({ "homepage": !data.prefs.homepage })),
+            Item::Sidebar => Change::Prefs(json!({ "sidebar": !data.prefs.sidebar })),
+            Item::Refresh => return self.step_interval(false),
+            Item::Dismissed => {
+                self.dismissed = true;
+                return;
+            }
+            Item::Provider(id) => match self.provider(id) {
+                Some((_, p)) if space => {
+                    Change::Prefs(json!({ "provider_enabled": { id: !p.enabled } }))
+                }
+                Some((_, p)) if p.fix.is_some() => Change::Fix(id.clone()),
+                _ => return,
+            },
+            Item::Kinds(id) => {
+                let Some(source) = self
+                    .provider(id)
+                    .and_then(|(_, p)| p.sources.get(self.kind))
+                else {
+                    return;
+                };
+                Change::Source(json!({
+                    "provider_id": id,
+                    "criterion": source.criterion,
+                    "enabled": !source.enabled,
+                }))
+            }
+        };
+        self.change(change);
+    }
+
+    /// False for keys the Settings screen handles.
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> bool {
-        if self.has_overlay() && self.busy {
-            if key.code == KeyCode::Esc {
-                self.overlay = None;
-            }
-            return true;
-        }
-        if self.has_overlay()
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-            && key.code == KeyCode::Char('r')
-        {
-            self.reload = true;
-            self.tick();
-            return true;
-        }
-        if let Some(overlay) = &mut self.overlay {
-            match overlay {
-                Overlay::Template(_, _, dialog) => {
-                    let result = dialog.handle_key(key);
-                    self.finish_template(result);
-                }
-                Overlay::Picker(picker, _) => {
-                    let result = picker.handle_key(key);
-                    self.finish_picker(result);
-                }
-            }
-            return true;
-        }
-        if matches!(
-            key.code,
-            KeyCode::Esc
-                | KeyCode::Tab
-                | KeyCode::BackTab
-                | KeyCode::Char('[' | ']' | '{' | '}' | '?' | 'q' | '/')
-        ) || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s'))
-        {
-            return false;
-        }
-        let action = self
-            .rows
-            .get(self.selected)
-            .map_or(Action::Note, |r| r.action);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('r') if !self.busy => {
-                self.reload = true;
-                self.tick();
-            }
-            KeyCode::Up | KeyCode::Down if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if let Action::Provider(i) = action {
-                    if let Some(d) = &self.data {
-                        let j = if key.code == KeyCode::Up {
-                            i.checked_sub(1)
-                        } else {
-                            (i + 1 < d.snapshot.providers.len()).then_some(i + 1)
-                        };
-                        if let Some(j) = j {
-                            let mut order: Vec<_> =
-                                d.snapshot.providers.iter().map(|p| p.id.clone()).collect();
-                            order.swap(i, j);
-                            self.write(Endpoint::Prefs, json!({"provider_order": order}));
-                        }
-                    }
-                }
-            }
+            KeyCode::Up | KeyCode::Down if ctrl => self.reorder(key.code == KeyCode::Up),
+            _ if ctrl => return false,
             KeyCode::Up | KeyCode::Char('k') => self.move_row(true),
             KeyCode::Down | KeyCode::Char('j') => self.move_row(false),
-            KeyCode::Left | KeyCode::Right => {
-                if let Action::Kinds(i) = action {
-                    let len = self.data.as_ref().unwrap().snapshot.providers[i]
-                        .sources
-                        .len();
-                    self.kind = if key.code == KeyCode::Left {
-                        self.kind.saturating_sub(1)
-                    } else {
-                        (self.kind + 1).min(len.saturating_sub(1))
-                    };
-                    self.rebuild();
-                } else if matches!(action, Action::Refresh) {
-                    self.activate(action, key.code);
-                } else if key.code == KeyCode::Left {
-                    return false;
+            KeyCode::Left | KeyCode::Char('h') => match self.selected {
+                Item::Kinds(_) => self.kind = self.kind.saturating_sub(1),
+                Item::Refresh => self.step_interval(true),
+                _ => return false,
+            },
+            KeyCode::Right | KeyCode::Char('l') => match &self.selected {
+                Item::Kinds(id) => {
+                    let last = self
+                        .provider(id)
+                        .map_or(0, |(_, p)| p.sources.len().saturating_sub(1));
+                    self.kind = (self.kind + 1).min(last);
                 }
-            }
-            KeyCode::Enter | KeyCode::Char(' ') => self.activate(action, key.code),
-            KeyCode::Char('a') => self.activate(Action::Add, KeyCode::Enter),
-            _ => {}
+                Item::Refresh => self.step_interval(false),
+                _ => {}
+            },
+            KeyCode::Enter => self.activate(false),
+            KeyCode::Char(' ') => self.activate(true),
+            KeyCode::Char('r') => self.reload = true,
+            _ => return false,
         }
         true
     }
 
-    fn activate(&mut self, action: Action, key: KeyCode) {
-        if self.busy {
-            return;
-        }
-        if matches!(action, Action::Dismissed) {
-            self.dismissed = true;
-            return;
-        }
-        if matches!(action, Action::Summary) {
-            if let Some(i) = self
-                .rows
-                .iter()
-                .position(|r| matches!(r.action, Action::Template(_)))
-            {
-                self.selected = i;
-            }
-            return;
-        }
-        if !self.writable {
-            return;
-        }
-        let Some(d) = &self.data else {
-            return;
+    pub(super) fn handle_click(&mut self, col: u16, row: u16) -> bool {
+        let at = Position::new(col, row);
+        let Some((_, item, kind)) = self.hits.iter().find(|h| h.0.contains(at)).cloned() else {
+            return false;
         };
-        match action {
-            Action::Pref(field) => {
-                let current = match field {
-                    "homepage" => d.snapshot.prefs.homepage,
-                    "sidebar" => d.snapshot.prefs.sidebar,
-                    _ => d.snapshot.prefs.show_source_ref,
-                };
-                let mut patch = Map::new();
-                patch.insert(field.into(), (!current).into());
-                self.write(Endpoint::Prefs, Value::Object(patch));
+        self.select(item);
+        match kind {
+            Some(kind) => {
+                self.kind = kind;
+                self.activate(true);
             }
-            Action::Refresh => {
-                let i = INTERVALS
-                    .iter()
-                    .position(|v| *v == d.snapshot.prefs.refresh_minutes)
-                    .unwrap_or(1);
-                let i = if key == KeyCode::Left {
-                    (i + INTERVALS.len() - 1) % INTERVALS.len()
-                } else {
-                    (i + 1) % INTERVALS.len()
-                };
-                self.write(Endpoint::Prefs, json!({"refresh_minutes": INTERVALS[i]}));
-            }
-            Action::Provider(i) => {
-                let p = &d.snapshot.providers[i];
-                if key == KeyCode::Char(' ') {
-                    let mut enabled = Map::new();
-                    enabled.insert(p.id.clone(), (!p.enabled).into());
-                    self.write(Endpoint::Prefs, json!({"provider_enabled": enabled}));
-                } else if p.fix.is_some() {
-                    self.write(Endpoint::Fix, json!({"provider_id": p.id}));
-                }
-            }
-            Action::Kinds(i) => {
-                if let Some(s) = d.snapshot.providers[i].sources.get(self.kind) {
-                    self.write(Endpoint::Source, json!({"provider_id": d.snapshot.providers[i].id, "criterion": s.criterion, "enabled": !s.enabled}));
-                }
-            }
-            Action::Template(i) => {
-                let p = &d.presets[i];
-                let source = d
-                    .snapshot
-                    .providers
-                    .iter()
-                    .find(|provider| provider.id == p.provider_id)
-                    .and_then(|provider| {
-                        provider.sources.iter().find(|s| s.criterion == p.criterion)
-                    });
-                if key == KeyCode::Char(' ') {
-                    if let Some(s) = source {
-                        self.write(Endpoint::Source, json!({"provider_id": p.provider_id, "criterion": p.criterion, "enabled": !s.enabled}));
-                    }
-                } else {
-                    let sample = d
-                        .snapshot
-                        .items
-                        .iter()
-                        .find(|item| {
-                            item.provider_id == p.provider_id && item.criterion == p.criterion
-                        })
-                        .map(|item| (item.draft.prompt.clone(), item.variables.clone()));
-                    self.overlay = Some(Overlay::Template(
-                        p.provider_id.clone(),
-                        p.criterion.clone(),
-                        Box::new(CustomInstructionDialog::template(
-                            &p.criterion,
-                            p.preset
-                                .get("prompt")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                            source.map(|s| s.variables.clone()).unwrap_or_default(),
-                            sample,
-                        )),
-                    ));
-                }
-            }
-            Action::Mapping(i) => self.project_picker(i),
-            Action::Add => {
-                let choices: Vec<_> = d
-                    .mappings
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, m)| m.projects.is_empty())
-                    .map(|(i, m)| {
-                        (
-                            format!(
-                                "{}. {} ({})",
-                                i + 1,
-                                plain_line(&m.mapping_key),
-                                plain_line(&m.provider_id)
-                            ),
-                            Choice::Source(i),
-                        )
-                    })
-                    .collect();
-                if choices.is_empty() {
-                    self.error = Some("No unmapped source keys yet. Sources appear after a provider reports suggestions.".into());
-                } else {
-                    self.picker("Choose source key", choices);
-                }
-            }
-            _ => {}
+            None if !matches!(self.selected, Item::Kinds(_) | Item::Refresh) => self.activate(true),
+            None => {}
         }
+        true
     }
 
-    fn picker(&mut self, title: &str, choices: Vec<(String, Choice)>) {
-        let mut picker = ListPicker::new(title);
-        picker.activate(choices.iter().map(|(label, _)| label.clone()).collect());
-        self.overlay = Some(Overlay::Picker(Box::new(picker), choices));
+    pub(super) fn wheel(&mut self, up: bool) -> bool {
+        self.move_row(up);
+        true
     }
 
-    fn project_picker(&mut self, i: usize) {
-        let Some(d) = &self.data else {
-            return;
-        };
-        let mapping = &d.mappings[i];
-        let mut paths: Vec<_> = d.projects.iter().map(|p| p.path.clone()).collect();
-        for path in &mapping.projects {
-            if !paths.contains(path) {
-                paths.push(path.clone());
-            }
-        }
-        let mut choices: Vec<_> = paths
-            .into_iter()
-            .enumerate()
-            .map(|(n, path)| {
-                let name = d
-                    .projects
-                    .iter()
-                    .find(|p| p.path == path)
-                    .map_or(path.as_str(), |p| p.name.as_str());
-                (
-                    format!(
-                        "{}. {} {} ({})",
-                        n + 1,
-                        if mapping.projects.contains(&path) {
-                            "Remove"
-                        } else {
-                            "Add"
-                        },
-                        plain_line(name),
-                        plain_line(&path)
-                    ),
-                    Choice::Project(i, path),
-                )
+    pub(super) fn take_dismissed(&mut self) -> bool {
+        std::mem::take(&mut self.dismissed)
+    }
+
+    pub(super) fn search(&self, query: &str) -> Vec<(String, String)> {
+        let query = query.to_lowercase();
+        self.items()
+            .iter()
+            .filter_map(|item| {
+                let label = self.label(item);
+                let title = label.lines().next().unwrap_or_default();
+                label
+                    .to_lowercase()
+                    .contains(&query)
+                    .then(|| (item.key(), title.to_string()))
             })
-            .collect();
-        if !mapping.projects.is_empty() {
-            choices.push(("Remove all Project links".into(), Choice::Clear(i)));
-        }
-        self.picker("Projects: select to add or remove a link", choices);
+            .collect()
     }
 
-    fn finish_template(&mut self, result: DialogResult<Option<String>>) {
-        match result {
-            DialogResult::Submit(prompt) => {
-                if let (Some(Overlay::Template(provider, criterion, _)), Some(d)) =
-                    (&self.overlay, &self.data)
-                {
-                    if let Some(p) = d
-                        .presets
-                        .iter()
-                        .find(|p| p.provider_id == *provider && p.criterion == *criterion)
-                    {
-                        self.write(Endpoint::Preset, prompt_patch(p, prompt));
-                    }
+    pub(super) fn jump(&mut self, key: &str) {
+        if let Some(item) = self.items().into_iter().find(|i| i.key() == key) {
+            self.select(item);
+        }
+    }
+
+    pub(super) fn hint(&self) -> &'static str {
+        match self.selected {
+            Item::Homepage | Item::Sidebar => "Space on/off · r reload · Esc back",
+            Item::Provider(_) => "Space on/off · Ctrl+↑/↓ reorder · Enter fix · Esc back",
+            Item::Kinds(_) => "←/→ pick · Space on/off · Esc back",
+            Item::Refresh => "←/→ change · Esc back",
+            Item::Dismissed => "Enter show · Esc back",
+        }
+    }
+
+    /// Kind checkboxes, wrapped whole, as `(column, line, index, text)`.
+    fn kinds(&self, id: &str, width: u16, focused: bool) -> Vec<(u16, u16, usize, String)> {
+        let Some((_, provider)) = self.provider(id) else {
+            return Vec::new();
+        };
+        let selected = focused && matches!(&self.selected, Item::Kinds(s) if s == id);
+        let (mut x, mut y) = (KIND_INDENT, 0);
+        provider
+            .sources
+            .iter()
+            .enumerate()
+            .map(|(i, source)| {
+                let text = format!(
+                    "{}[{}] {}",
+                    if selected && i == self.kind {
+                        "›"
+                    } else {
+                        " "
+                    },
+                    if source.enabled { "x" } else { " " },
+                    plain_line(&source.label)
+                );
+                let cells = (rendered_width(&text) as u16).min(width);
+                if x > KIND_INDENT && x + cells > width {
+                    (x, y) = (KIND_INDENT, y + 1);
                 }
-            }
-            DialogResult::Cancel => self.overlay = None,
-            DialogResult::Continue => {}
-        }
-    }
-
-    fn finish_picker(&mut self, result: ListPickerResult) {
-        if matches!(result, ListPickerResult::Continue) {
-            return;
-        }
-        let Some(Overlay::Picker(_, choices)) = self.overlay.take() else {
-            return;
-        };
-        let ListPickerResult::Selected(label) = result else {
-            return;
-        };
-        let Some((_, choice)) = choices.into_iter().find(|(value, _)| *value == label) else {
-            return;
-        };
-        let (i, path) = match choice {
-            Choice::Source(i) => {
-                self.project_picker(i);
-                return;
-            }
-            Choice::Project(i, path) => (i, Some(path)),
-            Choice::Clear(i) => (i, None),
-        };
-        let Some(d) = &self.data else {
-            return;
-        };
-        let mapping = &d.mappings[i];
-        let mut projects = mapping.projects.clone();
-        if let Some(path) = path {
-            if projects.contains(&path) {
-                projects.retain(|p| p != &path);
-            } else {
-                projects.push(path);
-            }
-        } else {
-            projects.clear();
-        }
-        self.write(Endpoint::Mapping, json!({"provider_id": mapping.provider_id, "mapping_key": mapping.mapping_key, "projects": projects}));
+                let at = (x, y, i, text);
+                x += cells + 1;
+                at
+            })
+            .collect()
     }
 
     pub(super) fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, focused: bool) {
@@ -968,219 +569,217 @@ impl SuggestionsSettings {
             .title(" Suggestions ");
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let header = if let Some(error) = &self.error {
-            error.as_str()
-        } else if self.busy {
-            "Loading suggestion settings…"
+        self.hits.clear();
+
+        let header = match &self.error {
+            Some(error) => error.as_str(),
+            None if self.data.is_none() => "Loading suggestion settings…",
+            None => "Changes save at once, for this Profile.",
+        };
+        let height = |text: &str| {
+            text.lines()
+                .map(|line| wrapped_line_count(&Line::raw(line), inner.width) as u16)
+                .sum::<u16>()
+        };
+        let draw = |frame: &mut Frame, text: &str, style: Style, area: Rect| {
+            frame.render_widget(
+                Paragraph::new(text).wrap(Wrap { trim: false }).style(style),
+                area,
+            );
+        };
+        let dimmed = Style::default().fg(theme.dimmed);
+        let header_rows = height(header).min(inner.height);
+        let header_style = if self.error.is_some() {
+            Style::default().fg(theme.error)
         } else {
-            "Choose sources and prompts for new Sessions. Changes save immediately for this Profile."
+            dimmed
         };
-        let height = unicode_width::UnicodeWidthStr::width(header)
-            .div_ceil(inner.width.max(1) as usize)
-            .clamp(1, 4)
-            .min(inner.height as usize) as u16;
-        frame.render_widget(
-            Paragraph::new(header)
-                .wrap(Wrap { trim: false })
-                .style(Style::default().fg(if self.error.is_some() {
-                    theme.error
-                } else {
-                    theme.dimmed
-                })),
-            Rect { height, ..inner },
+        draw(
+            frame,
+            header,
+            header_style,
+            Rect {
+                height: header_rows,
+                ..inner
+            },
         );
-        self.area = Rect {
-            y: inner.y.saturating_add(height + 1).min(inner.bottom()),
-            height: inner.height.saturating_sub(height + 1),
-            ..inner
-        };
-        if self.area.height > 0 {
-            if self.selected < self.scroll {
-                self.scroll = self.selected;
-            }
-            if self.selected >= self.scroll + self.area.height as usize {
-                self.scroll = self.selected + 1 - self.area.height as usize;
-            }
-        }
-        let lines: Vec<Line> = self
-            .rows
+
+        let top = inner.y.saturating_add(header_rows + 1).min(inner.bottom());
+        let items = self.items();
+        let first_provider = items.iter().position(|i| matches!(i, Item::Provider(_)));
+        let rows: Vec<u16> = items
             .iter()
             .enumerate()
-            .skip(self.scroll)
-            .take(self.area.height as usize)
-            .map(|(i, r)| {
-                let selected = i == self.selected && focused;
-                Line::styled(
-                    format!("{}{}", if selected { "› " } else { "  " }, r.label),
-                    Style::default()
-                        .fg(if r.error {
-                            theme.error
-                        } else if matches!(r.action, Action::Note) {
-                            theme.dimmed
-                        } else {
-                            theme.text
-                        })
-                        .bg(if selected {
-                            theme.selection
-                        } else {
-                            theme.background
-                        }),
-                )
+            .map(|(n, item)| {
+                let body = match item {
+                    Item::Kinds(id) => self
+                        .kinds(id, inner.width, focused)
+                        .last()
+                        .map_or(1, |k| k.1 + 1),
+                    _ => height(&format!("  {}", self.label(item))),
+                };
+                body + u16::from(Some(n) == first_provider)
             })
             .collect();
-        frame.render_widget(Paragraph::new(lines), self.area);
-        let overlay_area = frame.area();
-        match &mut self.overlay {
-            Some(Overlay::Template(_, _, dialog)) => dialog.render(frame, overlay_area, theme),
-            Some(Overlay::Picker(picker, _)) => picker.render(frame, overlay_area, theme),
-            None => {}
+        let selected = items.iter().position(|i| *i == self.selected).unwrap_or(0);
+        self.scroll = self.scroll.min(selected);
+        while self.scroll < selected
+            && rows[self.scroll..=selected].iter().sum::<u16>() > inner.bottom() - top
+        {
+            self.scroll += 1;
         }
-        if let Some(error) = self.error.as_deref().filter(|_| self.has_overlay()) {
-            let banner = Rect { height, ..inner };
-            frame.render_widget(Clear, banner);
-            frame.render_widget(
-                Paragraph::new(format!("{error} Ctrl+r reload · Esc cancel."))
-                    .wrap(Wrap { trim: false })
-                    .style(Style::default().fg(theme.error).bg(theme.background)),
-                banner,
-            );
-        }
-    }
 
-    pub(super) fn handle_paste(&mut self, text: &str) {
-        if self.busy {
-            return;
-        }
-        match &mut self.overlay {
-            Some(Overlay::Template(_, _, d)) => d.handle_paste(text),
-            Some(Overlay::Picker(p, _)) => p.handle_paste(text),
-            None => {}
-        }
-    }
-    pub(super) fn handle_click(&mut self, col: u16, row: u16) -> bool {
-        if self.has_overlay() && self.busy {
-            return true;
-        }
-        match &mut self.overlay {
-            Some(Overlay::Template(_, _, d)) => {
-                if let Some(result) = d.handle_click(col, row) {
-                    self.finish_template(result);
+        let mut y = top;
+        for (n, item) in items.into_iter().enumerate().skip(self.scroll) {
+            if Some(n) == first_provider && y < inner.bottom() {
+                draw(
+                    frame,
+                    "Providers",
+                    dimmed,
+                    Rect::new(inner.x, y, inner.width, 1),
+                );
+                y += 1;
+            }
+            if y >= inner.bottom() {
+                break;
+            }
+            let shown = (rows[n] - u16::from(Some(n) == first_provider)).min(inner.bottom() - y);
+            let area = Rect::new(inner.x, y, inner.width, shown);
+            let current = focused && item == self.selected;
+            if let Item::Kinds(id) = &item {
+                for (x, line, i, text) in self.kinds(id, inner.width, focused) {
+                    if line >= shown {
+                        break;
+                    }
+                    let cells = (rendered_width(&text) as u16).min(inner.width.saturating_sub(x));
+                    let chip = Rect::new(inner.x + x, y + line, cells, 1);
+                    let style = if current && i == self.kind {
+                        Style::default().fg(theme.text).bg(theme.selection)
+                    } else {
+                        Style::default().fg(theme.text)
+                    };
+                    frame.render_widget(Paragraph::new(text).style(style), chip);
+                    self.hits.push((chip, item.clone(), Some(i)));
                 }
-                return true;
+            } else {
+                let errored = matches!(&item, Item::Provider(id)
+                    if self.provider(id).is_some_and(|(_, p)| p.error.is_some()));
+                let mut style = Style::default().fg(if errored { theme.error } else { theme.text });
+                if current {
+                    style = style.bg(theme.selection);
+                }
+                let marker = if current { "› " } else { "  " };
+                draw(
+                    frame,
+                    &format!("{marker}{}", self.label(&item)),
+                    style,
+                    area,
+                );
             }
-            Some(Overlay::Picker(p, _)) => {
-                let result = p.handle_click(col, row);
-                self.finish_picker(result);
-                return true;
-            }
-            None => {}
-        }
-        if !self.area.contains(Position::new(col, row)) {
-            return false;
-        }
-        let i = self.scroll + (row - self.area.y) as usize;
-        if i < self.rows.len() {
-            self.selected = i;
-            self.activate(self.rows[i].action, KeyCode::Enter);
-        }
-        true
-    }
-    pub(super) fn handle_hover(&mut self, col: u16, row: u16) -> bool {
-        match &mut self.overlay {
-            Some(Overlay::Template(_, _, d)) => d.handle_hover(col, row),
-            Some(Overlay::Picker(p, _)) => p.handle_hover(col, row),
-            None => false,
+            self.hits.push((area, item, None));
+            y += shown;
         }
     }
-    pub(super) fn wheel(&mut self, up: bool) -> bool {
-        if self.has_overlay() {
-            return true;
-        }
-        self.move_row(up);
-        true
-    }
-    pub(super) fn has_overlay(&self) -> bool {
-        self.overlay.is_some()
-    }
-    pub(super) fn take_dismissed(&mut self) -> bool {
-        std::mem::take(&mut self.dismissed)
-    }
-    pub(super) fn search(&self, query: &str) -> Vec<(String, String)> {
-        let query = query.to_lowercase();
-        self.rows
-            .iter()
-            .filter(|r| {
-                !matches!(r.action, Action::Note)
-                    && (r.label.to_lowercase().contains(&query)
-                        || ("template".contains(&query) && matches!(r.action, Action::Template(_))))
-            })
-            .map(|r| (r.key.clone(), r.label.clone()))
-            .collect()
-    }
-    pub(super) fn jump(&mut self, key: &str) {
-        if let Some(i) = self.rows.iter().position(|r| r.key == key) {
-            self.selected = i;
-        }
-    }
-    pub(super) fn hint(&self) -> &str {
-        if self.busy {
-            "Loading…"
-        } else if self.has_overlay() {
-            "Enter confirm · Ctrl+r reload · Esc cancel"
-        } else {
-            "↑/↓ move · Space on/off · Enter edit/fix · ←/→ kind/interval · Ctrl+↑/↓ reorder · a add · r reload"
-        }
-    }
-}
-
-fn on(value: bool) -> &'static str {
-    if value {
-        "on"
-    } else {
-        "off"
-    }
-}
-fn prompt_patch(entry: &PresetEntry, prompt: Option<String>) -> Value {
-    let mut preset = entry.preset.clone();
-    preset.insert("prompt".into(), prompt.map_or(Value::Null, Value::String));
-    json!({"provider_id": entry.provider_id, "criterion": entry.criterion, "preset": preset})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+    use std::sync::mpsc::{channel, Receiver};
+    use std::time::{Duration, Instant};
+
+    type Sent = Receiver<(Option<String>, Option<Change>)>;
+
+    /// A loaded pane whose Daemon records each request and refuses it.
+    fn pane() -> (SuggestionsSettings, Sent) {
+        let mut snapshot: Snapshot = serde_json::from_value(json!({
+            "profile": "work", "items": [], "providers": [
+                {"id": "github", "name": "GitHub", "sources": [
+                    {"criterion": "review", "label": "Review requests"},
+                    {"criterion": "ci", "label": "CI failures", "enabled": false}]},
+                {"id": "linear", "name": "Linear"}]
+        }))
+        .unwrap();
+        snapshot.daemon = Some("http://first".into());
+        let (tx, rx) = channel();
+        let mut pane = SuggestionsSettings::new("work");
+        pane.worker = Worker::spawn("test", move |request: Request| {
+            tx.send((request.daemon, request.change)).unwrap();
+            Response {
+                profile: request.profile,
+                result: Err("Refused".into()),
+                notice: None,
+            }
+        });
+        (pane.busy, pane.data) = (false, Some(snapshot));
+        (pane, rx)
+    }
+
+    fn sent(rx: &Sent) -> Change {
+        let (daemon, change) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(daemon.as_deref(), Some("http://first"));
+        change.unwrap()
+    }
 
     #[test]
-    fn writes_require_the_snapshot_daemon_and_profile() {
-        let origin = Origin {
-            daemon: "http://first".into(),
-            profile: "work".into(),
-        };
-        for (origin, profile, daemon, allowed) in [
-            (Some(&origin), "work", "http://first", true),
-            (Some(&origin), "personal", "http://first", false),
-            (Some(&origin), "work", "http://replacement", false),
-            (None, "work", "http://first", false),
+    fn keys_send_only_the_chosen_change() {
+        use KeyCode::{Char, Down, Right};
+        let none = KeyModifiers::NONE;
+        for (item, keys, expected) in [
+            (
+                Item::Homepage,
+                vec![(Char(' '), none)],
+                Change::Prefs(json!({"homepage": false, "expected_profile": "work"})),
+            ),
+            (
+                Item::Provider("github".into()),
+                vec![(Char(' '), none)],
+                Change::Prefs(json!({"provider_enabled": {"github": false},
+                    "expected_profile": "work"})),
+            ),
+            (
+                Item::Provider("github".into()),
+                vec![(Down, KeyModifiers::CONTROL)],
+                Change::Prefs(json!({"provider_order": ["linear", "github"],
+                    "expected_profile": "work"})),
+            ),
+            (
+                Item::Kinds("github".into()),
+                vec![(Right, none), (Char(' '), none)],
+                Change::Source(json!({"provider_id": "github", "criterion": "ci",
+                    "enabled": true, "expected_profile": "work"})),
+            ),
         ] {
-            assert_eq!(bound(origin, profile, daemon).is_ok(), allowed);
+            let (mut pane, rx) = pane();
+            pane.select(item);
+            for (code, modifiers) in keys {
+                assert!(pane.handle_key(KeyEvent::new(code, modifiers)));
+            }
+            assert_eq!(sent(&rx), expected);
         }
     }
 
     #[test]
-    fn prompt_save_keeps_empty_text_and_other_preset_choices() {
-        let entry: PresetEntry = serde_json::from_value(json!({
-            "provider_id": "github", "criterion": "review", "defaults": {},
-            "preset": {"agent": "omp", "view": "structured", "worktree": true,
-                "sandbox": false, "yolo": false, "prompt": "old"}
-        }))
-        .unwrap();
-        let empty = prompt_patch(&entry, Some(String::new()));
-        assert_eq!(empty["preset"]["prompt"], "");
-        let reset = prompt_patch(&entry, None);
-        assert!(reset["preset"]["prompt"].is_null());
-        for field in ["agent", "view", "worktree", "sandbox", "yolo"] {
-            assert_eq!(empty["preset"][field], entry.preset[field]);
-            assert_eq!(reset["preset"][field], entry.preset[field]);
+    fn a_click_toggles_the_wrapped_kind_under_it_and_a_refusal_changes_nothing() {
+        let (mut pane, rx) = pane();
+        let mut terminal = Terminal::new(TestBackend::new(30, 40)).unwrap();
+        terminal
+            .draw(|frame| pane.render(frame, frame.area(), &Theme::default(), true))
+            .unwrap();
+        let chip = |kind| pane.hits.iter().find(|h| h.2 == Some(kind)).unwrap().0;
+        let (first, second) = (chip(0), chip(1));
+        assert!(second.y > first.y, "the second kind wraps");
+
+        assert!(pane.handle_click(second.x + 2, second.y));
+        assert!(matches!(sent(&rx), Change::Source(body) if body["criterion"] == "ci"));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pane.busy && Instant::now() < deadline {
+            pane.tick();
+            std::thread::yield_now();
         }
+        assert_eq!(pane.error.as_deref(), Some("Refused"));
+        assert!(!pane.data.unwrap().providers[0].sources[1].enabled);
     }
 }

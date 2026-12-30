@@ -122,7 +122,7 @@ Change any proposal with its select, then **Link N repos** stores every checked 
 
 ## TUI
 
-**Settings.** Suggestions is available in Profile scope when a provider plugin is installed. Changes save immediately through the connected daemon, unlike other Settings pages' Ctrl+s save. Templates affect new Sessions only; resetting a template keeps the kind's other preset settings. Settings can edit only the Profile the connected daemon serves.
+**Settings.** With a provider plugin installed, the TUI's Settings has a **Suggestions** page in Profile scope: show on the homepage and in the sidebar, the refresh interval, the dismissed count, each source's switch, order and fix, and a switch per kind. Changes save at once, not on Ctrl+s, and only for the Profile the daemon serves. Presets, auto start, Project mapping and **Show where each one comes from** are edited in the dashboard.
 
 > The TUI keys below are provisional until #4597 settles the key bindings.
 

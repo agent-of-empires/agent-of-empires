@@ -372,7 +372,6 @@ impl SettingsView {
         };
 
         // 0 is the leading section divider; land on the first real Tab.
-        view.rebuild_categories_for_scope();
         view.selected_category = view.first_tab_index();
         view.rebuild_fields();
         Ok(view)
@@ -783,7 +782,7 @@ impl SettingsView {
     /// Whether the help overlay or instruction editor covers the panels, so
     /// wheel and scrollbar input must not move the fields behind it.
     pub(super) fn has_overlay(&self) -> bool {
-        self.show_help || self.custom_instruction_dialog.is_some() || self.suggestions.has_overlay()
+        self.show_help || self.custom_instruction_dialog.is_some()
     }
 
     /// Move the fields viewport by the wheel. `up` scrolls toward the top.
@@ -1209,6 +1208,7 @@ impl SettingsView {
         let plugin_changed = self.plugin_manager.tick();
         if plugin_changed && self.plugin_manager.take_mutated() {
             self.resync_after_plugin_mutation();
+            self.suggestions.reload();
         }
         let toast_changed = match self.success_message_expires_at {
             Some(expires_at) if std::time::Instant::now() >= expires_at => {
@@ -1221,13 +1221,21 @@ impl SettingsView {
         plugin_changed || toast_changed || suggestions_changed
     }
 
-    pub(in crate::tui) fn take_dismissed(&mut self) -> bool {
+    /// Whether to leave for the dismissed list, which shows the Profile Home does.
+    pub(in crate::tui) fn take_dismissed(&mut self, home_profile: Option<&str>) -> bool {
         if !self.suggestions.take_dismissed() {
             return false;
         }
         if self.has_changes {
             self.error_message =
                 Some("Save your Settings changes before opening dismissed suggestions.".into());
+            return false;
+        }
+        if home_profile.is_some_and(|shown| shown != self.profile) {
+            self.error_message = Some(format!(
+                "The session list shows another Profile. Switch it to {} to see these.",
+                self.profile
+            ));
             return false;
         }
         true
