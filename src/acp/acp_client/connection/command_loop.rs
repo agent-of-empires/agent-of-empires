@@ -25,8 +25,9 @@ use crate::acp::acp_client::config_options::{
     dispatch_set_mode, mode_config_id, model_config_values, model_option, modes_available_event,
     thought_level_config_id, ConfigOptionDispatchPurpose, SessionChannels,
 };
-use crate::acp::acp_client::control::DaemonControlClient;
-use crate::acp::acp_client::control::{control_outcome_reason, prompt_outcome_to_response};
+use crate::acp::acp_client::control::{
+    control_outcome_reason, prompt_outcome_to_response, DaemonControlClient, RunnerPromptCompletion,
+};
 use crate::acp::acp_client::delete::handle_delete_session_cmd;
 use crate::acp::acp_client::errors::acp_internal_error;
 use crate::acp::acp_client::errors::AcpError;
@@ -390,7 +391,7 @@ impl Session {
     /// or the error that ends the connection on a missing login.
     pub(super) async fn finish_adopted_turn(
         &self,
-        outcome: crate::acp::control_protocol::PromptOutcome,
+        completion: RunnerPromptCompletion,
     ) -> Result<bool, agent_client_protocol::Error> {
         let shared = &self.shared;
         // A live notification can open the next turn only after this terminal is queued.
@@ -401,9 +402,16 @@ impl Session {
         {
             return Ok(false);
         }
-        let completion_reason = control_outcome_reason(&outcome);
-        let mut result = prompt_outcome_to_response(outcome);
         let cancelled = shared.cancel_deadline.lock().unwrap().is_some();
+        let prompt_response = shared.prompt_response_evidence(&completion, cancelled);
+        let completion_reason = control_outcome_reason(&completion.outcome);
+        let mut result = prompt_outcome_to_response(completion.outcome);
+        if let Err(error) = &result {
+            if self.refuse_unavailable_resumed_session(error).await {
+                shared.prompt_in_flight.store(false, Ordering::Release);
+                return Err(error.clone());
+            }
+        }
         let rate_limit = self.shared.completion_rate_limit(&result, cancelled);
         let parked = rate_limit.is_some();
         // As for a local prompt, a login needs a fresh adapter.
@@ -441,8 +449,46 @@ impl Session {
         };
         shared.prompt_in_flight.store(false, Ordering::Release);
         shared.reset_message_dedup();
-        shared.publish_terminal(owner, reason, preceding).await;
+        shared
+            .publish_terminal_with_response(
+                owner,
+                reason,
+                preceding,
+                if !parked && !prompt_failed {
+                    prompt_response
+                } else {
+                    None
+                },
+            )
+            .await;
         Ok(parked)
+    }
+
+    /// Loading and adopting the same stored conversation share the late-refusal rule.
+    pub(super) async fn refuse_unavailable_resumed_session(
+        &self,
+        error: &agent_client_protocol::Error,
+    ) -> bool {
+        if !self.session_from_storage
+            || !crate::acp::acp_client::rate_limit::is_unsupported_session_error(error)
+        {
+            return false;
+        }
+        warn!(target: "acp.protocol", session = %self.shared.session_label,
+            acp_session_id = %self.acp_session_id.0,
+            "resumed ACP session rejected as unsupported; resetting context so the respawn starts fresh: {error}");
+        self.shared
+            .emit(Event::SessionContextReset {
+                reason: format!(
+                    "resumed session no longer available: {}",
+                    crate::acp::acp_client::errors::public_error_message(error)
+                ),
+            })
+            .await;
+        self.shared
+            .context_reset_emitted
+            .store(true, Ordering::Relaxed);
+        true
     }
 
     /// Claim an idle terminal without overriding an already-completed turn.
@@ -683,6 +729,7 @@ impl Session {
                     .emit(Event::Stopped {
                         reason: "session_reset".into(),
                         initiator: None,
+                        prompt_response: None,
                     })
                     .await;
                 let _ = respond_to.send(ResetSessionOutcome::Reset {

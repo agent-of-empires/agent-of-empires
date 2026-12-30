@@ -593,6 +593,7 @@ fn park_on_armed_rate_limit(state: &AppState, id: &str) {
             &Event::Stopped {
                 reason: "rate_limited".into(),
                 initiator: None,
+                prompt_response: None,
             },
         )
         .expect("seed the park");
@@ -2385,6 +2386,7 @@ fn seed_elapsed_rate_limit_park(state: &AppState, id: &str, busy: bool) {
         Event::Stopped {
             reason: "rate_limited".into(),
             initiator: None,
+            prompt_response: None,
         },
     ];
     if busy {

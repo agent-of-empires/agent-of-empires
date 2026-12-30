@@ -40,6 +40,10 @@ use crate::acp::transcript::{
 
 #[derive(Debug, Clone)]
 pub struct AcpTranscript {
+    /// Independent daemon projection, never inferred from transcript terminals.
+    pub provider_switch_outcome: Option<crate::acp::provider_switch::ProviderSwitchOutcome>,
+    retired_provider_switch_ids: Vec<String>,
+    provider_switch_unavailable: bool,
     pub session_id: String,
     /// Friendly session title hydrated from `/api/sessions`.
     pub session_title: Option<String>,
@@ -247,6 +251,9 @@ impl AcpTranscript {
     pub fn new(session_id: impl Into<String>) -> Self {
         Self {
             session_id: session_id.into(),
+            provider_switch_outcome: None,
+            retired_provider_switch_ids: Vec::new(),
+            provider_switch_unavailable: false,
             session_title: None,
             agent_name: None,
             server_rows: Vec::new(),
@@ -356,6 +363,86 @@ impl AcpTranscript {
             TranscriptDelta::Remove(id) => self.server_rows.retain(|r| r.id != id),
         }
         self.projection_revision += 1;
+    }
+
+    /// Snapshots are complete; revisions only order updates to the same switch.
+    pub fn apply_provider_switch_outcome(
+        &mut self,
+        outcome: crate::acp::provider_switch::ProviderSwitchOutcome,
+    ) {
+        if outcome.version != 1
+            || outcome.session_id != self.session_id
+            || self
+                .retired_provider_switch_ids
+                .contains(&outcome.switch_id)
+        {
+            return;
+        }
+        if let Some(previous) = &self.provider_switch_outcome {
+            if previous.switch_id == outcome.switch_id {
+                if previous.revision > outcome.revision {
+                    return;
+                }
+                if previous.revision == outcome.revision {
+                    self.provider_switch_unavailable = false;
+                    return;
+                }
+            } else {
+                self.retired_provider_switch_ids
+                    .push(previous.switch_id.clone());
+            }
+        }
+        self.provider_switch_unavailable = false;
+        self.provider_switch_outcome = Some(outcome);
+    }
+
+    pub fn provider_switch_unavailable(&mut self, switch_id: &str, temporary: bool) {
+        if switch_id.is_empty() && temporary {
+            self.provider_switch_unavailable = true;
+            return;
+        }
+        if self
+            .provider_switch_outcome
+            .as_ref()
+            .is_some_and(|o| o.switch_id == switch_id)
+        {
+            if !temporary {
+                self.provider_switch_outcome = None;
+                self.retired_provider_switch_ids.push(switch_id.to_owned());
+            }
+            self.provider_switch_unavailable = true;
+        }
+    }
+
+    /// Bounded, nonblocking status; the existing reset row remains the loss warning.
+    pub fn provider_switch_notice(&self) -> Option<&'static str> {
+        use crate::acp::provider_switch::ProviderSwitchOutcomeState;
+        if self.provider_switch_unavailable {
+            return Some("Provider switch status unavailable; conversation access unconfirmed.");
+        }
+        match self.provider_switch_outcome.as_ref()?.state {
+            ProviderSwitchOutcomeState::Switching => {
+                Some("Provider switch starting; conversation access not yet confirmed.")
+            }
+            ProviderSwitchOutcomeState::Pending => Some(
+                "Waiting for a message to confirm conversation access. You can keep messaging.",
+            ),
+            ProviderSwitchOutcomeState::Validated => None,
+            ProviderSwitchOutcomeState::Reset => (!self
+                .server_rows
+                .iter()
+                .any(|r| matches!(r.kind, TranscriptRowKind::ContextReset)))
+            .then_some("Agent lost its prior model context after the provider switch."),
+            ProviderSwitchOutcomeState::Interrupted => {
+                Some("Provider switch observation interrupted. Conversation access is unconfirmed.")
+            }
+            ProviderSwitchOutcomeState::Superseded => {
+                Some("Another switch replaced this one before conversation access was confirmed.")
+            }
+            ProviderSwitchOutcomeState::Failed => {
+                Some("Provider switch failed. Conversation access is unconfirmed.")
+            }
+        }
     }
 
     /// Drop the transcript rows ahead of a `?view=rows` rebuild, used when the
@@ -874,6 +961,85 @@ mod tests {
         again.pending_approvals = vec![approval("n-1")];
         t.apply_reduced_state(4, again, &[]);
         assert_eq!(t.pending_approvals.len(), 1, "the filter must not latch");
+    }
+
+    #[test]
+    fn provider_switch_snapshots_survive_resync_without_reopening_retired_operations() {
+        use crate::acp::provider_switch::{ProviderSwitchOutcome, ProviderSwitchOutcomeState};
+        let pending = ProviderSwitchOutcome {
+            version: 1,
+            switch_id: "old".into(),
+            session_id: "s-1".into(),
+            provider: "vertex".into(),
+            revision: 4,
+            state: ProviderSwitchOutcomeState::Pending,
+            committed: true,
+            context_reset: None,
+            reason: None,
+            validation: None,
+            successor_switch_id: None,
+        };
+        let mut transcript = AcpTranscript::new("s-1");
+        transcript.apply_provider_switch_outcome(pending.clone());
+        transcript.reset_for_resync();
+        assert_eq!(transcript.provider_switch_outcome.as_ref(), Some(&pending));
+        let mut newer = pending.clone();
+        newer.switch_id = "new".into();
+        newer.revision = 1;
+        transcript.apply_provider_switch_outcome(newer.clone());
+        transcript.apply_provider_switch_outcome(pending.clone());
+        transcript.provider_switch_unavailable("old", false);
+        assert_eq!(transcript.provider_switch_outcome.as_ref(), Some(&newer));
+        newer.revision = 2;
+        newer.state = ProviderSwitchOutcomeState::Validated;
+        newer.context_reset = Some(false);
+        transcript.apply_provider_switch_outcome(newer.clone());
+        let mut stale = newer.clone();
+        stale.revision = 1;
+        stale.state = ProviderSwitchOutcomeState::Pending;
+        transcript.apply_provider_switch_outcome(stale);
+        assert_eq!(transcript.provider_switch_outcome.as_ref(), Some(&newer));
+        assert!(transcript.provider_switch_notice().is_none());
+        assert!(!transcript.turn_active);
+        transcript.provider_switch_unavailable("new", true);
+        assert!(transcript.provider_switch_notice().is_some());
+        transcript.apply_provider_switch_outcome(newer.clone());
+        assert!(transcript.provider_switch_notice().is_none());
+        transcript.provider_switch_unavailable("new", false);
+        transcript.apply_provider_switch_outcome(newer);
+        assert!(transcript.provider_switch_outcome.is_none());
+        assert!(transcript
+            .provider_switch_notice()
+            .unwrap()
+            .contains("unconfirmed"));
+    }
+
+    #[test]
+    fn provider_switch_reset_reuses_the_existing_context_reset_row() {
+        use crate::acp::provider_switch::{ProviderSwitchOutcome, ProviderSwitchOutcomeState};
+        let mut transcript = AcpTranscript::new("s-1");
+        transcript.apply_provider_switch_outcome(ProviderSwitchOutcome {
+            version: 1,
+            switch_id: "reset".into(),
+            session_id: "s-1".into(),
+            provider: "vertex".into(),
+            revision: 4,
+            state: ProviderSwitchOutcomeState::Reset,
+            committed: true,
+            context_reset: Some(true),
+            reason: None,
+            validation: None,
+            successor_switch_id: None,
+        });
+        assert!(transcript
+            .provider_switch_notice()
+            .unwrap()
+            .contains("lost"));
+        transcript.merge_server_rows(server_rows(&[Event::SessionContextReset {
+            reason: "The previous conversation could not be resumed".into(),
+        }]));
+        assert!(transcript.provider_switch_notice().is_none());
+        assert_eq!(transcript.rows().len(), 1);
     }
 
     #[test]

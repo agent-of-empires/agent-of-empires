@@ -1,3 +1,4 @@
+import { isProviderSwitchOutcome, type ProviderSwitchOutcome } from "./acpTypes";
 import { notifySettingsChanged } from "./settingsEvents";
 import { clientFormFactor } from "./formFactor";
 import { reportError } from "./logger";
@@ -2415,14 +2416,49 @@ export interface SwitchProviderResponse {
   /** Whether a model pick was replaced by the new provider's default. */
   model_cleared: boolean;
   status: string;
+  /** Startup snapshot only; false does not confirm continuity. */
+  context_reset?: boolean;
+  outcome?: ProviderSwitchOutcome | null;
 }
 
 /** Re-route a session to `provider`, keeping the transcript. A respawn that failed
  *  after the worker stopped leaves the session changed, so the caller must not read
  *  a failure as a no-op. */
-export async function switchAcpProvider(sessionId: string, provider: string): Promise<SwitchProviderResponse> {
-  return postSwitch<SwitchProviderResponse>(sessionId, "switch-provider", { provider });
+export async function switchAcpProvider(
+  sessionId: string,
+  provider: string,
+  switchId?: string,
+): Promise<SwitchProviderResponse> {
+  return postSwitch<SwitchProviderResponse>(sessionId, "switch-provider", {
+    provider,
+    ...(switchId ? { switch_id: switchId } : {}),
+  });
 }
+
+/** A missing operation is unknown, never evidence of retained or lost context. */
+export async function fetchProviderSwitchOutcome(
+  sessionId: string,
+  switchId: string = "latest",
+  signal?: AbortSignal,
+): Promise<ProviderSwitchOutcome | null> {
+  const res = await fetch(
+    `/api/sessions/${encodeURIComponent(sessionId)}/acp/provider-switches/${encodeURIComponent(switchId)}`,
+    { signal },
+  );
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`Could not read provider switch status (HTTP ${res.status})`);
+  const outcome: unknown = await res.json();
+  if (
+    !isProviderSwitchOutcome(outcome) ||
+    outcome.session_id !== sessionId ||
+    (switchId !== "latest" && outcome.switch_id !== switchId)
+  )
+    throw new Error("Provider switch status is unavailable from this daemon");
+  return outcome;
+}
+
+/** The reply did not come from the switch handler; the mutation may be durable. */
+export class SwitchResultUnknownError extends Error {}
 
 /** Throws with the server's reason rather than collapsing to null: what became of the
  *  session and what to do next exist only in the body. */
@@ -2433,7 +2469,7 @@ async function postSwitch<T>(sessionId: string, action: string, payload: unknown
     res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/${action}`, jsonInit("POST", payload));
     body = await res.text();
   } catch {
-    throw new Error(
+    throw new SwitchResultUnknownError(
       "The connection to the Daemon was lost, so the switch may or may not have happened. " +
         "Check the session before you switch again.",
     );
@@ -2445,14 +2481,20 @@ async function postSwitch<T>(sessionId: string, action: string, payload: unknown
     } catch {
       message = undefined;
     }
+    if (message) throw new Error(message);
     // Without one the answer is not a switch handler's, such as a proxy's error page.
-    throw new Error(
-      message ||
-        `The Daemon did not say what became of the switch (HTTP ${res.status}). ` +
-          "Check the session before you switch again.",
+    throw new SwitchResultUnknownError(
+      `The Daemon did not say what became of the switch (HTTP ${res.status}). ` +
+        "Check the session before you switch again.",
     );
   }
-  return JSON.parse(body) as T;
+  try {
+    return JSON.parse(body) as T;
+  } catch {
+    throw new SwitchResultUnknownError(
+      "The Daemon sent an unreadable switch result. Check the session before you switch again.",
+    );
+  }
 }
 
 /** Response from the view-switch endpoints. `view` is the session's view

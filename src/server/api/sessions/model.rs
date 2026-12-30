@@ -508,6 +508,7 @@ pub(crate) struct SessionCfgStore {
         ),
     >,
     entries: HashMap<(String, std::path::PathBuf), StoredSessionCfg>,
+    pub(crate) watch_sources: HashMap<String, std::path::PathBuf>,
 }
 
 struct StoredSessionCfg {
@@ -625,6 +626,11 @@ impl<'a> SessionCfgCache<'a> {
         let profile = profile.as_str();
         // Linked worktrees read their repo config from the main repo, so they share an entry.
         let key = (profile.to_string(), self.source(project_path));
+        if !key.1.as_os_str().is_empty() {
+            self.store
+                .watch_sources
+                .insert(project_path.to_owned(), key.1.clone());
+        }
         if self.checked.insert(key.clone()) {
             let seen = &mut self.seen;
             let current = self.store.entries.get(&key).is_some_and(|stored| {

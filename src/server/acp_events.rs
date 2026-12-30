@@ -2751,6 +2751,7 @@ mod tests {
                     &crate::acp::Event::Stopped {
                         reason: "prompt_complete".into(),
                         initiator: None,
+                        prompt_response: None,
                     },
                 )
                 .expect("record stopped");
@@ -2973,6 +2974,7 @@ mod tests {
         let stopped = crate::acp::Event::Stopped {
             reason: "prompt_complete".into(),
             initiator: None,
+            prompt_response: None,
         };
         state
             .acp_event_store
@@ -3082,6 +3084,7 @@ mod tests {
         let fresh_turn_end = Event::Stopped {
             reason: "end_turn".into(),
             initiator: None,
+            prompt_response: None,
         };
         // (new worker's first frame, the status it settles the row on)
         let cases = [
@@ -3113,6 +3116,7 @@ mod tests {
             let retired = Event::Stopped {
                 reason: "user_stopped".into(),
                 initiator: None,
+                prompt_response: None,
             };
             for frame in [
                 frame(5, retired, Some(Status::Stopped)),
@@ -3161,6 +3165,7 @@ mod tests {
         let turn_end = || Event::Stopped {
             reason: "end_turn".into(),
             initiator: None,
+            prompt_response: None,
         };
         // (the new worker's events after the retired worker's turn end at seq 1, errored pushes)
         let cases = [
@@ -3799,6 +3804,7 @@ mod tests {
         let stopped = crate::acp::Event::Stopped {
             reason: "prompt_complete".into(),
             initiator: None,
+            prompt_response: None,
         };
         store.record(&id, 1, &stopped).expect("record");
         let service = &state.session_service;
@@ -3836,6 +3842,7 @@ mod tests {
                 Event::Stopped {
                     reason: "prompt_complete".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
                 Status::Stopped,
             ),
@@ -4689,6 +4696,7 @@ mod tests {
                 crate::acp::Event::Stopped {
                     reason: "prompt_complete".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
             ),
         ] {

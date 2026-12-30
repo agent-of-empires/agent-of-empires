@@ -54,6 +54,10 @@ impl IntoResponse for SwitchRefused {
 }
 
 impl SwitchRefused {
+    pub(super) fn response(response: Response) -> Self {
+        Self(response)
+    }
+
     /// `why` continues the sentence that says where the session is.
     pub(super) fn new(
         left: Left<'_>,
@@ -69,7 +73,7 @@ impl SwitchRefused {
     }
 
     /// [`Self::new`] with the code header native clients read.
-    fn coded(left: Left<'_>, code: ApiErrorCode, why: impl std::fmt::Display) -> Self {
+    pub(super) fn coded(left: Left<'_>, code: ApiErrorCode, why: impl std::fmt::Display) -> Self {
         Self(crate::server::api::api_error_with_code_header(
             code,
             format!("{left}, {why}"),

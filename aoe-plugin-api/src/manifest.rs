@@ -3328,8 +3328,8 @@ impl PluginManifest {
                 format!("agent_integrations[{i}].store requires api_version >= 68"),
             );
             check(
-                self.api_version >= 75 || integration.providers.is_empty(),
-                format!("agent_integrations[{i}].providers requires api_version >= 75"),
+                self.api_version >= 76 || integration.providers.is_empty(),
+                format!("agent_integrations[{i}].providers requires api_version >= 76"),
             );
             check(
                 self.api_version >= 75
@@ -3428,9 +3428,9 @@ impl PluginManifest {
                     ),
                 );
                 check(
-                    self.api_version >= 75 || acp.provider_switch_model.is_none(),
+                    self.api_version >= 76 || acp.provider_switch_model.is_none(),
                     format!(
-                        "agent_integrations[{i}].acp.provider_switch_model requires api_version >= 75"
+                        "agent_integrations[{i}].acp.provider_switch_model requires api_version >= 76"
                     ),
                 );
                 check(

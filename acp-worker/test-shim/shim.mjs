@@ -227,9 +227,16 @@ function withConfigOptions(response) {
 // SHIM_LOAD_RECORD_FILE records `<sessionId> <cwd>`; SHIM_LOAD_REPLAY replays that
 // text as history before answering.
 async function handleLoadSession(params, client) {
-  sessions.set(params.sessionId, {});
-  if (process.env.SHIM_RESUMED_MODEL) model = process.env.SHIM_RESUMED_MODEL;
   await record("SHIM_LOAD_RECORD_FILE", `${params.sessionId} ${params.cwd}\n`);
+  if (process.env.SHIM_LOAD_RELEASE_FILE) await waitForFile(process.env.SHIM_LOAD_RELEASE_FILE);
+  if (process.env.SHIM_FAIL_SESSION_START === "1") {
+    throw acp.RequestError.internalError({}, "Authentication required");
+  }
+  if (process.env.SHIM_REFUSE_LOAD_SESSION === "1") {
+    throw acp.RequestError.internalError({ sessionId: params.sessionId }, "Unsupported ACP session");
+  }
+  sessions.set(params.sessionId, { loaded: true });
+  if (process.env.SHIM_RESUMED_MODEL) model = process.env.SHIM_RESUMED_MODEL;
   const replay = process.env.SHIM_LOAD_REPLAY;
   if (replay) {
     client.notify("session/update", {
@@ -242,6 +249,9 @@ async function handleLoadSession(params, client) {
 
 // SHIM_MCP_RECORD_FILE captures the mcpServers forwarded on session/new.
 async function handleNewSession(params) {
+  if (process.env.SHIM_FAIL_SESSION_START === "1") {
+    throw acp.RequestError.internalError({}, "Authentication required");
+  }
   const recordFile = process.env.SHIM_MCP_RECORD_FILE;
   if (recordFile) await writeFile(recordFile, JSON.stringify(params?.mcpServers ?? []));
   const sessionId = "shim-" + crypto.randomUUID();
@@ -323,6 +333,9 @@ async function handlePrompt(params, client) {
     .filter((c) => c.type === "text")
     .map((c) => c.text)
     .join("\n");
+  if (sessions.get(params.sessionId)?.loaded && userText === "REFUSE_RESUMED_SESSION") {
+    throw acp.RequestError.internalError({ sessionId: params.sessionId }, "Unsupported ACP session");
+  }
   const notify = (update) =>
     client.notify("session/update", { sessionId: params.sessionId, update });
   const chunk = (text) =>

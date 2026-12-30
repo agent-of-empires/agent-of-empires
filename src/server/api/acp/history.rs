@@ -1338,6 +1338,7 @@ done
             Event::Stopped {
                 reason: "prompt_complete".into(),
                 initiator: None,
+                prompt_response: None,
             },
         ];
         for (i, ev) in events.iter().enumerate() {

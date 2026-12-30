@@ -188,6 +188,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             &Event::Stopped {
                 reason: reason.to_string(),
                 initiator: None,
+                prompt_response: None,
             },
             expected_seq,
         )
@@ -292,6 +293,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             &Event::Stopped {
                 reason: reason.to_string(),
                 initiator: None,
+                prompt_response: None,
             },
         );
         info!(
@@ -389,7 +391,7 @@ impl<S: BroadcastSink> Supervisor<S> {
     }
 
     /// Publish a "Send diff comments" submission; never treated as a clear command.
-    /// Returns whether the event was journaled.
+    /// Returns its journaled sequence for the subsequent provider dispatch.
     pub async fn publish_user_diff_comments_prompt(
         &self,
         session_id: &str,
@@ -398,9 +400,9 @@ impl<S: BroadcastSink> Supervisor<S> {
         is_multi_repo: bool,
         comments: Vec<crate::acp::state::DiffComment>,
         assembled_markdown: String,
-    ) -> bool {
+    ) -> Option<u64> {
         let _admission = super::lock_recover(&self.lifecycle).note_admission(session_id);
-        let journaled = super::publish_next_persisted(
+        let (seq, journaled) = super::publish_next_persisted(
             self.sink.as_ref(),
             &self.next_seqs,
             session_id,
@@ -411,11 +413,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                 comments,
                 assembled_markdown,
             },
-        )
-        .1;
+        );
         #[cfg(any(test, debug_assertions))]
         self.pass_prompt_publish_gate().await;
-        journaled
+        journaled.then_some(seq)
     }
 
     /// The execution of the session's agent, read from its worker or registry record. A session
@@ -795,6 +796,7 @@ pub(super) fn cancel_orphaned_requests_on<S: BroadcastSink>(
         publish(Event::Stopped {
             reason: "approval_cancelled_on_restart".to_string(),
             initiator: None,
+            prompt_response: None,
         });
     }
     let elicitations = sink.unresolved_elicitation_nonces(session_id);
@@ -1253,15 +1255,17 @@ inherits-claude = "claude"
         sink.lease.set(sup.running_lease("s-1").unwrap()).unwrap();
 
         sup.publish_user_prompt("s-1", "typed".into()).await;
-        sup.publish_user_diff_comments_prompt(
-            "s-1",
-            String::new(),
-            String::new(),
-            false,
-            Vec::new(),
-            "review".into(),
-        )
-        .await;
+        let diff_seq = sup
+            .publish_user_diff_comments_prompt(
+                "s-1",
+                String::new(),
+                String::new(),
+                false,
+                Vec::new(),
+                "review".into(),
+            )
+            .await;
+        assert_eq!(diff_seq, Some(2));
 
         assert_eq!(*sink.seen.lock().unwrap(), [1, 2]);
     }

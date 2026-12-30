@@ -228,7 +228,7 @@ impl ResolvedAcpAgent {
             initial_mode: acp.profile.initial_mode.clone(),
             failure_policy,
             adapter: acp.adapter.clone(),
-            provider_switch_model: acp.provider_switch_model.clone(),
+            provider_switch_model: None,
             proxy: Some(ProxySpec {
                 plugin_id: plugin_id.to_string(),
                 command: proxy_command,

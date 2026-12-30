@@ -1324,14 +1324,13 @@ pub fn sandbox_content_roots(
 ) -> Result<Vec<crate::migrations::v033_isolate_sandbox_content::ContentRoot>> {
     use crate::migrations::v033_isolate_sandbox_content::{canonical_expected_path, ContentRoot};
     crate::session::validate_instance_id(instance)?;
-    let Some(agent) = resolve_active_agent(tool, command, session) else {
-        return Ok(Vec::new());
-    };
+    let identity = sandbox_config_identity(tool, command, session);
+    let mounts = launch_config_mounts(identity.declared().map(|agent| agent.contribution()));
     let declared = session.agent_config_dir_for(tool, home);
     let mut roots: Vec<ContentRoot> = Vec::new();
-    for mount in agent_config_mounts()
+    for mount in mounts
         .iter()
-        .filter(|mount| mount.tool_name == agent.name)
+        .filter(|mount| mount.tool_name == identity.tool(tool))
     {
         let host = canonical_expected_path(
             &declared
@@ -1366,13 +1365,12 @@ pub(crate) fn expand_content_roles(
 ) -> Result<()> {
     use crate::migrations::v033_isolate_sandbox_content::canonical_expected_path;
     let mut add_tool = |tool: &str| -> Result<()> {
-        let Some(agent) = resolve_active_agent(tool, None, session) else {
-            return Ok(());
-        };
+        let identity = sandbox_config_identity(tool, None, session);
+        let mounts = launch_config_mounts(identity.declared().map(|agent| agent.contribution()));
         let declared = session.agent_config_dir_for(tool, home);
-        for mount in agent_config_mounts()
+        for mount in mounts
             .iter()
-            .filter(|mount| mount.tool_name == agent.name)
+            .filter(|mount| mount.tool_name == identity.tool(tool))
         {
             let host = canonical_expected_path(
                 &declared
@@ -1626,10 +1624,11 @@ pub(crate) fn sandbox_config_mount(
     tool: &str,
     session_config: &super::SessionConfig,
 ) -> Option<(PathBuf, Vec<String>, Vec<String>)> {
-    let agent = resolve_active_agent(tool, None, session_config)?;
-    let plugin_agent = declared_sandbox_agent(tool, None, session_config);
-    let mounts = launch_config_mounts(plugin_agent.as_ref().map(|agent| agent.contribution()));
-    let mount = mounts.iter().find(|mount| mount.tool_name == agent.name)?;
+    let identity = sandbox_config_identity(tool, None, session_config);
+    let mounts = launch_config_mounts(identity.declared().map(|agent| agent.contribution()));
+    let mount = mounts
+        .iter()
+        .find(|mount| mount.tool_name == identity.tool(tool))?;
     let home = dirs::home_dir()?;
     let host_root = session_config
         .agent_config_dir_for(tool, &home)
@@ -2166,8 +2165,8 @@ pub(crate) fn agent_shares_credential_file(
     tool: &str,
     command: Option<&str>,
 ) -> bool {
-    resolve_active_agent(tool, command, session_config)
-        .is_some_and(|agent| agent_mounts_share_credential_file(agent.name))
+    let identity = sandbox_config_identity(tool, command, session_config);
+    agent_mounts_share_credential_file(identity.tool(tool))
 }
 
 fn agent_mounts_share_credential_file(agent: &str) -> bool {
@@ -2234,13 +2233,14 @@ fn login_target_in(
     command: Option<&str>,
 ) -> Option<LoginTarget> {
     let home = dirs::home_dir()?;
-    let agent = resolve_active_agent(tool, command, session)?;
+    let identity = sandbox_config_identity(tool, command, session);
+    let config_tool = identity.tool(tool);
     let mount = mounts
         .iter()
-        .find(|m| m.tool_name == agent.name && m.login.is_some())?;
+        .find(|m| m.tool_name == config_tool && m.login.is_some())?;
     let name = mount.shared_credential_files.first()?;
     let declared = session.agent_config_dir_for(tool, &home);
-    let root = sandbox_store_roots(agent.name, &home, declared.as_deref())
+    let root = sandbox_store_roots(config_tool, &home, declared.as_deref())
         .into_iter()
         .next()?;
     Some(LoginTarget {
@@ -2469,14 +2469,12 @@ pub fn refresh_agent_configs_for_instance<'a>(
     let Some(home) = dirs::home_dir() else {
         return;
     };
-    let Some(agent) = resolve_active_agent(tool, command, &profile_config.session) else {
-        return;
-    };
+    let identity = sandbox_config_identity(tool, command, &profile_config.session);
+    let config_tool = identity.tool(tool);
     let declared = profile_config.session.agent_config_dir_for(tool, &home);
     let fold = fold.under(profile_config.sandbox.shared_credential);
-    let plugin_agent = declared_sandbox_agent(tool, command, &profile_config.session);
-    let mounts = launch_config_mounts(plugin_agent.as_ref().map(|agent| agent.contribution()));
-    for mount in mounts.iter().filter(|mount| mount.tool_name == agent.name) {
+    let mounts = launch_config_mounts(identity.declared().map(|agent| agent.contribution()));
+    for mount in mounts.iter().filter(|mount| mount.tool_name == config_tool) {
         let result = match declared.as_ref() {
             Some(directory) => prepare_sandbox_dir_from(
                 mount,
@@ -2500,7 +2498,7 @@ pub fn refresh_agent_configs_for_instance<'a>(
         };
         match result {
             Ok(sandbox_dir) => {
-                if agent.name == "codex"
+                if config_tool == "codex"
                     && profile_config.session.agent_hooks
                     && should_refresh_codex_hooks(mount, &sandbox_dir, &home)
                 {
@@ -2509,7 +2507,7 @@ pub fn refresh_agent_configs_for_instance<'a>(
             }
             Err(error) => tracing::warn!(target: "session.profile",
                 "Failed to refresh isolated {} config for {}: {:#}",
-                agent.name, instance_id, error
+                config_tool, instance_id, error
             ),
         }
     }
@@ -2738,7 +2736,87 @@ pub(crate) fn ensure_folder_trust_config_for_active_agent(
     Ok(())
 }
 
+/// Configuration grants are separate from the command's native conversation authority.
+/// A live declaration owns its tool even when a session stores another command.
+pub(crate) enum SandboxConfigIdentity {
+    Declared(crate::plugin::agent_integration::DeclaredAgent),
+    Native(&'static crate::agents::AgentDef<'static>),
+    Unresolved,
+}
+
+impl SandboxConfigIdentity {
+    fn declared(&self) -> Option<&crate::plugin::agent_integration::DeclaredAgent> {
+        match self {
+            Self::Declared(agent) => Some(agent),
+            _ => None,
+        }
+    }
+
+    fn tool<'a>(&'a self, unresolved: &'a str) -> &'a str {
+        match self {
+            Self::Declared(agent) => &agent.contribution().tool,
+            Self::Native(agent) => agent.name,
+            Self::Unresolved => unresolved,
+        }
+    }
+
+    /// Bundled takeovers keep their pinned native mount/store layout, not the
+    /// identity of an unrelated executable stored on the session.
+    fn mount_agent(&self) -> Option<&'static crate::agents::AgentDef<'static>> {
+        match self {
+            Self::Declared(agent) => crate::agents::native_definition(&agent.contribution().tool),
+            Self::Native(agent) => Some(agent),
+            Self::Unresolved => None,
+        }
+    }
+}
+
+pub(crate) fn sandbox_config_identity(
+    tool: &str,
+    command: Option<&str>,
+    session_config: &super::SessionConfig,
+) -> SandboxConfigIdentity {
+    sandbox_config_identity_in(crate::plugin::registry(), tool, command, session_config)
+}
+
+pub(crate) fn sandbox_config_identity_in(
+    registry: std::sync::Arc<crate::plugin::PluginRegistry>,
+    tool: &str,
+    command: Option<&str>,
+    session_config: &super::SessionConfig,
+) -> SandboxConfigIdentity {
+    if !session_config
+        .agent_command_override
+        .get(tool)
+        .is_some_and(|command| !command.trim().is_empty())
+    {
+        if let Some(agent) = crate::plugin::agent_integration::declared_agent(
+            registry,
+            tool,
+            session_config
+                .custom_agents
+                .iter()
+                .filter(|(_, command)| !command.trim().is_empty())
+                .map(|(name, _)| name.as_str()),
+        ) {
+            return SandboxConfigIdentity::Declared(agent);
+        }
+    }
+    resolve_native_config_agent(tool, command, session_config).map_or(
+        SandboxConfigIdentity::Unresolved,
+        SandboxConfigIdentity::Native,
+    )
+}
+
 pub(crate) fn resolve_active_agent(
+    tool: &str,
+    command: Option<&str>,
+    session_config: &super::SessionConfig,
+) -> Option<&'static crate::agents::AgentDef<'static>> {
+    sandbox_config_identity(tool, command, session_config).mount_agent()
+}
+
+fn resolve_native_config_agent(
     tool: &str,
     command: Option<&str>,
     session_config: &super::SessionConfig,
@@ -2765,8 +2843,22 @@ fn resolve_executed_agent(
     session_config: &super::SessionConfig,
 ) -> Option<&'static crate::agents::AgentDef<'static>> {
     let command = command
-        .or_else(|| session_config.custom_agents.get(tool).map(String::as_str))
-        .or_else(|| crate::agents::get_agent(tool).map(|agent| agent.binary))
+        .filter(|command| !command.is_empty())
+        .or_else(|| {
+            session_config
+                .agent_command_override
+                .get(tool)
+                .filter(|command| !command.trim().is_empty())
+                .map(String::as_str)
+        })
+        .or_else(|| {
+            session_config
+                .custom_agents
+                .get(tool)
+                .filter(|command| !command.trim().is_empty())
+                .map(String::as_str)
+        })
+        .or_else(|| crate::agents::native_definition(tool).map(|agent| agent.binary))
         .unwrap_or(tool);
     crate::session::Instance::execution_agent_for(tool, command, session_config).ok()
 }
@@ -2787,7 +2879,7 @@ pub(crate) fn container_agent_identity(
     // reused container is not rebuilt on every launch.
     Ok(agent_identity(
         tool,
-        resolve_active_agent(tool, command, &session_config).map_or(tool, |a| a.name),
+        sandbox_config_identity(tool, command, &session_config).tool(tool),
     ))
 }
 
@@ -2822,8 +2914,8 @@ pub(crate) fn managed_codex_home_from_config(
     crate::session::validate_instance_id(instance_id).map_err(|e| {
         anyhow::anyhow!("refusing to build Codex home for unsafe AOE_INSTANCE_ID: {e}")
     })?;
-    let config_tool = resolve_active_agent(tool, command, session_config).map_or(tool, |a| a.name);
-    Ok((config_tool == "codex").then(|| format!("/root/.codex/{instance_id}")))
+    let identity = sandbox_config_identity(tool, command, session_config);
+    Ok((identity.tool(tool) == "codex").then(|| format!("/root/.codex/{instance_id}")))
 }
 
 fn agent_config_container_path(
@@ -3311,33 +3403,17 @@ fn provider_mount_source(
     .filter(|path| path.is_file())
 }
 
-/// The active plugin declaration that runs `tool` in a sandbox when no built-in or
-/// bundled agent covers it.
+/// The eligible plugin owner of `tool`'s sandbox configuration. A stored command
+/// cannot grant another agent's configuration in place of that declaration.
 pub(crate) fn declared_sandbox_agent(
     tool: &str,
     command: Option<&str>,
     session_config: &super::SessionConfig,
 ) -> Option<crate::plugin::agent_integration::DeclaredAgent> {
-    if crate::agents::get_agent(tool).is_some()
-        || session_config
-            .agent_command_override
-            .get(tool)
-            .is_some_and(|command| !command.trim().is_empty())
-    {
-        return None;
+    match sandbox_config_identity(tool, command, session_config) {
+        SandboxConfigIdentity::Declared(agent) => Some(agent),
+        _ => None,
     }
-    crate::plugin::agent_integration::declared_agent(
-        crate::plugin::registry(),
-        tool,
-        session_config
-            .custom_agents
-            .iter()
-            .filter(|(_, command)| !command.trim().is_empty())
-            .map(|(name, _)| name.as_str()),
-    )
-    .filter(|agent| {
-        command.is_none_or(|command| agent.contribution().command.as_deref() == Some(command))
-    })
 }
 
 /// The config directory a declared sandbox mounts: the directory its declared
@@ -3667,21 +3743,17 @@ pub(crate) fn build_container_config(
     let project_path = Path::new(project_path_str);
     let profile_config = &launch_config.profile;
     let profile_session_config = &profile_config.session;
-    let plugin_agent = declared_sandbox_agent(
+    let config_identity = sandbox_config_identity(
         agent_selection.tool,
         agent_selection.command,
         profile_session_config,
     );
-    let active_agent = if plugin_agent.is_none() {
-        resolve_active_agent(
-            agent_selection.tool,
-            agent_selection.command,
-            profile_session_config,
-        )
-    } else {
-        None
+    let plugin_agent = config_identity.declared();
+    let active_agent = match &config_identity {
+        SandboxConfigIdentity::Native(agent) => Some(*agent),
+        _ => None,
     };
-    let config_tool = active_agent.map_or(agent_selection.tool, |agent| agent.name);
+    let config_tool = config_identity.tool(agent_selection.tool);
 
     // A workspace mounts its own dir plus every main repo, a bare-repo worktree
     // mounts the whole bare repo with working_dir inside it, and a sibling
@@ -5923,6 +5995,237 @@ mod tests {
             crate::hooks::cleanup_hook_status_dir(instance_id);
         }
         assert_eq!(fs::read_to_string(&shared).unwrap(), cred);
+    }
+
+    /// Stored executable text never grants native config to a plugin-owned tool;
+    /// genuine user wrappers, including one shadowing that tool, keep native grants.
+    #[test]
+    #[serial_test::serial]
+    fn sandbox_mounts_and_providers_share_plugin_and_custom_identity() {
+        let (_hooks, _, _base) = BaseGuard::ready();
+        let home = TempDir::new().unwrap();
+        let _home = crate::session::test_support::isolate_home(home.path());
+        let project = TempDir::new().unwrap();
+        git2::Repository::init(project.path()).unwrap();
+        let claude = home.path().join(".claude");
+        fs::create_dir_all(&claude).unwrap();
+        let provider_ids = |providers: Vec<aoe_plugin_api::agent_integration::AgentProvider>| {
+            providers
+                .into_iter()
+                .map(|provider| provider.id)
+                .collect::<Vec<_>>()
+        };
+        for own_providers in [false, true] {
+            let providers = if own_providers {
+                "[[agent_integrations.providers]]\nid = \"own\"\nlabel = \"Own\"\nenv = { OWN = \"1\" }\n"
+            } else {
+                ""
+            };
+            let manifest = format!(
+                "id = \"acme.helper\"\nname = \"Helper\"\nversion = \"1.0.0\"\napi_version = 76\n\
+                 [[agent_integrations]]\ntool = \"helper\"\ncommand = \"claude --model x\"\n\
+                 [agent_integrations.launch]\noneshot_flag = \"-p\"\n{providers}"
+            );
+            let _registry =
+                crate::plugin::install_test_registry(vec![crate::plugin::LoadedPlugin {
+                    manifest: toml::from_str(&manifest).unwrap(),
+                    enabled: true,
+                    trust: aoe_plugin_api::TrustLevel::Community,
+                    validation: crate::plugin::registry::ValidationState::Local,
+                    source: None,
+                    dir: None,
+                    manifest_hash: String::new(),
+                    granted: true,
+                }]);
+            let native_providers =
+                provider_ids(crate::plugin::agent_integration::agent_providers("claude"));
+            assert!(!native_providers.is_empty());
+            for (case, tool, command, custom, native) in [
+                ("matching", "helper", "claude --model x", false, false),
+                ("mismatched", "helper", "claude --model y", false, false),
+                (
+                    "mismatched-codex",
+                    "helper",
+                    "codex --model y",
+                    false,
+                    false,
+                ),
+                ("shadow", "helper", "claude --model y", true, true),
+                ("override", "helper", "claude --model y", false, true),
+                (
+                    "wrapper",
+                    "my-helper",
+                    "/opt/team-claude --model y",
+                    true,
+                    true,
+                ),
+            ] {
+                let mut session = super::super::SessionConfig::default();
+                if custom {
+                    session.custom_agents.insert(tool.into(), command.into());
+                }
+                if case == "override" {
+                    session
+                        .agent_command_override
+                        .insert(tool.into(), command.into());
+                }
+                let source = if case == "wrapper" {
+                    let source = home.path().join(".team-claude");
+                    session
+                        .agent_execution_as
+                        .insert(tool.into(), "claude".into());
+                    session
+                        .agent_config_dir
+                        .insert(tool.into(), source.display().to_string());
+                    source
+                } else {
+                    claude.clone()
+                };
+                fs::create_dir_all(&source).unwrap();
+                crate::session::config::update_config(|config| {
+                    config.session = session.clone();
+                    config.sandbox.shared_credential = SharedCredentialMode::SeparateLogin;
+                })
+                .unwrap();
+                let profile = crate::session::config::effective_profile("");
+                let launch =
+                    crate::session::storage::local_launch_configuration(&profile, project.path());
+                let id = format!("identity-{own_providers}-{case}");
+                fs::write(source.join("CLAUDE.md"), "first").unwrap();
+                let config = super::build_container_config(
+                    project.path().to_str().unwrap(),
+                    &build_minimal_sandbox_info(),
+                    ContainerAgentSelection::new(tool, Some(command)),
+                    SandboxYolo::default(),
+                    &id,
+                    None,
+                    &launch,
+                )
+                .unwrap();
+                let config_mount = config
+                    .volumes
+                    .iter()
+                    .find(|mount| mount.container_path == "/root/.claude");
+                let credential_mount = config
+                    .volumes
+                    .iter()
+                    .find(|mount| mount.container_path == "/root/.claude/.credentials.json");
+                assert_eq!(
+                    config_mount.is_some(),
+                    native,
+                    "{case}: {:?}",
+                    config.volumes
+                );
+                assert_eq!(
+                    credential_mount.is_some(),
+                    native,
+                    "{case}: {:?}",
+                    config.volumes
+                );
+                assert!(!config
+                    .volumes
+                    .iter()
+                    .any(|mount| mount.container_path == "/root/.codex"));
+                assert_eq!(
+                    managed_codex_home_from_config(tool, Some(command), &session, &id).unwrap(),
+                    None
+                );
+                assert_eq!(
+                    config.provider_inputs.contains("CLAUDE_CODE_USE_BEDROCK"),
+                    native,
+                    "{case}"
+                );
+                assert_eq!(
+                    config.provider_inputs.contains("OWN"),
+                    own_providers && !native,
+                    "{case}"
+                );
+                if !native {
+                    assert!(
+                        !config.volumes.iter().any(|mount| {
+                            mount.container_path == "/root/.claude.json"
+                                || mount.container_path.starts_with("/root/.claude/")
+                        }),
+                        "{case}: {:?}",
+                        config.volumes
+                    );
+                }
+                let expected_identity = if native {
+                    format!("{tool}:claude")
+                } else {
+                    tool.into()
+                };
+                assert_eq!(config.agent_tool, expected_identity, "{case}");
+                assert_eq!(
+                    container_agent_identity(tool, Some(command), &profile).unwrap(),
+                    expected_identity,
+                    "{case}"
+                );
+                let expected_providers = if native {
+                    native_providers.clone()
+                } else if own_providers {
+                    vec!["own".to_string()]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(
+                    provider_ids(crate::plugin::agent_integration::session_agent_providers(
+                        tool,
+                        Some(command),
+                        &session
+                    )),
+                    expected_providers,
+                    "{case}"
+                );
+                let login = login_target_with_session(&session, tool, Some(command));
+                assert_eq!(login.is_some(), native, "{case}");
+                assert_eq!(
+                    agent_shares_credential_file(&session, tool, Some(command)),
+                    native,
+                    "{case}"
+                );
+                let roots =
+                    sandbox_content_roots(tool, Some(command), &session, home.path(), &id).unwrap();
+                assert_eq!(!roots.is_empty(), native, "{case}");
+                let store = source.join(SANDBOX_PRIVATE_SUBDIR).join(&id);
+                if native {
+                    assert_eq!(config_mount.unwrap().host_path, store.to_string_lossy());
+                    let credential = source
+                        .join(SANDBOX_PRIVATE_SUBDIR)
+                        .join(".credentials.json");
+                    assert_eq!(
+                        credential_mount.unwrap().host_path,
+                        credential.to_string_lossy()
+                    );
+                    assert_eq!(login.unwrap().credential, credential);
+                    assert!(roots
+                        .iter()
+                        .all(|root| root.host == source.canonicalize().unwrap()));
+                }
+                fs::write(source.join("CLAUDE.md"), "updated").unwrap();
+                refresh_agent_configs_for_instance(
+                    &launch.profile,
+                    &id,
+                    tool,
+                    Some(command),
+                    CredentialFold::SeedOnly,
+                    project.path(),
+                );
+                if native {
+                    assert_eq!(
+                        fs::read_to_string(store.join("CLAUDE.md")).unwrap(),
+                        "updated",
+                        "{case}"
+                    );
+                } else {
+                    assert!(
+                        !store.exists(),
+                        "{case}: refresh must not stage Claude config"
+                    );
+                }
+                crate::hooks::cleanup_hook_status_dir(&id);
+            }
+        }
     }
 
     #[test]

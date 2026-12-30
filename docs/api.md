@@ -1041,9 +1041,25 @@ declares none (`409 provider_switch_unsupported`). Its response carries
 configured default or a model pin can still decide the next one. `context_reset` is `true` when
 the agent opened a fresh conversation on the new provider, because its adapter
 cannot load the session's one or the load failed; the transcript then shows a
-context reset, and `aoe acp switch-provider` prints a warning. A plugin row's `acp_names`
+context reset. This boolean describes startup only. A plugin row's `acp_names`
 lists the ACP agent id and aliases its structured sessions run under, which
 share its `providers`.
+
+Callers can supply a UUID `switch_id`. An authorized repeat with the same Session,
+id and provider reads the recorded operation instead of switching again; a
+conflicting id returns `409`. The optional `outcome` records the later result.
+Read it from `GET /api/sessions/{id}/acp/provider-switches/{switch_id}`, or use
+`latest` in place of the id for the most recent operation. An unknown id returns
+`404`, not proof that the switch never ran.
+
+The structured WebSocket sends `provider_switch_outcome` snapshots independently
+of the transcript. For a single operation, connect with `provider_switch=<uuid>&outcome_only=1`.
+Snapshots carry a per-operation `revision`. A `pending` outcome stays unresolved
+until a real prompt confirms conversation access, the adapter resets context, or
+the operation is interrupted or superseded. In the outcome, `context_reset` is
+`null` when continuity is unconfirmed, `false` when validated and `true` on reset.
+See [Switching provider](structured-view.md#switching-provider) for what
+validation proves.
 
 An agent whose adapter a plugin declares has no `acp_install_command`: aoe
 installs that adapter itself, as it does the ones it pins, so a global copy

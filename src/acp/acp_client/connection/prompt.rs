@@ -17,10 +17,12 @@ use super::command_loop::Session;
 use super::notifications::now_ms;
 use super::CANCEL_ESCALATION_GRACE;
 use crate::acp::acp_client::commands::{ClientCmd, PromptInput};
-use crate::acp::acp_client::control::{prompt_outcome_to_response, PromptStartError};
+use crate::acp::acp_client::control::{
+    prompt_outcome_to_response, PromptDispatch, PromptStartError,
+};
 use crate::acp::acp_client::delete::handle_delete_session_cmd;
 use crate::acp::acp_client::errors::{
-    acp_internal_error, control_transport_closed_error, prompt_runtime_error, public_error_message,
+    acp_internal_error, control_transport_closed_error, prompt_runtime_error,
 };
 use crate::acp::acp_client::lifecycle::{LifecycleSignal, OffProtocolWorkKind};
 use crate::acp::acp_client::opencode::recover_opencode_prompt_error;
@@ -33,6 +35,7 @@ use crate::acp::acp_client::watchdog::{
     terminal_stop_reason, SilentOrphanWatchdog, SilentOrphanWatchdogConfig,
     OFF_PROTOCOL_WORK_GRACE_FLOOR,
 };
+use crate::acp::provider_switch::PromptResponseEvidence;
 use crate::daemon::PromptAttachmentRef;
 
 type AcpResult<T> = Result<T, agent_client_protocol::Error>;
@@ -40,7 +43,7 @@ type PromptFut = Pin<Box<dyn Future<Output = PromptResult> + Send>>;
 type SteerFut = Pin<Box<dyn Future<Output = (PromptInput, AcpResult<serde_json::Value>)> + Send>>;
 
 enum PromptResult {
-    Response(PromptReply),
+    Response(Box<PromptReply>),
     NotSent(agent_client_protocol::Error),
     ControlClosed(agent_client_protocol::Error),
 }
@@ -90,6 +93,7 @@ fn observe_select_win(command: bool) {
 struct PromptReply {
     result: AcpResult<PromptResponse>,
     rejected: bool,
+    prompt_response: Option<PromptResponseEvidence>,
 }
 
 enum Flow {
@@ -114,6 +118,7 @@ struct TurnFlags {
     agent_stop_reason: Option<StopReason>,
     /// The error the agent answered `session/prompt` with.
     rejection: Option<agent_client_protocol::Error>,
+    prompt_response: Option<PromptResponseEvidence>,
 }
 
 struct Turn {
@@ -185,6 +190,7 @@ impl Session {
         let PromptInput {
             blocks,
             attachments,
+            validation_origin,
             ..
         } = prompt;
         let shared = self.shared.clone();
@@ -280,7 +286,19 @@ impl Session {
             steer_backlog: VecDeque::new(),
         };
         let prompt_started_at_ms = now_ms();
-        let mut prompt_fut = self.send_prompt(blocks).await;
+        *shared
+            .prompt_candidate
+            .lock()
+            .expect("prompt candidate mutex poisoned") = None;
+        shared
+            .prompt_candidate_invalidated
+            .store(false, Ordering::Release);
+        let candidate = validation_origin.map(|origin| PromptDispatch {
+            origin,
+            native_session_id: self.acp_session_id.0.to_string(),
+            turn: identity,
+        });
+        let mut prompt_fut = self.send_prompt(blocks, candidate).await;
         let simulate_orphan = simulate_orphan(&shared.session_label);
 
         loop {
@@ -292,7 +310,7 @@ impl Session {
                 biased;
                 res = &mut prompt_fut, if !simulate_orphan => {
                     match res {
-                        PromptResult::Response(res) => self.on_prompt_result(&mut turn, res).await?,
+                        PromptResult::Response(res) => self.on_prompt_result(&mut turn, *res).await?,
                         PromptResult::NotSent(error) => {
                             turn.flags.rejection = Some(error);
                             Flow::Break
@@ -354,23 +372,32 @@ impl Session {
         Ok(shutdown)
     }
 
-    async fn send_prompt(&self, blocks: Vec<ContentBlock>) -> PromptFut {
+    async fn send_prompt(
+        &self,
+        blocks: Vec<ContentBlock>,
+        candidate: Option<PromptDispatch>,
+    ) -> PromptFut {
         let request = PromptRequest::new(self.acp_session_id.clone(), blocks);
         let lost = |result| PromptReply {
             result,
             rejected: false,
+            prompt_response: None,
         };
         let Some(control) = self.control.as_ref() else {
             let sent = self.connection.send_request(request).block_task();
             return Box::pin(async move {
                 let result = sent.await;
                 let rejected = result.as_ref().is_err_and(|e| !is_lost_response(e));
-                PromptResult::Response(PromptReply { result, rejected })
+                PromptResult::Response(Box::new(PromptReply {
+                    result,
+                    rejected,
+                    prompt_response: None,
+                }))
             });
         };
         match serde_json::to_value(request) {
             Ok(params) => {
-                let rx = match control.prompt(params).await {
+                let rx = match control.prompt(params, candidate).await {
                     Ok(rx) => rx,
                     Err(PromptStartError::NotSent(error)) => {
                         return Box::pin(async move { PromptResult::NotSent(error) });
@@ -381,22 +408,30 @@ impl Session {
                         });
                     }
                 };
+                let shared = self.shared.clone();
                 Box::pin(async move {
                     match rx.await {
-                        Ok(outcome) => PromptResult::Response(PromptReply {
-                            rejected: matches!(
-                                outcome,
-                                crate::acp::control_protocol::PromptOutcome::Error { .. }
-                            ),
-                            result: prompt_outcome_to_response(outcome),
-                        }),
+                        Ok(completion) => {
+                            let cancelled = shared.cancel_deadline.lock().unwrap().is_some();
+                            let prompt_response =
+                                shared.prompt_response_evidence(&completion, cancelled);
+                            let outcome = completion.outcome;
+                            PromptResult::Response(Box::new(PromptReply {
+                                prompt_response,
+                                rejected: matches!(
+                                    outcome,
+                                    crate::acp::control_protocol::PromptOutcome::Error { .. }
+                                ),
+                                result: prompt_outcome_to_response(outcome),
+                            }))
+                        }
                         Err(_) => PromptResult::ControlClosed(control_transport_closed_error()),
                     }
                 })
             }
             Err(e) => {
                 let result = Err(acp_internal_error(format!("serialize prompt params: {e}")));
-                Box::pin(async move { PromptResult::Response(lost(result)) })
+                Box::pin(async move { PromptResult::Response(Box::new(lost(result))) })
             }
         }
     }
@@ -423,10 +458,17 @@ impl Session {
         let PromptReply {
             result: res,
             rejected,
+            prompt_response,
         } = reply;
+        turn.flags.prompt_response = prompt_response;
         if let Ok(response) = &res {
             turn.flags.prompt_cancelled = matches!(response.stop_reason, StopReason::Cancelled);
             turn.flags.agent_stop_reason = Some(response.stop_reason);
+        }
+        if let Err(error) = &res {
+            if self.refuse_unavailable_resumed_session(error).await {
+                return Err(error.clone());
+            }
         }
         if let Some(info) = self
             .shared
@@ -444,26 +486,6 @@ impl Session {
         // A dropped session only recovers through a respawn. A resumed id
         // also resets context so the respawn opens a fresh session (#3560).
         let dropped_session = is_unsupported_session_error(&e);
-        if self.session_from_storage && dropped_session {
-            warn!(
-                target: "acp.protocol",
-                session = %label,
-                acp_session_id = %self.acp_session_id.0,
-                "resumed ACP session rejected as unsupported; resetting context so the respawn starts fresh: {e}"
-            );
-            self.shared
-                .emit(Event::SessionContextReset {
-                    reason: format!(
-                        "resumed session no longer available: {}",
-                        public_error_message(&e)
-                    ),
-                })
-                .await;
-            self.shared
-                .context_reset_emitted
-                .store(true, Ordering::Relaxed);
-            return Err(e);
-        }
         // A login needs a fresh adapter, which the startup error's sign-in
         // steps and its Retry respawn provide.
         let auth_required = self.shared.mark_sign_in_failure(&mut e);
@@ -876,7 +898,16 @@ impl Session {
         *shared.cancel_deadline.lock().unwrap() = None;
         if claimed {
             shared
-                .publish_terminal(Some(turn.identity), reason.into(), preceding)
+                .publish_terminal_with_response(
+                    Some(turn.identity),
+                    reason.into(),
+                    preceding,
+                    if reason == "prompt_complete" && !f.cancelling && !f.orphan_cancel_sent {
+                        f.prompt_response.take()
+                    } else {
+                        None
+                    },
+                )
                 .await;
         }
         shared.prompt_in_flight.store(false, Ordering::Release);

@@ -65,6 +65,7 @@ async fn replay_streams_large_pages_and_individual_tool_rows() {
             &Event::Stopped {
                 reason: "prompt_complete".into(),
                 initiator: None,
+                prompt_response: None,
             },
         )
         .unwrap();

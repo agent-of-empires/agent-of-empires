@@ -606,6 +606,7 @@ mod tests {
                 let ended = Event::Stopped {
                     reason: "prompt_complete".into(),
                     initiator: None,
+                    prompt_response: None,
                 };
                 publish(supervisor, "s-mcp", &ended);
             }
@@ -782,6 +783,7 @@ mod tests {
                 Work::Turn => Event::Stopped {
                     reason: "prompt_complete".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
                 Work::BackgroundTask => Event::BackgroundTaskFinished {
                     task_id: "server".into(),
@@ -798,6 +800,7 @@ mod tests {
                 &Event::Stopped {
                     reason: "prompt_complete".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
             );
             restart_changed_sessions(&state).await;

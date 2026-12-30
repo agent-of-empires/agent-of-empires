@@ -1389,6 +1389,7 @@ fn transcript_events(req: &TranscriptAppendRequest) -> Vec<Event> {
     events.push(Event::Stopped {
         reason: "prompt_complete".to_string(),
         initiator: None,
+        prompt_response: None,
     });
     events
 }
@@ -3121,6 +3122,7 @@ mod tests {
                     Event::Stopped {
                         reason: "cancelled".into(),
                         initiator: None,
+                        prompt_response: None,
                     },
                     prompt(),
                     Event::ConversationCompactionStarted,
@@ -3839,6 +3841,7 @@ mod tests {
         let stopped = |reason: &str| Event::Stopped {
             reason: reason.into(),
             initiator: None,
+            prompt_response: None,
         };
         record_events(
             &deps,

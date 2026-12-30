@@ -22,6 +22,7 @@ mod history;
 mod install;
 mod pane;
 mod prompt;
+mod provider_switches;
 mod quickstart;
 mod switch_refused;
 mod view;
@@ -45,6 +46,7 @@ pub use prompt::{
     acp_prompt, acp_prompt_diff_comments, resolve_approval, resolve_elicitation,
 };
 pub(crate) use prompt::{submit_prompt, PromptSubmission, PromptSubmitError, PromptSubmitted};
+pub use provider_switches::{latest_provider_switch_outcome, provider_switch_outcome};
 pub use quickstart::apply_quickstart;
 pub use view::{acp_disable, acp_enable, acp_terminal_check};
 pub(crate) use view::{
@@ -1317,6 +1319,7 @@ mod tests {
                 Event::Stopped {
                     reason: "end_turn".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
             ),
             (
@@ -1326,6 +1329,7 @@ mod tests {
                 Event::Stopped {
                     reason: "end_turn".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
             ),
             (

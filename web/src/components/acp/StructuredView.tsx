@@ -63,6 +63,7 @@ import { AdapterCard } from "./AdapterCard";
 import { adapterFix } from "./adapterProtocol";
 import { focusAfterCard } from "./cardFocus";
 import { SystemNotices } from "./SystemNotices";
+import { ProviderSwitchNotice } from "./ProviderSwitchNotice";
 import { TRANSCRIPT_COLUMN } from "./transcriptColumn";
 import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
 import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
@@ -741,7 +742,7 @@ function ComposerDock({
     <>
       {/* A wide window has no line above the message box, so its distance to a notice comes from here. A dialog in
           here covers the page and takes no room. */}
-      <div className="md:has-[>:not([role=dialog])]:pb-3">
+      <div className="md:has-[>:not([role=dialog]):not(:empty)]:pb-3">
         <UsageLimitSection
           sessionId={sessionId}
           sessionTitle={view.sessionTitle?.(sessionId)}
@@ -809,6 +810,12 @@ function ComposerDock({
             Boolean(state.startupError) ||
             Boolean(state.integrationLost)
           }
+        />
+
+        <ProviderSwitchNotice
+          outcome={state.providerSwitchOutcome}
+          unavailable={state.providerSwitchUnavailable}
+          resetShown={!!state.contextPrimerAvailable || state.activity.some((row) => row.kind === "context_reset")}
         />
 
         <SessionNoticesStrip notices={visibleSessionNotices(state)} onDismiss={ctx.dismissSessionNotice} />

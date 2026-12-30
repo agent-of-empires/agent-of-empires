@@ -81,7 +81,7 @@ Prime 0.10.0 does not advertise ACP `session/load`: reattachment preserves a liv
 
 ### Switching provider
 
-A session whose agent declares [providers](plugin-api.md#provider-routing-api-75) can be moved between them without losing its transcript, from the provider picker next to the model picker or with `aoe acp switch-provider <session> <provider>`. Claude declares `api` (the direct API), `bedrock` and `vertex`; other built-in agents declare none.
+A session whose agent declares [providers](plugin-api.md#provider-routing-api-76) can be moved between them without losing its transcript, from the provider picker next to the model picker or with `aoe acp switch-provider <session> <provider>`. Claude declares `api` (the direct API), `bedrock` and `vertex`; other built-in agents declare none.
 
 For Claude the pick only sets `CLAUDE_CODE_USE_BEDROCK` and `CLAUDE_CODE_USE_VERTEX`, and it outranks both the host environment and the `environment` list. Credentials are not provisioned by it: the target provider's own variables (`ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION` for Vertex, the AWS credential chain for Bedrock) must already be present where `aoe serve` runs, or the next turn fails on authentication.
 
@@ -97,6 +97,20 @@ If the container is fine but the agent itself cannot start, for example because 
 While a switch of a sandboxed session is not finished, AoE opens no new sandbox terminal for it: the switch may still replace or remove the container. A sandbox terminal that is still running stays reachable.
 
 The switch is refused while a turn or a background agent is running, since it restarts the worker. Once idle, the worker restarts and resumes the same conversation.
+
+The CLI follows conversation access by default. Startup alone is not confirmation: an adapter can accept a load and refuse that conversation on its first real message. After startup, `aoe acp switch-provider` waits for a successful, genuine `end_turn` response to a user message on that same worker and loaded conversation, or a confirmed reset or interruption. It sends no probe and can wait indefinitely if nobody sends a message. You can send from another client while it waits; the composer and queue remain usable. Confirmation proves acceptance through that request, not semantic recall of all prior content or perpetual continuity.
+
+Use `--no-follow` to return after startup without claiming confirmed access. Before submitting, the CLI prints an operation id and a read-only recovery command:
+
+```sh
+aoe acp switch-provider SESSION vertex --no-follow
+aoe acp provider-switch-outcome SESSION SWITCH_ID
+aoe acp provider-switch-outcome SESSION SWITCH_ID --follow --json
+```
+
+`--json` emits complete outcome snapshots as NDJSON; diagnostics go to stderr. Validated observation exits 0. A reset warns about lost conversation context and exits 1; failed, interrupted or superseded operations also exit 1 without claiming rollback or context loss. Ctrl-C detaches only the observer (exit 130), without cancelling a real prompt or undoing the switch. On disconnect the CLI reads the same operation before reconnecting; it never resubmits the switch. If status cannot be recovered, use the printed inspection command rather than starting another mutation. An unknown or purged id does not prove that no switch ran.
+
+A stopped or replaced worker ends pending observation as unconfirmed. Cancelling just a prompt or receiving an inconclusive response can leave the same operation waiting for another real message. Dashboard and TUI notices are nonblocking and restore from the durable outcome after reconnect; transcript retention does not determine the result. An older Daemon without outcomes can still report startup, but default CLI following fails explicitly rather than treating `context_reset=false` as confirmation.
 
 ### Feature matrix
 
@@ -306,6 +320,8 @@ Every structured-view operation has a matching `aoe acp <verb>` against the same
 | `aoe acp set-option <id> <config_id> <value>` | Set a model, mode or effort option on a running session |
 | `aoe acp tail <id>` | Stream broadcast frames as JSON lines |
 | `aoe acp attach <id>` | Open the TUI structured view for this session |
+| `aoe acp switch-provider <id> <provider> [--no-follow] [--json]` | Start a provider switch and, by default, follow confirmation through a real message |
+| `aoe acp provider-switch-outcome <id> <switch_id> [--follow] [--json]` | Inspect or resume observation without submitting another switch |
 | `aoe acp stop` / `kill` / `restart` / `logs` / `switch-agent` | Worker management |
 | `aoe acp recover <id> --confirm-prime-stopped` | Retire an identifiable missing-route Prime record after operator-confirmed native shutdown |
 | `aoe acp recover <id> --confirm-worker-stopped` | Retire malformed or unattested legacy ownership after external shutdown confirmation |

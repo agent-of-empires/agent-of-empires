@@ -694,6 +694,7 @@ mod tests {
         let clean = Event::Stopped {
             reason: "prompt_complete".into(),
             initiator: None,
+            prompt_response: None,
         };
         assert!(should_trigger_smart_rename(&clean, id, &empty, &empty));
 
@@ -710,6 +711,7 @@ mod tests {
             let ev = Event::Stopped {
                 reason: reason.into(),
                 initiator: None,
+                prompt_response: None,
             };
             assert!(
                 !should_trigger_smart_rename(&ev, id, &empty, &empty),

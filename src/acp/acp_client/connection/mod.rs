@@ -202,12 +202,17 @@ impl PromptTestSession {
             .unwrap()
             .shared
             .adopted_completion_tx
-            .send_replace(Some(outcome));
+            .send_replace(Some(
+                crate::acp::acp_client::control::RunnerPromptCompletion {
+                    request_id: 0,
+                    outcome,
+                },
+            ));
     }
 
     pub(super) async fn finish(
         &self,
-        outcome: crate::acp::control_protocol::PromptOutcome,
+        outcome: crate::acp::acp_client::control::RunnerPromptCompletion,
     ) -> bool {
         self.session
             .as_ref()
@@ -400,8 +405,28 @@ pub(super) async fn run_connection_task<W, R>(
                                 }
                                 return Ok(());
                             }
+                            SessionIngressNotification::PromptStarted(candidate) => {
+                                if control.is_some() {
+                                    *shared
+                                        .prompt_candidate
+                                        .lock()
+                                        .expect("prompt candidate mutex poisoned") =
+                                        Some(candidate.clone());
+                                    shared
+                                        .emit(Event::ProviderPromptStarted { candidate })
+                                        .await;
+                                }
+                                return Ok(());
+                            }
                             SessionIngressNotification::PromptCompleted(marker) => {
                                 if let Some(control) = control.as_ref() {
+                                    if let Some(request_id) =
+                                        control.ordered_prompt_completion_request_id()
+                                    {
+                                        shared
+                                            .emit(Event::ProviderPromptCompleted { request_id })
+                                            .await;
+                                    }
                                     if let Some(outcome) = control.deliver_prompt_completion(
                                         marker,
                                         |pending| {
@@ -414,7 +439,26 @@ pub(super) async fn run_connection_task<W, R>(
                                         },
                                         || shared.drop_kept_captures(),
                                     ) {
-                                        shared.adopted_completion_tx.send_replace(Some(outcome));
+                                        let matches_candidate = shared
+                                            .prompt_candidate
+                                            .lock()
+                                            .expect("prompt candidate mutex poisoned")
+                                            .as_ref()
+                                            .is_none_or(|candidate| {
+                                                candidate.request_id == outcome.request_id
+                                            });
+                                        if matches_candidate {
+                                            shared
+                                                .adopted_completion_tx
+                                                .send_replace(Some(outcome));
+                                        } else {
+                                            // Retained traffic for a different request cannot close the
+                                            // exact adopted turn (nor turn its error into a reset).
+                                            shared
+                                                .runner_completion_pending
+                                                .store(false, Ordering::Release);
+                                            shared.local_prompt_settled.notify_waiters();
+                                        }
                                     }
                                 }
                                 return Ok(());
@@ -675,6 +719,7 @@ pub(super) async fn run_connection_task<W, R>(
                 .send(Event::Stopped {
                     reason: "user_stopped".into(),
                     initiator: None,
+                    prompt_response: None,
                 })
                 .await;
         }
@@ -761,6 +806,7 @@ async fn report_connection_error(
             .send(Event::Stopped {
                 reason: "rate_limited".into(),
                 initiator: None,
+                prompt_response: None,
             })
             .await;
     } else if shared.context_reset_emitted.load(Ordering::Relaxed) {
@@ -770,6 +816,7 @@ async fn report_connection_error(
             .send(Event::Stopped {
                 reason: "stored_session_rejected".into(),
                 initiator: None,
+                prompt_response: None,
             })
             .await;
     } else if proxy_exited {

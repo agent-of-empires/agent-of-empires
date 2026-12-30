@@ -765,7 +765,11 @@ pub fn install_agent_plugin(id: &str, manifest: &str) {
         })
         .unwrap_or_default();
     let env_policy = parsed.as_ref().and_then(|parsed| {
-        crate::plugin::agent_integration::inherited_env_policy(id, &parsed.agent_integrations)
+        crate::plugin::agent_integration::inherited_env_policy(
+            id,
+            parsed.api_version,
+            &parsed.agent_integrations,
+        )
     });
     let reserved = aoe_plugin_api::PluginId::new(id.to_owned())
         .unwrap()

@@ -2,6 +2,26 @@
   "description": "Surface/flow coverage matrix for the agent-of-empires web dashboard. Every component file under web/src/components/** must appear in at least one entry's `components` list (covered, deferred, or out-of-scope), or in coverage-matrix.exempt.json. Each surface's `id` is unique. CI validates this on every PR via tests/validate-coverage-matrix.mjs.",
   "surfaces": [
     {
+      "id": "acp.provider-switch-outcome",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": [
+        "src/components/acp/__tests__/useProviderSwitch.test.tsx",
+        "src/components/acp/__tests__/StructuredView.feedOnly.test.tsx",
+        "src/hooks/useAcpSession.test.ts",
+        "src/hooks/acpSession/reducer.test.ts",
+        "src/hooks/acpSession/stateCache.test.ts",
+        "src/lib/api.test.ts"
+      ],
+      "components": [
+        "web/src/components/acp/useProviderSwitch.ts",
+        "web/src/components/acp/ProviderSwitchNotice.tsx",
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/hooks/acpSession/useAcpConnection.ts"
+      ],
+      "notes": "Authoritative operation snapshots are independent of transcript retention. The POST spinner ends while confirmation stays pending, an actual send remains usable, remount rehydrates latest status, stale per-id revisions and late retired switches cannot reopen confirmation, and an in-flight status GET cannot overwrite a newer socket snapshot. Reset uses the existing transcript row and recap warning without synthesizing either from outcome state. Interrupted and superseded outcomes remain unconfirmed, never inferred context loss. These deterministic hook/component tests do not establish the live daemon/runner or browser layout; remote live Web and TUI proof is required separately."
+    },
+    {
       "id": "acp.pane-approval",
       "kind": "vitest",
       "risk": "high",

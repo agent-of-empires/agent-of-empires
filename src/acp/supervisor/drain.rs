@@ -1,7 +1,7 @@
 //! The drain task: pumps a worker's events into the sink and respawns the
 //! worker when its connection ends, within the restart budget.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,7 @@ use super::launch::{
     resolve_mcp_servers, set_up_current, AdapterSetup, McpAgent, McpHostEnv, McpPaths,
     McpSandboxScope, Readmission,
 };
-use super::sink::DrainWriteError;
+use super::sink::{DrainWriteError, DrainWrites, ProviderSwitchReceipt};
 use super::teardown::{
     settle_sweeping_if_owed, tear_down_runner, wait_for_exit, OrphanStop, OrphanStops,
 };
@@ -27,6 +27,9 @@ use super::{
     Workers, MAX_RESPAWNS_IN_WINDOW, RESPAWN_BACKOFF, RESTART_WINDOW,
 };
 use crate::acp::acp_client::{AcpClient, AcpError, ControlLoss, SpawnConfig};
+use crate::acp::provider_switch::{
+    PromptCandidate, ProviderSwitchCommand, ProviderSwitchFence, ProviderSwitchReason,
+};
 use crate::acp::runner_lifecycle::{
     InstallError, Lease, LifecycleTable, PrimeOwnership, ProcessControl, RunnerIdentity,
     SwitchConversation, WorkerPhase,
@@ -46,8 +49,17 @@ impl<S: BroadcastSink> Supervisor<S> {
         inbound: mpsc::Receiver<Event>,
         context_reset: Option<PendingContextReset>,
     ) -> JoinHandle<()> {
+        let (provider_fence, restored_candidate) = lock_recover(&self.provider_switch_launches)
+            .get(&session_id)
+            .filter(|launch| launch.epoch == lease.epoch())
+            .map(|launch| (launch.fence.clone(), launch.restored_candidate))
+            .unwrap_or_default();
         let drain = Drain {
             session_id,
+            provider_fence,
+            restored_candidate,
+            restored_candidate_completed: false,
+            unstored_invalidations: HashSet::new(),
             sink: Arc::clone(&self.sink),
             workers: Arc::clone(&self.workers),
             next_seqs: Arc::clone(&self.next_seqs),
@@ -82,6 +94,10 @@ type EnqueueDrain<'a> = dyn FnMut(&Event, Option<u64>, bool) -> Option<Persisted
 
 pub(super) struct Drain<S> {
     session_id: String,
+    provider_fence: Option<ProviderSwitchFence>,
+    restored_candidate: Option<i64>,
+    restored_candidate_completed: bool,
+    unstored_invalidations: HashSet<i64>,
     sink: Arc<S>,
     workers: Workers,
     next_seqs: Arc<SeqMap>,
@@ -209,6 +225,7 @@ impl<S: BroadcastSink> Drain<S> {
                     let mut stop = Event::Stopped {
                         reason: "rate_limited".into(),
                         initiator: None,
+                        prompt_response: None,
                     };
                     let Ok(receipt) = self.publish_owned(&lease, &mut stop).await else {
                         return;
@@ -234,6 +251,7 @@ impl<S: BroadcastSink> Drain<S> {
                         carried.clear();
                     }
                 }
+                self.interrupt_after_eof(&lease).await;
                 self.drop_handle(&lease, None, None).await;
                 self.rate_limit_wake.notify_one();
                 return;
@@ -249,6 +267,9 @@ impl<S: BroadcastSink> Drain<S> {
                     Err(loss) => owed_loss = loss,
                 }
             }
+            // Every authorized event is already ahead of this command on the writer.
+            // A same-runner reattach above preserves pending evidence instead.
+            self.interrupt_after_eof(&lease).await;
             let probe = self.probe_container(&lease).await;
             if matches!(probe, Some((ContainerState::Gone, _))) {
                 warn!(
@@ -300,6 +321,10 @@ impl<S: BroadcastSink> Drain<S> {
             };
             match self.respawn(&lease, config, probe).await {
                 Some((next_lease, next_inbound)) => {
+                    self.provider_fence = None;
+                    self.restored_candidate = None;
+                    self.restored_candidate_completed = false;
+                    self.unstored_invalidations.clear();
                     lease = next_lease;
                     inbound = next_inbound;
                 }
@@ -370,6 +395,47 @@ impl<S: BroadcastSink> Drain<S> {
             &mut EnqueueDrain<'_>,
         ) -> R,
     ) -> Result<R, ()> {
+        self.with_drain_writer(
+            lease,
+            count,
+            retained_worker,
+            |workers, writes, counter, last| {
+                publish(workers, &mut |event, generation, receipt| {
+                    let seq = counter.allocate(last);
+                    if matches!(event, Event::AcpSessionAssigned { .. }) {
+                        lease
+                            .retirement()
+                            .assigned_seq
+                            .store(seq, std::sync::atomic::Ordering::Release);
+                    }
+                    writes.enqueue(
+                        self.sink.as_ref(),
+                        &self.session_id,
+                        seq,
+                        event,
+                        generation,
+                        receipt,
+                        Some(counter.life),
+                        self.provider_fence_for(lease),
+                    )
+                })
+            },
+        )
+        .await
+    }
+
+    async fn with_drain_writer<R>(
+        &self,
+        lease: &Lease,
+        count: usize,
+        retained_worker: bool,
+        publish: impl FnOnce(
+            &mut std::collections::HashMap<String, super::WorkerHandle>,
+            &mut DrainWrites<'_>,
+            &super::SeqCounter,
+            &mut u64,
+        ) -> R,
+    ) -> Result<R, ()> {
         let queue = self.sink.drain_write_queue();
         loop {
             let capacity_changed = queue.capacity_changed();
@@ -410,28 +476,115 @@ impl<S: BroadcastSink> Drain<S> {
                     Err(DrainWriteError::Unavailable) => return Err(()),
                     Err(DrainWriteError::Full) => {}
                     Ok(mut writes) => {
-                        return Ok(publish(&mut workers, &mut |event, generation, receipt| {
-                            let seq = counter.allocate(&mut last);
-                            if matches!(event, Event::AcpSessionAssigned { .. }) {
-                                lease
-                                    .retirement()
-                                    .assigned_seq
-                                    .store(seq, std::sync::atomic::Ordering::Release);
-                            }
-                            writes.enqueue(
-                                self.sink.as_ref(),
-                                &self.session_id,
-                                seq,
-                                event,
-                                generation,
-                                receipt,
-                            )
-                        }))
+                        return Ok(publish(&mut workers, &mut writes, &counter, &mut last));
                     }
                 }
             }
             // Other publishers can need capacity while holding these fences.
             capacity_changed.await;
+        }
+    }
+
+    fn provider_fence_for(&self, lease: &Lease) -> Option<&ProviderSwitchFence> {
+        self.provider_fence
+            .as_ref()
+            .filter(|fence| fence.attachment.lease_epoch == lease.epoch())
+    }
+
+    async fn publish_candidate(
+        &self,
+        lease: &Lease,
+        candidate: &PromptCandidate,
+    ) -> Result<Option<ProviderSwitchReceipt>, ()> {
+        let Some(fence) = self.provider_fence_for(lease) else {
+            return Ok(None);
+        };
+        self.with_drain_writer(lease, 1, true, |_, writes, counter, _| {
+            Some(writes.enqueue_candidate(
+                self.sink.as_ref(),
+                &self.session_id,
+                counter.life,
+                fence,
+                candidate,
+            ))
+        })
+        .await
+    }
+
+    async fn invalidate_candidate(
+        &self,
+        lease: &Lease,
+        request_id: i64,
+    ) -> Result<Option<ProviderSwitchReceipt>, ()> {
+        let Some(fence) = self.provider_fence_for(lease) else {
+            return Ok(None);
+        };
+        self.with_drain_writer(lease, 1, true, |_, writes, counter, _| {
+            Some(writes.enqueue_provider_command(
+                self.sink.as_ref(),
+                &self.session_id,
+                counter.life,
+                ProviderSwitchCommand::InvalidateCandidate {
+                    fence: fence.clone(),
+                    request_id,
+                },
+            ))
+        })
+        .await
+    }
+
+    async fn interrupt_after_eof(&self, lease: &Lease) {
+        if self.provider_fence_for(lease).is_none() {
+            return;
+        }
+        let stopping =
+            lock_recover(&self.lifecycle).phase(&self.session_id) == WorkerPhase::Stopping;
+        let reason = if stopping || worker_registry::stop_requested(&self.session_id) {
+            ProviderSwitchReason::SessionStopped
+        } else {
+            ProviderSwitchReason::WorkerReplaced
+        };
+        self.interrupt_provider_outcome(lease, reason).await;
+    }
+
+    async fn interrupt_provider_outcome(&self, lease: &Lease, reason: ProviderSwitchReason) {
+        // Startup failures are answered to the switch caller, which records Failed
+        // after rollback. They must not be preempted by a drain interruption.
+        if lease.retiring_for_switch()
+            || (lease.switch_awaits_start() && reason != ProviderSwitchReason::SessionStopped)
+        {
+            return;
+        }
+        let Some(fence) = self.provider_fence_for(lease) else {
+            return;
+        };
+        let queued = self
+            .with_drain_writer(lease, 1, true, |_, writes, counter, _| {
+                // Recheck after waiting for queue capacity and publication authority.
+                if lease.retiring_for_switch() {
+                    return None;
+                }
+                Some(writes.enqueue_provider_command(
+                    self.sink.as_ref(),
+                    &self.session_id,
+                    counter.life,
+                    ProviderSwitchCommand::Interrupt {
+                        fence: fence.clone(),
+                        reason,
+                    },
+                ))
+            })
+            .await;
+        if let Ok(Some(receipt)) = queued {
+            match tokio::task::spawn_blocking(move || receipt.wait()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    warn!(target: "acp.supervisor", session = %self.session_id, %error, "provider outcome interruption was not stored")
+                }
+                Err(error) => {
+                    warn!(target: "acp.supervisor", session = %self.session_id, %error, "provider outcome interruption task failed")
+                }
+            }
         }
     }
 
@@ -467,6 +620,86 @@ impl<S: BroadcastSink> Drain<S> {
                     event
                 }
             };
+            match &event {
+                Event::ProviderPromptStarted { candidate } => {
+                    let queued = self.publish_candidate(lease, candidate).await;
+                    // The writer may wait for SQLite; no publication or receive fence follows it.
+                    drop(_received);
+                    match queued {
+                        Ok(Some(receipt)) => {
+                            match tokio::task::spawn_blocking(move || receipt.wait()).await {
+                                Ok(Ok(Some(_))) => {
+                                    self.restored_candidate = None;
+                                    self.restored_candidate_completed = false;
+                                }
+                                Ok(Ok(None)) => {}
+                                Ok(Err(error)) => {
+                                    warn!(target: "acp.supervisor", session = %self.session_id, %error, "provider prompt candidate was not stored")
+                                }
+                                Err(error) => {
+                                    warn!(target: "acp.supervisor", session = %self.session_id, %error, "provider prompt candidate task failed")
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(()) => {
+                            end.superseded = true;
+                            return (end, rate_limit_write);
+                        }
+                    }
+                    continue;
+                }
+                Event::ProviderPromptInvalidated { request_id } => {
+                    let request_id = *request_id;
+                    let queued = self.invalidate_candidate(lease, request_id).await;
+                    drop(_received);
+                    match queued {
+                        Ok(Some(receipt)) => {
+                            let stored = tokio::task::spawn_blocking(move || receipt.wait()).await;
+                            if !matches!(&stored, Ok(Ok(_))) {
+                                self.unstored_invalidations.insert(request_id);
+                                warn!(target: "acp.supervisor", session = %self.session_id, request_id, error = ?stored, "provider prompt invalidation was not stored");
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(()) => {
+                            end.superseded = true;
+                            return (end, rate_limit_write);
+                        }
+                    }
+                    continue;
+                }
+                Event::ProviderPromptCompleted { request_id } => {
+                    if self.provider_fence_for(lease).is_some()
+                        && self.restored_candidate == Some(*request_id)
+                    {
+                        self.restored_candidate_completed = true;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            if let Event::Stopped {
+                prompt_response, ..
+            } = &mut event
+            {
+                // A failed private write cannot make a rejected reply qualifying.
+                if prompt_response.as_ref().is_some_and(|response| {
+                    self.unstored_invalidations.contains(&response.request_id)
+                }) {
+                    *prompt_response = None;
+                }
+            }
+            let restored_evidence_gap = self.provider_fence_for(lease).is_some()
+                && self.restored_candidate.is_some()
+                && !self.restored_candidate_completed
+                && matches!(
+                    &event,
+                    Event::Stopped {
+                        prompt_response: None,
+                        ..
+                    }
+                );
             // A runner stopped on purpose closes its connection with an error that is no
             // failure: not published, and not a startup failure before the session is assigned.
             if matches!(event, Event::AgentStartupError { .. })
@@ -577,6 +810,13 @@ impl<S: BroadcastSink> Drain<S> {
                     end.superseded = true;
                     return (end, rate_limit_write);
                 }
+            }
+            if restored_evidence_gap {
+                drop(_received);
+                self.interrupt_provider_outcome(lease, ProviderSwitchReason::EvidenceGap)
+                    .await;
+                self.restored_candidate = None;
+                self.restored_candidate_completed = false;
             }
             match &event {
                 Event::Stopped { reason, .. } => match reason.as_str() {
@@ -876,6 +1116,7 @@ impl<S: BroadcastSink> Drain<S> {
             self.publish(Event::Stopped {
                 reason: "runner_control_lost".into(),
                 initiator: None,
+                prompt_response: None,
             });
         }
         // No reattach is left to run the carried prompts, so they end here.
@@ -889,6 +1130,7 @@ impl<S: BroadcastSink> Drain<S> {
                     &Event::Stopped {
                         reason: "user_stopped".into(),
                         initiator: None,
+                        prompt_response: None,
                     },
                 )
                 .1;
@@ -2066,6 +2308,431 @@ mod tests {
     use super::*;
     use crate::daemon::AcpWorkerState;
 
+    const PROVIDER_SWITCH_ID: &str = "00000000-0000-4000-8000-000000000061";
+
+    struct ProviderDrainFixture {
+        supervisor: Supervisor<ChannelSink>,
+        store: Arc<crate::acp::event_store::EventStore>,
+        drain: Drain<ChannelSink>,
+        lease: Lease,
+        candidate: PromptCandidate,
+        _database: tempfile::TempDir,
+    }
+
+    async fn provider_drain_fixture(restored: bool) -> ProviderDrainFixture {
+        use crate::acp::provider_switch::{
+            PromptValidationKind, PromptValidationOrigin, ProviderSwitchAdmission,
+            ProviderSwitchAttachment,
+        };
+        let id = "provider-drain";
+        let (sink, store, _frames, database) = channel_sink();
+        let supervisor = Supervisor::new(sink).with_process_control(Arc::new(
+            crate::acp::runner_lifecycle::test_support::FakeProcessControl::default(),
+        ));
+        let runner = RunnerIdentity {
+            pid: 123,
+            generation: 7,
+            birth_fingerprint: Some(
+                serde_json::from_value(serde_json::json!({
+                    "boot": vec![1u8; 32], "process": vec![2u8; 32],
+                }))
+                .unwrap(),
+            ),
+        };
+        let (client, _events) = AcpClient::fake_for_test(AcpSessionId(id.into()));
+        let lease = supervisor
+            .test_install_handle(id, client, WorkerKind::Attached, Some(runner))
+            .await;
+        let mut drain = recovery_test_drain(&supervisor, id);
+        let fence = ProviderSwitchFence {
+            switch_id: PROVIDER_SWITCH_ID.into(),
+            session_id: id.into(),
+            runner,
+            attachment: ProviderSwitchAttachment {
+                daemon_run_id: "00000000-0000-4000-8000-000000000062".into(),
+                lease_epoch: lease.epoch(),
+            },
+            lifecycle_generation: 1,
+        };
+        supervisor
+            .provider_switch_command(ProviderSwitchCommand::Admit(ProviderSwitchAdmission {
+                switch_id: PROVIDER_SWITCH_ID.into(),
+                session_id: id.into(),
+                source_profile: "default".into(),
+                target_agent: "agent".into(),
+                target_provider: "provider".into(),
+                previous_native_session_id: Some("loaded".into()),
+                authorized_session_lifecycle_generation: 1,
+            }))
+            .await
+            .unwrap()
+            .unwrap();
+        supervisor
+            .provider_switch_command(ProviderSwitchCommand::Bind {
+                fence: fence.clone(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        drain.provider_fence = Some(fence.clone());
+        drain
+            .publish_owned(
+                &lease,
+                &mut Event::AcpSessionAssigned {
+                    acp_session_id: "loaded".into(),
+                },
+            )
+            .await
+            .unwrap();
+        supervisor.provider_switch_command(ProviderSwitchCommand::Commit {
+            fence: fence.clone(), cached_legacy_response: serde_json::json!({"provider":"provider","context_reset":false}),
+        }).await.unwrap().unwrap();
+        supervisor.publish_next(
+            id,
+            &crate::acp::state::test_support::prompt("real user prompt"),
+        );
+        let candidate = PromptCandidate {
+            request_id: 77,
+            origin: PromptValidationOrigin {
+                seq: 2,
+                kind: PromptValidationKind::User,
+            },
+            native_session_id: "loaded".into(),
+            turn: crate::acp::state::TurnIdentity {
+                generation: lease.epoch(),
+                ordinal: 1,
+            },
+        };
+        if restored {
+            supervisor
+                .provider_switch_command(ProviderSwitchCommand::Candidate {
+                    fence,
+                    candidate: candidate.clone(),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            drain.restored_candidate = Some(candidate.request_id);
+        }
+        ProviderDrainFixture {
+            supervisor,
+            store,
+            drain,
+            lease,
+            candidate,
+            _database: database,
+        }
+    }
+
+    async fn pump_provider_events(fixture: &mut ProviderDrainFixture, events: Vec<Event>) {
+        let (tx, mut rx) = mpsc::channel(events.len().max(1));
+        for event in events {
+            tx.send(event).await.unwrap();
+        }
+        drop(tx);
+        let (end, _) = fixture.drain.pump(&mut rx, &fixture.lease).await;
+        assert!(!end.superseded);
+    }
+
+    fn provider_response(candidate: &PromptCandidate) -> Event {
+        Event::Stopped {
+            reason: "prompt_complete".into(),
+            initiator: None,
+            prompt_response: Some(crate::acp::provider_switch::PromptResponseEvidence {
+                request_id: candidate.request_id,
+                native_session_id: candidate.native_session_id.clone(),
+                original_turn_identity: candidate.turn,
+                raw_stop_reason: "end_turn".into(),
+                origin: candidate.origin,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn private_provider_observations_validate_without_consuming_history_sequences() {
+        let (_home, _tmp) = isolate_home();
+        let mut fixture = provider_drain_fixture(false).await;
+        let candidate = fixture.candidate.clone();
+        pump_provider_events(
+            &mut fixture,
+            vec![
+                Event::ProviderPromptStarted {
+                    candidate: candidate.clone(),
+                },
+                Event::ProviderPromptCompleted {
+                    request_id: candidate.request_id,
+                },
+                provider_response(&candidate),
+            ],
+        )
+        .await;
+        let outcome = fixture
+            .supervisor
+            .provider_switch_outcome("provider-drain", PROVIDER_SWITCH_ID)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            outcome.state,
+            crate::acp::provider_switch::ProviderSwitchOutcomeState::Validated
+        );
+        assert_eq!(outcome.validation.unwrap().evidence_seq, 3);
+        assert_eq!(fixture.store.highest_seq("provider-drain"), 3);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn restored_provider_candidate_distinguishes_canonical_and_synthetic_terminals() {
+        use crate::acp::provider_switch::ProviderSwitchOutcomeState;
+        let (_home, _tmp) = isolate_home();
+        for canonical in [false, true] {
+            let mut fixture = provider_drain_fixture(true).await;
+            let mut events = Vec::new();
+            if canonical {
+                events.push(Event::ProviderPromptCompleted {
+                    request_id: fixture.candidate.request_id,
+                });
+            }
+            events.push(Event::Stopped {
+                reason: "prompt_complete".into(),
+                initiator: None,
+                prompt_response: None,
+            });
+            pump_provider_events(&mut fixture, events).await;
+            let outcome = fixture
+                .supervisor
+                .provider_switch_outcome("provider-drain", PROVIDER_SWITCH_ID)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                outcome.state,
+                if canonical {
+                    ProviderSwitchOutcomeState::Pending
+                } else {
+                    ProviderSwitchOutcomeState::Interrupted
+                }
+            );
+            assert_eq!(
+                outcome.reason,
+                Some(if canonical {
+                    ProviderSwitchReason::PromptNotValidated
+                } else {
+                    ProviderSwitchReason::EvidenceGap
+                })
+            );
+            assert!(outcome.validation.is_none());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn private_invalidation_blocks_validation_even_when_its_write_fails() {
+        use crate::acp::provider_switch::ProviderSwitchOutcomeState;
+        let (_home, _tmp) = isolate_home();
+        for fail_write in [false, true] {
+            let mut fixture = provider_drain_fixture(true).await;
+            let candidate = fixture.candidate.clone();
+            if fail_write {
+                fixture.store.hold_writer().execute_batch(
+                    "CREATE TRIGGER reject_invalidation BEFORE UPDATE ON acp_provider_switch_outcomes
+                     BEGIN SELECT RAISE(ABORT, 'candidate invalidation unavailable'); END;",
+                ).unwrap();
+            }
+            pump_provider_events(
+                &mut fixture,
+                vec![Event::ProviderPromptInvalidated {
+                    request_id: candidate.request_id,
+                }],
+            )
+            .await;
+            let outcome = fixture
+                .supervisor
+                .provider_switch_outcome("provider-drain", PROVIDER_SWITCH_ID)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                outcome.reason,
+                Some(if fail_write {
+                    ProviderSwitchReason::AwaitingPrompt
+                } else {
+                    ProviderSwitchReason::PromptNotValidated
+                })
+            );
+            assert_eq!(fixture.store.highest_seq("provider-drain"), 2);
+            if fail_write {
+                fixture
+                    .store
+                    .hold_writer()
+                    .execute_batch("DROP TRIGGER reject_invalidation;")
+                    .unwrap();
+            }
+            pump_provider_events(
+                &mut fixture,
+                vec![
+                    Event::ProviderPromptCompleted {
+                        request_id: candidate.request_id,
+                    },
+                    provider_response(&candidate),
+                ],
+            )
+            .await;
+            let outcome = fixture
+                .supervisor
+                .provider_switch_outcome("provider-drain", PROVIDER_SWITCH_ID)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(outcome.state, ProviderSwitchOutcomeState::Pending);
+            assert_eq!(
+                outcome.reason,
+                Some(ProviderSwitchReason::PromptNotValidated)
+            );
+            assert!(outcome.validation.is_none());
+            assert_eq!(fixture.store.highest_seq("provider-drain"), 3);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn ordered_context_reset_wins_over_restored_candidate_evidence_gap() {
+        let (_home, _tmp) = isolate_home();
+        let mut fixture = provider_drain_fixture(true).await;
+        pump_provider_events(
+            &mut fixture,
+            vec![
+                Event::SessionContextReset {
+                    reason: "resumed_session_refused".into(),
+                },
+                Event::Stopped {
+                    reason: "prompt_failed".into(),
+                    initiator: None,
+                    prompt_response: None,
+                },
+            ],
+        )
+        .await;
+        let outcome = fixture
+            .supervisor
+            .provider_switch_outcome("provider-drain", PROVIDER_SWITCH_ID)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            outcome.state,
+            crate::acp::provider_switch::ProviderSwitchOutcomeState::Reset
+        );
+        assert_eq!(
+            outcome.reason,
+            Some(ProviderSwitchReason::ResumedSessionRefused)
+        );
+        assert_eq!(outcome.context_reset, Some(true));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn provider_drain_eof_orders_interruption_after_reset_evidence() {
+        use crate::acp::provider_switch::ProviderSwitchOutcomeState;
+        let (_home, _tmp) = isolate_home();
+        for reset in [false, true] {
+            let mut fixture = provider_drain_fixture(false).await;
+            let (tx, rx) = mpsc::channel(1);
+            if reset {
+                tx.send(Event::SessionContextReset {
+                    reason: "resumed_session_refused".into(),
+                })
+                .await
+                .unwrap();
+            }
+            drop(tx);
+            fixture
+                .drain
+                .run_to_the_end(fixture.lease.clone(), rx)
+                .await;
+            let outcome = fixture
+                .supervisor
+                .provider_switch_outcome("provider-drain", PROVIDER_SWITCH_ID)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                outcome.state,
+                if reset {
+                    ProviderSwitchOutcomeState::Reset
+                } else {
+                    ProviderSwitchOutcomeState::Interrupted
+                }
+            );
+            assert_eq!(
+                outcome.reason,
+                Some(if reset {
+                    ProviderSwitchReason::ResumedSessionRefused
+                } else {
+                    ProviderSwitchReason::WorkerReplaced
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn provider_switch_shutdown_keeps_predecessor_pending_for_supersession() {
+        let (_home, _tmp) = isolate_home();
+        let mut fixture = provider_drain_fixture(false).await;
+        fixture.lease.mark_switch_predecessor();
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+        fixture
+            .drain
+            .run_to_the_end(fixture.lease.clone(), rx)
+            .await;
+        let outcome = fixture
+            .supervisor
+            .provider_switch_outcome("provider-drain", PROVIDER_SWITCH_ID)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            outcome.state,
+            crate::acp::provider_switch::ProviderSwitchOutcomeState::Pending
+        );
+        assert_eq!(outcome.reason, Some(ProviderSwitchReason::AwaitingPrompt));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_replaced_drain_cannot_register_a_provider_candidate() {
+        let (_home, _tmp) = isolate_home();
+        let mut fixture = provider_drain_fixture(false).await;
+        fixture
+            .supervisor
+            .test_remove_worker("provider-drain")
+            .await;
+        fixture
+            .supervisor
+            .test_install_stdio("provider-drain")
+            .await;
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(Event::ProviderPromptStarted {
+            candidate: fixture.candidate.clone(),
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        let (end, _) = fixture.drain.pump(&mut rx, &fixture.lease).await;
+        assert!(end.superseded);
+        let record = fixture
+            .supervisor
+            .provider_switch_record("provider-drain", PROVIDER_SWITCH_ID)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(record.candidate_prompt.is_none());
+        assert_eq!(fixture.store.highest_seq("provider-drain"), 2);
+    }
+
     /// A drain that took the first of `events` and waits for room in the writer's queue until the
     /// returned sender releases it.
     async fn drain_before_writer_admission(
@@ -2236,6 +2903,7 @@ mod tests {
             .send(Event::Stopped {
                 reason: "prompt_failed".into(),
                 initiator: None,
+                prompt_response: None,
             })
             .await
             .unwrap();
@@ -2286,6 +2954,7 @@ mod tests {
             .send(Event::Stopped {
                 reason: "prompt_failed".into(),
                 initiator: None,
+                prompt_response: None,
             })
             .await
             .unwrap();
@@ -3087,6 +3756,7 @@ mod tests {
             Event::Stopped {
                 reason: "rate_limited".into(),
                 initiator: None,
+                prompt_response: None,
             },
         ] {
             inbound_tx.send(event).await.unwrap();
@@ -3107,6 +3777,7 @@ mod tests {
         let rate_limited = vec![Event::Stopped {
             reason: "rate_limited".into(),
             initiator: None,
+            prompt_response: None,
         }];
         let startup_error =
             Event::startup_error("Agent connection failed: native binary failed to launch");
@@ -3302,6 +3973,7 @@ mod tests {
                 .send(Event::Stopped {
                     reason: "rate_limited".into(),
                     initiator: None,
+                    prompt_response: None,
                 })
                 .await
                 .unwrap();
@@ -4918,6 +5590,7 @@ exit 0
             false,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -4936,7 +5609,9 @@ exit 0
         })
         .await
         .unwrap();
-        fill_tx.send(inbound.max_capacity()).unwrap();
+        // The private canonical completion marker precedes delivery of the reply;
+        // leave its slot free so the terminal itself is still what waits.
+        fill_tx.send(inbound.max_capacity() - 1).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while !client.test_terminal_claimed() {
                 tokio::task::yield_now().await;
@@ -4992,6 +5667,10 @@ exit 0
     fn recovery_test_drain<S: BroadcastSink>(supervisor: &Supervisor<S>, id: &str) -> Drain<S> {
         Drain {
             session_id: id.into(),
+            provider_fence: None,
+            restored_candidate: None,
+            restored_candidate_completed: false,
+            unstored_invalidations: HashSet::new(),
             sink: Arc::clone(&supervisor.sink),
             workers: Arc::clone(&supervisor.workers),
             next_seqs: Arc::clone(&supervisor.next_seqs),
@@ -5077,6 +5756,7 @@ exit 0
             .send(Event::Stopped {
                 reason: "user_forced".into(),
                 initiator: None,
+                prompt_response: None,
             })
             .await
             .unwrap();
@@ -5143,6 +5823,7 @@ exit 0
             .send(Event::Stopped {
                 reason: "rate_limited".into(),
                 initiator: None,
+                prompt_response: None,
             })
             .await
             .unwrap();
@@ -5405,6 +6086,7 @@ exit 0
             None,
             None,
             false,
+            None,
             None,
             None,
         )

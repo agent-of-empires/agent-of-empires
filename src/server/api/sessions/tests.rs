@@ -98,6 +98,7 @@ async fn committed_purge_preserves_a_reused_rows_structured_projection() -> anyh
         let sentinel = crate::acp::Event::Stopped {
             reason: "replacement transcript sentinel".into(),
             initiator: None,
+            prompt_response: None,
         };
         state.acp_event_store.record(&row.id, 17, &sentinel)?;
         let replacement_commands = if recovered_with_replacement_worker {
@@ -3838,6 +3839,7 @@ async fn permanent_purge_removes_a_pane_sessions_provided_turn() -> anyhow::Resu
         crate::acp::state::Event::Stopped {
             reason: "prompt_complete".into(),
             initiator: None,
+            prompt_response: None,
         },
     ];
     assert!(
@@ -3895,6 +3897,7 @@ async fn a_failed_pane_purge_keeps_the_provided_turn_of_the_surviving_session() 
         crate::acp::state::Event::Stopped {
             reason: "prompt_complete".into(),
             initiator: None,
+            prompt_response: None,
         },
     ];
     assert!(
@@ -15187,6 +15190,7 @@ async fn an_account_swap_out_of_a_rate_limit_park_continues_the_interrupted_prom
     let stopped = || Event::Stopped {
         reason: "rate_limited".into(),
         initiator: None,
+        prompt_response: None,
     };
     for id in ["parked", "superseded"] {
         for (seq, event) in [prompt(), limit(), stopped()].iter().enumerate() {
@@ -15540,6 +15544,7 @@ async fn a_failover_swap_refuses_once_the_park_moved_on() {
         Event::Stopped {
             reason: "rate_limited".into(),
             initiator: None,
+            prompt_response: None,
         },
     ]
     .iter()
@@ -15611,6 +15616,7 @@ async fn a_failed_failover_swap_leaves_the_row_on_its_account() {
         Event::Stopped {
             reason: "rate_limited".into(),
             initiator: None,
+            prompt_response: None,
         },
     ]
     .iter()
@@ -15718,6 +15724,7 @@ async fn failing_failover_swap_fixture(
         Event::Stopped {
             reason: "rate_limited".into(),
             initiator: None,
+            prompt_response: None,
         },
     ]
     .iter()
@@ -15925,6 +15932,7 @@ async fn failover_pool_fixture(
         Event::Stopped {
             reason: "rate_limited".into(),
             initiator: None,
+            prompt_response: None,
         },
     ]
     .iter()
@@ -16371,6 +16379,7 @@ async fn a_failover_over_a_leftover_runner_continues_the_interrupted_prompt() {
         Event::Stopped {
             reason: "rate_limited".into(),
             initiator: None,
+            prompt_response: None,
         },
     ];
     let mut head = state.acp_event_store.highest_seq(&row.id);
@@ -16611,6 +16620,7 @@ async fn the_list_projects_each_queues_count_and_what_it_waits_on() {
             let stopped = Event::Stopped {
                 reason: "rate_limited".into(),
                 initiator: None,
+                prompt_response: None,
             };
             state.acp_event_store.record(id, 2, &limit).unwrap();
             state.acp_event_store.record(id, 3, &stopped).unwrap();
@@ -17467,6 +17477,7 @@ async fn stop_session_if_highest_seq_and_initiator() {
             &crate::acp::Event::Stopped {
                 reason: "prompt_complete".into(),
                 initiator: None,
+                prompt_response: None,
             },
         )
         .expect("record 2");
@@ -17551,7 +17562,7 @@ async fn stop_session_if_highest_seq_and_initiator() {
     let events = state.acp_event_store.replay_from(&id, 2);
     assert!(
         events.iter().any(|(_, event)| {
-            matches!(event, crate::acp::Event::Stopped { reason, initiator }
+            matches!(event, crate::acp::Event::Stopped { reason, initiator, .. }
             if reason == "user_stopped" && initiator.as_deref() == Some("cos-reaper"))
         }),
         "{events:?}"

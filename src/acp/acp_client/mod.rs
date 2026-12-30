@@ -186,6 +186,8 @@ fn launch_profile(agent_key: &str, degraded: bool) -> &'static agent_profiles::A
 
 /// Resources and turn ownership survive replacement of the control connection.
 struct SessionState {
+    prompt_candidate: Arc<std::sync::Mutex<Option<crate::acp::provider_switch::PromptCandidate>>>,
+    prompt_candidate_invalidated: Arc<AtomicBool>,
     /// Roots pinned once per session. `AcpClient::spawn` and `resume` pin them
     /// before the agent runs; `verify_fs_root` rechecks the recorded root identity
     /// on every launch and reattach.
@@ -259,6 +261,8 @@ impl SessionState {
 impl Default for SessionState {
     fn default() -> Self {
         Self {
+            prompt_candidate: Arc::default(),
+            prompt_candidate_invalidated: Arc::default(),
             fs_roots: std::sync::OnceLock::new(),
             terminals: TerminalManager::new(),
             terminal_claim: Arc::new(TerminalClaim::new()),
@@ -981,8 +985,13 @@ impl AcpClient {
         degraded: bool,
         adapter_compat: Option<crate::acp::agent_compat::DeclaredCompat>,
         execution: Option<&agent_profiles::Execution>,
+        prompt_candidate: Option<crate::acp::provider_switch::PromptCandidate>,
     ) -> Result<Self, AcpError> {
         let state = Arc::<SessionState>::default();
+        *state
+            .prompt_candidate
+            .lock()
+            .expect("prompt candidate mutex poisoned") = prompt_candidate;
         state.pin_presentations(execution);
         let spec = ReattachSpec {
             socket_path,
@@ -1139,6 +1148,17 @@ impl AcpClient {
         original: &str,
         attachments: &[AttachmentBlob],
     ) -> Result<(), AcpError> {
+        self.send_prompt_observing(text, original, attachments, None)
+            .await
+    }
+
+    pub async fn send_prompt_observing(
+        &self,
+        text: &str,
+        original: &str,
+        attachments: &[AttachmentBlob],
+        validation_origin: Option<crate::acp::provider_switch::PromptValidationOrigin>,
+    ) -> Result<(), AcpError> {
         use base64::Engine as _;
         if self.cmd_tx.is_none() {
             return Err(AcpError::NotRunning);
@@ -1182,6 +1202,7 @@ impl AcpClient {
             attachments: attachments.iter().map(AttachmentBlob::to_ref).collect(),
             original: (original != text).then(|| original.to_string()),
             token: 0,
+            validation_origin,
         }) {
             Ok(()) => return Ok(()),
             Err(prompt) => prompt,

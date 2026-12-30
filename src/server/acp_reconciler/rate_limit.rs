@@ -726,6 +726,7 @@ mod tests {
         let stopped = || Event::Stopped {
             reason: "rate_limited".into(),
             initiator: None,
+            prompt_response: None,
         };
         let mut events = vec![prompt(), rate_limit(), stopped()];
         for _ in 0..redeliveries {
@@ -1228,6 +1229,7 @@ mod tests {
             Event::Stopped {
                 reason: "rate_limited".into(),
                 initiator: None,
+                prompt_response: None,
             },
         ];
         for (seq, event) in events.iter().enumerate() {
@@ -1595,6 +1597,7 @@ mod tests {
                 &Event::Stopped {
                     reason: "rate_limited".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
             )
             .unwrap();
@@ -1665,6 +1668,7 @@ mod tests {
             events.push(Event::Stopped {
                 reason: "prompt_complete".into(),
                 initiator: None,
+                prompt_response: None,
             });
             for event in events {
                 let seq = store.highest_seq(id) + 1;
@@ -1832,6 +1836,7 @@ mod tests {
             Event::Stopped {
                 reason: "rate_limited".into(),
                 initiator: None,
+                prompt_response: None,
             },
         ]
         .iter()
@@ -1907,6 +1912,7 @@ mod tests {
                 Event::Stopped {
                     reason: "rate_limited".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
             ]
             .iter()
@@ -1976,6 +1982,7 @@ mod tests {
         let stopped = Event::Stopped {
             reason: "rate_limited".into(),
             initiator: None,
+            prompt_response: None,
         };
         store.record_at(id, next + 3, &stopped, at_ms).unwrap();
         state

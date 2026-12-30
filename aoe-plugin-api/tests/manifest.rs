@@ -2426,7 +2426,7 @@ fn acp_agent_cli_needs_api_75_and_a_bare_binary_and_allowed_env() {
 }
 
 #[test]
-fn acp_provider_switch_model_requires_api_75_and_a_value() {
+fn acp_provider_switch_model_requires_api_76_and_a_value() {
     let body = |model: &str| {
         let table = "[agent_integrations.acp]\n";
         assert!(ACP.contains(table));
@@ -2435,15 +2435,15 @@ fn acp_provider_switch_model_requires_api_75_and_a_value() {
             &format!("{table}provider_switch_model = \"{model}\"\n"),
         ))
     };
-    let acp = parse(75, &body("auto")).agent_integrations[0].acp.clone();
+    let acp = parse(76, &body("auto")).agent_integrations[0].acp.clone();
     assert_eq!(acp.unwrap().provider_switch_model.as_deref(), Some("auto"));
     for (api, model, want) in [
         (
-            74,
+            75,
             "auto",
-            "provider_switch_model requires api_version >= 75",
+            "provider_switch_model requires api_version >= 76",
         ),
-        (75, " ", "provider_switch_model must be nonblank"),
+        (76, " ", "provider_switch_model must be nonblank"),
     ] {
         let errors = invalid(api, &body(model));
         assert!(errors.iter().any(|e| e.contains(want)), "{errors:?}");
@@ -2837,7 +2837,7 @@ fn sandbox_mounts_are_plain_paths_and_named_seeds_from_api_54() {
 }
 
 #[test]
-fn providers_share_routing_keys_and_name_safe_keys_and_paths_from_api_75() {
+fn providers_share_routing_keys_and_name_safe_keys_and_paths_from_api_76() {
     let body = |second: &str| {
         format!(
             "[[agent_integrations]]\ntool = \"session-agent\"\ncommand = \"session-agent\"\n\
@@ -2852,12 +2852,12 @@ fn providers_share_routing_keys_and_name_safe_keys_and_paths_from_api_75() {
          forward = [\"CLOUD_REGION\"]\nmounts = [{ host_path_env = \"CLOUD_CREDS\", \
          host_path = \".cloud/creds.json\", container_path = \".cloud/creds.json\" }]\n",
     );
-    assert_eq!(parse(75, &valid).agent_integrations[0].providers.len(), 2);
-    assert!(invalid(74, &valid)
+    assert_eq!(parse(76, &valid).agent_integrations[0].providers.len(), 2);
+    assert!(invalid(75, &valid)
         .iter()
-        .any(|m| m.contains("providers requires api_version >= 75")));
+        .any(|m| m.contains("providers requires api_version >= 76")));
     assert!(
-        invalid(75, &valid.replace("[agent_integrations.launch]\n", ""))
+        invalid(76, &valid.replace("[agent_integrations.launch]\n", ""))
             .iter()
             .any(|m| m.contains("providers requires a launch table"))
     );
@@ -2895,7 +2895,7 @@ fn providers_share_routing_keys_and_name_safe_keys_and_paths_from_api_75() {
         ),
     ] {
         assert!(
-            invalid(75, &body(second)).iter().any(|m| m.contains(want)),
+            invalid(76, &body(second)).iter().any(|m| m.contains(want)),
             "{second}"
         );
     }

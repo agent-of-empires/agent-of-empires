@@ -895,6 +895,8 @@ pub fn terminal_command(ui: &UiContribution) -> Option<String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateConsent {
     pub id: String,
+    #[serde(default)]
+    pub api_version: u32,
     pub from_version: String,
     pub to_version: String,
     pub prior_capabilities: Vec<String>,
@@ -985,6 +987,8 @@ struct PreparedInstall {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallConsent {
     pub id: String,
+    #[serde(default)]
+    pub api_version: u32,
     pub version: String,
     pub source: String,
     pub notice: String,
@@ -1043,6 +1047,7 @@ async fn prepare_install(
         let trust = trust_label(featured_verified, dev);
         let env_policy = super::agent_integration::inherited_env_policy(
             &id,
+            fetched.manifest.api_version,
             &fetched.manifest.agent_integrations,
         );
         let takeover_policy =
@@ -1365,6 +1370,7 @@ pub async fn install(input: &str, assume_yes: bool, dev: bool) -> Result<Install
         } else {
             confirm_capabilities(
                 &prepared.id,
+                prepared.fetched.manifest.api_version,
                 &prepared.capabilities,
                 &prepared.fetched.manifest.ui,
                 build,
@@ -1404,6 +1410,7 @@ pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
     let p = prepare_install(input, dev, Some(operation)).await?;
     let consent = InstallConsent {
         id: p.id.clone(),
+        api_version: p.fetched.manifest.api_version,
         version: p.fetched.manifest.version.clone(),
         source: p.persisted_source,
         notice: p.notice,
@@ -1415,7 +1422,11 @@ pub async fn preview_install(input: &str, dev: bool) -> Result<InstallConsent> {
             .iter()
             .map(|s| s.command.join(" "))
             .collect(),
-        agent_integrations: disclosure_integrations(&p.id, &p.fetched.manifest.agent_integrations),
+        agent_integrations: disclosure_integrations(
+            &p.id,
+            p.fetched.manifest.api_version,
+            &p.fetched.manifest.agent_integrations,
+        ),
         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         fingerprint: p.fingerprint,
     };
@@ -1512,6 +1523,7 @@ struct Prepared {
 /// The runnable command in the manifest is never altered.
 fn disclosure_integrations(
     plugin_id: &str,
+    api_version: u32,
     integrations: &[AgentIntegrationContribution],
 ) -> Vec<AgentIntegrationContribution> {
     integrations
@@ -1524,8 +1536,12 @@ fn disclosure_integrations(
             if !super::agent_integration::applies_sandbox_mounts(plugin_id, integration) {
                 out.sandbox_mounts.clear();
             }
-            out.providers = super::agent_integration::applied_providers(plugin_id, integration);
+            out.providers =
+                super::agent_integration::applied_providers(plugin_id, api_version, integration);
             if let Some(acp) = &mut out.acp {
+                if api_version < 76 {
+                    acp.provider_switch_model = None;
+                }
                 if acp.env == AcpEnv::default()
                     && super::agent_integration::takes_over(plugin_id, integration)
                 {
@@ -1708,6 +1724,7 @@ async fn prepare_update(
         let trust = trust_label(featured_verified, dev);
         let env_policy = super::agent_integration::inherited_env_policy(
             id,
+            fetched.manifest.api_version,
             &fetched.manifest.agent_integrations,
         );
         let takeover_policy =
@@ -1721,7 +1738,11 @@ async fn prepare_update(
         );
         let prior_fingerprint = prior_locked.map(|l| {
             let prior_policy = installed.as_ref().and_then(|(manifest, _)| {
-                super::agent_integration::inherited_env_policy(id, &manifest.agent_integrations)
+                super::agent_integration::inherited_env_policy(
+                    id,
+                    manifest.api_version,
+                    &manifest.agent_integrations,
+                )
             });
             fingerprint(
                 &l.tree_hash,
@@ -1975,6 +1996,7 @@ async fn update_with_consent(id: &str, mode: ConsentMode) -> Result<UpdateOutcom
             if mode == ConsentMode::AssumeYes
                 || confirm_capabilities(
                     id,
+                    prepared.fetched.manifest.api_version,
                     &prepared.capabilities,
                     &prepared.fetched.manifest.ui,
                     build_steps(&prepared.fetched.manifest),
@@ -2068,6 +2090,7 @@ where
 fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
     UpdateConsent {
         id: p.id.clone(),
+        api_version: p.fetched.manifest.api_version,
         from_version: p.from_version.clone(),
         to_version: p.fetched.manifest.version.clone(),
         prior_capabilities: p
@@ -2083,7 +2106,11 @@ fn consent_of(p: &Prepared, changelog: UpdateChangelog) -> UpdateConsent {
             .iter()
             .map(|s| s.command.join(" "))
             .collect(),
-        agent_integrations: disclosure_integrations(&p.id, &p.fetched.manifest.agent_integrations),
+        agent_integrations: disclosure_integrations(
+            &p.id,
+            p.fetched.manifest.api_version,
+            &p.fetched.manifest.agent_integrations,
+        ),
         sandbox_report_dir: crate::hooks::HOOK_STATUS_BASE_IN_CONTAINER.to_string(),
         runtime_change: p.runtime_change.clone(),
         trust_downgrade: p.trust_downgrade,
@@ -2196,6 +2223,7 @@ pub async fn apply_update(
 #[derive(Debug, Clone, Serialize)]
 pub struct ReapproveConsent {
     pub id: String,
+    pub api_version: u32,
     pub version: String,
     pub validation: String,
     pub capabilities: Vec<String>,
@@ -2243,6 +2271,7 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
         capabilities: capability_strings(&plugin.manifest)?,
         env_policy: super::agent_integration::inherited_env_policy(
             id,
+            plugin.manifest.api_version,
             &plugin.manifest.agent_integrations,
         ),
         run_files,
@@ -2261,11 +2290,16 @@ fn reapproval(id: &str) -> Result<(ReapproveConsent, CapabilityGrant)> {
     let files = PluginManifest::hash_bytes(format!("{:?}", grant.run_files).as_bytes());
     let consent = ReapproveConsent {
         id: id.to_string(),
+        api_version: plugin.manifest.api_version,
         version: plugin.manifest.version.clone(),
         validation: plugin.validation.as_str().to_string(),
         capabilities: grant.capabilities.clone(),
         ui: ui_views(&plugin.manifest.ui),
-        agent_integrations: disclosure_integrations(id, &plugin.manifest.agent_integrations),
+        agent_integrations: disclosure_integrations(
+            id,
+            plugin.manifest.api_version,
+            &plugin.manifest.agent_integrations,
+        ),
         fingerprint: format!("{policy}|{files}"),
         adapter_digests: grant.adapter_digests.clone(),
         changed_files,
@@ -2756,6 +2790,7 @@ fn install_needs_consent(
 
 fn confirm_capabilities(
     id: &str,
+    api_version: u32,
     capabilities: &[String],
     ui: &[UiContribution],
     build: &[BuildStep],
@@ -2793,7 +2828,7 @@ fn confirm_capabilities(
     if !integrations.is_empty() {
         println!("Plugin {id} declares these agent behaviors (commands run as you, unsandboxed):");
         for integration in integrations {
-            for line in super::agent_integration::consent_lines(id, integration) {
+            for line in super::agent_integration::consent_lines(id, api_version, integration) {
                 println!("  {line}");
             }
         }
@@ -5108,7 +5143,7 @@ mod tests {
             replies: false,
             ..Default::default()
         };
-        let disclosed = disclosure_integrations("acme.x", std::slice::from_ref(&raw));
+        let disclosed = disclosure_integrations("acme.x", 76, std::slice::from_ref(&raw));
         // The consent that the CLI/TUI/web serialize carries the escaped form.
         assert_eq!(disclosed[0].command.as_deref(), Some("x\\u{202e}tail"));
         // The manifest / launch command stays raw.
@@ -5139,7 +5174,7 @@ mod tests {
             ..Default::default()
         };
         let mounts = |id: &str, entry: &AgentIntegrationContribution| {
-            disclosure_integrations(id, std::slice::from_ref(entry))[0]
+            disclosure_integrations(id, 76, std::slice::from_ref(entry))[0]
                 .sandbox_mounts
                 .len()
         };
@@ -5321,7 +5356,7 @@ primitive_schema_version = 3
         acp.id = "claude".into();
         acp.env = AcpEnv::default();
         let mut manifest = PluginManifest::from_toml_str(
-            "id = \"aoe.claude\"\nname = \"C\"\nversion = \"1.0.0\"\napi_version = 28\n",
+            "id = \"aoe.claude\"\nname = \"C\"\nversion = \"1.0.0\"\napi_version = 76\n",
         )
         .unwrap();
         manifest.agent_integrations = vec![inheriting];
@@ -5338,7 +5373,11 @@ primitive_schema_version = 3
             super::super::registry::grant_covers(g, m, "sha256:abc", Path::new("."))
         };
 
-        let policy = inherited_env_policy("aoe.claude", &manifest.agent_integrations);
+        let policy = inherited_env_policy(
+            "aoe.claude",
+            manifest.api_version,
+            &manifest.agent_integrations,
+        );
         assert!(policy.is_some());
         assert!(covers(&grant(policy.clone()), &manifest));
 
@@ -5356,26 +5395,54 @@ primitive_schema_version = 3
             .forward
             .pop();
         assert_eq!(
-            inherited_env_digest(vec![(
-                "claude".into(),
-                Some(env.clone()),
-                providers.clone()
-            )]),
+            inherited_env_digest(
+                manifest.api_version,
+                vec![("claude".into(), Some(env.clone()), providers.clone())]
+            ),
             policy
         );
         for stale in [
             (Some(narrower_env), providers),
-            (Some(env), narrower_providers),
+            (Some(env.clone()), narrower_providers),
         ] {
-            let stale = inherited_env_digest(vec![("claude".into(), stale.0, stale.1)]);
+            let stale = inherited_env_digest(
+                manifest.api_version,
+                vec![("claude".into(), stale.0, stale.1)],
+            );
             assert!(!covers(&grant(stale), &manifest));
         }
         assert!(!covers(&grant(None), &manifest));
 
+        // API 75 shipped without provider grants. Its approval must remain valid at 75,
+        // but cannot authorize the newly active inherited providers at API 76, even if
+        // a caller presents an otherwise matching manifest hash.
+        manifest.api_version = 75;
+        let released_policy = inherited_env_policy(
+            "aoe.claude",
+            manifest.api_version,
+            &manifest.agent_integrations,
+        );
+        assert_eq!(
+            released_policy,
+            inherited_env_digest(
+                manifest.api_version,
+                vec![("claude".into(), Some(env), vec![])]
+            )
+        );
+        let released_grant = grant(released_policy);
+        assert!(covers(&released_grant, &manifest));
+        manifest.api_version = 76;
+        assert!(!covers(&released_grant, &manifest));
+        assert!(covers(&grant(policy), &manifest));
+
         // No inheriting takeover: no policy, and a grant without one still covers.
         manifest.agent_integrations = vec![acp_integration()];
         assert_eq!(
-            inherited_env_policy("aoe.claude", &manifest.agent_integrations),
+            inherited_env_policy(
+                "aoe.claude",
+                manifest.api_version,
+                &manifest.agent_integrations
+            ),
             None
         );
         assert!(covers(&grant(None), &manifest));
@@ -5432,7 +5499,7 @@ primitive_schema_version = 3
         acp.display_name = "H\u{1b}elper".into();
         acp.env.allowlist.push("K\u{202e}".into());
         acp.adapter.as_mut().unwrap().upstream_pin = "2\u{1b}".into();
-        let disclosed = disclosure_integrations("acme.x", std::slice::from_ref(&raw));
+        let disclosed = disclosure_integrations("acme.x", 76, std::slice::from_ref(&raw));
         let shown = disclosed[0].acp.as_ref().unwrap();
         assert_eq!(shown.proxy.command, "bin/x\\u{202e}proxy");
         assert_eq!(shown.display_name, "H\\u{1b}elper");

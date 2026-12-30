@@ -1419,6 +1419,23 @@ pub enum Event {
         reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         initiator: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_response: Option<crate::acp::provider_switch::PromptResponseEvidence>,
+    },
+    /// Private ordered observation. Intercepted before sequencing, storage or broadcast.
+    #[serde(skip)]
+    ProviderPromptStarted {
+        candidate: crate::acp::provider_switch::PromptCandidate,
+    },
+    /// Private ordered receipt, including nonqualifying raw outcomes; never a terminal proof.
+    #[serde(skip)]
+    ProviderPromptCompleted {
+        request_id: i64,
+    },
+    /// Private ordered disqualification, even if a later report clears the quota window.
+    #[serde(skip)]
+    ProviderPromptInvalidated {
+        request_id: i64,
     },
     /// The agent failed to spawn or never completed `initialize`.
     AgentStartupError {
@@ -2142,6 +2159,9 @@ impl AcpState {
             | Event::ConversationSummary { .. }
             | Event::ConversationCompactionSummary { .. }
             | Event::PromptHandoffFailed { .. } => {}
+            Event::ProviderPromptStarted { .. }
+            | Event::ProviderPromptCompleted { .. }
+            | Event::ProviderPromptInvalidated { .. } => return Ok(self.last_seq),
             Event::TurnStarted {
                 generation,
                 ordinal,
@@ -2372,7 +2392,10 @@ pub fn projects_control_state(event: &Event) -> bool {
         | Event::MonitorTaskStarted { .. }
         | Event::ConversationSummary { .. }
         | Event::ConversationCompactionSummary { .. }
-        | Event::PromptHandoffFailed { .. } => false,
+        | Event::PromptHandoffFailed { .. }
+        | Event::ProviderPromptStarted { .. }
+        | Event::ProviderPromptCompleted { .. }
+        | Event::ProviderPromptInvalidated { .. } => false,
         Event::PlanUpdated { .. }
         | Event::PlanRemoved { .. }
         | Event::TodoListUpdated { .. }
@@ -2495,6 +2518,7 @@ pub mod test_support {
         Event::Stopped {
             reason: reason.into(),
             initiator: None,
+            prompt_response: None,
         }
     }
 

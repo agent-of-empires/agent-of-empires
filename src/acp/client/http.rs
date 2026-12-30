@@ -153,6 +153,12 @@ pub enum HttpError {
     NamedCancelNotFound(String),
     #[error("approval already resolved")]
     ApprovalGone,
+    #[error("no provider-switch outcome is recorded; absence does not prove that no switch ran")]
+    ProviderSwitchOutcomeNotFound,
+    #[error(
+        "this provider-switch id already belongs to different inputs; nothing was resubmitted"
+    )]
+    ProviderSwitchIdConflict,
     #[error("daemon is read-only (started with --read-only); request refused")]
     ReadOnly,
     #[error("local plugin directories and --dev require a verified local Daemon Unix socket peer; remote endpoints cannot read Client paths")]
@@ -1238,6 +1244,18 @@ impl HttpClient {
         session_id: &str,
         provider: &str,
     ) -> Result<SwitchProviderResponse, HttpError> {
+        self.switch_provider_with_id(session_id, provider, None)
+            .await
+    }
+
+    /// Submit once with a pre-minted id. On transport uncertainty, inspect that id rather
+    /// than creating another operation.
+    pub async fn switch_provider_with_id(
+        &self,
+        session_id: &str,
+        provider: &str,
+        switch_id: Option<&str>,
+    ) -> Result<SwitchProviderResponse, HttpError> {
         let url = format!(
             "{}/api/sessions/{}/acp/switch-provider",
             self.endpoint.base_url,
@@ -1245,11 +1263,44 @@ impl HttpClient {
         );
         let body = SwitchProviderRequest {
             provider: provider.to_owned(),
+            switch_id: switch_id.map(str::to_owned),
         };
         let request = self.http.post(&url).json(&body);
         let response = self.execute(request.timeout(ACP_RESTART_TIMEOUT)).await?;
         let response = check_switch_status(response, session_id).await?;
         Ok(crate::daemon::decode_json::<SwitchProviderResponse>(response).await?)
+    }
+
+    pub async fn provider_switch_outcome(
+        &self,
+        session_id: &str,
+        switch_id: &str,
+    ) -> Result<crate::acp::provider_switch::ProviderSwitchOutcome, HttpError> {
+        self.read_provider_switch_outcome(session_id, &path_segment(switch_id)?.to_string())
+            .await
+    }
+
+    pub async fn latest_provider_switch_outcome(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::acp::provider_switch::ProviderSwitchOutcome, HttpError> {
+        self.read_provider_switch_outcome(session_id, "latest")
+            .await
+    }
+
+    async fn read_provider_switch_outcome(
+        &self,
+        session_id: &str,
+        selected: &str,
+    ) -> Result<crate::acp::provider_switch::ProviderSwitchOutcome, HttpError> {
+        let url = format!(
+            "{}/api/sessions/{}/acp/provider-switches/{selected}",
+            self.endpoint.base_url,
+            path_segment(session_id)?,
+        );
+        let response = self.execute(self.http.get(&url)).await?;
+        let response = check_switch_status(response, session_id).await?;
+        Ok(crate::daemon::decode_json(response).await?)
     }
 
     /// `POST /api/sessions/{id}/acp/approvals/{nonce}`. `option_id` names
@@ -1972,6 +2023,10 @@ fn classify_code(
     match (status, code) {
         (StatusCode::UNAUTHORIZED, _) => HttpError::Unauthorized,
         (_, Some(ApiErrorCode::ReadOnly)) => HttpError::ReadOnly,
+        (_, Some(ApiErrorCode::ProviderSwitchOutcomeNotFound)) => {
+            HttpError::ProviderSwitchOutcomeNotFound
+        }
+        (_, Some(ApiErrorCode::ProviderSwitchIdConflict)) => HttpError::ProviderSwitchIdConflict,
         (_, Some(ApiErrorCode::LocalPluginSourceRequired)) => HttpError::LocalPluginSourceRequired,
         (_, Some(ApiErrorCode::PluginPreviewFailed)) => {
             HttpError::PluginPreviewFailed(String::new())

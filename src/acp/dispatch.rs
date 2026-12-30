@@ -146,6 +146,7 @@ mod tests {
         let stopped = |reason: &str| Event::Stopped {
             reason: reason.into(),
             initiator: None,
+            prompt_response: None,
         };
         let mut s = state((false, false, false, false));
         let lost = [

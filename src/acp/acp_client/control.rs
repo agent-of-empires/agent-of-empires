@@ -18,8 +18,24 @@ use super::errors::{acp_error_from_value, acp_internal_error, AcpError};
 use super::lifecycle::TerminalClaim;
 use super::runner::runner_socket_deadline;
 use super::session_identity::{
-    SessionIngress, ADAPTER_FRAMES_SHED_METHOD, CONTROL_FRAME_BYTES_FIELD,
+    SessionIngress, ADAPTER_FRAMES_SHED_METHOD, CONTROL_FRAME_BYTES_FIELD, PROMPT_STARTED_METHOD,
 };
+use crate::acp::provider_switch::{PromptCandidate, PromptValidationOrigin};
+use crate::acp::state::TurnIdentity;
+
+/// Canonical runner identity retained through both local and adopted delivery.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RunnerPromptCompletion {
+    pub(super) request_id: i64,
+    pub(super) outcome: control_protocol::PromptOutcome,
+}
+
+/// An admitted prompt waiting for the runner to assign its canonical id.
+pub(super) struct PromptDispatch {
+    pub(super) origin: PromptValidationOrigin,
+    pub(super) native_session_id: String,
+    pub(super) turn: TurnIdentity,
+}
 
 /// Cancels a socket handshake abandoned mid-construction. Closing this exact
 /// channel cancels only its own runner.
@@ -94,10 +110,10 @@ impl ControlLossHandle {
 
 enum CompletionDelivery {
     Local(
-        oneshot::Sender<control_protocol::PromptOutcome>,
-        control_protocol::PromptOutcome,
+        oneshot::Sender<RunnerPromptCompletion>,
+        RunnerPromptCompletion,
     ),
-    Adopted(control_protocol::PromptOutcome),
+    Adopted(RunnerPromptCompletion),
     /// An adopted completion this daemon has no turn for.
     Dropped,
 }
@@ -108,7 +124,8 @@ pub(super) enum PromptCompletion {
         // `None` until `PromptStarted`, so retained history read during send
         // cannot resolve this waiter.
         prompt_req_id: Option<i64>,
-        tx: oneshot::Sender<control_protocol::PromptOutcome>,
+        tx: oneshot::Sender<RunnerPromptCompletion>,
+        candidate: Option<PromptDispatch>,
     },
     // Kept after delivery: a retained completion can arrive before the prompt
     // loop receives its outcome and clears prompt_in_flight.
@@ -321,6 +338,20 @@ impl DaemonControlClient {
             .send_modify(|replayed| *replayed += 1);
     }
 
+    pub(super) fn ordered_prompt_completion_request_id(&self) -> Option<i64> {
+        match self
+            .settled
+            .lock()
+            .expect("settled mutex poisoned")
+            .front()?
+        {
+            CompletionDelivery::Local(_, completion) | CompletionDelivery::Adopted(completion) => {
+                Some(completion.request_id)
+            }
+            CompletionDelivery::Dropped => None,
+        }
+    }
+
     /// Releases the oldest settled completion when the crate reaches its marker.
     /// A local outcome goes to its waiter; an adopted one is returned only
     /// while this client still owns the adopted turn. `dropped` runs for one
@@ -330,7 +361,7 @@ impl DaemonControlClient {
         _: PromptCompletedMarker,
         mut delivered: impl FnMut(bool),
         dropped: impl FnOnce(),
-    ) -> Option<control_protocol::PromptOutcome> {
+    ) -> Option<RunnerPromptCompletion> {
         let completion = self.completion.lock().expect("completion mutex poisoned");
         let settled = self
             .settled
@@ -385,7 +416,8 @@ impl DaemonControlClient {
     pub(super) async fn prompt(
         &self,
         request: serde_json::Value,
-    ) -> Result<oneshot::Receiver<control_protocol::PromptOutcome>, PromptStartError> {
+        candidate: Option<PromptDispatch>,
+    ) -> Result<oneshot::Receiver<RunnerPromptCompletion>, PromptStartError> {
         let frame = control_protocol::encode_frame(&ControlBody::Prompt { request })
             .map_err(|error| PromptStartError::NotSent(acp_internal_error(error.to_string())))?;
         let (tx, rx) = oneshot::channel();
@@ -399,6 +431,7 @@ impl DaemonControlClient {
             *completion = PromptCompletion::Pending {
                 prompt_req_id: None,
                 tx,
+                candidate,
             };
         }
         debug!(target: "acp.protocol", "prompt completion waiter installed");
@@ -582,17 +615,46 @@ pub(super) async fn connect_runner_control_v3(
                         }
                     }
                     Ok(Some((ControlBody::PromptStarted { prompt_req_id }, _))) => {
-                        let mut completion =
-                            reader_completion.lock().expect("completion mutex poisoned");
-                        let abandoned = reader_abandoned_starts.load(AtomicOrdering::Relaxed);
-                        if abandoned > 0 {
-                            reader_abandoned_starts.store(abandoned - 1, AtomicOrdering::Relaxed);
-                        } else if let PromptCompletion::Pending {
-                            prompt_req_id: id @ None,
-                            ..
-                        } = &mut *completion
-                        {
-                            *id = Some(prompt_req_id);
+                        let candidate = {
+                            let mut completion =
+                                reader_completion.lock().expect("completion mutex poisoned");
+                            let abandoned = reader_abandoned_starts.load(AtomicOrdering::Relaxed);
+                            if abandoned > 0 {
+                                reader_abandoned_starts
+                                    .store(abandoned - 1, AtomicOrdering::Relaxed);
+                                None
+                            } else if let PromptCompletion::Pending {
+                                prompt_req_id: id @ None,
+                                candidate,
+                                ..
+                            } = &mut *completion
+                            {
+                                *id = Some(prompt_req_id);
+                                candidate.take().map(|dispatch| PromptCandidate {
+                                    request_id: prompt_req_id,
+                                    origin: dispatch.origin,
+                                    native_session_id: dispatch.native_session_id,
+                                    turn: dispatch.turn,
+                                })
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(candidate) = candidate {
+                            let marker = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "method": PROMPT_STARTED_METHOD,
+                                "params": candidate,
+                            });
+                            if !shim_write_line_releasing(
+                                &reader_shim_write,
+                                &marker,
+                                &reader_settled,
+                            )
+                            .await
+                            {
+                                return;
+                            }
                         }
                     }
                     Ok(Some((
@@ -615,7 +677,13 @@ pub(super) async fn connect_runner_control_v3(
                                         PromptCompletion::LocalIdle,
                                     ) {
                                         PromptCompletion::Pending { tx, .. } => {
-                                            CompletionDelivery::Local(tx, outcome)
+                                            CompletionDelivery::Local(
+                                                tx,
+                                                RunnerPromptCompletion {
+                                                    request_id: prompt_req_id,
+                                                    outcome,
+                                                },
+                                            )
                                         }
                                         _ => unreachable!(),
                                     }
@@ -634,7 +702,10 @@ pub(super) async fn connect_runner_control_v3(
                                             .store(false, AtomicOrdering::Relaxed);
                                         continue;
                                     } else {
-                                        CompletionDelivery::Adopted(outcome)
+                                        CompletionDelivery::Adopted(RunnerPromptCompletion {
+                                            request_id: prompt_req_id,
+                                            outcome,
+                                        })
                                     }
                                 }
                                 _ => continue,
@@ -688,7 +759,9 @@ pub(super) async fn connect_runner_control_v3(
                     // Preserve producer bytes across the private SDK transport
                     // without nesting or trusting any native accounting claim.
                     Ok(Some((ControlBody::Notify { method, mut params }, wire_bytes))) => {
-                        if PromptCompletedMarker::matches_method(&method) {
+                        if PromptCompletedMarker::matches_method(&method)
+                            || method == PROMPT_STARTED_METHOD
+                        {
                             continue;
                         }
                         if method == "session/update" {
@@ -1167,8 +1240,12 @@ mod tests {
                 .unwrap();
         }
 
-        async fn prompt(&mut self) -> oneshot::Receiver<PromptOutcome> {
-            let rx = self.client.prompt(serde_json::json!({})).await.unwrap();
+        async fn prompt(&mut self) -> oneshot::Receiver<RunnerPromptCompletion> {
+            let rx = self
+                .client
+                .prompt(serde_json::json!({}), None)
+                .await
+                .unwrap();
             assert!(matches!(
                 control_protocol::read_frame(&mut self.peer).await.unwrap(),
                 Some(ControlBody::Prompt { .. })
@@ -1253,10 +1330,13 @@ mod tests {
             .reserve_many(peer.event_tx.max_capacity())
             .await
             .unwrap();
-        let finish = consumer.finish(PromptOutcome::Error {
-            code: -32603,
-            message: "request failed".into(),
-            data: None,
+        let finish = consumer.finish(RunnerPromptCompletion {
+            request_id: 7,
+            outcome: PromptOutcome::Error {
+                code: -32603,
+                message: "request failed".into(),
+                data: None,
+            },
         });
         tokio::pin!(finish);
         let remote = consumer.remote_message(serde_json::json!({
@@ -1322,7 +1402,7 @@ mod tests {
         peer.assert_local_terminal_ownership();
         peer.completed(9, "end_turn").await;
         peer.drain().await;
-        assert_eq!(completion.await.unwrap(), end("end_turn"));
+        assert_eq!(completion.await.unwrap().outcome, end("end_turn"));
         peer.assert_local_terminal_ownership();
 
         {
@@ -1334,7 +1414,7 @@ mod tests {
             peer.completed(7, "cancelled").await;
             peer.drain().await;
             peer.assert_local_terminal_ownership();
-            assert_eq!(completion.await.unwrap(), end("end_turn"));
+            assert_eq!(completion.await.unwrap().outcome, end("end_turn"));
         }
 
         {
@@ -1475,7 +1555,7 @@ mod tests {
         let mut peer = PromptControlPeer::new().await;
         let oversized = "x".repeat(control_protocol::MAX_CONTROL_FRAME_BYTES as usize);
         assert!(matches!(
-            peer.client.prompt(serde_json::json!({"input": oversized})).await,
+            peer.client.prompt(serde_json::json!({"input": oversized}), None).await,
             Err(PromptStartError::NotSent(error)) if error.message.contains("exceeds cap")
         ));
         let next = peer.prompt().await;
@@ -1487,7 +1567,8 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), next)
                 .await
                 .unwrap()
-                .unwrap(),
+                .unwrap()
+                .outcome,
             end("end_turn")
         );
     }
@@ -1498,7 +1579,7 @@ mod tests {
         let completion = peer.prompt().await;
         let duplicate = peer
             .client
-            .prompt(serde_json::json!({"duplicate": true}))
+            .prompt(serde_json::json!({"duplicate": true}), None)
             .await;
         assert!(duplicate.is_err());
         // Cancel arriving next proves the duplicate sent no Prompt frame.
@@ -1511,7 +1592,7 @@ mod tests {
             .await;
         peer.completed(9, "cancelled").await;
         peer.drain().await;
-        assert_eq!(completion.await.unwrap(), end("cancelled"));
+        assert_eq!(completion.await.unwrap().outcome, end("cancelled"));
         peer.assert_local_terminal_ownership();
     }
 
@@ -1535,7 +1616,7 @@ mod tests {
         assert_eq!(next.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         peer.completed(6, "end_turn").await;
         peer.drain().await;
-        assert_eq!(next.await.unwrap(), end("end_turn"));
+        assert_eq!(next.await.unwrap().outcome, end("end_turn"));
         peer.assert_local_terminal_ownership();
     }
 
@@ -1581,7 +1662,7 @@ mod tests {
         let (client, crate_side) = connect(&control, "eof", Arc::new(TerminalClaim::new()), false)
             .await
             .unwrap();
-        let completion = client.prompt(serde_json::json!({})).await.unwrap();
+        let completion = client.prompt(serde_json::json!({}), None).await.unwrap();
         fake.await.unwrap();
         assert!(tokio::time::timeout(Duration::from_secs(1), completion)
             .await
@@ -1601,111 +1682,409 @@ mod tests {
         use crate::acp::state::AcpSessionId;
 
         // -32000 alone is not a login: some adapters use it for any failure.
-        for (message, code, want) in [
-            ("Unsupported ACP session", -32603, &["reset", "stopped"][..]),
-            ("Unsupported session mode", -32603, &["rejected"]),
-            ("Authentication required", -32000, &["startup_error"]),
-            ("model overloaded", -32000, &["rejected"]),
-        ] {
-            let tmp = tempfile::tempdir().unwrap();
-            let socket = tmp.path().join("s.sock");
-            let (_, listener) = bind(&tmp);
-            let runner = async {
-                let mut peer = accept_hello(
-                    &listener,
-                    "resume",
-                    control_protocol::CONTROL_PROTOCOL_VERSION,
-                )
-                .await;
-                while let Some(frame) = control_protocol::read_frame(&mut peer).await.unwrap() {
-                    let reply = match frame {
-                        ControlBody::Attach { .. } => continue,
-                        ControlBody::Initialize { .. } => ControlBody::Initialized {
-                            result: serde_json::json!({
-                                "protocolVersion": 1, "agentCapabilities": {}
-                            }),
+        for adopted in [false, true] {
+            for (message, code, want) in [
+                ("Unsupported ACP session", -32603, &["reset", "stopped"][..]),
+                ("Unsupported session mode", -32603, &["rejected"]),
+                ("Authentication required", -32000, &["startup_error"]),
+                ("model overloaded", -32000, &["rejected"]),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let socket = tmp.path().join("s.sock");
+                let (_, listener) = bind(&tmp);
+                let runner = async {
+                    let mut peer = accept_hello(
+                        &listener,
+                        "resume",
+                        control_protocol::CONTROL_PROTOCOL_VERSION,
+                    )
+                    .await;
+                    while let Some(frame) = control_protocol::read_frame(&mut peer).await.unwrap() {
+                        let reply = match frame {
+                            ControlBody::Attach { .. } => continue,
+                            ControlBody::Initialize { .. } => ControlBody::Initialized {
+                                result: serde_json::json!({
+                                    "protocolVersion": 1, "agentCapabilities": {}
+                                }),
+                            },
+                            ControlBody::ResumeSession => {
+                                let ready = ControlBody::SessionReady {
+                                    acp_session_id: "sid-stored".into(),
+                                    result: serde_json::json!({}),
+                                    adapter_frames: 0,
+                                    turn_signals_kept: true,
+                                };
+                                if !adopted {
+                                    ready
+                                } else {
+                                    control_protocol::write_frame(&mut peer, &ready)
+                                        .await
+                                        .unwrap();
+                                    ControlBody::PromptCompleted {
+                                        prompt_req_id: 77,
+                                        outcome: PromptOutcome::Error {
+                                            code,
+                                            message: message.into(),
+                                            data: None,
+                                        },
+                                    }
+                                }
+                            }
+                            ControlBody::Prompt { request } => {
+                                assert_eq!(request["sessionId"], "sid-stored");
+                                let started = ControlBody::PromptStarted { prompt_req_id: 1 };
+                                control_protocol::write_frame(&mut peer, &started)
+                                    .await
+                                    .unwrap();
+                                ControlBody::PromptCompleted {
+                                    prompt_req_id: 1,
+                                    outcome: PromptOutcome::Error {
+                                        code,
+                                        message: message.into(),
+                                        data: None,
+                                    },
+                                }
+                            }
+                            // Sent after a plain rejection (#5662).
+                            ControlBody::Cancel => continue,
+                            frame => panic!("unexpected resumed-session request: {frame:?}"),
+                        };
+                        control_protocol::write_frame(&mut peer, &reply)
+                            .await
+                            .unwrap();
+                    }
+                };
+                let daemon = async {
+                    let mut client = AcpClient::attach(
+                        socket,
+                        tmp.path().into(),
+                        vec![],
+                        "sid-stored".into(),
+                        adopted,
+                        AcpSessionId("resume".into()),
+                        None,
+                        "codex".into(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        false,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    if !adopted {
+                        client.send_prompt("continue", &[]).await.unwrap();
+                    }
+                    let mut recovery = Vec::new();
+                    while let Some(event) = client.next_event().await {
+                        match event {
+                            Event::SessionContextReset { .. } => recovery.push("reset"),
+                            Event::Stopped { reason, .. }
+                                if reason == "stored_session_rejected" =>
+                            {
+                                recovery.push("stopped");
+                                break;
+                            }
+                            // Any other rejection ends only the turn (#5662).
+                            Event::Stopped {
+                                reason,
+                                prompt_response,
+                                ..
+                            } if reason == "prompt_rejected"
+                                || (adopted && reason == "prompt_failed") =>
+                            {
+                                assert!(prompt_response.is_none());
+                                recovery.push("rejected");
+                                break;
+                            }
+                            Event::Stopped { reason, .. } => {
+                                panic!("{message}: stopped as {reason}")
+                            }
+                            Event::AgentStartupError { message: error, .. } => {
+                                assert!(error.contains(message), "{error}");
+                                recovery.push("startup_error");
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(recovery, want, "{message}");
+                    let _ = client.shutdown().await;
+                };
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::join!(runner, daemon);
+                })
+                .await
+                .expect("attach recovery must finish and close its control socket");
+            }
+        }
+    }
+
+    /// Run real dispatched or retained canonical completions through the ordered SDK relay.
+    #[tokio::test]
+    async fn only_ordered_raw_end_turn_carries_prompt_validation_evidence() {
+        use crate::acp::acp_client::AcpClient;
+        use crate::acp::provider_switch::{
+            PromptCandidate, PromptValidationKind, PromptValidationOrigin,
+        };
+        use crate::acp::state::{AcpSessionId, TurnIdentity};
+        for adopted in [false, true] {
+            for kind in [
+                PromptValidationKind::User,
+                PromptValidationKind::DiffComments,
+            ] {
+                for (raw, signal, valid) in [
+                    (Some("end_turn"), None, true),
+                    (None, None, false),
+                    (Some("cancelled"), None, false),
+                    (Some("max_tokens"), None, false),
+                    (Some("refusal"), None, false),
+                    (Some("end_turn"), Some("rate_limit"), false),
+                    (Some("end_turn"), Some("window"), false),
+                    (Some("end_turn"), Some("recovered_window"), false),
+                    (Some("end_turn"), Some("auth_required"), false),
+                    (Some("end_turn"), Some("cancel"), false),
+                    (Some("end_turn"), Some("signals_lost"), true),
+                ] {
+                    let valid = valid && !(adopted && signal == Some("signals_lost"));
+                    let tmp = tempfile::tempdir().unwrap();
+                    let socket = tmp.path().join("s.sock");
+                    let (_, listener) = bind(&tmp);
+                    let (release, released) = oneshot::channel();
+                    let origin = PromptValidationOrigin { seq: 42, kind };
+                    let restored = PromptCandidate {
+                        request_id: 77,
+                        origin,
+                        native_session_id: "native".into(),
+                        turn: TurnIdentity {
+                            generation: 19,
+                            ordinal: 3,
                         },
-                        ControlBody::ResumeSession => ControlBody::SessionReady {
-                            acp_session_id: "sid-stored".into(),
-                            result: serde_json::json!({}),
-                            adapter_frames: 0,
-                            turn_signals_kept: true,
-                        },
-                        ControlBody::Prompt { request } => {
-                            assert_eq!(request["sessionId"], "sid-stored");
-                            let started = ControlBody::PromptStarted { prompt_req_id: 1 };
-                            control_protocol::write_frame(&mut peer, &started)
+                    };
+                    let expected = restored.clone();
+                    let runner = async {
+                        let mut peer = accept_hello(
+                            &listener,
+                            "evidence",
+                            control_protocol::CONTROL_PROTOCOL_VERSION,
+                        )
+                        .await;
+                        while let Some(frame) =
+                            control_protocol::read_frame(&mut peer).await.unwrap()
+                        {
+                            let reply = match frame {
+                                ControlBody::Attach { .. } => continue,
+                                ControlBody::Initialize { .. } => ControlBody::Initialized {
+                                    result: serde_json::json!({
+                                        "protocolVersion": 1, "agentCapabilities": {},
+                                        "_meta": {"aoe": {"proxy": {"plugin_id": "p", "protocol_version": 2,
+                                            "primitive_schema_version": 5, "handles": ["turn_error", "rate_limit"]}}}
+                                    }),
+                                },
+                                ControlBody::ResumeSession => ControlBody::SessionReady {
+                                    acp_session_id: "native".into(),
+                                    result: serde_json::json!({}),
+                                    adapter_frames: 0,
+                                    turn_signals_kept: signal != Some("signals_lost"),
+                                },
+                                ControlBody::Prompt { .. } => {
+                                    ControlBody::PromptStarted { prompt_req_id: 77 }
+                                }
+                                other => panic!("unexpected evidence frame: {other:?}"),
+                            };
+                            control_protocol::write_frame(&mut peer, &reply)
                                 .await
                                 .unwrap();
-                            ControlBody::PromptCompleted {
-                                prompt_req_id: 1,
-                                outcome: PromptOutcome::Error {
-                                    code,
-                                    message: message.into(),
-                                    data: None,
-                                },
+                            if (adopted && matches!(reply, ControlBody::SessionReady { .. }))
+                                || (!adopted && matches!(reply, ControlBody::PromptStarted { .. }))
+                            {
+                                break;
                             }
                         }
-                        // Sent after a plain rejection (#5662).
-                        ControlBody::Cancel => continue,
-                        frame => panic!("unexpected resumed-session request: {frame:?}"),
-                    };
-                    control_protocol::write_frame(&mut peer, &reply)
+                        released.await.unwrap();
+                        if signal == Some("cancel") {
+                            assert!(matches!(
+                                control_protocol::read_frame(&mut peer).await.unwrap(),
+                                Some(ControlBody::Cancel)
+                            ));
+                        } else if let Some(kind) = signal.filter(|kind| *kind != "signals_lost") {
+                            let detail = if matches!(kind, "window" | "recovered_window") {
+                                serde_json::json!({"v": 5, "key": "evidence", "rate_limit": {"status": "rejected"}})
+                            } else {
+                                serde_json::json!({"v": 5, "key": "evidence", "turn_error": {"kind": kind}})
+                            };
+                            control_protocol::write_frame(&mut peer, &ControlBody::Notify {
+                                method: "session/update".into(), params: serde_json::json!({
+                                    "sessionId": "native", "update": {"sessionUpdate": "agent_message_chunk",
+                                        "content": {"type": "text", "text": ""}, "_meta": {"aoe": detail}}
+                                }),
+                            }).await.unwrap();
+                            if kind == "recovered_window" {
+                                control_protocol::write_frame(&mut peer, &ControlBody::Notify {
+                                    method: "session/update".into(), params: serde_json::json!({
+                                        "sessionId": "native", "update": {"sessionUpdate": "agent_message_chunk",
+                                            "content": {"type": "text", "text": ""}, "_meta": {"aoe": {
+                                                "v": 5, "key": "recovered", "rate_limit": {"status": "allowed"}}}}
+                                    }),
+                                }).await.unwrap();
+                            }
+                        }
+                        // An unmatched retained id can end neither the local nor the adopted turn.
+                        control_protocol::write_frame(
+                            &mut peer,
+                            &ControlBody::PromptCompleted {
+                                prompt_req_id: 76,
+                                outcome: end("end_turn"),
+                            },
+                        )
                         .await
                         .unwrap();
+                        control_protocol::write_frame(
+                            &mut peer,
+                            &ControlBody::PromptCompleted {
+                                prompt_req_id: 77,
+                                outcome: PromptOutcome::Completed {
+                                    stop_reason: raw.map(str::to_string),
+                                },
+                            },
+                        )
+                        .await
+                        .unwrap();
+                        while control_protocol::read_frame(&mut peer)
+                            .await
+                            .unwrap()
+                            .is_some()
+                        {}
+                    };
+                    let daemon = async {
+                        let mut client = AcpClient::attach(
+                            socket,
+                            tmp.path().into(),
+                            vec![],
+                            "native".into(),
+                            adopted,
+                            AcpSessionId("evidence".into()),
+                            None,
+                            "codex".into(),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            false,
+                            None,
+                            None,
+                            adopted.then_some(restored),
+                        )
+                        .await
+                        .unwrap();
+                        if !adopted {
+                            client
+                                .send_prompt_observing(
+                                    "real message",
+                                    "real message",
+                                    &[],
+                                    Some(origin),
+                                )
+                                .await
+                                .unwrap();
+                        }
+                        if signal == Some("cancel") {
+                            if !adopted {
+                                loop {
+                                    if matches!(
+                                        client.next_event().await.expect("turn starts"),
+                                        Event::TurnStarted { .. }
+                                    ) {
+                                        break;
+                                    }
+                                }
+                            }
+                            client.cancel_prompt(None).await.unwrap();
+                        }
+                        release.send(()).unwrap();
+                        let mut candidate = None;
+                        let mut completed = false;
+                        let mut invalidated = false;
+                        let mut stopped = false;
+                        while let Some(event) = client.next_event().await {
+                            match event {
+                                Event::ProviderPromptStarted { candidate: started } => {
+                                    candidate = Some(started)
+                                }
+                                Event::ProviderPromptInvalidated { request_id: 77 } => {
+                                    assert!(!completed, "disqualifying signal precedes raw reply");
+                                    invalidated = true;
+                                }
+                                Event::ProviderPromptCompleted { request_id: 77 } => {
+                                    assert!(
+                                        adopted || candidate.is_some(),
+                                        "ordered receipt follows actual start"
+                                    );
+                                    completed = true;
+                                }
+                                Event::Stopped {
+                                    reason,
+                                    prompt_response,
+                                    ..
+                                } => {
+                                    assert!(
+                                        completed,
+                                        "canonical completion must precede its terminal"
+                                    );
+                                    if signal == Some("recovered_window") {
+                                        assert!(invalidated, "latest allowed report must not erase the attempt's negative evidence");
+                                        assert_eq!(
+                                            reason, "prompt_complete",
+                                            "cleared quota does not park the turn"
+                                        );
+                                    }
+                                    stopped = true;
+                                    assert_eq!(
+                                        prompt_response.is_some(),
+                                        valid,
+                                        "{adopted} {raw:?} {signal:?}"
+                                    );
+                                    assert_eq!(
+                                        candidate.is_some(),
+                                        !adopted,
+                                        "only the newly dispatched prompt registers a candidate"
+                                    );
+                                    if let Some(evidence) = prompt_response {
+                                        assert_eq!(evidence.request_id, 77);
+                                        assert_eq!(evidence.native_session_id, "native");
+                                        assert_eq!(evidence.origin, origin);
+                                        assert_eq!(evidence.raw_stop_reason, "end_turn");
+                                        assert_eq!(
+                                            evidence.original_turn_identity,
+                                            if adopted {
+                                                expected.turn
+                                            } else {
+                                                candidate
+                                                    .as_ref()
+                                                    .expect("actual start precedes completion")
+                                                    .turn
+                                            }
+                                        );
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        assert!(stopped, "canonical reply must reach a terminal");
+                        client.shutdown().await.unwrap();
+                    };
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        tokio::join!(runner, daemon);
+                    })
+                    .await
+                    .unwrap();
                 }
-            };
-            let daemon = async {
-                let mut client = AcpClient::attach(
-                    socket,
-                    tmp.path().into(),
-                    vec![],
-                    "sid-stored".into(),
-                    false,
-                    AcpSessionId("resume".into()),
-                    None,
-                    "codex".into(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    false,
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
-                client.send_prompt("continue", &[]).await.unwrap();
-                let mut recovery = Vec::new();
-                while let Some(event) = client.next_event().await {
-                    match event {
-                        Event::SessionContextReset { .. } => recovery.push("reset"),
-                        Event::Stopped { reason, .. } if reason == "stored_session_rejected" => {
-                            recovery.push("stopped");
-                            break;
-                        }
-                        // Any other rejection ends only the turn (#5662).
-                        Event::Stopped { reason, .. } if reason == "prompt_rejected" => {
-                            recovery.push("rejected");
-                            break;
-                        }
-                        Event::Stopped { reason, .. } => panic!("{message}: stopped as {reason}"),
-                        Event::AgentStartupError { message: error, .. } => {
-                            assert!(error.contains(message), "{error}");
-                            recovery.push("startup_error");
-                        }
-                        _ => {}
-                    }
-                }
-                assert_eq!(recovery, want, "{message}");
-                let _ = client.shutdown().await;
-            };
-            tokio::time::timeout(Duration::from_secs(10), async {
-                tokio::join!(runner, daemon);
-            })
-            .await
-            .expect("attach recovery must finish and close its control socket");
+            }
         }
     }
 
@@ -1853,6 +2232,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
                 None,
                 None,
             )
@@ -2099,6 +2479,7 @@ mod tests {
                                         }
                                     }
                                     SessionIngressNotification::AuthStatus(_)
+                                    | SessionIngressNotification::PromptStarted(_)
                                     | SessionIngressNotification::AdapterFramesShed(_) => {}
                                     SessionIngressNotification::Update(_) => {
                                         let (entered, release) =
@@ -2142,11 +2523,12 @@ mod tests {
                         );
                         release_tx.send(()).unwrap();
                         replayed.await;
-                        assert_eq!(adopted_rx.recv().await.unwrap(), end("end_turn"));
+                        assert_eq!(adopted_rx.recv().await.unwrap().outcome, end("end_turn"));
                         assert_eq!(applied.load(AtomicOrdering::Relaxed), 1);
 
                         let (entered_rx, release_tx) = arm();
-                        let mut completion = client.prompt(serde_json::json!({})).await.unwrap();
+                        let mut completion =
+                            client.prompt(serde_json::json!({}), None).await.unwrap();
                         entered_rx.await.unwrap();
                         // Wait for the reader to match the completion while the
                         // crate is still applying the update sent before it.
@@ -2163,7 +2545,7 @@ mod tests {
                         .await
                         .expect("the reader never queued the local prompt completion delivery");
                         release_tx.send(()).unwrap();
-                        assert_eq!(completion.await.unwrap(), end("end_turn"));
+                        assert_eq!(completion.await.unwrap().outcome, end("end_turn"));
                         assert_eq!(applied.load(AtomicOrdering::Relaxed), 2);
                         client.shutdown();
                         Ok(())

@@ -448,6 +448,7 @@ fn spawn_resume_idle_watchdog(
                         let event = Event::Stopped {
                             reason: "reattach_idle".into(),
                             initiator: None,
+                            prompt_response: None,
                         };
                         clear_captured_rejections(&shared.rate_limit_rejections);
                         shared.turns.end(Some(owner));

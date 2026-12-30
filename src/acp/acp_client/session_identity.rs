@@ -40,6 +40,9 @@ pub(super) const CONTROL_FRAME_BYTES_FIELD: &str = "__aoe_control_frame_bytes";
 // transcript, within the adapter's trust domain.
 pub(super) const ADAPTER_FRAMES_SHED_METHOD: &str = "_aoe/adapter_frames_shed";
 
+/// Private SDK transport marker; never accepted from the adapter control lane.
+pub(super) const PROMPT_STARTED_METHOD: &str = "_aoe/provider_prompt_started";
+
 /// Every agent-side notification the connection admits, on one handler.
 ///
 /// The SDK renders its whole handler chain per inbound message
@@ -55,6 +58,7 @@ pub(super) enum SessionIngressNotification {
     Replayed(SessionReplayed),
     /// Daemon-minted barrier committing a local or adopted prompt outcome.
     PromptCompleted(PromptCompletedMarker),
+    PromptStarted(crate::acp::provider_switch::PromptCandidate),
     /// `_auth/status_update`: the agent's own identity. Connection-scoped, so
     /// it carries no session id and never passes the ingress fence (#4241).
     AuthStatus(AuthStatus),
@@ -78,6 +82,7 @@ impl JsonRpcMessage for SessionIngressNotification {
             || PromptCompletedMarker::matches_method(method)
             || method == AUTH_STATUS_UPDATE_METHOD
             || method == ADAPTER_FRAMES_SHED_METHOD
+            || method == PROMPT_STARTED_METHOD
     }
 
     fn method(&self) -> &str {
@@ -85,6 +90,7 @@ impl JsonRpcMessage for SessionIngressNotification {
             Self::Update(_) => "session/update",
             Self::Replayed(marker) => marker.method(),
             Self::PromptCompleted(marker) => marker.method(),
+            Self::PromptStarted(_) => PROMPT_STARTED_METHOD,
             Self::AuthStatus(_) => AUTH_STATUS_UPDATE_METHOD,
             Self::AdapterFramesShed(_) => ADAPTER_FRAMES_SHED_METHOD,
         }
@@ -95,6 +101,7 @@ impl JsonRpcMessage for SessionIngressNotification {
             Self::Update(params) => UntypedMessage::new(self.method(), params),
             Self::Replayed(marker) => marker.to_untyped_message(),
             Self::PromptCompleted(marker) => marker.to_untyped_message(),
+            Self::PromptStarted(candidate) => UntypedMessage::new(self.method(), candidate),
             Self::AuthStatus(status) => {
                 UntypedMessage::new(self.method(), serde_json::json!({ "authStatus": status }))
             }
@@ -117,6 +124,9 @@ impl JsonRpcMessage for SessionIngressNotification {
             return Ok(Self::PromptCompleted(PromptCompletedMarker::parse_message(
                 method, params,
             )?));
+        }
+        if method == PROMPT_STARTED_METHOD {
+            return Ok(Self::PromptStarted(serde_json::from_value(params.clone())?));
         }
         if method == AUTH_STATUS_UPDATE_METHOD {
             let parsed: AuthStatusParams = serde_json::from_value(params.clone())?;

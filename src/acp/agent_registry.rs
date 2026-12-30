@@ -369,6 +369,10 @@ impl AgentRegistry {
                     .granted_adapter_digest(plugin.id(), &acp.id)
                     .map(str::to_string);
             }
+            // Shipped API 75 approvals did not authorize a plugin-selected switch model.
+            if plugin.manifest.api_version >= 76 {
+                agent.provider_switch_model = acp.provider_switch_model.clone();
+            }
             if acp.adapter.is_none() && agent.provider_switch_model.is_none() {
                 agent.provider_switch_model =
                     bundled.and_then(|builtin| builtin.provider_switch_model);
@@ -978,17 +982,28 @@ mod tests {
                 agent_cli: None,
             })
         };
-        for (tool, adapter, args, declared, expected) in [
-            ("claude", None, vec![], None, Some("default")),
-            ("claude", None, vec!["--v2".into()], None, Some("default")),
-            ("claude", None, vec![], Some("auto"), Some("auto")),
-            ("claude", own(), vec![], None, None),
-            ("claude", own(), vec![], Some("auto"), Some("auto")),
-            ("zzhelper", None, vec![], None, None),
-            ("zzhelper", own(), vec![], Some("auto"), Some("auto")),
+        for (api, tool, adapter, args, declared, expected) in [
+            (76, "claude", None, vec![], None, Some("default")),
+            (
+                76,
+                "claude",
+                None,
+                vec!["--v2".into()],
+                None,
+                Some("default"),
+            ),
+            (76, "claude", None, vec![], Some("auto"), Some("auto")),
+            (76, "claude", own(), vec![], None, None),
+            (76, "claude", own(), vec![], Some("auto"), Some("auto")),
+            (76, "zzhelper", None, vec![], None, None),
+            (76, "zzhelper", own(), vec![], Some("auto"), Some("auto")),
+            (75, "claude", None, vec![], Some("auto"), Some("default")),
+            (75, "claude", own(), vec![], Some("auto"), None),
+            (75, "zzhelper", own(), vec![], Some("auto"), None),
         ] {
-            let case = format!("{tool} {adapter:?} {args:?} {declared:?}");
+            let case = format!("{api} {tool} {adapter:?} {args:?} {declared:?}");
             let mut plugin = acp_plugin("aoe.takeover", tool, tool, &[], &dir);
+            plugin.manifest.api_version = api;
             let acp = plugin.manifest.agent_integrations[0].acp.as_mut().unwrap();
             (acp.adapter, acp.adapter_args) = (adapter, args);
             acp.provider_switch_model = declared.map(str::to_owned);

@@ -1619,6 +1619,7 @@ mod retained_tests {
                     &Event::Stopped {
                         reason: "teardown complete".into(),
                         initiator: None,
+                        prompt_response: None,
                     },
                 )
                 .unwrap();
@@ -1864,6 +1865,7 @@ mod retained_tests {
                         &Event::Stopped {
                             reason: "done".into(),
                             initiator: None,
+                            prompt_response: None,
                         },
                     )
                     .unwrap();

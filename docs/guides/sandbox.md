@@ -66,7 +66,11 @@ environment = ["ANTHROPIC_API_KEY"]
 
 Docker and Podman honor every run-policy option. Apple Container honors `cap_add` / `cap_drop` and ignores `privileged` and `security_opt` with a warning; `extra_run_args` is passed through everywhere. Apple Container also ignores read-only mounts, including the `.git` overlays described in [Git config and hooks](#git-config-and-hooks), so an agent provider's credential files, such as the Vertex application default credentials, are mounted writable there.
 
-When the session's agent declares [model providers](../plugin-api.md#provider-routing-api-75), AoE compares the provider variables and files a container holds with what a new one would get, `extra_run_args` included, and replaces the container when they differ (Apple Container: [refused](#when-aoe-replaces-a-container)). The launch fails and the container stays when AoE cannot tell, and the error says what to change:
+A plugin Agent uses its declared configuration mounts and providers. A different
+stored command does not grant another Agent's configuration or credentials.
+Explicit custom Agent definitions and command overrides still take precedence.
+
+When the session's agent declares [model providers](../plugin-api.md#provider-routing-api-76), AoE compares the provider variables and files a container holds with what a new one would get, `extra_run_args` included, and replaces the container when they differ (Apple Container: [refused](#when-aoe-replaces-a-container)). The launch fails and the container stays when AoE cannot tell, and the error says what to change:
 
 - an `--env-file` that is missing, is not a regular file, or has a line the runtime refuses: fix the file or remove the argument;
 - a Podman `--secret` or `--env-merge` that sets a provider variable: pass that variable with `-e` or `environment` instead;

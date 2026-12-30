@@ -801,6 +801,9 @@ pub(crate) async fn start_server(
         // history.
         supervisor.hydrate_seqs(acp_event_store.all_session_seqs());
         supervisor
+            .recover_provider_switches(&loaded.instances)
+            .await?;
+        supervisor
     };
     let cityhall_mode = std::env::var_os("AOE_CITYHALL_MODE").is_some();
     let status_tx = broadcast::channel(STATUS_CHANNEL_CAPACITY).0;

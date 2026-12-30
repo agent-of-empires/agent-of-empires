@@ -406,10 +406,25 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
             Some(cmd_tx.clone()),
         );
         client.carried_prompts = carried.clone();
-        client.send_prompt("c", &[]).await.unwrap();
+        client
+            .send_prompt_observing(
+                "c",
+                "c",
+                &[],
+                Some(crate::acp::provider_switch::PromptValidationOrigin {
+                    seq: 42,
+                    kind: crate::acp::provider_switch::PromptValidationKind::User,
+                }),
+            )
+            .await
+            .unwrap();
     } else {
         let queued = CarriedPrompts::for_test(&["c"]);
-        let queued = queued.pop_front().unwrap();
+        let mut queued = queued.pop_front().unwrap();
+        queued.validation_origin = Some(crate::acp::provider_switch::PromptValidationOrigin {
+            seq: 42,
+            kind: crate::acp::provider_switch::PromptValidationKind::User,
+        });
         cmd_tx.send(ClientCmd::Prompt(queued)).await.unwrap();
         let (flushed_tx, flushed_rx) = oneshot::channel();
         cmd_tx
@@ -431,6 +446,13 @@ async fn adopted_turn_with_carried_prompt(scenario: Scenario) {
         ["b", "c"]
     );
     assert_eq!(held[1].token, 0);
+    assert_eq!(
+        held[1].validation_origin,
+        Some(crate::acp::provider_switch::PromptValidationOrigin {
+            seq: 42,
+            kind: crate::acp::provider_switch::PromptValidationKind::User,
+        })
+    );
     if !second_restart {
         carried.extend(held);
     }
@@ -1198,7 +1220,17 @@ async fn prompted_turn_ending_on_a_rejected_window_parks() {
             matches!(e, Event::RateLimit { info } if info.resets_at.map(|t| t.as_unix_secs()) == Some(resets_at))
         });
         let stopped_reason = match seen.last() {
-            Some(Event::Stopped { reason, .. }) => reason.as_str(),
+            Some(Event::Stopped {
+                reason,
+                prompt_response,
+                ..
+            }) => {
+                assert!(
+                    prompt_response.is_none(),
+                    "direct SDK and synthetic watchdog responses have no canonical evidence"
+                );
+                reason.as_str()
+            }
             other => panic!("expected a terminal Stopped: {other:?}"),
         };
         if parks {
