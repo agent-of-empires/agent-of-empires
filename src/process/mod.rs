@@ -1997,6 +1997,7 @@ struct Descendant {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct DescendantKillGuard<'a> {
     descendants: &'a [Descendant],
+    grace_deadline: Instant,
     armed: bool,
 }
 
@@ -2015,6 +2016,8 @@ impl Drop for DescendantKillGuard<'_> {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 thread_local! {
     static FAIL_SETTLE_AFTER_DESCENDANT_TERM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_SETTLE_GROUP_TERM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SETTLE_TERM_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 /// Capture handles reserved by settlements in flight, so concurrent ones share the
@@ -2378,6 +2381,10 @@ impl RunnerProcessGuard {
     /// Signals the runner and returns the pids the per-process fallback actually delivered
     /// to. Empty on the group path, which reports no per-process delivery.
     fn signal_reporting(&self, signal: i32) -> anyhow::Result<Vec<u32>> {
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        if signal == libc::SIGTERM && FAIL_SETTLE_GROUP_TERM.replace(false) {
+            anyhow::bail!("injected runner settlement group TERM failure");
+        }
         let mut delivered = Vec::new();
         if self.obsolete {
             return Ok(delivered);
@@ -2518,6 +2525,7 @@ impl RunnerProcessGuard {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut descendant_kill_guard = DescendantKillGuard {
             descendants: &descendants,
+            grace_deadline: Instant::now(),
             armed: true,
         };
         // Descendants are best effort: an error on one never skips the group's KILL escalation.
@@ -2543,21 +2551,28 @@ impl RunnerProcessGuard {
         };
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let (signal_descendants, descendants_executing) = (|_: i32| (), || false);
-        let term_delivered = self.signal_reporting(libc::SIGTERM)?;
+        let term_delivered = self.signal_reporting(libc::SIGTERM);
         // Skip the direct TERM only for descendants the signal path just reached.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
+        if let Ok(delivered) = &term_delivered {
             *term_covered.borrow_mut() = descendants
                 .iter()
-                .map(|descendant| self.signal_covers(descendant.pid, &term_delivered))
+                .map(|descendant| self.signal_covers(descendant.pid, delivered))
                 .collect();
         }
         signal_descendants(libc::SIGTERM);
+        let term_deadline = Instant::now() + grace;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            descendant_kill_guard.grace_deadline = term_deadline;
+        }
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        SETTLE_TERM_DEADLINE.set(Some(term_deadline));
+        term_delivered?;
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         if FAIL_SETTLE_AFTER_DESCENDANT_TERM.replace(false) {
             anyhow::bail!("injected runner settlement failure after descendant TERM");
         }
-        let term_deadline = Instant::now() + grace;
         let kill_deadline = term_deadline + Duration::from_secs(5);
         let mut killed = false;
         loop {
@@ -3719,22 +3734,43 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn settle_kills_captured_descendants_on_error() {
-        escapee_survives_settle(r#"$SIG{TERM} = "IGNORE";"#, "sleep 600", |guard, child| {
-            FAIL_SETTLE_AFTER_DESCENDANT_TERM.set(true);
-            let error = guard.settle(Duration::ZERO).unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                "injected runner settlement failure after descendant TERM"
-            );
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while process_executing(child).unwrap() {
+        for (grace, fail_group_term, expected_error) in [
+            (
+                Duration::ZERO,
+                false,
+                "injected runner settlement failure after descendant TERM",
+            ),
+            (
+                Duration::from_millis(150),
+                false,
+                "injected runner settlement failure after descendant TERM",
+            ),
+            (
+                Duration::from_millis(150),
+                true,
+                "injected runner settlement group TERM failure",
+            ),
+        ] {
+            escapee_survives_settle(r#"$SIG{TERM} = "IGNORE";"#, "sleep 600", |guard, child| {
+                FAIL_SETTLE_GROUP_TERM.set(fail_group_term);
+                FAIL_SETTLE_AFTER_DESCENDANT_TERM.set(!fail_group_term);
+                let error = guard.settle(grace).unwrap_err();
+                assert_eq!(error.to_string(), expected_error);
+                let term_deadline = SETTLE_TERM_DEADLINE.replace(None).unwrap();
                 assert!(
-                    Instant::now() < deadline,
-                    "captured descendant survived a failed runner settlement"
+                    Instant::now() >= term_deadline,
+                    "failed runner settlement cut short the requested TERM grace"
                 );
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while process_executing(child).unwrap() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "captured descendant survived a failed runner settlement"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
