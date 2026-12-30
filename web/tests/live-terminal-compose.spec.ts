@@ -1,6 +1,7 @@
 import { test, expect, observeFor } from "./helpers/mockedTest";
 import type { MockHandle } from "./helpers/terminal-mocks";
 import { openLiveTerminal } from "./helpers/liveTerminal";
+import { openMobileSidebar } from "./helpers/sidebar";
 import { iPhone13 } from "./helpers/viewports";
 
 const pastes = (handle: MockHandle) =>
@@ -42,6 +43,24 @@ test.describe("Live terminal mobile controls", () => {
     expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
     await expect.poll(() => pastes(handle)).toEqual([{ type: "paste", text: "first line\nsecond", submit: true }]);
     expect(handle.liveInput.length).toBe(typedBefore);
+  });
+
+  test("a project can be added while the sheet is open, which keeps its draft", async ({ page }) => {
+    await page.route("**/api/about", (route) => route.fulfill({ json: { read_only: false, profile: "default" } }));
+    await page.route(/\/api\/projects(?:\?.*)?$/, (route) => route.fulfill({ json: [] }));
+    await openLiveTerminal(page, { mobile: true });
+    await page.getByRole("button", { name: "Compose" }).tap();
+    const message = page.getByRole("textbox", { name: "Message" });
+    await message.fill("half a thought");
+
+    await openMobileSidebar(page);
+    await page.getByTestId("sidebar-view-toggle").tap();
+    await page.getByRole("menuitem", { name: "+ Add project…" }).tap();
+    const form = page.getByRole("dialog", { name: "Add project" });
+    await expect(form).toBeFocused();
+    await form.getByRole("button", { name: "Cancel" }).tap();
+    await expect(form).toHaveCount(0);
+    await expect(message).toHaveValue("half a thought");
   });
 
   test("the message box frame marks the field's focus", async ({ page }) => {

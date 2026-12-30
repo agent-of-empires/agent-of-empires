@@ -4,6 +4,7 @@ import { onDaemonChanged } from "../lib/connectionState";
 import type { ProjectInfo } from "../lib/types";
 
 const LOAD_DEADLINE_MS = 15000;
+const RETRY_MS = 5000;
 
 interface ProjectRegistry {
   profile: string | null;
@@ -83,6 +84,15 @@ export function useProjects(): ProjectRegistry & { refresh: () => Promise<void> 
       document.removeEventListener("visibilitychange", onFocus);
     };
   }, [load]);
+
+  // Writes stay blocked until a read succeeds, so a failed one is tried again rather than left to the next focus.
+  useEffect(() => {
+    if (registry.ready) return;
+    const retry = setInterval(() => {
+      if (!active.current) void load();
+    }, RETRY_MS);
+    return () => clearInterval(retry);
+  }, [registry.ready, load]);
 
   return { ...registry, refresh: load };
 }

@@ -123,6 +123,15 @@ test.describe("Desktop live terminal input", () => {
     // The focused pane gets the terminal-active ring, like the TUI's active border.
     await expect(pane).toHaveAttribute("data-pane-focused", "true");
 
+    // Closing the palette hands the terminal its focus and its ring back.
+    await page.keyboard.press("ControlOrMeta+k");
+    const palette = page.getByRole("dialog", { name: "Command palette" });
+    await expect(palette.getByRole("combobox")).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(palette).toHaveCount(0);
+    await expect(input).toBeFocused();
+    await expect(pane).toHaveAttribute("data-pane-focused", "true");
+
     const sent = (from: number) => handle.liveMessages.slice(from).map((m) => m.toString("utf8"));
     let before = handle.liveInput.length;
     await page.keyboard.type("ls");

@@ -1,11 +1,4 @@
-import {
-  type KeyboardEvent as ReactKeyboardEvent,
-  useCallback,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { type KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Command, defaultFilter } from "cmdk";
 import { StatusGlyph } from "../StatusGlyph";
@@ -113,7 +106,8 @@ export function CommandPalette({ open, onClose, actions, onSearchChange, searchi
   };
 
   // Restore focus to the launcher on close; captured before focusing the input.
-  useLayoutEffect(() => {
+  // Not a layout effect: React drops the launcher's focus event while it is mutating the page.
+  useEffect(() => {
     if (!open) return;
     previousFocusRef.current = document.activeElement as HTMLElement | null;
     const t = setTimeout(() => inputRef.current?.focus(), 0);

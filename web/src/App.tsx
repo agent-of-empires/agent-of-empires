@@ -622,8 +622,8 @@ const SWITCH_VIEW_SURFACES_RETRIES = 2;
 
 const noop = (): void => {};
 
-/** Whether a dialog other than the right dock's sheet, which holds no draft, is on screen. */
-const dialogShown = () => shownModals().some((modal) => modal.getAttribute("data-testid") !== "right-dock-sheet");
+/** Whether a dialog covering the page is on screen. A pane's sheet leaves the rest usable and keeps its draft. */
+const dialogShown = () => shownModals().some((modal) => !modal.hasAttribute("data-pane-sheet"));
 
 // "snooze" opens the picker, counted when a duration is picked; trash and restore are core.
 const SESSION_STATE_FEATURE: Partial<Record<SessionStateAction, FeatureUse>> = {
@@ -2202,15 +2202,15 @@ function AppContent({
     if (dialogShown()) return;
     const profile = requireProjectProfile();
     if (!profile) return;
-    // Only the dock's sheet can still be a modal here. Flushed, so it hands focus back before the form mounts,
-    // and the launcher then takes it for the form to return to.
-    if (shownModals().length > 0) {
+    // Flushed, so the sheet hands focus back before the form mounts, and the launcher then takes it for the form to
+    // return to.
+    if (rightSheetOpen) {
       const launcher = document.activeElement;
       flushSync(() => setDockCollapsed("right", true));
       if (launcher instanceof HTMLElement) launcher.focus();
     }
     setProjectForm((current) => current ?? { editProject: null, profile });
-  }, [requireProjectProfile, setDockCollapsed]);
+  }, [requireProjectProfile, rightSheetOpen, setDockCollapsed]);
   const addProject = canChangeProjects ? handleAddProject : undefined;
   let projectSaveBlocked: string | undefined;
   if (serverDown) {
