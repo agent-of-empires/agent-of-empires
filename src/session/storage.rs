@@ -2145,12 +2145,6 @@ impl Storage {
         })
     }
 
-    /// Attach write notifications without reopening the bound profile.
-    pub fn with_file_watch(mut self, file_watch: Arc<FileWatchService>) -> Self {
-        self.file_watch = file_watch;
-        self
-    }
-
     /// [`Storage::open`] without file-watch subscriptions.
     pub fn open_unwatched(profile: &str) -> Result<Self> {
         Self::open(profile, FileWatchService::noop())

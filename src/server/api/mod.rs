@@ -97,7 +97,6 @@ pub use sandbox_login::{
     cancel_sandbox_login, get_sandbox_login, get_sandbox_login_outcome, leave_sandbox_login,
     start_sandbox_login, submit_sandbox_login_code,
 };
-pub(crate) use sessions::local_smart_rename;
 #[cfg(test)]
 pub(crate) use sessions::set_session_id_for_test;
 pub use sessions::{
@@ -668,7 +667,6 @@ mod tests {
             include_str!("sessions/lifecycle.rs"),
             &[
                 "force_smart_rename",
-                "local_smart_rename",
                 "recreate_container",
                 "restart_session",
                 "restore_session",

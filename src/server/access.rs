@@ -415,7 +415,6 @@ pub(super) const CITYHALL_MUTATION_ALLOW: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/stop"),
     ("POST", "/api/sessions/{id}/summarize"),
     ("POST", "/api/sessions/{id}/smart-rename"),
-    ("PATCH", "/api/sessions/{id}/smart-rename"),
     ("POST", "/api/sessions/{id}/trash"),
     // Composer.
     ("POST", "/api/sessions/{id}/paste-image"),
@@ -2140,12 +2139,6 @@ mod tests {
         ("POST", "/api/sessions/{id}/restore", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/send", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/smart-rename", Elevation::NotElevated, "{}"),
-        (
-            "PATCH",
-            "/api/sessions/{id}/smart-rename",
-            Elevation::LocalOwnerOnly,
-            r#"{"profile":"default","force":false}"#,
-        ),
         ("PATCH", "/api/sessions/{id}/snooze", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/start", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/stop", Elevation::NotElevated, "{}"),

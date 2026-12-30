@@ -1142,32 +1142,6 @@ impl HttpClient {
         Ok(())
     }
 
-    /// Wait for the local one-shot and canonical title publication.
-    pub async fn smart_rename_local(
-        &self,
-        profile: &str,
-        session_id: &str,
-        force: bool,
-    ) -> Result<(), HttpError> {
-        let url = format!(
-            "{}/api/sessions/{}/smart-rename",
-            self.endpoint.base_url,
-            path_segment(session_id)?
-        );
-        let timeout =
-            crate::daemon::deadlines::RENAME_DEADLINE + std::time::Duration::from_secs(15);
-        let res = self
-            .execute(
-                self.http
-                    .patch(&url)
-                    .json(&serde_json::json!({ "profile": profile, "force": force }))
-                    .timeout(timeout),
-            )
-            .await?;
-        check_status(res, session_id)?;
-        Ok(())
-    }
-
     /// `POST /api/sessions/{id}/acp/mode`: set the active session
     /// permission mode (an ACP `session/set_mode` round-trip). The new
     /// mode echoes back over the WebSocket as `CurrentModeChanged`;

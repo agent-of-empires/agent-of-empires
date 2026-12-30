@@ -997,41 +997,10 @@ pub fn apply_title_outcome(
     rekey
 }
 
-/// Forward the hidden local helper without starting a Daemon or opening a Session store.
-pub async fn run_smart_rename_now(
-    profile: &str,
-    session_id: &str,
-    force: bool,
-) -> anyhow::Result<()> {
-    use crate::acp::client::{discovery, HttpClient};
-
-    anyhow::ensure!(
-        std::env::var_os("AOE_DAEMON_URL")
-            .is_none_or(|url| url.to_str().is_some_and(|url| url.trim().is_empty())),
-        "Smart rename requires the local Daemon. Unset AOE_DAEMON_URL and try again."
-    );
-    let client = HttpClient::new(discovery::discover_local()?)?;
-    client
-        .smart_rename_local(profile, session_id, force)
-        .await?;
-    Ok(())
-}
-
-pub struct TerminalRenameReservation {
+struct TerminalRenameReservation {
     storage: crate::session::storage::Storage,
     _session_lock: std::fs::File,
     _slot: std::fs::File,
-}
-
-impl TerminalRenameReservation {
-    pub fn into_parts(self) -> (crate::session::Storage, (std::fs::File, std::fs::File)) {
-        let Self {
-            storage,
-            _session_lock: session_lock,
-            _slot: slot,
-        } = self;
-        (storage, (session_lock, slot))
-    }
 }
 
 struct TerminalRenameWork {
@@ -1140,17 +1109,12 @@ fn prepare_terminal_rename(
     }))
 }
 
-pub enum TerminalRenameOutcome {
-    Skipped,
-    AgentFailed(String),
-    Completed(TerminalRenameReservation, Option<String>),
-}
-
+/// Return the proposed title and a reservation to hold through the title commit.
 pub async fn compute_terminal_rename(
     profile: &str,
     session_id: &str,
     force: bool,
-) -> anyhow::Result<TerminalRenameOutcome> {
+) -> anyhow::Result<Option<(impl Send, Option<String>)>> {
     let profile_owned = profile.to_owned();
     let id_owned = session_id.to_owned();
     let Some(work) = tokio::task::spawn_blocking(move || {
@@ -1158,7 +1122,7 @@ pub async fn compute_terminal_rename(
     })
     .await??
     else {
-        return Ok(TerminalRenameOutcome::Skipped);
+        return Ok(None);
     };
     let TerminalRenameWork {
         reservation,
@@ -1177,24 +1141,28 @@ pub async fn compute_terminal_rename(
     )
     .await
     else {
-        return Ok(TerminalRenameOutcome::Skipped);
+        return Ok(None);
     };
-    Ok(
-        match run_oneshot(
-            session_id,
-            profile,
-            &target.argv,
-            &target.cwd,
-            ONESHOT_TIMEOUT,
-        )
-        .await
-        {
-            Ok(raw) => {
-                TerminalRenameOutcome::Completed(reservation, sanitize_title(&raw, &baseline))
-            }
-            Err(reason) => TerminalRenameOutcome::AgentFailed(reason),
-        },
+    let Ok(raw) = run_oneshot(
+        session_id,
+        profile,
+        &target.argv,
+        &target.cwd,
+        ONESHOT_TIMEOUT,
     )
+    .await
+    else {
+        return Ok(None);
+    };
+    let TerminalRenameReservation {
+        storage,
+        _session_lock: session_lock,
+        _slot: slot,
+    } = reservation;
+    Ok(Some((
+        (storage, session_lock, slot),
+        sanitize_title(&raw, &baseline),
+    )))
 }
 
 #[cfg(test)]
@@ -2193,65 +2161,6 @@ claude = "repo-wrapper"
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("competing writer should enter after release");
         competing_writer.join().unwrap();
-
-        let identity_lock = crate::session::acquire_session_identity_lock().unwrap();
-        let (identity_contended_tx, identity_contended_rx) = std::sync::mpsc::channel();
-        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
-        let identity_writer = std::thread::spawn(move || {
-            let _observer =
-                crate::session::storage::observe_lock_contention_for_test(identity_contended_tx);
-            let _identity = crate::session::acquire_session_identity_lock().unwrap();
-            finished_tx.send(()).unwrap();
-        });
-        let contended = identity_contended_rx.recv_timeout(std::time::Duration::from_secs(2));
-        let entered_early = finished_rx.try_recv().is_ok();
-        drop(identity_lock);
-        assert!(contended.is_ok(), "identity writer never contended");
-        assert!(!entered_early, "identity writer entered before release");
-        finished_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("identity writer should enter after release");
-        identity_writer.join().unwrap();
-    }
-
-    #[test]
-    fn title_outcome_only_applies_overwritable_unique_titles() {
-        use crate::session::Instance;
-        let civ = Instance::new("Vikings", "/tmp/x");
-        let civ_id = civ.id.clone();
-
-        let mut manual = Instance::new("Britons", "/tmp/y");
-        manual.title = "Hand-picked".to_string();
-        let manual_id = manual.id.clone();
-        let mut forced = manual.clone();
-        forced.id = format!("{}f", manual.id);
-        let forced_id = forced.id.clone();
-        let duplicate_candidate = Instance::new("Franks", "/tmp/z/");
-        let duplicate_id = duplicate_candidate.id.clone();
-        let mut duplicate_owner = Instance::new("Saxons", "/tmp/z");
-        duplicate_owner.title = "Already owned".to_string();
-        let mut instances = [civ, manual, forced, duplicate_candidate, duplicate_owner];
-        for (id, title, force) in [
-            (&civ_id, "Fix login bug", false),
-            (&manual_id, "Should Not Apply", false),
-            (&forced_id, "Regenerated title", true),
-            (&duplicate_id, "Already owned", false),
-        ] {
-            apply_title_outcome(&mut instances, id, Some(title.into()), force);
-        }
-        let row = |id: &str| instances.iter().find(|i| i.id == id).unwrap();
-        // (id, title, last_auto_title); every attempt is marked.
-        for (id, title, last_auto) in [
-            (&civ_id, "Fix login bug", Some("Fix login bug")),
-            (&manual_id, "Hand-picked", None),
-            (&forced_id, "Regenerated title", Some("Regenerated title")),
-            (&duplicate_id, "Franks", None),
-        ] {
-            let row = row(id);
-            assert_eq!(row.title, title);
-            assert_eq!(row.last_auto_title.as_deref(), last_auto, "{title}");
-            assert!(row.smart_rename_attempted, "{title}");
-        }
     }
 
     #[tokio::test]

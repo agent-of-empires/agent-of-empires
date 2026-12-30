@@ -119,38 +119,6 @@ pub async fn try_smart_rename(
     input: SmartRenameInput,
     force: bool,
 ) -> Result<(), SmartRenameError> {
-    run_structured_smart_rename(state, session_id, input, force, None).await
-}
-
-pub(crate) struct RenameBasis {
-    profile: String,
-    title: String,
-    structured: bool,
-    store: Option<crate::session::Storage>,
-}
-
-impl RenameBasis {
-    pub(crate) fn new(profile: String, title: String, structured: bool) -> Self {
-        Self {
-            profile,
-            title,
-            structured,
-            store: None,
-        }
-    }
-
-    fn matches(&self, profile: &str, title: &str, structured: bool) -> bool {
-        self.profile == profile && self.title == title && self.structured == structured
-    }
-}
-
-pub(crate) async fn run_structured_smart_rename(
-    state: Arc<AppState>,
-    session_id: String,
-    input: SmartRenameInput,
-    force: bool,
-    basis: Option<RenameBasis>,
-) -> Result<(), SmartRenameError> {
     if input.first_user_prompt.trim().is_empty() {
         return Err(skipped("No prompt to name this session from yet"));
     }
@@ -196,13 +164,6 @@ pub(crate) async fn run_structured_smart_rename(
     else {
         return Err(skipped("Session not found"));
     };
-
-    if basis
-        .as_ref()
-        .is_some_and(|basis| !basis.matches(&profile, &title, structured))
-    {
-        return Err(skipped("Session changed while it was being named"));
-    }
 
     let resolved = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
         &profile,
@@ -303,20 +264,16 @@ pub(crate) async fn run_structured_smart_rename(
         ));
     };
 
-    apply_auto_title(&state, &session_id, &profile, Some(new_title), force, basis).await
+    apply_auto_title(&state, &session_id, &profile, Some(new_title), force).await
 }
 
-async fn apply_auto_title(
+pub(crate) async fn apply_auto_title(
     state: &Arc<AppState>,
     id: &str,
     profile: &str,
     new_title: Option<String>,
     force: bool,
-    mut basis: Option<RenameBasis>,
 ) -> Result<(), SmartRenameError> {
-    if basis.as_ref().is_some_and(|basis| basis.profile != profile) {
-        return Err(skipped("Session changed while it was being named"));
-    }
     let namespace = state.profile_namespace.read().await;
     if !state
         .instances
@@ -336,13 +293,8 @@ async fn apply_auto_title(
         code: crate::daemon::ReloadFailureCode::ProfileData,
         profiles: vec![profile.to_owned()],
     };
-    let bound_store = basis.as_mut().and_then(|basis| basis.store.take());
-    let terminal_helper = bound_store.is_some();
     let locked = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let storage = match bound_store {
-            Some(storage) => storage.with_file_watch(file_watch),
-            None => crate::session::Storage::open(&profile_owned, file_watch)?,
-        };
+        let storage = crate::session::Storage::open(&profile_owned, file_watch)?;
         let identity = crate::session::acquire_session_identity_lock()?;
         let title = crate::session::acquire_session_title_lock(&id_owned)?;
         let lifecycle = storage.acquire_instance_lifecycle_lock(&id_owned)?;
@@ -375,40 +327,24 @@ async fn apply_auto_title(
         transition
             .update_with_snapshot(&storage, |instances, _groups| {
                 let outcome = (|| {
-                    let mut matches = instances
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, row)| row.id == id_owned);
-                    let Some((index, instance)) = matches.next() else {
+                    let Some(instance) = instances.iter().find(|row| row.id == id_owned) else {
                         return Err(skipped("Session not found"));
                     };
-                    if basis.as_ref().is_some_and(|basis| {
-                        matches.next().is_some()
-                            || instance.title != basis.title
-                            || instance.is_structured() != basis.structured
-                    }) {
-                        return Err(skipped("Session changed while it was being named"));
-                    }
                     if let Some(title) = new_title.as_deref() {
-                        let same = instance.title == title;
-                        if !same && !title_is_auto_overwritable(instance, force) {
+                        if instance.title == title {
+                            return Ok(None);
+                        }
+                        if !title_is_auto_overwritable(instance, force) {
                             return Err(skipped("Session was renamed in the meantime"));
                         }
-                        let duplicate = !same
-                            && crate::session::rename_transaction::ensure_unique_title(
-                                instances, instance, title,
-                            )
-                            .is_err();
-                        if same || duplicate {
-                            if terminal_helper {
-                                instances[index].smart_rename_attempted = true;
-                            }
-                            if duplicate {
-                                return Err(SmartRenameError::Skipped(format!(
-                                    "Another session in this folder is already titled \"{title}\""
-                                )));
-                            }
-                            return Ok(None);
+                        if crate::session::rename_transaction::ensure_unique_title(
+                            instances, instance, title,
+                        )
+                        .is_err()
+                        {
+                            return Err(SmartRenameError::Skipped(format!(
+                                "Another session in this folder is already titled \"{title}\""
+                            )));
                         }
                     }
                     Ok(apply_title_outcome(instances, &id_owned, new_title, force))
@@ -479,49 +415,19 @@ pub(crate) async fn try_terminal_smart_rename(
     session_id: String,
     force: bool,
 ) {
-    if let Err(error) = run_terminal_smart_rename(&state, &profile, &session_id, force, None).await
-    {
-        tracing::warn!(target: "smart_rename", session = %session_id, %error, "terminal title job failed");
-    }
-}
-
-pub(crate) async fn run_terminal_smart_rename(
-    state: &Arc<AppState>,
-    profile: &str,
-    session_id: &str,
-    force: bool,
-    mut basis: Option<RenameBasis>,
-) -> Result<(), SmartRenameError> {
-    use crate::session::smart_rename::TerminalRenameOutcome;
-
-    let (reservation, title) = match compute_terminal_rename(profile, session_id, force).await? {
-        TerminalRenameOutcome::Completed(reservation, title) => (reservation, title),
-        TerminalRenameOutcome::Skipped if basis.is_some() => {
-            return Err(skipped("Auto-name is not available for this session"));
-        }
-        TerminalRenameOutcome::AgentFailed(reason) if basis.is_some() => {
-            return Err(SmartRenameError::Failed(reason));
-        }
-        TerminalRenameOutcome::Skipped | TerminalRenameOutcome::AgentFailed(_) => return Ok(()),
-    };
-    if let Some(guard) = &mut basis {
-        let valid_title = title.is_some();
-        let (storage, locks) = reservation.into_parts();
-        guard.store = Some(storage);
-        let result = apply_auto_title(state, session_id, profile, title, force, basis).await;
-        drop(locks);
-        result?;
-        if valid_title {
-            Ok(())
-        } else {
-            Err(SmartRenameError::Failed(
-                "The agent's reply was not a usable title".into(),
-            ))
-        }
-    } else {
-        let result = apply_auto_title(state, session_id, profile, title, force, None).await;
+    let result: anyhow::Result<()> = async {
+        let Some((reservation, title)) =
+            compute_terminal_rename(&profile, &session_id, force).await?
+        else {
+            return Ok(());
+        };
+        let result = apply_auto_title(&state, &session_id, &profile, title, force).await;
         drop(reservation);
-        result
+        result.map_err(anyhow::Error::from)
+    }
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(target: "smart_rename", session = %session_id, %error, "terminal title job failed");
     }
 }
 
@@ -580,7 +486,6 @@ mod tests {
             "default",
             Some("Commit canonical titles".into()),
             false,
-            None,
         )
         .await
         .unwrap();
@@ -639,35 +544,16 @@ mod tests {
             "default",
             Some("Already owned".into()),
             false,
-            None,
         )
         .await
         .expect_err("duplicate auto-title must report a skipped rename");
         assert!(matches!(error, SmartRenameError::Skipped(_)));
-        let mut basis = RenameBasis::new("default".into(), "Franks".into(), false);
-        basis.store = Some(crate::session::Storage::open_unwatched("default").unwrap());
-        apply_auto_title(
-            &state,
-            &target_id,
-            "default",
-            Some("Franks".into()),
-            true,
-            Some(basis),
-        )
-        .await
-        .unwrap();
-        assert!(storage
-            .load()
-            .unwrap()
-            .iter()
-            .any(|row| row.id == target_id && row.smart_rename_attempted));
         apply_auto_title(
             &state,
             &manual_id,
             "default",
             Some("Regenerated title".into()),
             true,
-            None,
         )
         .await
         .unwrap();
@@ -690,39 +576,9 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn helper_title_result_cannot_commit_to_a_retargeted_store() {
-        let _home = crate::session::test_support::isolate_app_dir();
-        let storage = crate::session::Storage::new_unwatched("default").unwrap();
-        let mut row = crate::session::Instance::new("Franks", "/tmp/bound-profile");
-        row.source_profile = "default".into();
-        let id = row.id.clone();
-        let mut basis = RenameBasis::new("default".into(), row.title.clone(), false);
-        storage
-            .update(|rows, _| {
-                rows.push(row.clone());
-                Ok(())
-            })
-            .unwrap();
-        basis.store = Some(crate::session::Storage::open_unwatched("default").unwrap());
-        let path = storage.sessions_path();
-        let replacement = path.with_file_name("replacement.json");
-        let before = std::fs::read(path).unwrap();
-        std::fs::rename(path, &replacement).unwrap();
-        std::os::unix::fs::symlink(&replacement, path).unwrap();
-        let state = state_for_default_profile(vec![row]).await;
-        assert!(matches!(
-            apply_auto_title(&state, &id, "default", Some("Must Not Land".into()), true, Some(basis)).await,
-            Err(SmartRenameError::Failed(message)) if message.contains("profile storage binding changed")
-        ));
-        assert_eq!(std::fs::read(replacement).unwrap(), before);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
     async fn failed_auto_title_commit_does_not_rekey_tmux() {
-        use crate::tmux::test_helpers::{require_tmux, TmuxTestSession};
+        use crate::tmux::test_helpers::{tmux_available, TmuxTestSession};
 
-        require_tmux!();
         let _home = crate::session::test_support::isolate_app_dir();
         let storage = crate::session::Storage::new_unwatched("default").unwrap();
         let mut row = crate::session::Instance::new("Franks", "/tmp/write-failure");
@@ -737,31 +593,35 @@ mod tests {
             })
             .unwrap();
         let state = state_for_default_profile(vec![row]).await;
-        let _old_session = TmuxTestSession::from_name(old.clone());
-        let _new_session = TmuxTestSession::from_name(new.clone());
-        let started = crate::tmux::tmux_command()
-            .args(["new-session", "-d", "-s", &old, "sleep 60"])
-            .status()
-            .unwrap();
-        assert!(started.success());
+        let guards = if tmux_available() {
+            let guards = (
+                TmuxTestSession::from_name(old.clone()),
+                TmuxTestSession::from_name(new.clone()),
+            );
+            assert!(crate::tmux::tmux_command()
+                .args(["new-session", "-d", "-s", &old, "sleep 60"])
+                .status()
+                .unwrap()
+                .success());
+            Some(guards)
+        } else {
+            crate::test_require::skip_or_fail("tmux not available");
+            None
+        };
 
         let _failure = storage.fail_writes_for_test();
         assert!(matches!(
-            apply_auto_title(
-                &state,
-                &id,
-                "default",
-                Some("Must Not Land".into()),
-                false,
-                None
-            )
-            .await,
+            apply_auto_title(&state, &id, "default", Some("Must Not Land".into()), false).await,
             Err(SmartRenameError::Failed(message)) if message.contains("injected sessions write failure")
         ));
-        assert_eq!(storage.load().unwrap()[0].title, "Franks");
-        crate::tmux::refresh_session_cache();
-        assert!(crate::tmux::Session::from_name(&old).exists());
-        assert!(!crate::tmux::Session::from_name(&new).exists());
+        let rows = storage.load().unwrap();
+        assert_eq!(rows[0].title, "Franks");
+        assert!(!rows[0].smart_rename_attempted);
+        if guards.is_some() {
+            crate::tmux::refresh_session_cache();
+            assert!(crate::tmux::Session::from_name(&old).exists());
+            assert!(!crate::tmux::Session::from_name(&new).exists());
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -796,8 +656,6 @@ mod tests {
 
     #[test]
     fn is_duplicate_session_normalizes_trailing_slash() {
-        // The skip in `apply_auto_title` / `apply_terminal_title` reuses the creation
-        // predicate, which trims trailing '/' on both sides before comparing paths.
         let mut existing = crate::session::Instance::new("Already owned", "/tmp/shared");
         existing.source_profile = "default".to_string();
         let instances = [existing];
