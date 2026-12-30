@@ -1002,6 +1002,47 @@ fn refuse_unsafe_restore_target(inst: &Instance, path: &Path) -> Option<RestoreO
     None
 }
 
+/// Claims the session's marked checkout at `path`, taking it back first when an unfinished delete
+/// hid it, and returns where it is now. Refuses while that delete runs or another session uses it.
+fn claim_marked_checkout(inst: &Instance, path: &Path) -> Result<PathBuf, RestoreOutcome> {
+    let failed = |reason| Err(RestoreOutcome::Failed { reason });
+    let other_paths = crate::session::deletion::paths_in_use_except(&[&inst.id]);
+    if other_paths.covers(path) {
+        return failed(format!(
+            "aoe could not confirm that no other session uses {}. The session is still in the trash",
+            path.display()
+        ));
+    }
+    if ensure_sandbox_container_released(&inst.id, is_sandboxed(inst)) {
+        return failed(
+            "sandbox container still holds the worktree; stop the session first".to_string(),
+        );
+    }
+    // Cleanup can remove a hidden checkout even while Restore points at it.
+    let found = if GitWorktree::is_purging(path) {
+        crate::session::deletion::take_back_from_delete(inst, path, &other_paths)
+    } else {
+        Ok(path.to_path_buf())
+    };
+    match found {
+        Ok(found) if !GitWorktree::is_purging(&found) && is_verified_checkout(inst, &found) => {
+            Ok(found)
+        }
+        found => {
+            let detail = found
+                .err()
+                .map(|error| format!(" Detail: {error}"))
+                .unwrap_or_default();
+            failed(format!(
+                "a delete of this session did not finish, and aoe could not take its checkout \
+                 back from {}. The session is still in the trash; restore it again, or delete \
+                 it.{detail}",
+                path.display()
+            ))
+        }
+    }
+}
+
 /// The result for a checkout that Restore did not move itself. The row goes to the checkout with
 /// the session's mark. Without one it stops owning what is at its path: a later delete keeps the
 /// files and the branch, and nothing looks for a checkout of that branch elsewhere.
@@ -1024,50 +1065,9 @@ fn left_in_place(inst: &mut Instance, from: PathBuf, degraded: Option<String>) -
                 if GitWorktree::is_purging(&path)
                     || !is_same_path(&path, Path::new(&inst.project_path)) =>
             {
-                let other_paths = crate::session::deletion::paths_in_use_except(&[&inst.id]);
-                if other_paths.covers(&path) {
-                    return RestoreOutcome::Failed {
-                        reason: format!(
-                            "aoe could not confirm that no other session uses {}. The session is \
-                             still in the trash",
-                            path.display()
-                        ),
-                    };
-                }
-                if ensure_sandbox_container_released(&inst.id, is_sandboxed(inst)) {
-                    return RestoreOutcome::Failed {
-                        reason:
-                            "sandbox container still holds the worktree; stop the session first"
-                                .to_string(),
-                    };
-                }
-                // Cleanup can remove a hidden checkout even while Restore points at it.
-                let found = if GitWorktree::is_purging(&path) {
-                    crate::session::deletion::take_back_from_delete(inst, &path, &other_paths)
-                } else {
-                    Ok(path.clone())
-                };
-                match found {
-                    Ok(found)
-                        if !GitWorktree::is_purging(&found)
-                            && is_verified_checkout(inst, &found) =>
-                    {
-                        inst.project_path = found.to_string_lossy().into_owned();
-                    }
-                    found => {
-                        let detail = found
-                            .err()
-                            .map(|error| format!(" Detail: {error}"))
-                            .unwrap_or_default();
-                        return RestoreOutcome::Failed {
-                            reason: format!(
-                                "a delete of this session did not finish, and aoe could not take \
-                                 its checkout back from {}. The session is still in the trash; \
-                                 restore it again, or delete it.{detail}",
-                                path.display()
-                            ),
-                        };
-                    }
+                match claim_marked_checkout(inst, &path) {
+                    Ok(found) => inst.project_path = found.to_string_lossy().into_owned(),
+                    Err(refused) => return refused,
                 }
             }
             Some(_) => {}
@@ -1298,6 +1298,16 @@ pub fn restore_worktree_location(inst: &mut Instance) -> RestoreOutcome {
         // back. Drop the marker so the row looks un-relocated again.
         inst.pre_trash_project_path = None;
         return left_in_place(inst, current, None);
+    }
+    // An unfinished delete can leave the checkout hidden here, or set aside next to it.
+    let hidden = super::orphans::purge_aside_path(inst)
+        .into_iter()
+        .chain([current.clone()])
+        .find(|path| GitWorktree::is_purging(path) && is_verified_checkout(inst, path));
+    if let Some(hidden) = hidden {
+        if let Err(refused) = claim_marked_checkout(inst, &hidden) {
+            return refused;
+        }
     }
     let holding_missing = matches!(current.try_exists(), Ok(false));
     if !holding_missing && !is_verified_checkout(inst, &current) {
@@ -3413,6 +3423,60 @@ mod tests {
             );
             assert!(inst.worktree_info.as_ref().unwrap().managed_by_aoe);
             assert!(!GitWorktree::is_purging(&expected), "{rescued}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn restore_recovers_a_saved_holding_checkout_from_an_unfinished_delete() {
+        let _app = crate::session::test_support::isolate_app_dir();
+        if !git_available() {
+            return;
+        }
+        // (the delete had set the checkout aside, the delete is still running)
+        for (set_aside, running) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (_tmp, mut inst) = real_worktree_instance();
+            let original = PathBuf::from(&inst.project_path);
+            mark_and_trash(&mut inst);
+            relocate_worktree_to_trash(&mut inst);
+            let holding = PathBuf::from(&inst.project_path);
+            assert_ne!(holding, original);
+            std::fs::write(holding.join("mine"), "keep me").unwrap();
+            let mut at = holding.clone();
+            if set_aside {
+                at = holding.with_file_name(format!(".aoe-purge-{}", inst.id));
+                let main_repo = &inst.worktree_info.as_ref().unwrap().main_repo_path;
+                GitWorktree::new(PathBuf::from(main_repo))
+                    .unwrap()
+                    .move_worktree(&holding, &at)
+                    .unwrap();
+            }
+            let claim = GitWorktree::mark_purging(&at).unwrap();
+            let case = format!("set aside {set_aside}, running {running}");
+
+            if running {
+                let before = serde_json::to_value(&inst).unwrap();
+                let refused = restore_worktree_location(&mut inst);
+                assert!(
+                    matches!(refused, RestoreOutcome::Failed { .. }),
+                    "{case}: {refused:?}"
+                );
+                assert_eq!(serde_json::to_value(&inst).unwrap(), before, "{case}");
+                assert!(at.join("mine").exists() && GitWorktree::is_purging(&at));
+                drop(claim);
+            } else {
+                drop(claim);
+                GitWorktree::await_purge_released(&at);
+                let restored = restore_worktree_location(&mut inst);
+                assert!(
+                    matches!(restored, RestoreOutcome::Restored { warning: None, .. }),
+                    "{case}: {restored:?}"
+                );
+                assert_eq!(Path::new(&inst.project_path), original, "{case}");
+                assert!(original.join("mine").exists(), "{case}");
+                assert!(!GitWorktree::is_purging(&original), "{case}: still hidden");
+                assert!(inst.worktree_info.as_ref().unwrap().managed_by_aoe);
+            }
         }
     }
 
