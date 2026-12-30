@@ -157,6 +157,35 @@ fn fork_from_selection_keeps_a_custom_structured_parent_structured_under_a_termi
     );
 }
 
+/// A switch leaves the row's tool on Pi while Claude runs it. Pi's locked YOLO must not be
+/// sent as a choice for the fork, which the Daemon gives Claude.
+#[cfg(unix)]
+#[test]
+#[serial]
+fn a_structured_fork_of_a_switched_session_judges_yolo_by_its_agent() {
+    let mut env = create_test_env_empty();
+    env.view.available_tools = AvailableTools::with_tools(&["claude", "pi"]);
+    let dir = tempfile::tempdir().unwrap();
+    let mut inst = Instance::new("parent", dir.path().to_str().unwrap());
+    inst.source_profile = "test".into();
+    inst.tool = "pi".into();
+    inst.agent_name = Some("claude".into());
+    inst.view = crate::session::View::Structured;
+    inst.acp_session_id = Some("acp-parent".into());
+    inst.yolo_mode = true;
+    let id = inst.id.clone();
+    env.view.add_instance(inst);
+    env.view.selected_session = Some(id);
+
+    env.view.open_fork_from_selection();
+
+    let dialog = env.view.new_dialog.as_mut().expect("fork dialog");
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let body = submitted_body(dialog.handle_key(enter));
+    assert_eq!(body["tool"], "pi", "{body}");
+    assert_ne!(body["yolo_mode"], true, "{body}");
+}
+
 #[cfg(unix)]
 fn submitted_body(result: DialogResult<crate::tui::dialogs::NewSessionData>) -> serde_json::Value {
     let DialogResult::Submit(data) = result else {

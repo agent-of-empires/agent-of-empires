@@ -4352,6 +4352,7 @@ impl HomeView {
         let group_path = parent.group_path.clone();
         let title = parent.title.clone();
         let parent_is_structured = parent.is_structured();
+        let parent_agent = parent.agent_name.clone().filter(|name| !name.is_empty());
         let parent_can_fork_structured = parent_is_structured
             && crate::session::fork::structured_fork_capable_in(
                 &parent.source_profile,
@@ -4475,6 +4476,9 @@ impl HomeView {
         // than the configured default; otherwise a Codex parent would land on claude.
         dialog.set_tool(&tool);
         dialog.set_fork_from(seed);
+        if parent_is_structured {
+            dialog.set_fork_agent(parent_agent);
+        }
         if keeps_sandbox {
             dialog.keep_fork_sandboxed();
         }
