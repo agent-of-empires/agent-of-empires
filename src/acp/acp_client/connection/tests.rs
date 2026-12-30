@@ -2072,9 +2072,10 @@ async fn a_cancel_naming_another_turn_changes_nothing() {
 #[tokio::test(start_paused = true)]
 async fn a_running_background_job_holds_later_turns_until_it_ends() {
     let _app = crate::session::test_support::isolate_app_dir();
-    let job = |state: &str| {
+    let job = |state: &str, age_minutes: i64| {
+        let at = crate::time::Timestamp::now().as_millis() - age_minutes * 60_000;
         format!(
-            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-job","update":{{"sessionUpdate":"tool_call_update","toolCallId":"c1","rawOutput":{{"details":{{"async":{{"state":"{state}","jobId":"j"}}}}}}}}}}}}"#
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-job","update":{{"sessionUpdate":"tool_call_update","toolCallId":"c1","rawOutput":{{"details":{{"async":{{"state":"{state}","jobId":"j"}}}}}}}},"_meta":{{"_aoe/received_at":{at}}}}}}}"#
         )
     };
     let chunk = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-job","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"waiting"}}}}"#;
@@ -2089,11 +2090,20 @@ async fn a_running_background_job_holds_later_turns_until_it_ends() {
         let text = ContentBlock::Text(TextContent::new("hi"));
         ClientCmd::Prompt(PromptInput::from(vec![text]))
     };
+    const PROXY_OWNS_TASKS: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":["background_task"]}}}"#;
     // A local command also ends its turn with `end_turn`; only a run's end reports usage.
-    for (first_turn_usage, idle_minutes, holds) in
-        [(None, 0, true), (Some(usage), 0, false), (None, 31, false)]
-    {
-        let running = job("running");
+    // Columns: hello, age of the report, the first turn's usage, idle wait, held.
+    for (hello, age, first_turn_usage, idle_minutes, holds) in [
+        ("", 0, None, 0, true),
+        ("", 0, Some(usage), 0, false),
+        ("", 0, None, 31, false),
+        // Queued in the runner while the daemon was away.
+        ("", 31, None, 0, false),
+        (PROXY_OWNS_TASKS, 0, None, 0, false),
+    ] {
+        let case =
+            format!("hello {hello:?}, age {age}m, {first_turn_usage:?}, idle {idle_minutes}m");
+        let running = job("running", age);
         let prompts = AtomicBool::new(false);
         let (ready, mut fake) = spawn_fake_connection_for(
             &crate::acp::agent_profiles::OMP,
@@ -2101,7 +2111,7 @@ async fn a_running_background_job_holds_later_turns_until_it_ends() {
             "s-job",
             None,
             false,
-            "",
+            hello,
             None,
             None,
             None,
@@ -2146,13 +2156,9 @@ async fn a_running_background_job_holds_later_turns_until_it_ends() {
 
         let wait = Duration::from_secs(20 * 60);
         let early = tokio::time::timeout(wait, stopped(&mut fake.event_rx)).await;
-        assert_eq!(
-            early.is_err(),
-            holds,
-            "usage: {first_turn_usage:?}; idle: {idle_minutes}m"
-        );
+        assert_eq!(early.is_err(), holds, "{case}");
         if holds {
-            write_line(&fake.agent_write, &job("completed")).await;
+            write_line(&fake.agent_write, &job("completed", 0)).await;
             // Well under the floor, so only the job's end can stop the turn in time.
             tokio::time::timeout(Duration::from_secs(8 * 60), stopped(&mut fake.event_rx))
                 .await

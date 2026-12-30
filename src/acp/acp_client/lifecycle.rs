@@ -342,7 +342,9 @@ pub(super) fn detect_off_protocol_work_completed(
 pub(super) struct BackgroundJobs(Mutex<HashMap<String, Instant>>);
 
 impl BackgroundJobs {
-    pub(super) fn observe(&self, update: &SessionUpdate) {
+    /// `age` is how long ago the runner received the update: one queued while the daemon
+    /// was away does not start a fresh hold.
+    pub(super) fn observe(&self, update: &SessionUpdate, age: std::time::Duration) {
         match update {
             // omp sends usage only once a run has ended, which a running job forbids, and a
             // job's end that fell between turns was never sent. A free model reports no cost.
@@ -358,7 +360,8 @@ impl BackgroundJobs {
                 };
                 let mut jobs = self.0.lock().expect("background jobs mutex poisoned");
                 if state == "running" {
-                    let deadline = Instant::now() + OFF_PROTOCOL_WORK_GRACE_FLOOR;
+                    let deadline =
+                        Instant::now() + OFF_PROTOCOL_WORK_GRACE_FLOOR.saturating_sub(age);
                     if let Some(expires_at) = jobs.get_mut(&*u.tool_call_id.0) {
                         *expires_at = deadline;
                     } else {

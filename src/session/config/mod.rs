@@ -669,8 +669,9 @@ pub struct AcpConfig {
     /// 120s; `0` disables it, and other values clamp up to 120 so a typo
     /// cannot. Claude gets at least 480s, Codex and omp 300s, since they can work
     /// for minutes without reporting anything. A turn that launched an async
-    /// agent, or waits on an omp background job, gets at least 30 minutes. See
-    /// #1240, #1360, #7378, #8459.
+    /// agent gets at least 30 minutes. While an omp background job runs, the
+    /// grace is 30 minutes, until the job ends or has not reported for that
+    /// long. See #1240, #1360, #7378, #8459.
     #[serde(default = "default_silent_orphan_grace_secs")]
     #[setting(
         label = "Cancel a stuck reply after",

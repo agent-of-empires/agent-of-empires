@@ -14,6 +14,7 @@ use agent_client_protocol::v1::schema::{
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info};
 
@@ -519,6 +520,7 @@ impl Shared {
             self.handle_adapter_notification(
                 frame.admitted,
                 frame.local_prompt_signals,
+                frame.replayed_history,
                 frame.epoch,
             )
             .await;
@@ -544,6 +546,7 @@ impl Shared {
         &self,
         admitted: Admitted,
         local_prompt_signals: bool,
+        replayed_history: bool,
         epoch: u64,
     ) {
         // Subagent traffic never feeds the root session's dedup or compaction
@@ -681,8 +684,14 @@ impl Shared {
             self.first_event_after_attach.store(true, Ordering::Relaxed);
         }
         // An imported history replays `running` calls without the ends of their jobs.
-        if self.profile.reports_background_jobs && !suppressing && !self.aoe.is_loading_history() {
-            self.background_jobs.observe(&notification.update);
+        if self.profile.reports_background_jobs
+            && !handled.contains(Primitive::BackgroundTask)
+            && !suppressing
+            && !replayed_history
+        {
+            let age = u64::try_from(now_ms() - received_ms).unwrap_or(0);
+            self.background_jobs
+                .observe(&notification.update, Duration::from_millis(age));
         }
         let prompt_active = self.prompt_in_flight.load(Ordering::Acquire);
         let failed_main_turn = !prompt_active && self.terminal_claim.failed();
