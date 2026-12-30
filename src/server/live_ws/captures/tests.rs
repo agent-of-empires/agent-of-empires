@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::Poll;
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use super::*;
@@ -96,6 +96,52 @@ async fn overlapping_equal_requests_share_one_work_and_never_reuse_completed_sna
 }
 
 #[tokio::test]
+async fn late_viewer_starts_fresh_work_before_completed_initializer_is_repolled() {
+    #[derive(Default)]
+    struct JoinWake(tokio::sync::Notify);
+
+    impl Wake for JoinWake {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    for panics in [false, true] {
+        let registry = Captures::default();
+        let (entry, release, work) = held(move || {
+            assert!(!panics, "capture panic");
+            frame("original")
+        });
+        let mut first = Box::pin(registry.run(None, Some(key()), work));
+        let completion = Arc::new(JoinWake::default());
+        let waker = Waker::from(completion.clone());
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        bounded(entry).await.unwrap();
+        let mut waiter = Box::pin(registry.run(None, Some(key()), || panic!("duplicate")));
+        assert!(matches!(futures_util::poll!(&mut waiter), Poll::Pending));
+        release.send(()).unwrap();
+        // The join handle has completed, but `first` has not published to the OnceCell.
+        bounded(completion.0.notified()).await;
+        let late = bounded(registry.run(None, Some(key()), || frame("fresh"))).await;
+        assert_eq!(late.unwrap().result.unwrap().content, "fresh");
+        let first = bounded(first).await;
+        let waiter = bounded(waiter).await;
+        if panics {
+            let first = first.err().unwrap();
+            assert!(first.is_panic());
+            assert!(Arc::ptr_eq(&first, &waiter.err().unwrap()));
+        } else {
+            let first = first.unwrap().result.unwrap();
+            assert_eq!(first.content, "original");
+            assert!(Arc::ptr_eq(&first, &waiter.unwrap().result.unwrap()));
+        }
+    }
+}
+
+#[tokio::test]
 async fn observed_snapshot_cannot_join_a_capture_that_predates_consumed_output() {
     let registry = Captures::default();
     let old_cells = frame("before");
@@ -141,7 +187,11 @@ async fn snapshot_sharing_uses_complete_observation_not_just_a_stream_handle() {
         let mut old = Box::pin(registry.run(None, Some(key()), work));
         assert!(matches!(futures_util::poll!(&mut old), Poll::Pending));
         bounded(entry).await.unwrap();
-        let eligible = super::super::snapshot_share_eligible(has_observer, count);
+        let panes = super::super::PaneProbeState {
+            current_count: count,
+            ..Default::default()
+        };
+        let eligible = panes.snapshot_share_eligible(has_observer);
         assert_eq!(eligible, share);
         let selected = Key::new(&"live-session".into(), 50, Some(&receipt()), eligible);
         let mut next = Box::pin(registry.run(None, selected, || frame("fresh")));

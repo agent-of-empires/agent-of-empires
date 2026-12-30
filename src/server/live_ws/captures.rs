@@ -1,5 +1,6 @@
 //! Share only overlapping unobserved snapshots, never a completed sample.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Instant;
 
@@ -41,25 +42,39 @@ pub(super) struct Snapshot {
 }
 
 type Joined = Result<Snapshot, Arc<tokio::task::JoinError>>;
-type Cell = OnceCell<Joined>;
 type WorkResult = (anyhow::Result<WindowCapture>, Option<String>);
 
 #[derive(Default)]
+struct SharedCapture {
+    result: OnceCell<Joined>,
+    // The worker owns only this flag, not a participant reference.
+    completed: Arc<AtomicBool>,
+}
+
+struct CompleteOnDrop(Arc<AtomicBool>);
+
+impl Drop for CompleteOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
 struct Captures {
-    flights: Mutex<Vec<(Key, Instant, Weak<Cell>)>>,
+    flights: Mutex<Vec<(Key, Instant, Weak<SharedCapture>)>>,
 }
 
 static CAPTURES: LazyLock<Captures> = LazyLock::new(Captures::default);
 
 struct Flight<'a> {
     registry: &'a Captures,
-    cell: Arc<Cell>,
+    cell: Arc<SharedCapture>,
 }
 
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
         let mut flights = self.registry.flights.lock().unwrap();
-        if self.cell.initialized() || Arc::strong_count(&self.cell) == 1 {
+        if self.cell.result.initialized() || Arc::strong_count(&self.cell) == 1 {
             flights.retain(|(_, _, cell)| cell.as_ptr() != Arc::as_ptr(&self.cell));
         }
     }
@@ -74,16 +89,23 @@ impl Captures {
 
     fn admit(&self, key: Key, not_before: Option<Instant>) -> Flight<'_> {
         let mut flights = self.flights.lock().unwrap();
-        flights.retain(|(_, _, cell)| cell.upgrade().is_some_and(|cell| !cell.initialized()));
+        flights.retain(|(_, _, cell)| {
+            cell.upgrade().is_some_and(|cell| {
+                !cell.result.initialized() && !cell.completed.load(Ordering::Acquire)
+            })
+        });
         let cell = flights
             .iter()
             .find_map(|(active, admitted, cell)| {
-                (*active == key && not_before.is_none_or(|cutoff| *admitted >= cutoff))
-                    .then(|| cell.upgrade())
-                    .flatten()
+                if *active != key || not_before.is_some_and(|cutoff| *admitted < cutoff) {
+                    return None;
+                }
+                let cell = cell.upgrade()?;
+                // The worker can finish after pruning. This final load decides membership.
+                (!cell.completed.load(Ordering::Acquire)).then_some(cell)
             })
             .unwrap_or_else(|| {
-                let cell = Arc::new(Cell::new());
+                let cell = Arc::new(SharedCapture::default());
                 flights.push((key, Instant::now(), Arc::downgrade(&cell)));
                 cell
             });
@@ -100,17 +122,27 @@ impl Captures {
         work: impl FnOnce() -> WorkResult + Send + 'static,
     ) -> Joined {
         let Some(key) = key else {
-            return blocking(work).await;
+            return blocking(work, None).await;
         };
         let flight = self.admit(key, not_before);
-        // Cancellation drops the initializer, so a waiter may retry. Any detached
-        // blocking capture still has the Session API's command deadline.
-        flight.cell.get_or_init(|| blocking(work)).await.clone()
+        // Cancellation still lets an admitted waiter retry. A detached worker can
+        // close admission to this flight, but never reopens it or closes a replacement.
+        flight
+            .cell
+            .result
+            .get_or_init(|| blocking(work, Some(flight.cell.completed.clone())))
+            .await
+            .clone()
     }
 }
 
-async fn blocking(work: impl FnOnce() -> WorkResult + Send + 'static) -> Joined {
+async fn blocking(
+    work: impl FnOnce() -> WorkResult + Send + 'static,
+    completed: Option<Arc<AtomicBool>>,
+) -> Joined {
     tokio::task::spawn_blocking(move || {
+        // Drop before the join handle becomes ready, including on panic.
+        let _complete = completed.map(CompleteOnDrop);
         let (result, pane0) = work();
         Snapshot {
             result: result.map(Arc::new).map_err(Arc::new),

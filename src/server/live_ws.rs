@@ -527,13 +527,6 @@ impl LiveSizing {
     }
 }
 
-/// The VT grid renders a single-pane window within its scrollback depth; a
-/// split window is composited from `capture-pane`.
-#[cfg(unix)]
-fn grid_transport_eligible(pane_count: Option<u16>, window_lines: usize) -> bool {
-    pane_count == Some(1) && window_lines <= crate::tmux::vt::SCROLLBACK_LINES
-}
-
 /// Resolve a pending resize expectation while the grid is out of service.
 ///
 /// Reconciling first is what ends it either way: tmux is asked for the pane's
@@ -735,10 +728,10 @@ fn transport_json(grid: bool, reason: Option<LiveTransportReason>) -> String {
 fn transport_reason(
     grid: bool,
     pipe_owned: bool,
-    pane_count: Option<u16>,
+    panes: &PaneProbeState,
     window_lines: usize,
 ) -> Option<LiveTransportReason> {
-    (!grid && pipe_owned && grid_transport_eligible(pane_count, window_lines))
+    (!grid && pipe_owned && panes.grid_eligible(window_lines))
         .then_some(LiveTransportReason::PipeOwned)
 }
 
@@ -1525,8 +1518,7 @@ async fn handle_live_ws_inner(
         let mut last_grid_rearm = Instant::now() - GRID_REARM_RETRY;
         #[cfg(unix)]
         let mut last_observer_try = Instant::now();
-        // Output of the snapshot observer; `None` polls. While it is live, a cycle
-        // that is not `dirty` skips the capture and only runs maintenance.
+        // Output of the snapshot observer. Only confirmed single-pane coverage can skip polling.
         #[cfg(unix)]
         let mut output_rx = capture_osc52.as_ref().map(|ch| ch.subscribe_output());
         #[cfg(unix)]
@@ -1544,11 +1536,10 @@ async fn handle_live_ws_inner(
         #[cfg(unix)]
         let mut pane_size: Option<(u16, u16)> = None;
         let mut pane_history: Option<u32> = None;
-        // Pane count of the window, re-probed at most once per PANE_COUNT_PROBE_INTERVAL
-        // while the grid path or the snapshot observer is in use.
         #[cfg(unix)]
-        let mut pane_count: (Option<u16>, Instant) =
-            (None, Instant::now() - PANE_COUNT_PROBE_INTERVAL);
+        let mut panes = PaneProbeState::default();
+        #[cfg(unix)]
+        let mut last_pane_probe = Instant::now() - PANE_COUNT_PROBE_INTERVAL;
         #[cfg(unix)]
         let mut first_publish_wait_started: Option<Instant> = None;
         let mut last_published: Option<Arc<crate::tmux::WindowCapture>> = None;
@@ -1563,8 +1554,6 @@ async fn handle_live_ws_inner(
         // lives for the connection so the dictionary spans frames.
         let mut deflater: Option<FrameDeflater> = None;
         let mut dead_probes: u32 = 0;
-        #[cfg(unix)]
-        let mut gone_probes: u32 = 0;
         let mut last_reassert = std::time::Instant::now() - REASSERT_MIN_INTERVAL;
         #[cfg(unix)]
         let mut last_grid_resync = Instant::now() - GRID_RESYNC_RETRY;
@@ -1738,7 +1727,7 @@ async fn handle_live_ws_inner(
                     || output_rx.is_some()
                     || pane0.is_some()
                     || capture_route.is_some())
-                    && pane_count.1.elapsed() >= PANE_COUNT_PROBE_INTERVAL
+                    && last_pane_probe.elapsed() >= PANE_COUNT_PROBE_INTERVAL
                 {
                     let name = capture_tmux.clone();
                     let route = capture_route.clone();
@@ -1760,21 +1749,10 @@ async fn handle_live_ws_inner(
                         close_changed_pane().await;
                         break;
                     }
-                    gone_probes = if matches!(lookup, PaneLookup::Gone) {
-                        gone_probes + 1
-                    } else {
-                        0
-                    };
-                    let probed = match lookup {
-                        PaneLookup::Found(probe) => Some(probe),
-                        PaneLookup::Gone | PaneLookup::Unanswered => None,
-                    };
-                    let count = probed.as_ref().map(|p| p.count);
-                    dirty |= pane_count.0 != count;
-                    pane_count = (count, Instant::now());
-                    // A moved pane keeps its id and stays capturable, so the cached
-                    // target and the observer are rebound when pane 0 changes.
-                    if let Some(probe) = probed {
+                    dirty |= panes.record(&lookup);
+                    last_pane_probe = Instant::now();
+                    // A moved pane stays capturable, so rebind when pane 0 changes.
+                    if let PaneLookup::Found(probe) = lookup {
                         if changed(pane_size, probe.size) || changed(pane_history, probe.history) {
                             dirty = true;
                         }
@@ -1809,12 +1787,10 @@ async fn handle_live_ws_inner(
                             dirty = true;
                         }
                     } else {
-                        // An unanswered probe leaves the cached pane unverified, so
-                        // re-resolve it through the session.
+                        // Re-resolve the unverified snapshot target through the session.
                         pane0 = None;
-                        dirty = true;
                     }
-                    if gone_probes >= PANE_GONE_PROBES {
+                    if panes.is_gone() {
                         capture_lost = true;
                         break;
                     }
@@ -1827,11 +1803,10 @@ async fn handle_live_ws_inner(
                             .resize_settle_until_ms
                             .load(Ordering::Relaxed)
                             != 0;
-                    // A pane-zero stream covers the window only after a single-pane probe.
                     let grid_at = live_grid.as_ref().map(|ch| (lines, ch.output_generation()));
                     let unwritten = captured_at.is_some() && captured_at == grid_at;
                     let due = capture_due(
-                        pane_observed(output_rx.is_some() || unwritten, pane_count.0),
+                        panes.observed(output_rx.is_some() || unwritten),
                         dirty,
                         wake,
                     );
@@ -1848,15 +1823,11 @@ async fn handle_live_ws_inner(
                 };
                 let captured = idle_frame.is_none();
                 idle_cycle = !captured;
-                // Observed viewers consume their output generation before sampling;
-                // joining an older sample could hide that generation indefinitely.
-                let share_snapshot = snapshot_share_eligible(
-                    live_grid.is_some() || output_rx.is_some(),
-                    pane_count.0,
-                );
+                let share_snapshot =
+                    panes.snapshot_share_eligible(live_grid.is_some() || output_rx.is_some());
                 outcome = match (idle_frame, live_grid) {
                     (Some(frame), _) => CaptureOutcome::Frame(frame),
-                    (None, Some(ch)) if grid_transport_eligible(pane_count.0, lines) => {
+                    (None, Some(ch)) if panes.grid_eligible(lines) => {
                         grid_frame = true;
                         match tokio::task::spawn_blocking(move || {
                             let deadline = crate::tmux::TmuxCommandDeadline::new();
@@ -2299,7 +2270,7 @@ async fn handle_live_ws_inner(
                     #[cfg(unix)]
                     let announce = (
                         grid_frame,
-                        transport_reason(grid_frame, vt_pipe_owned, pane_count.0, lines),
+                        transport_reason(grid_frame, vt_pipe_owned, &panes, lines),
                     );
                     if announced_transport != Some(announce) {
                         announced_transport = Some(announce);
@@ -2393,7 +2364,7 @@ async fn handle_live_ws_inner(
 
             #[cfg(unix)]
             {
-                let observed = pane_observed(output_rx.is_some(), pane_count.0);
+                let observed = panes.observed(output_rx.is_some());
                 let idle_rx = output_rx.as_mut().filter(|_| observed && !dirty);
                 wake = tokio::select! {
                     biased;
@@ -2817,6 +2788,54 @@ enum PaneLookup {
     Unanswered,
 }
 
+#[cfg(unix)]
+#[derive(Default)]
+struct PaneProbeState {
+    last_answered_count: Option<u16>,
+    current_count: Option<u16>,
+    consecutive_gone: u32,
+}
+
+#[cfg(unix)]
+impl PaneProbeState {
+    /// Record the latest lookup and return whether it requires a fresh sample.
+    fn record(&mut self, lookup: &PaneLookup) -> bool {
+        self.consecutive_gone = if matches!(lookup, PaneLookup::Gone) {
+            self.consecutive_gone + 1
+        } else {
+            0
+        };
+        let count = match lookup {
+            PaneLookup::Found(probe) => Some(probe.count),
+            PaneLookup::Gone | PaneLookup::Unanswered => None,
+        };
+        let refresh = count.is_none() || self.current_count != count;
+        self.current_count = count;
+        // Missing replies invalidate coverage without demoting an established grid.
+        self.last_answered_count = count.or(self.last_answered_count);
+        refresh
+    }
+
+    fn is_gone(&self) -> bool {
+        self.consecutive_gone >= PANE_GONE_PROBES
+    }
+
+    fn grid_eligible(&self, window_lines: usize) -> bool {
+        self.last_answered_count == Some(1) && window_lines <= crate::tmux::vt::SCROLLBACK_LINES
+    }
+
+    /// A pane-zero stream covers the window only after a single-pane probe.
+    fn observed(&self, has_observer: bool) -> bool {
+        has_observer && self.current_count == Some(1)
+    }
+
+    /// With an observer, share only for known splits. Joining an older sample
+    /// could hide a consumed output signal for a fully observed viewer.
+    fn snapshot_share_eligible(&self, has_observer: bool) -> bool {
+        !has_observer || self.current_count.is_some_and(|count| count > 1)
+    }
+}
+
 /// `Gone` only when tmux answered that the session or its server does not exist.
 #[cfg(unix)]
 fn window_pane_lookup(tmux_name: &str) -> PaneLookup {
@@ -2935,19 +2954,6 @@ fn observer_may_retry(transport: LiveTransport, clipboard_forward: bool, vt_live
 #[cfg(unix)]
 fn observer_retry_due(may_retry: bool, missing: bool, since_last: Duration) -> bool {
     may_retry && missing && since_last >= OBSERVER_RETRY
-}
-
-/// The observer pipes pane 0 only, so only a single-pane window is skippable.
-#[cfg(unix)]
-fn pane_observed(has_observer: bool, pane_count: Option<u16>) -> bool {
-    has_observer && pane_count == Some(1)
-}
-
-/// A known split is not fully observed by a pane-zero stream. Unknown coverage
-/// still polls, but cannot join a capture predating a consumed output signal.
-#[cfg(unix)]
-fn snapshot_share_eligible(has_observer: bool, pane_count: Option<u16>) -> bool {
-    !has_observer || pane_count.is_some_and(|count| count > 1)
 }
 
 /// Capture interval for a viewer: the grid ceiling, the fast cadence for a
@@ -3107,6 +3113,37 @@ fn frame_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn transient_pane_probe_misses_keep_grid_and_require_refresh() {
+        let single = PaneLookup::Found(parse_pane_probe("0 %1 80 24 0").unwrap());
+        let mut panes = PaneProbeState::default();
+        assert!(panes.record(&single));
+        assert!(panes.grid_eligible(50));
+        assert!(!capture_due(panes.observed(true), false, Wake::Timeout));
+
+        for lookup in [
+            PaneLookup::Gone,
+            PaneLookup::Gone,
+            PaneLookup::Unanswered,
+            PaneLookup::Gone,
+        ] {
+            assert!(panes.record(&lookup));
+            assert!(!panes.is_gone());
+            assert!(panes.grid_eligible(50));
+            // Even after the forced refresh, unknown coverage cannot skip the next one.
+            assert!(capture_due(panes.observed(true), false, Wake::Timeout));
+            assert!(!panes.snapshot_share_eligible(true));
+        }
+        assert!(panes.record(&single));
+        assert!(!capture_due(panes.observed(true), false, Wake::Timeout));
+
+        for closes in [false, false, true] {
+            panes.record(&PaneLookup::Gone);
+            assert_eq!(panes.is_gone(), closes);
+        }
+    }
 
     #[cfg(unix)]
     #[test]
