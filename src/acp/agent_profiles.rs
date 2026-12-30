@@ -5,16 +5,15 @@ use aoe_daemon_client::{
     WIRE_VERSION,
 };
 use aoe_plugin_api::agent_integration::{
-    parse_tool_template, AgentToolPresentationDeclaration, AgentToolRole, ToolTemplateFormat,
-    ToolTemplatePart, TOOL_PRESENTATION_CHIPS_MAX, TOOL_PRESENTATION_CHIP_MAX,
-    TOOL_PRESENTATION_PRIMARY_MAX,
+    parse_tool_template, AgentStartupBannerDeclaration, AgentToolPresentationDeclaration,
+    AgentToolRole, ToolTemplateFormat, ToolTemplatePart, TOOL_PRESENTATION_CHIPS_MAX,
+    TOOL_PRESENTATION_CHIP_MAX, TOOL_PRESENTATION_PRIMARY_MAX,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use crate::acp::resolved_agent::Provenance;
-use crate::json_probe::JsonProbe;
 
 /// Option labels that ask for typed text, and the marker of the highlighted option.
 #[derive(Debug, Clone, Default)]
@@ -259,10 +258,10 @@ pub struct AgentProfile {
     /// When true, the agent implements the ACP subagents RFD, so aoe declares
     /// the client capability and each subagent arrives as a child session.
     pub supports_subagents: bool,
-    /// The agent expands `${VAR}` in MCP entries from its own environment, so aoe can pass
-    /// plugin credentials as references and keep the values off the command line. Verified
-    /// for `claude-agent-acp` only; other agents get no plugin entries.
-    pub expands_mcp_env_refs: bool,
+    /// How the agent takes a minted MCP credential from its own process environment, so aoe
+    /// can pass credentials by reference and keep the values off the command line. Verified
+    /// for `claude-agent-acp` and `omp acp`; other agents get no credentials.
+    pub mcp_env_refs: Option<crate::acp::mcp_rewrite::McpEnvRefs>,
     /// The adapter accepts `mcpServers` but never connects them, so withholding plugin
     /// entries loses nothing and needs no notice.
     pub ignores_mcp_servers: bool,
@@ -292,15 +291,14 @@ pub struct AgentProfile {
     pub use_agent_wording: bool,
     pub sign_in: Option<SignInWire>,
     pub startup_error_hints: Vec<StartupErrorHintWire>,
-    /// Daemon-side probe of the agent's fullscreen renderer setting. Never sent to clients.
-    pub fullscreen_probe: Option<JsonProbe>,
-    /// Case-insensitive regex the one-shot capture must match before banner lines are stripped.
-    pub oneshot_gate: Option<&'static str>,
-    /// Case-insensitive line regexes of the startup banner dropped from a one-shot capture.
-    pub oneshot_strip_patterns: &'static [&'static str],
+    /// The banner dropped from a terminal capture before auto-naming. Never sent to clients.
+    pub startup_banner: Option<AgentStartupBannerDeclaration>,
     /// Shortest silent-orphan grace, for an agent that can work for minutes without reporting
     /// anything. Zero leaves the configured grace alone. Never sent to clients.
     pub silent_orphan_grace_floor: Duration,
+    /// Tool updates carry `rawOutput.details.async`, the state of a background job the agent
+    /// holds `session/prompt` open for. Never sent to clients.
+    pub reports_background_jobs: bool,
     /// Core has reviewed the agent's mode taxonomy. Read only through
     /// [`SessionProfile::reviewed`], which also requires a trusted provenance.
     taxonomy_reviewed: bool,
@@ -337,13 +335,6 @@ impl AgentProfile {
         None
     }
 
-    /// Evaluate the fullscreen probe through `memo`, false without one.
-    pub fn probe_fullscreen(&self, memo: &crate::json_probe::Memo) -> bool {
-        self.fullscreen_probe
-            .as_ref()
-            .is_some_and(|probe| memo.matches(probe))
-    }
-
     /// True iff the agent surfaces session-start memory recall through
     /// the tool channel with the `_meta.claudeCode.toolName` namespace
     /// claude-agent-acp adopted in v0.37.0 (upstream).
@@ -354,7 +345,7 @@ impl AgentProfile {
     }
 }
 
-pub fn to_wire(profile: &AgentProfile, fullscreen: bool) -> AgentProfileWire {
+pub fn to_wire(profile: &AgentProfile) -> AgentProfileWire {
     let cards = &profile.card_aliases;
     let titles = &profile.special_titles;
     let execution = &profile.execution;
@@ -403,7 +394,6 @@ pub fn to_wire(profile: &AgentProfile, fullscreen: bool) -> AgentProfileWire {
                 selected: options.selected.clone(),
                 labels: options.labels.clone(),
             }),
-        fullscreen,
         use_agent_wording: profile.use_agent_wording,
         sign_in: profile.sign_in.clone(),
         startup_error_hints: profile.startup_error_hints.clone(),
@@ -461,7 +451,7 @@ impl AgentProfile {
             emits_heartbeat_keepalives: false,
             native_config_agent: None,
             supports_subagents: false,
-            expands_mcp_env_refs: false,
+            mcp_env_refs: None,
             ignores_mcp_servers: false,
             loads_native_mcp_servers: false,
             todos: false,
@@ -478,17 +468,17 @@ impl AgentProfile {
             use_agent_wording: true,
             sign_in: None,
             startup_error_hints: Vec::new(),
-            fullscreen_probe: None,
-            oneshot_gate: None,
-            oneshot_strip_patterns: &[],
+            startup_banner: None,
             silent_orphan_grace_floor: Duration::ZERO,
+            reports_background_jobs: false,
             taxonomy_reviewed: false,
         }
     }
 
-    /// A plugin's presentation fields. The other fields keep the base values, so a plugin never
-    /// inherits host-trust settings; [`client_profile`] adds the execution and fullscreen probe
-    /// the session runs with.
+    /// A plugin's presentation fields and startup banner, which is core's for `key` when it
+    /// declares none. The other fields keep the base values, so a plugin never inherits
+    /// host-trust settings; [`client_profile`] adds the execution the session
+    /// runs with.
     fn from_declaration(
         key: &str,
         decl: &aoe_plugin_api::agent_integration::AgentProfileDeclaration,
@@ -550,6 +540,10 @@ impl AgentProfile {
                     docs_url: hint.docs_url.clone(),
                 })
                 .collect(),
+            startup_banner: decl
+                .startup_banner
+                .clone()
+                .or_else(|| core_profile(key)?.startup_banner.clone()),
             ..Self::base()
         }
     }
@@ -580,7 +574,7 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
         p.execution.yolo_mode_id = Some("bypassPermissions".into());
         p.native_config_agent = Some("claude");
         p.supports_subagents = true;
-        p.expands_mcp_env_refs = true;
+        p.mcp_env_refs = Some(crate::acp::mcp_rewrite::McpEnvRefs::Braced);
         p.todos = true;
         p.skills = true;
         p.execution.legacy_mode_fallback = true;
@@ -685,11 +679,6 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
                 "tell Claude what to change",
             ]),
         });
-        p.fullscreen_probe = Some(JsonProbe {
-            path: ".claude/settings.json",
-            pointer: "/tui",
-            equals: "fullscreen",
-        });
         p.use_agent_wording = false;
         p.sign_in = Some(SignInWire {
             command: "claude auth login".into(),
@@ -707,8 +696,10 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
                 ),
             })
             .into();
-        p.oneshot_gate = Some("claude code");
-        p.oneshot_strip_patterns = CLAUDE_BANNER_PATTERNS;
+        p.startup_banner = Some(AgentStartupBannerDeclaration {
+            gate: Some("claude code".into()),
+            lines: strs(CLAUDE_BANNER_PATTERNS),
+        });
         // Some models send thinking only once it ends; the longest block timed took 444s (#7378).
         p.silent_orphan_grace_floor = Duration::from_secs(480);
         p.taxonomy_reviewed = true;
@@ -833,6 +824,12 @@ pub static OMP: CoreProfile = LazyLock::new(|| {
         p.key = "omp".into();
         p.execution.clear_aliases = strs(&["/new"]);
         p.native_config_agent = Some("omp");
+        // `omp acp` replaces a header or `env` value that is exactly an environment variable
+        // name with that variable's value; `Bearer ${NAME}` stays literal.
+        p.mcp_env_refs = Some(crate::acp::mcp_rewrite::McpEnvRefs::WholeValue);
+        // A model call can send nothing for a while; the longest timed took 201s (#8459).
+        p.silent_orphan_grace_floor = Duration::from_secs(300);
+        p.reports_background_jobs = true;
     })
 });
 
@@ -926,10 +923,7 @@ pub fn client_profile(
     let executed = resolve_session(agents, session, key);
     let resolved = resolve_for(registry, key, custom_agent_names(session));
     let mut profile = match resolved.source {
-        ProfileSource::Plugin => AgentProfile {
-            fullscreen_probe: executed.profile.fullscreen_probe,
-            ..(*resolved.profile).clone()
-        },
+        ProfileSource::Plugin => Arc::unwrap_or_clone(resolved.profile),
         ProfileSource::Core | ProfileSource::Default => executed.profile.clone(),
     };
     profile.execution = executed.execution;
@@ -1095,18 +1089,6 @@ pub fn resolve_for<'a>(
             source: ProfileSource::Default,
         },
     }
-}
-
-/// The wire form of [`client_profile`]. Every endpoint that serves `agent_profile` builds it here.
-pub fn wire_for(
-    registry: Arc<crate::plugin::PluginRegistry>,
-    agents: &crate::acp::AgentRegistry,
-    key: &str,
-    session: &crate::session::config::SessionConfig,
-    probes: &crate::json_probe::Memo,
-) -> AgentProfileWire {
-    let profile = client_profile(registry, agents, key, session);
-    to_wire(&profile, profile.probe_fullscreen(probes))
 }
 
 /// True when `text` is a clear or compact command of the client profile `wire`.
@@ -1294,14 +1276,13 @@ mod tests {
 
     #[test]
     fn agent_profile_wire_shape_is_versioned() {
-        const KEYS: [&str; 27] = [
+        const KEYS: [&str; 26] = [
             "card_aliases",
             "clear_aliases",
             "clear_requires_driven_reset",
             "compact_aliases",
             "emits_heartbeat_keepalives",
             "free_text_options",
-            "fullscreen",
             "key",
             "legacy_mode_fallback",
             "mcp_prefixes",
@@ -1340,7 +1321,7 @@ mod tests {
             "my-agent",
         ] {
             let profile = client(key, &session);
-            let value = serde_json::to_value(to_wire(&profile, false)).unwrap();
+            let value = serde_json::to_value(to_wire(&profile)).unwrap();
             let mut keys: Vec<&str> = value
                 .as_object()
                 .unwrap()
@@ -1349,12 +1330,11 @@ mod tests {
                 .collect();
             keys.sort_unstable();
             // Changing the shape needs a WIRE_VERSION bump and a new `v` here.
-            assert_eq!(value["v"], 2, "{key}");
+            assert_eq!(value["v"], 3, "{key}");
             assert_eq!(keys, KEYS, "{key}");
         }
-        let claude = serde_json::to_value(to_wire(&CLAUDE, true)).unwrap();
+        let claude = serde_json::to_value(to_wire(&CLAUDE)).unwrap();
         assert_eq!(claude["clear_aliases"], serde_json::json!(["/clear"]));
-        assert_eq!(claude["fullscreen"], true);
         assert!(claude["memory_path_regex"].is_string());
         assert_eq!(claude["memory_path_bounded"], false);
         assert_eq!(
@@ -1371,7 +1351,7 @@ mod tests {
                 ],
             })
         );
-        let plain = serde_json::to_value(to_wire(&DEFAULT, false)).unwrap();
+        let plain = serde_json::to_value(to_wire(&DEFAULT)).unwrap();
         assert!(plain["free_text_options"].is_null());
         let custom = client("my-agent", &session);
         assert_eq!(custom.execution.clear_aliases, ["/new"]);
@@ -1457,7 +1437,7 @@ mod tests {
             ("unknown", plain(&[], false, &[], json!({}))),
         ];
         for (key, expected) in cases {
-            let wire = serde_json::to_value(to_wire(resolve(key), false)).unwrap();
+            let wire = serde_json::to_value(to_wire(resolve(key))).unwrap();
             for (field, want) in expected.as_object().unwrap() {
                 assert_eq!(&wire[field], want, "{key}.{field}");
             }

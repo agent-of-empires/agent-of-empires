@@ -99,6 +99,7 @@ test("a dialog longer than the space left keeps the focused field and its button
           disabled: [],
           conflicts: [],
           driftPaused: false,
+          nativeStore: "/h/.claude.json",
         },
       }),
   );

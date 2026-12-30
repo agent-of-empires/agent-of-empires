@@ -3373,7 +3373,7 @@ fn replaced_launch_fields(
     default_command: &str,
     body: &crate::daemon::RestartSessionBody,
     outgoing_launch: crate::session::capture::PreviousLaunch<'_>,
-    declared: &crate::session::capture::DeclaredOptions,
+    declared: &crate::session::capture::StartupTurnOptions,
 ) -> ReplacedLaunch {
     if body.command_override.is_none() && body.extra_args.is_none() {
         return ReplacedLaunch::default();
@@ -3983,6 +3983,8 @@ struct StructuredRestartLaunch {
     /// A limit rejecting this launch is the target account's: it comes back on the error and
     /// parks nothing.
     defers_rate_limit: bool,
+    /// A restart the user asked for may begin a new conversation.
+    user_requested: bool,
 }
 
 /// Without auto-resume a terminal launch starts a fresh conversation and still reports success,
@@ -4051,6 +4053,7 @@ async fn finish_structured_restart(
             admission,
             reason: _,
             defers_rate_limit,
+            user_requested,
         } = launch;
         // Read before the spawn: the new worker's session assignment retires the park.
         let resumes_rate_limit = if account_swap {
@@ -4171,6 +4174,7 @@ async fn finish_structured_restart(
             generation,
             namespace: Some(state.profile_namespace.clone()),
         });
+        request.minted_host_env = Some(started.minted_host_env());
         if defers_rate_limit {
             reservation.lease().defer_rate_limit_rejection();
         }
@@ -4178,6 +4182,9 @@ async fn finish_structured_restart(
         drop(guard);
         drop(submission);
         drop(namespace);
+        if user_requested {
+            crate::acp::mcp_stamp::McpStamp::release_reload(id);
+        }
         let spawned = state
             .acp_supervisor
             .spawn_inner(request, reservation)
@@ -4413,7 +4420,7 @@ pub(super) async fn failover_account_swap_with(
     after_restart: impl std::future::Future<Output = ()>,
 ) -> Result<(), FailoverError> {
     let claim = Arc::new(FailoverClaim::default());
-    let response = prepare_agent_session_inner(
+    let response = Box::pin(prepare_agent_session_inner(
         state.clone(),
         id.to_owned(),
         Ok(None),
@@ -4431,7 +4438,7 @@ pub(super) async fn failover_account_swap_with(
         },
         Some(claim.clone()),
         None,
-    )
+    ))
     .await;
     after_restart.await;
     let status = response.status();
@@ -4564,7 +4571,7 @@ pub(crate) async fn recovery_restart(
     id: String,
     expected_generation: u64,
 ) -> axum::response::Response {
-    prepare_agent_session_inner(
+    Box::pin(prepare_agent_session_inner(
         state,
         id,
         Ok(None),
@@ -4578,7 +4585,7 @@ pub(crate) async fn recovery_restart(
         RestartOrigin::StartupRecovery,
         None,
         None,
-    )
+    ))
     .await
 }
 
@@ -5222,13 +5229,12 @@ async fn prepare_agent_session_inner(
             // and changes only flags (`--model haiku 'fix it'` to `--model sonnet 'fix it'`)
             // supplies nothing new: the relaunch still drops the turn it already delivered. The
             // launches are compared whole, so moving that turn between the two fields is not a
-            // replacement either. Only an OMP launch reads a positional word as a turn, so only
-            // it records one: another agent's option values are not startup turns.
-            if probe.launches_omp_argv() {
+            // replacement either. Only a launch whose agent declares startup turns reads a
+            // positional word as one: another agent's option values are not startup turns.
+            if let Some(declared) = probe.startup_turns() {
                 let outgoing_command = outgoing.get_tool_command();
                 let default_command = outgoing.get_default_tool_command();
-                let declared = probe.declared_options();
-                let outgoing_declared = outgoing.declared_options();
+                let outgoing_declared = outgoing.startup_turns().unwrap_or_default();
                 let outgoing_launch = match &outgoing.launched_startup_turns {
                     Some(turns) => crate::session::capture::PreviousLaunch::Recorded(turns),
                     None => crate::session::capture::PreviousLaunch::Declared(&outgoing_declared),
@@ -5654,6 +5660,7 @@ async fn prepare_agent_session_inner(
                     admission: carry.3,
                     reason,
                     defers_rate_limit: failover_claim.is_some(),
+                    user_requested: matches!(restart_origin, RestartOrigin::Explicit),
                 },
             )
             .await;
@@ -5949,6 +5956,14 @@ async fn prepare_agent_session_inner(
                 crate::server::api::api_error_with_code_header(
                     ApiErrorCode::StartFailed,
                     carry_failure_message(&state, &id).await,
+                )
+            } else if let Some(refusal) =
+                error.downcast_ref::<crate::session::conversation_carry::ForkCopyRefusal>()
+            {
+                tracing::warn!(target: "http.api.sessions", session = %id, error = %format_args!("{error:#}"), "could not copy the forked conversation");
+                crate::server::api::api_error_with_code_header(
+                    ApiErrorCode::StartFailed,
+                    refusal.to_string(),
                 )
             } else if error.is::<crate::session::NativeStoreUnavailable>()
                 || error.is::<crate::session::LaunchFinalizationPending>()

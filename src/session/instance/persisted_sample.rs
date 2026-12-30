@@ -163,6 +163,7 @@ pub(crate) fn instance() -> Value {
         "attachment_roots": [
             {"checkout": "/w", "path": "app", "admin": "/repo/.git/worktrees/w", "numbers": [1]}
         ],
+        "created_from": "dashboard",
         "unused_reset_at": when,
         "account_pinned": true,
         "pending_initial_turn": {

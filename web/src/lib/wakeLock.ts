@@ -1,7 +1,7 @@
-// Holds the screen on while voice mode runs. The platform drops a wake lock
+// Holds the screen on while a recording runs. The platform drops a wake lock
 // whenever the page hides, so it is taken again on the way back. A browser
-// without the API, or one that refuses the request, is not an error: the loop
-// works, the screen just sleeps on its own timeout.
+// without the API, or one that refuses the request, is not an error: the
+// recording works, the screen just sleeps on its own timeout.
 
 interface WakeLockSentinelLike {
   readonly released: boolean;

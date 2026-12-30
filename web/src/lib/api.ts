@@ -34,7 +34,12 @@ import type {
   SuggestionPresetEntry,
   SuggestionsSnapshot,
 } from "./types";
-import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
+import {
+  PROMPT_ORIGIN_HEADERS,
+  type AcpAttachment,
+  type ConfigOptionDescriptor,
+  type PromptAttachmentInput,
+} from "./acpTypes";
 import type { FreeTextOptions } from "./agentProfile";
 import type { LivePaneControl } from "./liveControl";
 import { homeShellClosed, homeShellPane, rememberHomeShell } from "./homeShells";
@@ -1120,6 +1125,12 @@ export interface PluginAgentLaunch {
     hook_disabling?: string[];
     hook_disabling_unless?: { option: string; contains: string }[];
   };
+  startup_turns?: {
+    value_options?: string[];
+    optional_value_options?: string[];
+    switches?: string[];
+  };
+  fork?: { args: string };
   yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
   container_env?: Record<string, string>;
   /** Environment the launch adds on the host and in a sandbox, templated over
@@ -1164,6 +1175,7 @@ export interface PluginAgentProfile {
   use_agent_wording?: boolean | null;
   sign_in?: { command: string; api_key_env: string; sandbox_command?: string | null } | null;
   startup_error_hints?: { match: string; title: string; body: string; docs_url?: string | null }[];
+  startup_banner?: { gate?: string | null; lines: string[] } | null;
 }
 
 export interface PluginAcpDeclaration {
@@ -1179,6 +1191,7 @@ export interface PluginAcpDeclaration {
     binary?: { assets: Record<string, string>; digests: "sha256_asset" | "release_api" };
   };
   adapter_args?: string[];
+  structured_fork?: boolean;
   env?: { allowlist?: string[]; host_only?: string[]; defaults?: Record<string, string> };
   compat?: { expected_agent_name?: string; min_version?: string; capability_min_versions?: Record<string, string> };
   profile?: { modes?: { id: string; approval_class: string }[]; initial_mode?: string };
@@ -1489,6 +1502,10 @@ export interface PluginPage {
   capabilities: string[];
   /** The page takes the `?link=` value of its dashboard URL over the bridge. Absent on older daemons. */
   deep_link?: boolean;
+  /** The page's plugin answers the command palette's search. Absent on older daemons. */
+  search?: boolean;
+  /** The worker that answers it now, which another start names differently. Absent while none can. */
+  search_worker?: string;
   /** Where a wide screen lists the page. Absent on older daemons, which list every page in the header. */
   placement?: "header" | "sidebar";
   /** The page's `openSession` opens a split view with that session. Absent on older daemons. */
@@ -1499,6 +1516,30 @@ export interface PluginPage {
   hidden?: boolean;
   /** Changes when an update replaces the page's file. Absent on older daemons, or when the file can't be read. */
   revision?: string | null;
+}
+
+/** What a page's plugin found, best first; the Daemon has checked and cut it. */
+export interface PluginSearchResults {
+  /** How many the plugin has, which can be more than `results`. */
+  total: number;
+  results: {
+    title: string;
+    /** The page's `?link=` value. */
+    link: string;
+    detail?: string;
+    meta?: string;
+    status?: { text: string; tone?: PluginUiTone; icon?: string };
+    at?: string;
+  }[];
+}
+
+/** Null when the plugin gave no answer. */
+export function searchPluginPage(
+  pageUrl: string,
+  query: string,
+  signal?: AbortSignal,
+): Promise<PluginSearchResults | null> {
+  return fetchJson<PluginSearchResults>(`${pageUrl}/search?q=${encodeURIComponent(query)}`, { signal });
 }
 
 export interface PluginUiState {
@@ -2571,7 +2612,7 @@ export async function enqueueServerPrompt(
         name: a.name,
       })),
     },
-    { "X-Aoe-Prompt-Origin": "dashboard" },
+    PROMPT_ORIGIN_HEADERS,
   );
   request.signal = signal;
   return queueWrite<ServerQueuedPrompt | { id: string; delivered?: true; cleared?: true; delivery_unknown?: true }>(
@@ -3214,7 +3255,7 @@ export async function createSession(body: CreateSessionRequest): Promise<{
   failure?: CreateFailure;
 }> {
   try {
-    const res = await fetch("/api/sessions", jsonInit("POST", body));
+    const res = await fetch("/api/sessions", jsonInit("POST", body, PROMPT_ORIGIN_HEADERS));
     if (res.status === 409 && res.headers.get("aoe-error-code") === "creation_trust_changed") {
       return {
         ok: false,
@@ -3431,6 +3472,8 @@ export interface NewDeviceCode {
   id: string;
   code: string;
   address: string;
+  /** What the QR code holds. */
+  link: string;
   /** Null from a Daemon built without the dashboard. */
   qr_svg: string | null;
   expires_in_secs: number;
@@ -4254,7 +4297,12 @@ export interface McpServerView {
   loginAction?: McpLoginAction;
   loginSupport?: "required" | "not_required" | "unknown";
   loginSupportReason?: string;
+  /** On a kept server: what the global mcp.json holds under this name. */
+  globalEntry?: McpGlobalEntry | null;
 }
+
+/** Keeping a server is refused unless the global entry is absent or `same`. */
+export type McpGlobalEntry = "same" | "differs" | "bundle";
 
 export type McpLoginAction = "log_in" | "log_in_again" | "check_login" | "none";
 
@@ -4264,6 +4312,9 @@ export interface McpConflictView {
   previous: string;
   current: string;
   fingerprint: string;
+  /** `global`, `profile:<name>` or `project-local` when that layer, not the native file, supplies this name. */
+  shadowedBy?: string | null;
+  globalEntry?: McpGlobalEntry | null;
 }
 
 export interface McpServersResponse {
@@ -4274,6 +4325,8 @@ export interface McpServersResponse {
   disabled: McpServerView[];
   conflicts: McpConflictView[];
   driftPaused: boolean;
+  /** The native config file the drift is about; keep, drop and resolve send it back. */
+  nativeStore: string;
 }
 
 export function fetchMcpServers(agent?: string, refresh: boolean | string = false): Promise<McpServersResponse | null> {
@@ -4286,30 +4339,49 @@ export function fetchMcpServers(agent?: string, refresh: boolean | string = fals
   return fetchJson<McpServersResponse>(`/api/mcp/servers${q}`);
 }
 
-export type McpResolveResult = "applied" | "stale" | "error";
+/** A refusal the Daemon explains in a sentence for the user. */
+export interface McpRefusal {
+  refused: string;
+}
 
-export async function resolveMcpConflict(
-  name: string,
-  agent: string,
-  winner: "aoe" | "native",
-  fingerprint: string,
-): Promise<McpResolveResult> {
-  const url = mcpPath(name, "resolve");
+/** `elevation`: the passphrase prompt is up and nothing was changed. */
+async function mcpRefusal(res: Response): Promise<McpRefusal | "elevation" | null> {
+  const code = res.headers.get("AoE-Error-Code");
+  if (code === "elevation_required") return "elevation";
+  if (code !== "mcp_server_exists" && code !== "mcp_choice_not_recorded") return null;
+  const body = (await res.json()) as { message: string };
+  return { refused: body.message };
+}
+
+export type McpResolveResult = "applied" | "stale" | "error" | "elevation" | McpRefusal;
+
+/** Resolve, keep and drop answer alike: a 409 without a code means the list is out of date. */
+async function mcpDriftAction(url: string, body: unknown): Promise<McpResolveResult> {
   try {
-    const res = await fetch(url, jsonInit("POST", { agent, winner, fingerprint }));
+    const res = await fetch(url, jsonInit("POST", body));
     if (res.ok) return "applied";
-    return res.status === 409 ? "stale" : "error";
+    return (await mcpRefusal(res)) ?? (res.status === 409 ? "stale" : "error");
   } catch {
     return "error";
   }
 }
 
-export async function keepMcpServer(name: string, agent: string): Promise<boolean> {
-  return fetchOk(mcpPath(name, "keep"), jsonInit("POST", { agent }));
+export function resolveMcpConflict(
+  name: string,
+  agent: string,
+  store: string,
+  winner: "aoe" | "native",
+  fingerprint: string,
+): Promise<McpResolveResult> {
+  return mcpDriftAction(mcpPath(name, "resolve"), { agent, store, winner, fingerprint });
 }
 
-export async function dropMcpServer(name: string, agent: string): Promise<boolean> {
-  return fetchOk(mcpPath(name, "drop"), jsonInit("POST", { agent }));
+export function keepMcpServer(name: string, agent: string, store: string): Promise<McpResolveResult> {
+  return mcpDriftAction(mcpPath(name, "keep"), { agent, store });
+}
+
+export function dropMcpServer(name: string, agent: string, store: string): Promise<McpResolveResult> {
+  return mcpDriftAction(mcpPath(name, "drop"), { agent, store });
 }
 
 /** `value` omitted keeps the stored secret on edit. */

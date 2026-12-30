@@ -13,6 +13,7 @@ pub mod status_rules;
 mod terminal_session;
 #[cfg(any(test, debug_assertions))]
 pub mod test_helpers;
+pub mod theme_background;
 pub mod tool_retirement;
 mod tool_session;
 pub mod utils;
@@ -248,17 +249,19 @@ fn tmux_client_cwd() -> Option<PathBuf> {
 /// `Command::new("tmux")` would fall back to the default socket and split state
 /// across two servers.
 pub fn tmux_command() -> Command {
+    match tmux_socket() {
+        Some(TmuxSocket::Path(path)) => tmux_client_command(Some(("-S", path.as_os_str()))),
+        Some(TmuxSocket::Name(name)) => tmux_client_command(Some(("-L", name.as_ref()))),
+        None => tmux_client_command(None),
+    }
+}
+
+fn tmux_client_command(socket: Option<(&str, &std::ffi::OsStr)>) -> Command {
     #[cfg(any(test, debug_assertions))]
     fork_probe::record();
     let mut cmd = Command::new("tmux");
-    match tmux_socket() {
-        Some(TmuxSocket::Path(path)) => {
-            cmd.arg("-S").arg(path);
-        }
-        Some(TmuxSocket::Name(name)) => {
-            cmd.arg("-L").arg(name);
-        }
-        None => {}
+    if let Some((flag, value)) = socket {
+        cmd.arg(flag).arg(value);
     }
     if let Some(cwd) = tmux_client_cwd() {
         cmd.current_dir(cwd);
@@ -784,17 +787,20 @@ pub fn any_owned_live_pane<'a>(
     session_id: &str,
     pane_dead: impl Fn(&str) -> bool,
 ) -> bool {
-    let suffix = id_suffix(session_id);
-    live.into_iter().any(|name| {
-        name.starts_with(SESSION_PREFIX)
-            && name.rsplit_once(&suffix).is_some_and(|(_, tail)| {
+    live.into_iter()
+        .any(|name| is_owned_name(name, session_id) && !pane_dead(name))
+}
+
+fn is_owned_name(name: &str, session_id: &str) -> bool {
+    name.starts_with(SESSION_PREFIX)
+        && name
+            .rsplit_once(&id_suffix(session_id))
+            .is_some_and(|(_, tail)| {
                 tail.is_empty()
                     || tail.strip_prefix("_t").is_some_and(|index| {
                         !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
                     })
             })
-            && !pane_dead(name)
-    })
 }
 
 /// [`any_owned_live_pane`] restricted to the agent's own session, so a paired
@@ -2051,7 +2057,11 @@ fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
         let Some((pane_start_command, pane_pid)) = rest.rsplit_once(FIELD_SEP) else {
             continue;
         };
-        let pane_pid = pane_pid.trim().parse().ok();
+        let pane_pid = pane_pid
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&pid| pid > 0 && i32::try_from(pid).is_ok());
         if !session_name.starts_with(SESSION_PREFIX) {
             continue;
         }
@@ -2236,7 +2246,8 @@ impl SessionCacheGuard {
         }
     }
 
-    /// Pin names with a fresh timestamp; the cache TTL still applies.
+    /// Pin names in a snapshot that never expires: the guard blocks refreshes, so past
+    /// `CACHE_TTL` a slow test would read its own live session as unreachable.
     pub fn force_present(&self, names: &[&str]) {
         if let Ok(mut cache) = SESSION_CACHE.write() {
             cache.data = Some(
@@ -2245,7 +2256,7 @@ impl SessionCacheGuard {
                     .map(|n| (n.to_string(), LiveSession::unmarked()))
                     .collect(),
             );
-            cache.time = Some(Instant::now());
+            cache.time = Some(Instant::now() + Duration::from_secs(3600));
             cache.outcome = SessionCacheRefresh::Populated;
         }
     }
@@ -6565,6 +6576,34 @@ exit 1
     }
 
     #[test]
+    fn test_parse_pane_metadata_drops_zero_and_out_of_range_pane_pid() {
+        let valid_max = i32::MAX as u32;
+        let overflow = valid_max + 1;
+        let output = format!(
+            "{P}empty_abc12345|$42|%42||0|0|0|190|52|claude|claude|0\n\
+             {P}overflow_def67890|$43|%43||0|0|0|190|52|claude|claude|{overflow}\n\
+             {P}max_ghi11111|$44|%44||0|0|0|190|52|claude|claude|{valid_max}\n"
+        );
+        let map = parse_pane_metadata(&output);
+
+        let empty = map.get(&format!("{P}empty_abc12345")).unwrap();
+        assert_eq!(empty.pane_pid, None);
+        assert_eq!(empty.session_id, "$42");
+        assert_eq!(empty.pane_id, "%42");
+        assert_eq!(empty.pane_current_command.as_deref(), Some("claude"));
+        assert_eq!(empty.window_size, Some((190, 52)));
+
+        assert_eq!(
+            map.get(&format!("{P}overflow_def67890")).unwrap().pane_pid,
+            None
+        );
+        assert_eq!(
+            map.get(&format!("{P}max_ghi11111")).unwrap().pane_pid,
+            Some(valid_max)
+        );
+    }
+
+    #[test]
     fn test_parse_pane_metadata_multiple_sessions() {
         let output = format!(
             "{P}proj_a_abc12345|$42|%42||0|0|0|190|52|claude|claude|4242\n{P}proj_b_def67890|$42|%42||0|0|0|190|52|opencode|opencode|4242\n{P}proj_c_ghi11111|$42|%42||0|0|1|190|52|bash|bash|4242\n"
@@ -6693,8 +6732,6 @@ exit 1
             .expect("tmux new-session");
         assert!(created.status.success());
 
-        // No fork between forcing the snapshot and reading it, so the TTL
-        // cannot expire out from under the assertions.
         guard.force_present(&[]);
         assert!(
             !session_exists_for_display(session.name()),

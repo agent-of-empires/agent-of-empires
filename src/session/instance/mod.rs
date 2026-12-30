@@ -110,8 +110,8 @@ pub use resume::{
 };
 pub use resume::{LaunchIndeterminateCause, ManagedResumeCause};
 pub use sid_persist::{
-    persist_session_to_storage, persist_session_with_storage, CaptureCommit, SidPersistOutcome,
-    SidWrite,
+    persist_session_guarded, persist_session_to_storage, persist_session_with_storage,
+    CaptureCommit, SidPersistOutcome, SidWrite,
 };
 pub use start::{LaunchSidOutcome, StartOutcome};
 pub use status::PassiveStatusPatch;
@@ -931,6 +931,13 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_plugin: Option<String>,
 
+    /// The client that created this session. Its launches start with that client's theme.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::daemon::PromptOrigin::is_unknown"
+    )]
+    pub created_from: crate::daemon::PromptOrigin,
+
     /// Create-idempotency record for a plugin-created session, persisted
     /// atomically with the row itself (same `Storage::update`). Scoped to
     /// `created_by_plugin`; retention equals the lifetime of this session
@@ -1381,6 +1388,9 @@ pub struct Instance {
     pi_extension_launched: bool,
     #[serde(skip)]
     pub identity_publisher_launched: bool,
+    /// The routed store the last host hook approval check compared.
+    #[serde(skip)]
+    checked_hook_root: Option<std::path::PathBuf>,
     /// Absolute transcript path this Pi pane last published. Pi indexes
     /// sessions by their starting cwd, so this is what resumes a conversation
     /// whose managed worktree has since moved; the id alone would resolve to

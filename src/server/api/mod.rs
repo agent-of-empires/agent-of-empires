@@ -42,8 +42,9 @@ pub use acp::{
     acp_disable, acp_enable, acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments,
     acp_replay, acp_set_config_option, acp_set_mode, acp_task_output, acp_terminal_check,
     acp_worker_log, agent_install_info, apply_quickstart, get_option_catalog, install_agent,
-    list_acp_agents, list_importable_sessions, resolve_approval, resolve_elicitation, restart_acp,
-    shutdown_acp, spawn_acp, stop_acp_worker, switch_acp_agent, switch_acp_provider,
+    list_acp_agents, list_acp_launches, list_importable_sessions, resolve_approval,
+    resolve_elicitation, restart_acp, shutdown_acp, spawn_acp, stop_acp_worker, switch_acp_agent,
+    switch_acp_provider,
 };
 pub(crate) use acp::{
     admit_startup_error, publish_startup_error_if_current,
@@ -65,6 +66,8 @@ pub use groups::{collapse_group, create_group, delete_group, hide_group, move_gr
 pub use home_terminal::{close_home_terminal, list_home_terminals, open_home_terminal};
 pub use log_level::{get_log_level, patch_log_level};
 pub use logs::get_logs;
+#[cfg(test)]
+pub(crate) use mcp::run_write;
 pub use mcp::{
     create_mcp_server, delete_mcp_server, drop_mcp_server, edit_mcp_server, get_mcp_servers,
     get_mcp_toggles, keep_mcp_server, put_mcp_toggle, resolve_mcp_conflict,
@@ -80,8 +83,8 @@ pub use plugins::{
     invoke_plugin_provider_call, list_plugins, mint_plugin_page_ticket, open_plugin_page_terminal,
     plugin_commands, plugin_details, plugin_discover, plugin_job_status, plugin_pane,
     plugin_sessions, plugin_ui_state, plugin_update_preview, plugin_updates,
-    preview_plugin_install, restart_plugin_worker, serve_plugin_icon, serve_plugin_page,
-    set_plugin_enabled, start_plugin_install, start_plugin_uninstall,
+    preview_plugin_install, restart_plugin_worker, search_plugin_page, serve_plugin_icon,
+    serve_plugin_page, set_plugin_enabled, start_plugin_install, start_plugin_uninstall,
 };
 pub use projects::{create_project, delete_project, list_projects, update_project};
 pub use replaced_binary::{report_replaced_binary, restart_daemon};
@@ -114,11 +117,11 @@ pub use sessions::{
     send_message, serve_session_artifact, session_account_targets, session_diff_file,
     session_diff_file_raw, session_diff_files, session_file, session_file_raw, session_surfaces,
     set_resume_target, set_session_diff_base, set_worktree_name, start_session, stop_auxiliary,
-    stop_session, stop_terminal_session, summarize_session, touch_session_access, trash_session,
-    update_session_archive, update_session_diff_base, update_session_group, update_session_hidden,
-    update_session_ignored, update_session_mcp_access, update_session_notifications,
-    update_session_pin, update_session_snooze, update_session_unread, update_sidebar_view,
-    update_workspace_ordering, OutputQuery, SendMessageRequest,
+    stop_session, stop_terminal_session, summarize_session, terminal_attach_target,
+    touch_session_access, trash_session, update_session_archive, update_session_diff_base,
+    update_session_group, update_session_hidden, update_session_ignored, update_session_mcp_access,
+    update_session_notifications, update_session_pin, update_session_snooze, update_session_unread,
+    update_sidebar_view, update_workspace_ordering, OutputQuery, SendMessageRequest,
 };
 pub(crate) use sessions::{
     lifecycle_rejection, persist_session_update, purge_expired_trash, reconcile_trashed_worktrees,
@@ -832,12 +835,7 @@ mod tests {
         (
             "push.rs",
             include_str!("../push.rs"),
-            &[
-                "push::action",
-                "push::subscribe",
-                "push::test",
-                "push::unsubscribe",
-            ],
+            &["push::action", "push::subscribe", "push::test"],
         ),
         (
             "telemetry.rs",
@@ -990,6 +988,12 @@ mod tests {
             "/api/sessions/worktree-cleanup/plan",
             "api::plan_worktree_cleanup",
             "Preview reads Session rows and checkouts; read-only Daemons cannot issue an applicable plan.",
+        ),
+        (
+            "POST",
+            "/api/push/unsubscribe",
+            "push::unsubscribe",
+            "Only ends notifications to the caller's own device.",
         ),
         (
             "POST",
@@ -2047,7 +2051,6 @@ mod tests {
             ("PATCH", "/api/app-state/web-ui-state"),
             ("PATCH", "/api/theme"),
             ("POST", "/api/push/subscribe"),
-            ("POST", "/api/push/unsubscribe"),
             ("POST", "/api/push/test"),
             ("PATCH", "/api/log-level"),
             ("POST", "/api/telemetry/consent"),
@@ -2652,12 +2655,18 @@ mod tests {
                 |state| {
                     async move {
                         let body = serde_json::from_value(serde_json::json!({
-                            "agent": "claude", "winner": "aoe", "fingerprint": "f",
+                            "agent": "claude", "store": "s", "winner": "aoe", "fingerprint": "f",
                         }))
                         .unwrap();
-                        mcp::resolve_mcp_conflict(State(state), Path("srv".into()), Ok(Json(body)))
-                            .await
-                            .into_response()
+                        mcp::resolve_mcp_conflict(
+                            State(state),
+                            Path("srv".into()),
+                            None,
+                            None,
+                            Ok(Json(body)),
+                        )
+                        .await
+                        .into_response()
                     }
                     .boxed()
                 },

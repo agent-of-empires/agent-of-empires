@@ -405,32 +405,29 @@ pub(super) fn build_resume_flags(
     }
 }
 
-/// Build the launch flags for a one-shot terminal fork. Returns the empty string for an unforkable
-/// agent, an invalid id, or an agent whose store mints the child over its own API (mirroring
+/// Build `agent`'s launch flags for a one-shot terminal fork. Returns the empty string for an
+/// unforkable agent, an invalid id, or an agent whose store mints the child over its own API (mirroring
 /// `build_resume_flags`'s fail-closed contract).
 pub(super) fn build_fork_flags(
-    tool: &str,
+    agent: &crate::agents::AgentDef<'_>,
     parent_id: &str,
     child_id: &str,
     generation: crate::agents::AgentGeneration,
 ) -> String {
-    use crate::agents::{native_definition, ForkStrategy};
+    use crate::agents::ForkStrategy;
 
     if !is_valid_session_id(parent_id) || !is_valid_session_id(child_id) {
         tracing::warn!(target: "session.store",
             "Refusing to build fork flags: invalid id (parent={parent_id:?} child={child_id:?})");
         return String::new();
     }
-    let Some(agent) = native_definition(tool) else {
-        return String::new();
-    };
     let Some(strategy) = agent.fork_strategy.resolve(generation) else {
         return String::new();
     };
     match strategy {
-        ForkStrategy::ClaudeFork => {
-            format!("--resume {parent_id} --fork-session --session-id {child_id}")
-        }
+        ForkStrategy::Template(args) => args
+            .replace("{parent}", parent_id)
+            .replace("{child}", child_id),
         ForkStrategy::PiFork => format!("--fork {parent_id} --session-id {child_id}"),
         ForkStrategy::CodexFork => {
             // Codex mints its own forked id; child_id is unused. The subcommand
@@ -449,7 +446,6 @@ pub(super) fn build_fork_flags(
                 _ => String::new(),
             }
         }
-        ForkStrategy::ValueFlag(fork_flag) => format!("{fork_flag} {parent_id}"),
         ForkStrategy::ServeFork
         | ForkStrategy::EitherGeneration { .. }
         | ForkStrategy::Unsupported => String::new(),
@@ -838,15 +834,12 @@ fn wrap_native_container_command(
     ))
 }
 
-fn declared_options_of(
+fn startup_turns_of(
     agent: &crate::agents::AgentDef<'_>,
-) -> crate::session::capture::DeclaredOptions {
-    let owned = |list: &[&str]| list.iter().map(|flag| (*flag).to_owned()).collect();
-    let argv = agent.managed_argv_table();
-    crate::session::capture::DeclaredOptions {
-        switches: owned(argv.switches),
-        value_options: owned(argv.value_options),
-    }
+) -> Option<crate::session::capture::StartupTurnOptions> {
+    agent
+        .startup_turns
+        .map(crate::session::capture::StartupTurnOptions::from)
 }
 
 impl Instance {
@@ -1238,7 +1231,7 @@ impl Instance {
             let mut handoff_prior = None;
             let (execution, unpinned) = self.resolve_launch_routing().map_err(refuse)?;
             if let Some(execution) = execution.as_ref() {
-                handoff_prior = self.hand_off_prime_fork_parent(execution)?;
+                handoff_prior = self.hand_off_fork_parent(execution)?;
                 if validate_target {
                     self.validate_conversation_target(
                         &execution.binding,
@@ -1434,19 +1427,17 @@ impl Instance {
             .map(use_agent)
     }
 
-    /// The options this launch's agent declares, which the OMP relaunch classifier must not
-    /// guess about: a switch takes no value, a value option takes the next word.
-    pub fn declared_options(&self) -> crate::session::capture::DeclaredOptions {
-        self.effective_agent(declared_options_of)
-            .unwrap_or_default()
+    /// The options this launch's agent declares for its startup turns, which the relaunch
+    /// classifier must not guess about: a switch takes no value, a value option takes the
+    /// next word.
+    pub fn startup_turns(&self) -> Option<crate::session::capture::StartupTurnOptions> {
+        self.effective_agent(startup_turns_of).flatten()
     }
 
-    /// Whether this launch follows OMP's argv contract, keyed on its argv grammar. Only
-    /// such a launch reads a positional word as a turn, so only it strips one or owes a
-    /// replacement.
-    pub fn launches_omp_argv(&self) -> bool {
-        self.effective_agent(super::execution::follows_omp_argv_contract)
-            .unwrap_or(false)
+    /// Whether this launch's agent reads a positional word as a startup turn. Only such a
+    /// launch strips one or owes a replacement.
+    pub fn declares_startup_turns(&self) -> bool {
+        self.startup_turns().is_some()
     }
 
     /// The stored command with a positional startup prompt removed, for a relaunch that
@@ -1460,16 +1451,14 @@ impl Instance {
             return supplied;
         }
         let stripped = self.effective_agent(|agent| {
-            super::execution::follows_omp_argv_contract(agent)
-                .then(|| {
-                    crate::session::capture::strip_startup_prompt(
-                        &supplied,
-                        agent.binary,
-                        self.command_delivered_turns.as_deref(),
-                        &declared_options_of(agent),
-                    )
-                })
-                .flatten()
+            agent.startup_turns.and_then(|turns| {
+                crate::session::capture::strip_startup_prompt(
+                    &supplied,
+                    agent.binary,
+                    self.command_delivered_turns.as_deref(),
+                    &crate::session::capture::StartupTurnOptions::from(turns),
+                )
+            })
         });
         stripped.flatten().unwrap_or(supplied)
     }
@@ -1500,13 +1489,13 @@ impl Instance {
     /// conversation that already received it. With `extra_args_delivered_turns` set, only
     /// those leading words drop.
     fn launch_extra_args(&self, selected_command: Option<&str>) -> String {
-        if !self.launches_omp_argv() || !self.conversation_state().replays_startup_prompt() {
+        if !self.declares_startup_turns() || !self.conversation_state().replays_startup_prompt() {
             return self.extra_args.clone();
         }
         let Ok(command) = shell_words::split(&self.launch_command_from(selected_command)) else {
             return self.extra_args.clone();
         };
-        let declared = self.declared_options();
+        let declared = self.startup_turns().unwrap_or_default();
         let Some(stripped) = crate::session::capture::strip_startup_messages(
             &command,
             &self.extra_args,
@@ -2731,7 +2720,12 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                build_fork_flags(tool, parent, child, generation),
+                build_fork_flags(
+                    crate::agents::native_definition(tool).unwrap(),
+                    parent,
+                    child,
+                    generation
+                ),
                 expected,
                 "{tool}/{generation:?}"
             );

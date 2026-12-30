@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use serial_test::parallel;
 
-use crate::harness::{app_dir_in, require_node, require_tmux, wait_until, TuiTestHarness};
+use crate::harness::{
+    app_dir_in, init_git_repo, require_node, require_tmux, wait_until, TuiTestHarness,
+};
 
 const APPROVAL_SCRIPT: &str = r#"{
   "turns": [
@@ -187,6 +189,109 @@ fn acp_recovers_orphaned_runner_after_failed_first_handshake() {
         );
         Err(format!("worker never recovered.\nstderr: {stderr}"))
     });
+}
+
+/// The `mcpServers` the fake agent received on the `session/new` behind `session_id`.
+fn mcp_servers_on_session_new(h: &TuiTestHarness, session_id: &str) -> Vec<serde_json::Value> {
+    wait_until(Duration::from_secs(45), Duration::from_millis(250), || {
+        let sessions = h.read_sessions();
+        let acp_id = sessions
+            .as_array()
+            .and_then(|all| all.iter().find(|s| s["id"] == session_id))
+            .and_then(|s| s["acp_session_id"].as_str())
+            .ok_or_else(|| format!("no acp_session_id yet: {sessions}"))?;
+        let log = std::fs::read_to_string(app_dir_in(h.home_path()).join("fake-acp.log"))
+            .unwrap_or_default();
+        let marker = format!("session/new sessionId={acp_id} mcpServers=");
+        let servers = log
+            .lines()
+            .find_map(|line| line.split_once(&marker))
+            .ok_or_else(|| format!("fake ACP logged no session/new for {acp_id}:\n{log}"))?
+            .1;
+        serde_json::from_str(servers).map_err(|e| format!("bad mcpServers {servers}: {e}"))
+    })
+}
+
+/// A CityHall boot applies the bundle, and a Composer session's `session/new`
+/// carries the provisioned server only to an adapter that speaks HTTP MCP.
+#[test]
+#[parallel]
+fn cityhall_bundle_mcp_server_reaches_composer_session_new() {
+    require_tmux!();
+    require_node!();
+    let mut h = TuiTestHarness::new_acp("cityhall_bundle_mcp", "{}");
+    let remote = h.home_path().join("remote");
+    init_git_repo(&remote);
+    let bundle = format!(
+        r#"schema_version = 2
+[[projects]]
+name = "demo"
+remote = "{}"
+[[mcp_servers]]
+name = "bundle-docs"
+url = "https://docs.mcp.invalid/mcp"
+headers = {{ Authorization = "Bearer bundle-token" }}
+"#,
+        remote.display()
+    );
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .expect("bind bundle server");
+    let url = format!("http://{}/bundle", listener.local_addr().unwrap());
+    // Dropping the runtime also closes the fixture if daemon startup panics.
+    rt.spawn(async move {
+        let app = axum::Router::new().route(
+            "/bundle",
+            axum::routing::get(move || std::future::ready(bundle.clone())),
+        );
+        axum::serve(listener, app).await.expect("serve bundle");
+    });
+    h.remove_env("AOE_SERVE_PASSPHRASE");
+    h.remove_env("AOE_CITYHALL_BUNDLE_TOKEN");
+    h.set_env("AOE_CITYHALL_MODE", "1");
+    h.set_env("AOE_CITYHALL_BUNDLE_URL", url);
+    let port = h.start_daemon();
+
+    // CityHall derives the project and the structured view itself.
+    let compose = || -> String {
+        rt.block_on(async {
+            let response = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("loopback client")
+                .post(format!("http://127.0.0.1:{port}/api/sessions"))
+                .json(&serde_json::json!({ "path": "", "tool": "fake-agent" }))
+                .send()
+                .await
+                .expect("POST /api/sessions");
+            let status = response.status();
+            let body: serde_json::Value = response.json().await.expect("create response");
+            assert_eq!(status, reqwest::StatusCode::CREATED, "{body}");
+            body["id"].as_str().expect("session id").to_string()
+        })
+    };
+    let provisioned = |servers: &[serde_json::Value]| {
+        servers.iter().find(|s| s["name"] == "bundle-docs").cloned()
+    };
+
+    let without_http = mcp_servers_on_session_new(&h, &compose());
+    assert_eq!(provisioned(&without_http), None, "{without_http:?}");
+
+    // Each adapter process reads the script at startup.
+    std::fs::write(
+        h.home_path().join("fake-acp-script.json"),
+        r#"{ "mcpCapabilities": { "http": true } }"#,
+    )
+    .expect("advertise HTTP MCP");
+    let with_http = mcp_servers_on_session_new(&h, &compose());
+    let server = provisioned(&with_http).expect("bundle server on session/new");
+    assert_eq!(server["url"], "https://docs.mcp.invalid/mcp");
+    assert_eq!(
+        server["headers"],
+        serde_json::json!([{ "name": "Authorization", "value": "Bearer bundle-token" }])
+    );
 }
 
 fn env_value(capture: &str, key: &str) -> Option<String> {

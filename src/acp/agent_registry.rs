@@ -7,6 +7,10 @@ use super::resolved_agent::{AcpAgentSource, Provenance, ResolvedAcpAgent};
 /// The bundled adapter retired in v086. Existing sessions and commands that
 /// name it get an explicit refusal instead of a silent fallback.
 pub const RETIRED_BUNDLED_AGENT: &str = "aoe-agent";
+
+/// A legacy agent name and the tool it stands for.
+pub(super) const LEGACY_AGENT: (&str, &str) = ("claude-code", "claude");
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -367,6 +371,13 @@ impl AgentRegistry {
             }
             agent.provenance = Provenance::of_plugin(plugin.validation);
             agent.declared_profile = profile.cloned();
+            // A takeover that says nothing keeps the bundled agent's answer.
+            agent.structured_fork = acp.structured_fork.unwrap_or_else(|| {
+                replaced
+                    .iter()
+                    .filter_map(|id| self.agents.get(id))
+                    .any(|bundled| bundled.structured_fork)
+            });
             // A takeover that says nothing keeps the replaced adapter's answer.
             if acp.transcript_shared_with_cli.is_none() {
                 agent.transcript_shared_with_cli = replaced.iter().any(|id| {
@@ -427,15 +438,15 @@ impl AgentRegistry {
     }
 
     /// The agent `name` addresses: by id, by alias, else the agent paired to the tool `name`
-    /// (`claude-code` is the legacy name of tool `claude`), so a takeover that removed the
-    /// built-in rows still answers to their persisted names.
+    /// (`LEGACY_AGENT` included), so a takeover that removed the built-in rows still
+    /// answers to their persisted names.
     pub fn resolved(&self, name: &str) -> Option<&ResolvedAcpAgent> {
         self.agents
             .get(name)
             .or_else(|| self.agents.values().find(|agent| agent.answers_to(name)))
             .or_else(|| {
-                self.paired_agent(if name == "claude-code" {
-                    "claude"
+                self.paired_agent(if name == LEGACY_AGENT.0 {
+                    LEGACY_AGENT.1
                 } else {
                     name
                 })
@@ -941,6 +952,48 @@ mod tests {
             .agents
             .values()
             .all(|a| a.source == AcpAgentSource::Builtin));
+    }
+
+    /// The bit follows the adapter a session launches, whichever name the session records, and
+    /// the user's own command is not the plugin's adapter.
+    #[test]
+    fn a_declared_structured_fork_follows_the_row_a_session_launches() {
+        use crate::session::fork::{configured_structured_fork_capable, structured_fork_capable};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = plugin_dir(temp.path(), "acme");
+        let row = |plugin: &str, tool: &str, id: &str, structured: Option<bool>| {
+            let mut loaded = acp_plugin(plugin, tool, id, &[], &dir);
+            if let Some(structured) = structured {
+                let acp = loaded.manifest.agent_integrations[0].acp.as_mut();
+                acp.unwrap().structured_fork = Some(structured);
+            }
+            registry_of(vec![loaded])
+        };
+        let zeta = row("acme.zeta", "zzzeta", "zeta-acp", Some(true));
+        let mut session = crate::session::config::SessionConfig::default();
+        for name in ["zzzeta", "zeta-acp"] {
+            assert!(configured_structured_fork_capable(
+                &zeta, name, None, &session
+            ));
+        }
+        session
+            .agent_acp_cmd
+            .insert("zzzeta".into(), "my-adapter".into());
+        assert!(!configured_structured_fork_capable(
+            &zeta, "zzzeta", None, &session
+        ));
+
+        // A takeover that declares no fork keeps the bundled agent's.
+        for (declared, forks) in [(None, true), (Some(false), false)] {
+            let claude = row("aoe.claude", "claude", "claude", declared);
+            for name in ["claude", "claude-code"] {
+                assert_eq!(
+                    structured_fork_capable(&claude, name, None),
+                    forks,
+                    "{name}"
+                );
+            }
+        }
     }
 
     /// A takeover keeps the bundled answer unless it states its own; any other agent has none.

@@ -54,8 +54,8 @@ pub(crate) use view::{
 };
 pub(in crate::server::api) use worker::rate_limit_resume_probe;
 pub use worker::{
-    get_option_catalog, list_acp_agents, restart_acp, shutdown_acp, spawn_acp, stop_acp_worker,
-    switch_acp_agent, switch_acp_provider,
+    get_option_catalog, list_acp_agents, list_acp_launches, restart_acp, shutdown_acp, spawn_acp,
+    stop_acp_worker, switch_acp_agent, switch_acp_provider,
 };
 
 /// Startup-error banner text for a failed detached structured-view spawn.
@@ -308,6 +308,7 @@ pub(crate) fn spawn_request_for(
         claude_store_pin: instance.selected_claude_store_pin(),
         proxy: None,
         account: crate::server::acp_reconciler::launch_account(instance),
+        minted_host_env: None,
     }
 }
 

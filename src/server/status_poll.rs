@@ -715,6 +715,14 @@ pub(super) async fn status_poll_loop_observed(
                     }
                 }
             }
+            let ids: Vec<String> = {
+                let instances = state.instances.read().await;
+                instances.iter().map(|row| row.id.clone()).collect()
+            };
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::tmux::theme_background::sync(&ids);
+            })
+            .await;
         }
     }
 }
