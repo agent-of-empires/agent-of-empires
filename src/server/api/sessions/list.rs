@@ -70,11 +70,10 @@ pub(crate) async fn queue_control_states(
                 None
             }
         };
-        let control = control.unwrap_or_else(|| {
-            // Unknown queue state must not look idle. This fallback is only for display.
-            let mut held = crate::acp::state::AcpState::default();
-            held.turn_active = true;
-            held
+        // Unknown queue state must not look idle. This fallback is only for display.
+        let control = control.unwrap_or_else(|| crate::acp::state::AcpState {
+            turn_active: true,
+            ..Default::default()
         });
         controls.insert(id, control);
     }
