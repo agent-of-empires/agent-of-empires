@@ -851,7 +851,7 @@ impl EventStore {
     }
 
     /// `None` when the query failed.
-    fn try_has_unresolved_background_tasks(&self, session_id: &str) -> Option<bool> {
+    pub fn try_has_unresolved_background_tasks(&self, session_id: &str) -> Option<bool> {
         logged(
             self.conn()
                 .prepare_cached(UNRESOLVED_BACKGROUND_TASKS_SQL)

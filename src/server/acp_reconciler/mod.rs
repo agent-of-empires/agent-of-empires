@@ -1440,6 +1440,7 @@ mod tests {
             idempotency_key: None,
             profile: "default".into(),
             created_by_plugin: None,
+            created_from: Default::default(),
             plugin_create_idempotency: None,
             pending_initial_turn: None,
             acp_mode_id: Some("plan".into()),

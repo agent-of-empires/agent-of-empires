@@ -541,6 +541,17 @@ impl RegistryGuard<'_> {
         }
     }
 
+    pub fn mark_restart_for(&self, frozen: &WorkerRecord) -> Result<()> {
+        anyhow::ensure!(
+            frozen.session_id == self.session_id
+                && self
+                    .record()?
+                    .is_some_and(|current| same_runner(&current, frozen)),
+            "worker generation changed before marking restart"
+        );
+        write_restart_marker(self.session_id, frozen.generation)
+    }
+
     pub fn clear_restart_for(&self, frozen: &WorkerRecord) -> Result<bool> {
         let Some(current) = self.record()? else {
             return Ok(false);
@@ -843,17 +854,6 @@ pub fn restart_marker_path(session_id: &str) -> Result<PathBuf> {
 pub fn mark_restart_pending(session_id: &str, generation: u64) -> Result<()> {
     let _guard = try_registry_lock(session_id)?.ok_or(RegistryBusy)?;
     write_restart_marker(session_id, generation)
-}
-
-pub fn mark_restart_pending_for_record(record: &WorkerRecord) -> Result<()> {
-    let registry = try_registry_lock(&record.session_id)?.ok_or(RegistryBusy)?;
-    anyhow::ensure!(
-        registry
-            .record()?
-            .is_some_and(|current| same_runner(&current, record)),
-        "worker generation changed before marking restart"
-    );
-    write_restart_marker(&record.session_id, record.generation)
 }
 
 fn write_restart_marker(session_id: &str, generation: u64) -> Result<()> {
@@ -2055,9 +2055,10 @@ mod tests {
             let original = new_record(id, 4242, socket_path_for(id).unwrap()).with_generation(7);
             let replacement = original.clone().with_generation(8);
             save(&replacement).unwrap();
-            mark_restart_pending_for_record(&replacement).unwrap();
+            let registry = try_registry_lock(id).unwrap().unwrap();
+            registry.mark_restart_for(&replacement).unwrap();
 
-            assert!(mark_restart_pending_for_record(&original).is_err());
+            assert!(registry.mark_restart_for(&original).is_err());
             assert_eq!(peek_restart_marker(id), Some(8));
         });
     }

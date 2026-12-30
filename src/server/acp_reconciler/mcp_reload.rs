@@ -424,9 +424,7 @@ mod tests {
     use crate::acp::establishment::NativeOperationCorrelation;
     use crate::acp::event_sender::{EventMetadata, EventScope};
     use crate::acp::mcp_rewrite::test_support::SlotGuard;
-    use crate::acp::mcp_rewrite::{
-        set_rewriter, McpRewriteContext, McpRewriter, RewriteError, RewriteFuture,
-    };
+    use crate::acp::mcp_rewrite::{McpRewriteContext, McpRewriter, RewriteError, RewriteFuture};
     use crate::acp::protocol::{
         AcpOperationMetadata, AcpOriginalRequestResult, AcpPromptObservation, AcpPromptWindowId,
     };
@@ -436,6 +434,8 @@ mod tests {
     use crate::acp::supervisor::test_support::attested_test_birth;
     use crate::acp::supervisor::{ChannelSink, Supervisor};
     use crate::acp::Event;
+    use crate::server::managed::{with_managed, ManagedScope};
+    use crate::server::test_support::{managed_control_session, ManagedControlSession};
     use crate::session::mcp::project_mcp::ProjectMcpServer;
 
     const NATIVE_SID: &str = "acp-s-mcp";
@@ -504,6 +504,25 @@ mod tests {
         state.instances.write().await[0] = row.clone();
     }
 
+    async fn saved_reload_session(scope: &mut ManagedScope, label: &str) -> ManagedControlSession {
+        let mut live = managed_control_session(scope, label, "claude", None).await;
+        let request = live.start_prompt("establish a saved conversation").await;
+        live.save_claude_transcript();
+        live.finish_prompt(&request, None).await;
+        let id = live.id();
+        let lease = &live.client.lease;
+        let supervisor = &live.state.acp_supervisor;
+        supervisor.flush_session_events(id).await.unwrap();
+        assert!(supervisor.has_native_save_evidence(lease).await);
+        assert!(matches!(
+            reload_selection(&live.state, id).await,
+            ReloadSelection::Saved
+        ));
+        assert_eq!(launch_context_refusal(id), None);
+        assert!(idle_current_worker(&live.state, lease).await);
+        live
+    }
+
     fn notices(state: &AppState, id: &str) -> Vec<String> {
         state.acp_supervisor.flush_events();
         state
@@ -556,12 +575,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial]
-    async fn a_probe_overtaken_while_a_plugin_answers_is_not_acted_on() {
+    async fn a_probe_overtaken_by_a_purged_or_replaced_worker_is_not_acted_on() {
         #[derive(Debug, Clone, Copy)]
         enum Meanwhile {
             Purged,
             Replaced,
-            Signalled,
         }
         struct Overtaking(Arc<AppState>, Meanwhile, Arc<AtomicBool>);
         impl McpRewriter for Overtaking {
@@ -573,18 +591,13 @@ mod tests {
                 Box::pin(async move {
                     self.2.store(true, Ordering::SeqCst);
                     let supervisor = &self.0.acp_supervisor;
+                    supervisor.shutdown("s-mcp").await.unwrap();
                     match self.1 {
                         Meanwhile::Purged => {
-                            supervisor.shutdown("s-mcp").await.unwrap();
                             supervisor.purge_session("s-mcp", true).unwrap();
                         }
                         Meanwhile::Replaced => {
-                            supervisor.shutdown("s-mcp").await.unwrap();
                             supervisor.test_insert_worker("s-mcp").await;
-                        }
-                        Meanwhile::Signalled => {
-                            supervisor.note_mcp_changed();
-                            return Ok(Vec::new().into());
                         }
                     }
                     Err(RewriteError {
@@ -594,7 +607,7 @@ mod tests {
                 })
             }
         }
-        for meanwhile in [Meanwhile::Purged, Meanwhile::Replaced, Meanwhile::Signalled] {
+        for meanwhile in [Meanwhile::Purged, Meanwhile::Replaced] {
             let (_home, state, project) = test_state("s-mcp");
             let row = saved_load_row(&state).await;
             persist_row(&state, &row).await;
@@ -611,31 +624,14 @@ mod tests {
             }
             .save("s-mcp")
             .unwrap();
-            // Without a record the session may not be restarted at all; with one, the
-            // fake worker's teardown would hold up the other cases.
-            if matches!(meanwhile, Meanwhile::Signalled) {
-                let record = worker_registry::WorkerRecord::new(
-                    "s-mcp".into(),
-                    i32::MAX as u32,
-                    project.path().join("sock"),
-                    "codex".into(),
-                    "codex".into(),
-                    project.path().into(),
-                    None,
-                    Vec::new(),
-                    Vec::new(),
-                    Some(NATIVE_SID.into()),
-                    Some(row.source_profile.clone()),
-                );
-                worker_registry::save(&record).unwrap();
-            }
-            let _rewriter = SlotGuard::clear_on_drop();
             let asked = Arc::new(AtomicBool::new(false));
-            let rewriter = Overtaking(state.clone(), meanwhile, asked.clone());
-            set_rewriter(Some(Arc::new(rewriter)));
-            // The last try of a comparison, or the probe that precedes the stop.
+            let _rewriter = SlotGuard::install(Arc::new(Overtaking(
+                state.clone(),
+                meanwhile,
+                asked.clone(),
+            )));
+            // The last try of the initial comparison would otherwise publish a notice.
             let check = McpCheck {
-                changed: matches!(meanwhile, Meanwhile::Signalled),
                 unanswered: UNANSWERED_LIMIT,
                 ..Default::default()
             };
@@ -647,6 +643,73 @@ mod tests {
             assert_eq!(notices(&state, "s-mcp"), [""; 0], "{meanwhile:?}");
             assert!(!McpStamp::reload_held("s-mcp"), "{meanwhile:?}");
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_probe_overtaken_while_a_plugin_answers_is_not_acted_on() {
+        struct Signalling(Arc<AppState>, Arc<AtomicBool>);
+
+        impl McpRewriter for Signalling {
+            fn rewrite<'a>(
+                &'a self,
+                _: &'a McpRewriteContext,
+                _: Vec<ProjectMcpServer>,
+            ) -> RewriteFuture<'a> {
+                Box::pin(async move {
+                    self.1.store(true, Ordering::SeqCst);
+                    self.0.acp_supervisor.note_mcp_changed();
+                    // This stale empty set must not make the change look reverted.
+                    Ok(Vec::new().into())
+                })
+            }
+        }
+
+        with_managed(|scope| {
+            Box::pin(async move {
+                let live = saved_reload_session(scope, "mcp-probe-overtaken").await;
+                let id = live.id();
+                let state = &live.state;
+                let supervisor = &state.acp_supervisor;
+                std::fs::write(
+                    crate::session::get_app_dir().unwrap().join("mcp.json"),
+                    r#"{"mcpServers":{"docs":{"command":"docs"}}}"#,
+                )
+                .unwrap();
+                let check = McpCheck {
+                    changed: true,
+                    ..Default::default()
+                };
+                assert!(matches!(
+                    probe(state, id, check).await,
+                    Probe::Changed { .. }
+                ));
+
+                let asked = Arc::new(AtomicBool::new(false));
+                let next = {
+                    let _rewriter =
+                        SlotGuard::install(Arc::new(Signalling(state.clone(), asked.clone())));
+                    advance(state, id, check).await
+                };
+
+                assert!(asked.load(Ordering::SeqCst), "no final probe ran");
+                let next = next.expect("the stale result must be checked again");
+                assert_eq!(
+                    supervisor.running_lease(id),
+                    Some(live.client.lease.clone())
+                );
+                assert!(notices(state, id).is_empty());
+                assert!(!McpStamp::reload_held(id));
+                assert!(supervisor.take_respawn_requests().is_empty());
+
+                // The same change can retire the same saved worker without an intervening signal.
+                assert!(advance(state, id, next).await.is_none());
+                assert!(supervisor.running_lease(id).is_none());
+                assert!(McpStamp::reload_held(id));
+                assert_eq!(supervisor.take_respawn_requests(), [id.to_owned()]);
+            })
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -799,6 +862,8 @@ mod tests {
                     .test_insert_attested_native_worker_cmd_recording(&row, owner)
                     .await;
             }
+            let lease = supervisor.running_lease("s-mcp").unwrap();
+            assert!(!supervisor.has_native_save_evidence(&lease).await, "{case}");
             let inputs = McpStamp {
                 agent_key: "codex".into(),
                 adapter: "codex".into(),
@@ -936,6 +1001,7 @@ mod tests {
                 work == Work::Unestablished,
                 "{case}"
             );
+            assert_eq!(supervisor.running_lease("s-mcp"), Some(lease), "{case}");
             assert!(supervisor.take_respawn_requests().is_empty(), "{case}");
             let ends_work = match work {
                 Work::Idle
@@ -1024,7 +1090,6 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn an_mcp_check_stays_queued_while_native_new_is_pending() {
-        use crate::server::managed::with_managed;
         use serde_json::json;
 
         with_managed(|scope| {
@@ -1218,79 +1283,94 @@ mod tests {
             // As above, for a comparison begun after the write started.
             WritingBeforeComparison,
         }
-        for since in [
-            Since::Prompted,
-            Since::Signalled,
-            Since::Writing,
-            Since::WritingBeforeComparison,
-        ] {
-            let (_home, state, _project) = reload_test_state();
-            let row = saved_load_row(&state).await;
-            persist_row(&state, &row).await;
-            let record = reload_record(&row, Vec::new());
-            worker_registry::save(&record).unwrap();
-            let supervisor = &state.acp_supervisor;
-            supervisor
-                .test_insert_attested_native_worker_cmd_recording(
-                    &row,
-                    RunnerIdentity::from_record(&record),
-                )
-                .await;
-            let lease = supervisor.running_lease("s-mcp").unwrap();
-            let observed = Observed {
-                lease: &lease,
-                admissions: lease.admissions(),
-                latest_seq: supervisor.settled_seq("s-mcp"),
-            };
-            let mut compared = supervisor.mcp_revision();
-            let (release, released) = std::sync::mpsc::channel::<()>();
-            let mut write = None;
-            match since {
-                Since::Prompted => {
-                    supervisor.publish_user_prompt("s-mcp", "go".into()).await;
-                }
-                Since::Signalled => supervisor.note_mcp_changed(),
-                Since::Writing | Since::WritingBeforeComparison => {
-                    let (stored, on_disk) = tokio::sync::oneshot::channel();
-                    let state = state.clone();
-                    write = Some(tokio::spawn(async move {
-                        crate::server::api::run_write(&state, move || {
-                            let path = crate::session::get_app_dir().unwrap().join("mcp.json");
-                            std::fs::write(path, r#"{"mcpServers":{}}"#).unwrap();
-                            stored.send(()).unwrap();
-                            released.recv().unwrap();
-                            Ok(())
-                        })
-                        .await
-                    }));
-                    on_disk.await.unwrap();
-                    if since == Since::WritingBeforeComparison {
-                        compared = supervisor.mcp_revision();
+        with_managed(|scope| {
+            Box::pin(async move {
+                for since in [
+                    Since::Prompted,
+                    Since::Signalled,
+                    Since::Writing,
+                    Since::WritingBeforeComparison,
+                ] {
+                    let live = saved_reload_session(scope, &format!("mcp-stop-{since:?}")).await;
+                    let id = live.id();
+                    let lease = &live.client.lease;
+                    let supervisor = &live.state.acp_supervisor;
+                    let observe = || Observed {
+                        lease,
+                        admissions: lease.admissions(),
+                        latest_seq: Some(supervisor.settled_seq(id).unwrap()),
+                    };
+                    let observed = observe();
+                    let mut compared = supervisor.mcp_revision();
+                    let write = match since {
+                        Since::Prompted => {
+                            supervisor.publish_user_prompt(id, "go".into()).await;
+                            None
+                        }
+                        Since::Signalled => {
+                            supervisor.note_mcp_changed();
+                            None
+                        }
+                        Since::Writing | Since::WritingBeforeComparison => {
+                            let (stored, on_disk) = tokio::sync::oneshot::channel();
+                            let (release, released) = tokio::sync::oneshot::channel();
+                            let release = scope.hold_release(release);
+                            let state = live.state.clone();
+                            let write = scope.spawn_helper(async move {
+                                crate::server::api::run_write(&state, move || {
+                                    let path =
+                                        crate::session::get_app_dir().unwrap().join("mcp.json");
+                                    std::fs::write(path, r#"{"mcpServers":{}}"#).unwrap();
+                                    stored.send(()).unwrap();
+                                    released.blocking_recv().unwrap();
+                                    Ok(())
+                                })
+                                .await
+                                .unwrap();
+                            });
+                            tokio::time::timeout(Duration::from_secs(10), on_disk)
+                                .await
+                                .expect("the dashboard stores MCP settings")
+                                .unwrap();
+                            if since == Since::WritingBeforeComparison {
+                                compared = supervisor.mcp_revision();
+                            }
+                            Some((release, write))
+                        }
+                    };
+
+                    let stopped = supervisor.shutdown_for_reload(id, observed, compared).await;
+
+                    assert!(
+                        matches!(stopped, Err(SupervisorError::Superseded(_))),
+                        "{since:?}: {stopped:?}"
+                    );
+                    assert_eq!(
+                        supervisor.running_lease(id),
+                        Some(lease.clone()),
+                        "{since:?}"
+                    );
+                    assert!(
+                        !McpStamp::reload_held(id),
+                        "{since:?}: a refused stop holds nothing"
+                    );
+                    if let Some((release, write)) = write {
+                        assert!(release.release());
+                        write.await.unwrap();
+                        assert!(supervisor.mcp_unchanged_since(supervisor.mcp_revision()));
                     }
+
+                    // A fresh observation can stop this worker once the race is gone.
+                    supervisor.flush_session_events(id).await.unwrap();
+                    supervisor
+                        .shutdown_for_reload(id, observe(), supervisor.mcp_revision())
+                        .await
+                        .unwrap_or_else(|error| panic!("{since:?}: fresh stop failed: {error}"));
+                    assert!(supervisor.running_lease(id).is_none(), "{since:?}");
+                    assert!(McpStamp::reload_held(id), "{since:?}");
                 }
-            }
-
-            let stopped = supervisor
-                .shutdown_for_reload("s-mcp", observed, compared)
-                .await;
-
-            assert!(
-                matches!(stopped, Err(SupervisorError::Superseded(_))),
-                "{since:?}"
-            );
-            assert_eq!(
-                supervisor.worker_state("s-mcp").await,
-                AcpWorkerState::Running
-            );
-            assert!(
-                !McpStamp::reload_held("s-mcp"),
-                "a refused stop holds nothing"
-            );
-            if let Some(write) = write {
-                release.send(()).unwrap();
-                write.await.unwrap().unwrap();
-                assert!(supervisor.mcp_unchanged_since(supervisor.mcp_revision()));
-            }
-        }
+            })
+        })
+        .await;
     }
 }

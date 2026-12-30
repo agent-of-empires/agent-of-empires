@@ -75,6 +75,7 @@ struct StopFence<'a> {
     dormancy_stamp: Option<crate::time::Timestamp>,
     admissions: Option<u64>,
     reload_revision: Option<super::McpRevision>,
+    stale_build: Option<RunnerIdentity>,
 }
 
 pub struct IdleRetirement {
@@ -1726,6 +1727,37 @@ impl<S: BroadcastSink> Supervisor<S> {
         Ok(())
     }
 
+    /// Mark and retire the stale runner in the same admission transaction as an idle stop.
+    pub async fn shutdown_stale_build(
+        &self,
+        id: &str,
+        observed: Observed<'_>,
+        stale: RunnerIdentity,
+    ) -> Result<(), SupervisorError> {
+        let activity_seq = observed
+            .latest_seq
+            .ok_or_else(|| SupervisorError::Superseded(id.into()))?;
+        let (lease, _) = self
+            .accept_stop(
+                id,
+                "restart_pending",
+                false,
+                None,
+                StopFence {
+                    observed: Some(observed.lease),
+                    admissions: Some(observed.admissions),
+                    activity_seq: Some(activity_seq),
+                    preserve_restart: true,
+                    stale_build: Some(stale),
+                    ..StopFence::default()
+                },
+            )
+            .await?
+            .ok_or_else(|| SupervisorError::Superseded(id.into()))?;
+        self.settle_accepted_stop(&lease).await;
+        Ok(())
+    }
+
     /// Recover a reload only from an authenticated ready runner after reattach.
     pub fn recover_unfinished_mcp_reload(&self, session_id: &str) {
         let Some((lease, Some(owner))) = super::try_lock_recover(&self.lifecycle)
@@ -2326,11 +2358,24 @@ impl<S: BroadcastSink> Supervisor<S> {
     {
         let term_grace = expected.and_then(|target| target.term_grace);
         let reloading = fence.reload_revision.is_some();
-        // Acquire the physical row fence before either global map. An idle stop
-        // requires its dormancy stamp; a reload requires the exact saved choice.
-        let (_native, reload_scope) = if let Some(observed) = fence
-            .observed
-            .filter(|_| fence.dormancy_stamp.is_some() || reloading)
+        let stale_build = fence.stale_build;
+        let requires_saved = reloading || stale_build.is_some() || fence.dormancy_stamp.is_some();
+        let _policy = if stale_build.is_some() {
+            let app_dir = crate::session::get_app_dir().map_err(super::launch::registry_error)?;
+            Some(
+                crate::session::try_acquire_storage_flock(
+                    &app_dir,
+                    crate::session::config::CONFIG_LOCK_FILENAME,
+                )
+                .map_err(super::launch::registry_error)?
+                .ok_or(SupervisorError::RegistryBusy)?,
+            )
+        } else {
+            None
+        };
+        // Acquire the physical row fence before either global map.
+        let (_native, reload_scope) = if let Some(observed) =
+            fence.observed.filter(|_| requires_saved)
         {
             let scope = observed
                 .native_scope()
@@ -2353,7 +2398,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                             .choice
                             .as_ref()
                             .is_none_or(|choice| choice.matches(row))
-                        && (!reloading || matches_saved_reload(&scope, row))
+                        && (!(reloading || stale_build.is_some())
+                            || matches_saved_reload(&scope, row))
+                        && (stale_build.is_none()
+                            || crate::session::config::enforce_sandbox(row.is_sandboxed()).is_ok())
                 })
                 .map_err(|_| SupervisorError::Superseded(session_id.into()))?
                 .ok_or(SupervisorError::RegistryBusy)?;
@@ -2417,7 +2465,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             if current.as_ref().map(|(lease, _)| lease) != Some(observed)
                 || activity_changed
                 || fence.admissions != Some(observed.admissions())
-                || ((reloading || fence.dormancy_stamp.is_some())
+                || (requires_saved
                     && !workers.get(session_id).is_some_and(|handle| {
                         handle.lease == *observed
                             && handle.client.connected_runner().is_some_and(|owner| {
@@ -2425,9 +2473,10 @@ impl<S: BroadcastSink> Supervisor<S> {
                                     .as_ref()
                                     .is_some_and(|record| owner.owns_record(record))
                             })
+                            && !handle.client.has_pending_decisions()
                             && handle.client.has_native_save_evidence()
                     }))
-                || (reloading
+                || (requires_saved
                     && (observed.has_unsettled_admission()
                         || !workers.get(session_id).is_some_and(|handle| {
                             handle.lease == *observed && handle.client.connection_ready()
@@ -2531,6 +2580,20 @@ impl<S: BroadcastSink> Supervisor<S> {
         } else {
             None
         };
+        if let Some(stale) = stale_build {
+            let record = record
+                .as_ref()
+                .filter(|record| {
+                    stale.owns_record(record) && !worker_registry::is_build_current(record)
+                })
+                .ok_or_else(|| SupervisorError::Superseded(session_id.into()))?;
+            if lifecycle.running(session_id).and_then(|(_, owner)| owner) != Some(stale) {
+                return Err(SupervisorError::Superseded(session_id.into()));
+            }
+            registry
+                .mark_restart_for(record)
+                .map_err(super::launch::registry_error)?;
+        }
         let (lease, identity) = match lifecycle.begin_stop_with_initiator(
             session_id,
             stop_reason,
@@ -3728,6 +3791,74 @@ mod tests {
     use crate::acp::state::{AcpSessionId, BackgroundTaskStatus};
     use std::sync::Arc;
 
+    async fn install_saved_worker<S: BroadcastSink>(
+        supervisor: &Supervisor<S>,
+        mut row: crate::session::Instance,
+        identity: RunnerIdentity,
+        agent: &str,
+    ) -> (Lease, tempfile::TempDir) {
+        use crate::acp::establishment::{
+            EstablishmentPostimage, NativeEstablishmentOutcome, NativeEstablishmentReceipt,
+            NativeReplayClosure,
+        };
+        use crate::session::capture::store;
+        let sid = "native";
+        row.view = crate::session::View::Structured;
+        row.acp_session_id = Some(sid.into());
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        let mut selected = row.clone();
+        let attempt = selected.arm_acp_establishment(&storage, None).unwrap();
+        row.acp_establishment = Some(AcpEstablishment::Applied {
+            attempt_id: attempt.id,
+        });
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        let saved = tempfile::tempdir().unwrap();
+        let layout = store::transcript_layout(agent).unwrap();
+        let transcript = store::transcript_path(layout, saved.path(), &row.project_path, sid);
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(transcript, b"{\"type\":\"user\"}\n").unwrap();
+        let postimage = EstablishmentPostimage {
+            attempt_id: attempt.id,
+            context: attempt.context,
+            choice: crate::acp::state::NativeBindingState::capture(&row),
+        };
+        let receipt = Arc::new(NativeEstablishmentReceipt {
+            attempt: Arc::new(attempt),
+            owner: identity,
+            store: Some(crate::session::ExecutionBinding {
+                agent: agent.into(),
+                stores: vec![saved.path().into()],
+                configuration: Vec::new(),
+                cwd: row.project_path.clone().into(),
+                cwd_filesystem: "host".into(),
+                filesystem: "host".into(),
+                exported_default_store: None,
+            }),
+            transcript_shared_with_cli: None,
+            outcome: NativeEstablishmentOutcome::Succeeded {
+                session_id: sid.into(),
+            },
+            replay: NativeReplayClosure {
+                notifications: 0,
+                closed: true,
+                lost: false,
+            },
+        });
+        let (client, _events) = AcpClient::fake_for_test(AcpSessionId(sid.into()));
+        let client = client.with_test_applied_receipt(receipt, postimage);
+        client.test_observe_native_ready();
+        let lease = supervisor
+            .test_install_handle(&row.id, client, WorkerKind::Attached, Some(identity))
+            .await;
+        supervisor.test_bind_native_scope(&lease, &row);
+        (lease, saved)
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn no_mcp_change_lands_between_a_reloads_check_and_its_stop() {
@@ -3741,71 +3872,7 @@ mod tests {
             let supervisor = Arc::new(Supervisor::new(sink).with_process_control(control));
             let mut row = crate::session::Instance::new("s", "/tmp");
             row.id = "s".into();
-            row.view = crate::session::View::Structured;
-            row.acp_session_id = Some("native".into());
-            row.acp_establishment = Some(AcpEstablishment::Applied {
-                attempt_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
-            });
-            crate::session::Storage::new_unwatched(&row.source_profile)
-                .unwrap()
-                .update(|rows, _| {
-                    rows.push(row.clone());
-                    Ok(())
-                })
-                .unwrap();
-            use crate::acp::establishment::{
-                EstablishmentPostimage, NativeEstablishmentOutcome, NativeEstablishmentReceipt,
-                NativeReplayClosure,
-            };
-            let storage = crate::session::Storage::open_reference(&row.source_profile).unwrap();
-            let saved = tempfile::tempdir().unwrap();
-            let layout = crate::session::capture::store::transcript_layout("claude").unwrap();
-            let transcript = crate::session::capture::store::transcript_path(
-                layout,
-                saved.path(),
-                &row.project_path,
-                "native",
-            );
-            std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-            std::fs::write(transcript, b"{\"type\":\"user\"}\n").unwrap();
-            let mut selected = row.clone();
-            let mut attempt = selected.arm_acp_establishment(&storage, None).unwrap();
-            attempt.id = row.acp_establishment.as_ref().unwrap().key().id;
-            let postimage = EstablishmentPostimage {
-                attempt_id: attempt.id,
-                context: attempt.context,
-                choice: crate::acp::state::NativeBindingState::capture(&row),
-            };
-            let receipt = Arc::new(NativeEstablishmentReceipt {
-                attempt: Arc::new(attempt),
-                owner: identity,
-                store: Some(crate::session::ExecutionBinding {
-                    agent: "claude".into(),
-                    stores: vec![saved.path().into()],
-                    configuration: Vec::new(),
-                    cwd: row.project_path.clone().into(),
-                    cwd_filesystem: "host".into(),
-                    filesystem: "host".into(),
-                    exported_default_store: None,
-                }),
-                transcript_shared_with_cli: None,
-                outcome: NativeEstablishmentOutcome::Succeeded {
-                    session_id: "native".into(),
-                },
-                replay: NativeReplayClosure {
-                    notifications: 0,
-                    closed: true,
-                    lost: false,
-                },
-            });
-            let (client, _events) =
-                crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId("native".into()));
-            let client = client.with_test_applied_receipt(receipt, postimage);
-            client.test_observe_native_ready();
-            let lease = supervisor
-                .test_install_handle(&row.id, client, WorkerKind::Attached, Some(identity))
-                .await;
-            supervisor.test_bind_native_scope(&lease, &row);
+            let (lease, _saved) = install_saved_worker(&supervisor, row, identity, "claude").await;
             let observed = Observed {
                 lease: &lease,
                 admissions: lease.admissions(),
@@ -4570,14 +4637,6 @@ mod tests {
         save_attested_test_record(id, identity.pid, identity.generation);
         let sink = VecSink::new();
         let sup = Supervisor::new(sink.clone()).with_process_control(control.clone());
-        let lease = sup
-            .test_install_runner(
-                id,
-                runner_config(worker_registry::socket_path_for(id).unwrap()),
-                Some(identity),
-            )
-            .await;
-        lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
         let mut row = crate::session::Instance::new(id, "/tmp/idle-preserves-restart");
         row.id = id.to_owned();
         row.source_profile = "default".into();
@@ -4585,14 +4644,8 @@ mod tests {
         row.status = crate::session::Status::Idle;
         let stamp = crate::time::Timestamp::now();
         row.idle_dormant_since = Some(stamp);
-        crate::session::Storage::new_unwatched("default")
-            .unwrap()
-            .update(|rows, _| {
-                *rows = vec![row.clone()];
-                Ok(())
-            })
-            .unwrap();
-        sup.test_bind_native_scope(&lease, &row);
+        let (lease, _saved) = install_saved_worker(&sup, row, identity, "claude").await;
+        lease.record_scope(worker_registry::ScopeOwnership::Unscoped);
         worker_registry::mark_restart_pending(id, identity.generation).unwrap();
         assert_eq!(
             worker_registry::peek_restart_marker(id),
@@ -4616,6 +4669,59 @@ mod tests {
             worker_registry::peek_restart_marker(id),
             Some(identity.generation),
             "idle retirement must not cancel an accepted restart request"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_prompt_admitted_after_the_probe_prevents_build_retirement() {
+        let (_home, _tmp) = isolate_home();
+        let id = "build-retirement-admission";
+        let owner = attested_test_identity(8872, 18);
+        let control = Arc::new(FakeProcessControl::default());
+        control.alive(owner.pid);
+        save_attested_test_record(id, owner.pid, owner.generation);
+        let mut record = worker_registry::load_strict(id).unwrap().unwrap();
+        record.build_version.push_str("-stale");
+        worker_registry::save(&record).unwrap();
+        let supervisor = Supervisor::new(VecSink::new()).with_process_control(control.clone());
+        let mut row = crate::session::Instance::new(id, "/tmp/build-retirement");
+        row.id = id.into();
+        row.source_profile = "default".into();
+        row.status = crate::session::Status::Idle;
+        #[cfg(debug_assertions)]
+        let _fake_agent =
+            crate::session::test_support::EnvGuard::set(&[("AOE_E2E_FAKE_AGENT", "1")]);
+        let agent = if cfg!(debug_assertions) {
+            "fake-agent"
+        } else {
+            "claude"
+        };
+        let (lease, _saved) = install_saved_worker(&supervisor, row, owner, agent).await;
+        let observed = || Observed {
+            lease: &lease,
+            admissions: lease.admissions(),
+            latest_seq: supervisor.settled_seq(id),
+        };
+        let before = observed();
+        let admission = supervisor.test_note_admission(id).unwrap();
+        assert!(matches!(
+            supervisor.shutdown_stale_build(id, before, owner).await,
+            Err(SupervisorError::Superseded(_))
+        ));
+        assert_eq!(supervisor.running_lease(id), Some(lease.clone()));
+        assert!(control.signals().is_empty());
+        assert_eq!(worker_registry::peek_restart_marker(id), None);
+        drop(admission);
+
+        supervisor
+            .shutdown_stale_build(id, observed(), owner)
+            .await
+            .unwrap();
+        assert!(!control.is_alive(owner));
+        assert_eq!(
+            worker_registry::peek_restart_marker(id),
+            Some(owner.generation)
         );
     }
 

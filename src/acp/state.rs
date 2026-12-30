@@ -2543,6 +2543,7 @@ impl AcpState {
             && projection.unavailable.is_none()
             && projection.owner.is_some()
             && self.sidebar_phase == SidebarPhase::Error
+            && !self.sign_in_required
             && self.operation_error.is_none()
             && self.native_availability.is_some_and(|(_, subject)| {
                 Some(subject.context) == projection.context
@@ -2599,6 +2600,7 @@ impl AcpState {
 
     fn queue_control_idle(&self) -> bool {
         !self.turn_active
+            && !self.sign_in_required
             && !self.native_autonomous_active
             && self.connection_unavailable.is_none()
             && !self.cancelling

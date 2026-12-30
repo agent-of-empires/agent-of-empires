@@ -1623,6 +1623,12 @@ impl AcpClient {
         .ok()
     }
 
+    pub(crate) fn has_pending_decisions(&self) -> bool {
+        self.pending_responders
+            .try_lock()
+            .map_or(true, |pending| !pending.is_empty())
+    }
+
     pub(crate) fn has_native_save_evidence(&self) -> bool {
         use crate::session::capture::store;
         let Some(projection) = self.establishment_projection() else {
@@ -1644,10 +1650,7 @@ impl AcpClient {
             let [root] = execution.stores.as_slice() else {
                 return None;
             };
-            if execution.agent != "claude"
-                || execution.filesystem != "host"
-                || execution.cwd_filesystem != "host"
-            {
+            if execution.filesystem != "host" || execution.cwd_filesystem != "host" {
                 return None;
             }
             let layout = store::transcript_layout(&execution.agent)?;

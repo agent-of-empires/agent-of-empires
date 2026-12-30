@@ -1240,63 +1240,44 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
         };
         let admissions = lease.admissions();
         let activity = supervisor.settled_seq(&id);
-        // A failed or indeterminate probe cannot authorize retirement.
-        let busy = query_flushed(
-            &state.acp_supervisor,
+        let Some(started_ms) = i64::try_from(record.started_at)
+            .ok()
+            .and_then(|seconds| seconds.checked_mul(1000))
+        else {
+            continue;
+        };
+        let drained = query_flushed(
+            supervisor,
             &state.acp_event_store,
             &id,
             "draining stale worker live work",
-            |s, id| {
-                if !s.unresolved_approval_nonces(id).is_empty()
-                    || !s.unresolved_elicitation_nonces(id).is_empty()
-                {
-                    return Ok(Known(true));
-                }
-                s.holds_live_work(id)
+            move |store, id| {
+                matches!(store.holds_live_work(id), Ok(Known(false)))
+                    && matches!(store.rate_limit_park(id), Ok(Known(None)))
+                    && !store.has_open_tool_call_in_epoch(id)
+                    && store.try_has_unresolved_background_tasks(id) == Some(false)
+                    && store.awaits_background_wake(id, started_ms) == Some(false)
+                    && store.unresolved_approval_nonces(id).is_empty()
+                    && store.unresolved_elicitation_nonces(id).is_empty()
             },
         )
         .await;
-        if !matches!(busy, Some(Ok(Known(false)))) {
+        if drained != Some(true) {
             continue;
         }
-        // Re-read after the probe: neither a handoff, an unresolved choice, nor a
-        // host with sandbox.required can start the replacement.
-        let row = {
-            let instances = state.instances.read().await;
-            instances.iter().find(|row| row.id == id).map(|row| {
-                (
-                    row.terminal_handoff.is_some() || row.require_resolved_acp_selection().is_err(),
-                    row.is_sandboxed(),
-                )
-            })
+        let observed = crate::acp::supervisor::Observed {
+            lease: &lease,
+            admissions,
+            latest_seq: activity,
         };
-        if row.is_some_and(|(held, sandboxed)| {
-            held || crate::session::config::enforce_sandbox(sandboxed).is_err()
-        }) {
-            continue;
-        }
-        if !supervisor.has_native_save_evidence(&lease).await
-            || supervisor.running_lease(&id).as_ref() != Some(&lease)
-            || !supervisor
-                .running_identity(&id)
-                .is_some_and(|owner| owner.owns_record(&record))
-            || lease.admissions() != admissions
-            || lease.has_unsettled_admission()
-            || supervisor.settled_seq(&id) != activity
-        {
-            continue;
-        }
-        if let Err(error) = worker_registry::mark_restart_pending_for_record(&record) {
+        let stale = crate::acp::runner_lifecycle::RunnerIdentity::from_record(&record);
+        if let Err(error) = supervisor.shutdown_stale_build(&id, observed, stale).await {
             tracing::debug!(target: "acp.supervisor", session = %id, %error,
-                "restart publication refused; retaining the current owner");
+                "stale worker retirement not admitted; keeping the restart request");
             continue;
         }
-        tracing::info!(target: "acp.supervisor", session = %id, reason = "build_stale", "stale structured view worker drained; respawning");
-        if let Err(error) = worker_registry::terminate_record_and_wait(record, ()).await {
-            tracing::warn!(target: "acp.supervisor", session = %id, %error, "runtime termination unproven; retaining restart marker");
-            continue;
-        }
-        state.acp_supervisor.clear_respawn_pending(&id);
+        supervisor.request_respawn(&id);
+        supervisor.clear_respawn_pending(&id);
     }
 }
 
