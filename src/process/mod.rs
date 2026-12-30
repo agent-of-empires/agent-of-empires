@@ -1994,6 +1994,29 @@ struct Descendant {
     handle: platform::ProcessHandle,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct DescendantKillGuard<'a> {
+    descendants: &'a [Descendant],
+    armed: bool,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for DescendantKillGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            for descendant in self.descendants {
+                let _ = descendant.handle.signal_owned(libc::SIGKILL, deadline);
+            }
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+thread_local! {
+    static FAIL_SETTLE_AFTER_DESCENDANT_TERM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Capture handles reserved by settlements in flight, so concurrent ones share the
 /// daemon-wide descriptor headroom instead of each spending all of it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2492,6 +2515,11 @@ impl RunnerProcessGuard {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (descendants, descendants_unproven) =
             discovery_or_incomplete(self.pid, self.capture_descendants(reservation.granted));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mut descendant_kill_guard = DescendantKillGuard {
+            descendants: &descendants,
+            armed: true,
+        };
         // Descendants are best effort: an error on one never skips the group's KILL escalation.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let term_covered = std::cell::RefCell::new(Vec::<bool>::new());
@@ -2525,6 +2553,10 @@ impl RunnerProcessGuard {
                 .collect();
         }
         signal_descendants(libc::SIGTERM);
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        if FAIL_SETTLE_AFTER_DESCENDANT_TERM.replace(false) {
+            anyhow::bail!("injected runner settlement failure after descendant TERM");
+        }
         let term_deadline = Instant::now() + grace;
         let kill_deadline = term_deadline + Duration::from_secs(5);
         let mut killed = false;
@@ -2551,6 +2583,10 @@ impl RunnerProcessGuard {
                     pid = self.pid,
                     "runner group stopped but a captured descendant outlived SIGKILL"
                 );
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    descendant_kill_guard.armed = false;
+                }
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -2563,6 +2599,10 @@ impl RunnerProcessGuard {
                 pid = self.pid,
                 "runner group stopped but some descendants could not be captured; a setsid child may survive"
             );
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            descendant_kill_guard.armed = false;
         }
         Ok(())
     }
@@ -3545,11 +3585,14 @@ fn signal_process_tree(pid: u32, signal: Signal) {
 mod tests {
     use super::*;
 
-    /// Settles a runner whose Agent started a perl child in a session of its own, and says
-    /// whether that child is still executing afterwards. The child runs `setup`, prints
-    /// `ready`, then runs `block`; settlement starts only after `ready`.
+    /// Runs `settle` after a runner's setsid Perl child prints `ready`, then reports
+    /// whether the child still executes. The child runs `setup` before `ready`, then `block`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn escapee_survives_settle(setup: &str, block: &str, grace: Duration) -> bool {
+    fn escapee_survives_settle(
+        setup: &str,
+        block: &str,
+        settle: impl FnOnce(&RunnerProcessGuard, &platform::ProcessHandle),
+    ) -> bool {
         use std::io::{BufRead, BufReader};
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
@@ -3621,7 +3664,8 @@ mod tests {
             }
         }
         let child = child.unwrap();
-        let _child_guard = child_guard;
+        let child_guard = child_guard.unwrap();
+        let child_handle = child_guard.0.as_ref().expect("capture the child's handle");
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let group = platform::process_group_id(child).unwrap();
@@ -3656,8 +3700,7 @@ mod tests {
         let guard =
             RunnerProcessGuard::capture(runner.0.id(), Some(process_birth_fingerprint(&birth)))
                 .unwrap();
-        guard.settle(grace).unwrap();
-        let _ = runner.0.wait();
+        settle(&guard, child_handle);
         process_executing(child).unwrap()
     }
 
@@ -3667,9 +3710,32 @@ mod tests {
     fn settle_kills_a_descendant_that_execs_instead_of_dying_on_term() {
         let handler = r#"$SIG{TERM} = sub { exec "sleep", "600" };"#;
         assert!(
-            !escapee_survives_settle(handler, "sleep 600", Duration::from_secs(1)),
+            !escapee_survives_settle(handler, "sleep 600", |guard, _| {
+                guard.settle(Duration::from_secs(1)).unwrap();
+            }),
             "a descendant that execed on TERM survived"
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn settle_kills_captured_descendants_on_error() {
+        escapee_survives_settle(r#"$SIG{TERM} = "IGNORE";"#, "sleep 600", |guard, child| {
+            FAIL_SETTLE_AFTER_DESCENDANT_TERM.set(true);
+            let error = guard.settle(Duration::ZERO).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "injected runner settlement failure after descendant TERM"
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !child.physically_exited().unwrap() {
+                assert!(
+                    Instant::now() < deadline,
+                    "captured descendant survived a failed runner settlement"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
