@@ -1,7 +1,16 @@
 // Structured view session: reduces the ACP stream into AcpState and exposes the user's actions.
 // Failed actions surface through transient interaction errors without replacing operation diagnostics.
 
-import { useCallback, useEffect, useMemo, useReducer, useRef, useSyncExternalStore, type Dispatch } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type Dispatch,
+} from "react";
 import { flushSync } from "react-dom";
 import {
   emptyAcpState,
@@ -30,6 +39,7 @@ import {
   WRITE_RECEIPT_DEADLINE_MS,
   type ServerQueuedPrompt,
 } from "../lib/api";
+import { createActionBuffer } from "./acpSession/actionBuffer";
 import { classifyResolveResponse, reducer, type Action } from "./acpSession/reducer";
 import { ACP_MAX_RETRIES, useAcpConnection } from "./acpSession/useAcpConnection";
 import {
@@ -922,7 +932,9 @@ export function useAcpSession(
   polledQueuedCount?: number,
 ) {
   sweepExpiredStorage();
-  const [state, dispatch] = useReducer(reducer, sessionId, initialState);
+  const [state, apply] = useReducer(reducer, sessionId, initialState);
+  const [buffer] = useState(() => createActionBuffer(apply));
+  const { dispatch } = buffer;
   const queueClear = useSyncExternalStore(
     subscribeQueueClears,
     () => (sessionId === null ? null : (queueAdmissionOrder.get(sessionId)?.clear ?? null)),
@@ -964,7 +976,7 @@ export function useAcpSession(
     [sessionId],
   );
   const queuedPromptsRef = useLatestRef(state.queuedPrompts);
-  const connection = useAcpConnection(sessionId, sessionIdRef, state, dispatch);
+  const connection = useAcpConnection(sessionId, sessionIdRef, state, buffer);
   const { status, lastActivityRef } = connection;
 
   // Reject failures so the card rolls back and the same nonce remains retryable.
@@ -995,7 +1007,7 @@ export function useAcpSession(
       dispatch({ kind: "error", message: outcome.message, target: { kind: "approval", nonce } });
       throw new Error(outcome.message);
     },
-    [sessionId],
+    [sessionId, dispatch],
   );
 
   const resolveElicitation = useCallback(
@@ -1021,7 +1033,7 @@ export function useAcpSession(
       dispatch({ kind: "error", message: outcome.message, target: { kind: "elicitation", nonce } });
       throw new Error(outcome.message);
     },
-    [sessionId],
+    [sessionId, dispatch],
   );
 
   // POST a prompt behind an optimistic overlay row keyed by its prompt_id and report the outcome.
@@ -1280,7 +1292,7 @@ export function useAcpSession(
       if (outcome.rowId) dispatchQueueAction(sessionId, { kind: "unsent_prompt_restored", id: outcome.rowId, message });
       else dispatchQueueAction(sessionId, { kind: "error", message });
     },
-    [sendPrompt, sessionId],
+    [sendPrompt, sessionId, dispatch],
   );
 
   // Start replays once per Session. Polls share the same deadline while the replays continue in order.
@@ -1293,7 +1305,7 @@ export function useAcpSession(
       targets.delete(dispatch);
       if (!targets.size && queueAckTargets.get(sessionId) === targets) queueAckTargets.delete(sessionId);
     };
-  }, [sessionId]);
+  }, [sessionId, dispatch]);
   useEffect(() => {
     if (!sessionId || status !== "open") return;
     const resume = (ids: Iterable<string>) => {
@@ -1372,7 +1384,16 @@ export function useAcpSession(
       cancelled = true;
       clearTimeout(retry);
     };
-  }, [sessionId, status, state.turnActive, queuedPromptsRef, polledQueuedCount, queueClearState, queueRefresh]);
+  }, [
+    sessionId,
+    status,
+    state.turnActive,
+    queuedPromptsRef,
+    polledQueuedCount,
+    queueClearState,
+    queueRefresh,
+    dispatch,
+  ]);
   const shownSentKey = useMemo(() => JSON.stringify(pendingIdsShownSent(state)), [state]);
   // Runs after the effect above, so the first replay of stored rows comes first. A turn change or a reconnect asks again.
   useEffect(() => {
@@ -1440,7 +1461,7 @@ export function useAcpSession(
       };
       trackQueueWrite(sessionId, remove());
     },
-    [sessionId, queuedPromptsRef],
+    [sessionId, queuedPromptsRef, dispatch],
   );
 
   // A state rebuilt from the cache starts without the rows this tab still holds.
@@ -1448,7 +1469,7 @@ export function useAcpSession(
     for (const id of queueRemovalHolds.get(sessionId ?? "")?.keys() ?? []) {
       dispatch({ kind: "removal_unresolved", id, unresolved: true });
     }
-  }, [sessionId]);
+  }, [sessionId, dispatch]);
 
   const editQueuedPrompt = useCallback(
     async (id: string, text: string): Promise<boolean> => {
@@ -1496,7 +1517,7 @@ export function useAcpSession(
       trackQueueWrite(sessionId, write, id);
       return write;
     },
-    [sessionId, queuedPromptsRef],
+    [sessionId, queuedPromptsRef, dispatch],
   );
 
   const clearQueue = useCallback(
@@ -1515,7 +1536,7 @@ export function useAcpSession(
   const cancelPrompt = useCallback(async () => {
     if (!sessionId) return;
     await postReportingErrors(dispatch, acpUrl(sessionId, "cancel"), { method: "POST" }, ["cancel", "cancelling"]);
-  }, [sessionId]);
+  }, [sessionId, dispatch]);
 
   const cancelSubagentById = useCallback(
     async (childId: string) => {
@@ -1523,7 +1544,7 @@ export function useAcpSession(
       const message = await cancelSubagent(sessionId, childId);
       if (message) dispatch({ kind: "error", message });
     },
-    [sessionId],
+    [sessionId, dispatch],
   );
 
   const steerable = !!state.promptCapabilities?.steering && !state.cancelling && !state.compacting;
@@ -1564,7 +1585,7 @@ export function useAcpSession(
       });
       if (!admitted) reportError(CLEAR_UNCONFIRMED_MESSAGE);
     },
-    [sessionIdRef, state.turnActive, steerable, cancelPrompt, dispatchPromptNow],
+    [sessionIdRef, state.turnActive, steerable, cancelPrompt, dispatchPromptNow, dispatch],
   );
 
   // Pessimistic: the value changes when the adapter confirms; pending only dims the clicked option.
@@ -1580,7 +1601,7 @@ export function useAcpSession(
         () => dispatch({ kind: "clear_pending_config_option_if_match", configId, value }),
       );
     },
-    [sessionId],
+    [sessionId, dispatch],
   );
 
   // The server publishes the resulting Stopped event; no client-side Stopped is fabricated.
@@ -1591,7 +1612,7 @@ export function useAcpSession(
       "force end turn",
       "forcing end turn",
     ]);
-  }, [sessionId, lastActivityRef]);
+  }, [sessionId, lastActivityRef, dispatch]);
 
   const dismissers = useMemo(
     () => ({
@@ -1606,7 +1627,7 @@ export function useAcpSession(
         dispatch({ kind: "restart_started", epoch, retriedError }),
       markRestartFailed: (epoch: number, message: string) => dispatch({ kind: "restart_failed", epoch, message }),
     }),
-    [],
+    [dispatch],
   );
 
   // What a caller does with an unsent prompt's row: drop it once the text is back in the field, or label it. A send refused before it had a row gets one, labelled,

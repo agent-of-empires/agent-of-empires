@@ -796,3 +796,53 @@ describe("bounded reset rows (#6787)", () => {
     });
   });
 });
+
+describe("a batch of live actions (#8578)", () => {
+  const row = (id: string, kind: ActivityRow["kind"] = "thinking"): ActivityRow => ({ id, kind, at: "t", text: id });
+  const append = (r: ActivityRow): Action => ({ kind: "transcript_append", row: r });
+  const thought = (seq: number): Action => ({
+    kind: "frame",
+    frame: { session_id: "s", seq, event: { AgentThoughtChunk: { text: "x" } } },
+  });
+  const chunks = (from: number, to: number) =>
+    Array.from({ length: to - from }, (_, i) => [thought(from + i), append(row(`thought-${from + i}`))]).flat();
+
+  it("ends at the state the actions reach one at a time", () => {
+    const held = { ...empty(), activity: [row("thought-0"), row("old", "message")] };
+    const done: ActivityRow = { ...row("done-1", "tool_complete"), toolCallId: "t1" };
+    const actions: Action[] = [
+      ...chunks(1, 4),
+      append(row("thought-0")), // a replay overlap
+      append(done),
+      ...chunks(4, 6),
+      { kind: "transcript_patch", row: { ...row("thought-4"), text: "patched" } },
+      { kind: "transcript_remove", id: "old" },
+      append(row("thought-6")),
+      { kind: "frame", frame: { session_id: "s", seq: 6, event: { Stopped: { reason: "end_turn" } } } },
+    ];
+
+    const batched = run(held, { kind: "batch", actions });
+
+    expect(batched).toEqual(run(held, ...actions));
+    expect(batched.activity.map((r) => r.id)).toEqual([
+      "thought-0",
+      "thought-1",
+      "thought-2",
+      "thought-3",
+      "start-t1",
+      "done-1",
+      "thought-4",
+      "thought-5",
+      "thought-6",
+    ]);
+  });
+
+  it("indexes the transcript once for a backlog of chunks", () => {
+    let reads = 0;
+    const first = Object.defineProperty(row("held"), "id", { get: () => ((reads += 1), "held") });
+    const next = run({ ...empty(), activity: [first] }, { kind: "batch", actions: chunks(1, 500) });
+
+    expect(next.activity).toHaveLength(500);
+    expect(reads).toBe(1);
+  });
+});

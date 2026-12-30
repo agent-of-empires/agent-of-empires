@@ -1,6 +1,7 @@
 // ACP WebSocket lifecycle: replay catch-up, backoff reconnect, liveness watchdog, and older-history paging.
 
 import { useCallback, useEffect, useRef, useState, type Dispatch, type RefObject } from "react";
+import type { ActionBuffer } from "./actionBuffer";
 import {
   emptyAcpState,
   type AcpFrame,
@@ -88,7 +89,7 @@ export function useAcpConnection(
   sessionId: string | null,
   sessionIdRef: RefObject<string | null>,
   state: AcpState,
-  dispatch: Dispatch<Action>,
+  { dispatch, enqueue, flush, drop }: ActionBuffer,
 ) {
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   const [reconnecting, setReconnecting] = useState(false);
@@ -333,7 +334,14 @@ export function useAcpConnection(
     const gated = (action: Action, seq?: number) => {
       if (seq !== undefined && seq <= rowsWatermark) return;
       if (recovering) held.push({ action, seq });
-      else dispatch(action);
+      else enqueue(action);
+    };
+
+    // The dial's first `reduced_state` applies at once: `snapshotSeen` vouches for the state on screen.
+    let snapshotApplied = false;
+    const forgetSnapshot = () => {
+      snapshotApplied = false;
+      setSnapshotSeen(false);
     };
 
     // Held live actions replay in order once recovery ends, with the held snapshot merged around the tail first.
@@ -371,8 +379,9 @@ export function useAcpConnection(
         // The committed tail already holds every row up to its head, so replaying an older delta would reorder it.
         queued.forEach(({ action, seq }) => {
           if (seq !== undefined && seq <= rowsWatermark) return;
-          dispatch(action);
+          enqueue(action);
         });
+        flush();
       };
       // A stalled tail request must not hold the transcript; aborting it lets the snapshot fallback apply.
       tailTimer = setTimeout(() => controller.abort(), ACP_DIAL_TIMEOUT_MS);
@@ -391,7 +400,7 @@ export function useAcpConnection(
         case "heartbeat":
           return;
         case "lagged":
-          setSnapshotSeen(false);
+          forgetSnapshot();
           dispatch({
             kind: "lagged",
             skipped: (data as { skipped?: number }).skipped ?? 0,
@@ -416,13 +425,19 @@ export function useAcpConnection(
           };
           if (!reduced) return;
           lastActivityRef.current = Date.now();
-          setSnapshotSeen(true);
-          dispatch({
+          const action: Action = {
             kind: "reduced_state",
             state: reduced,
             unchanged: unchanged ?? [],
             seq,
-          });
+          };
+          if (snapshotApplied) {
+            enqueue(action);
+            return;
+          }
+          snapshotApplied = true;
+          setSnapshotSeen(true);
+          dispatch(action);
           return;
         }
         case "transcript_snapshot": {
@@ -479,6 +494,7 @@ export function useAcpConnection(
       if (cancelled) return;
       clearRetryTimers();
       dialGenRef.current += 1;
+      flush();
       clearRecovery();
       dialingRef.current = true;
       if (wsRef.current) {
@@ -488,7 +504,7 @@ export function useAcpConnection(
       const myGen = dialGenRef.current;
       const isCurrentDial = () => !cancelled && dialGenRef.current === myGen;
       setStatus("connecting");
-      setSnapshotSeen(false);
+      forgetSnapshot();
       void (async () => {
         // Replay is best effort and the socket's `since=` covers the gap, so a hung fetch must not block the dial.
         // On timeout the replay is aborted so a late snapshot cannot overwrite rows the socket has since updated.
@@ -539,13 +555,13 @@ export function useAcpConnection(
         ws.onerror = () => {
           if (!isCurrentDial()) return;
           setStatus("error");
-          setSnapshotSeen(false);
+          forgetSnapshot();
         };
         ws.onclose = () => {
           clearTimeout(handshakeTimer);
           if (!isCurrentDial()) return;
           setStatus("closed");
-          setSnapshotSeen(false);
+          forgetSnapshot();
           wsRef.current = null;
           scheduleReconnect();
         };
@@ -594,6 +610,8 @@ export function useAcpConnection(
       dialingRef.current = false;
       clearTimeout(tailTimer);
       dialGenRef.current += 1;
+      // Buffered actions belong to the Session being left.
+      drop();
       replayAbortRef.current?.abort();
       replayAbortRef.current = null;
       clearRetryTimers();
@@ -601,7 +619,7 @@ export function useAcpConnection(
       wsRef.current = null;
       connectRef.current = null;
     };
-  }, [sessionId, dispatch, clearRetryTimers, lastSeqRef, oldestSeqRef]);
+  }, [sessionId, dispatch, enqueue, flush, drop, clearRetryTimers, lastSeqRef, oldestSeqRef]);
 
   const manualReconnect = useCallback(() => {
     setReconnecting(false);

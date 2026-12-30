@@ -59,7 +59,18 @@ export class FakeWebSocket {
     });
   }
 
+  /** Delivers `data` and runs the frame it waits for. */
   message(data: unknown): void {
+    const frame = vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation((run) => {
+      run(0);
+      return 0;
+    });
+    this.deliver(data);
+    frame.mockRestore();
+  }
+
+  /** Delivers `data`, leaving what the hook buffers for the next frame. */
+  deliver(data: unknown): void {
     act(() => {
       this.onmessage?.({ data: JSON.stringify(data) } as MessageEvent);
     });

@@ -24,6 +24,7 @@ import { onSendFailure } from "../lib/sendFailure";
 import { reportError } from "../lib/toastBus";
 import type { SessionResponse } from "../lib/types";
 import { cacheGet, cacheSet, loadPersistedState } from "./acpSession/stateCache";
+import { FLUSH_FALLBACK_MS } from "./acpSession/actionBuffer";
 import { ACP_DIAL_TIMEOUT_MS, ACP_MAX_RETRIES, ACP_WS_STALE_MS, acpRetryDelayMs } from "./acpSession/useAcpConnection";
 import { RESUME_HIDDEN_MIN_MS } from "./domEvents";
 import {
@@ -346,6 +347,52 @@ describe("persisted state hydration", () => {
     expect(result.current.snapshotSeen).toBe(false);
     sockets[1]!.message(snapshot);
     expect(result.current.snapshotSeen).toBe(true);
+  });
+});
+
+describe("live message batching (#8578)", () => {
+  const row = (id: string) => ({ id, kind: "thinking" as const, at: "t", text: id });
+  const delta = (id: string, seq: number) => ({ kind: "transcript_delta", seq, delta: { Append: row(id) } });
+  const ids = (hook: { result: { current: { state: { activity: { id: string }[] } } } }) =>
+    hook.result.current.state.activity.map((r) => r.id);
+
+  it.each([
+    ["on the next frame", () => vi.advanceTimersToNextFrame()],
+    [
+      "by timer while no frame runs",
+      () => vi.advanceTimersByTime(FLUSH_FALLBACK_MS),
+      () => vi.stubGlobal("requestAnimationFrame", () => 0),
+    ],
+  ])("applies buffered rows %s, and before a later snapshot", async (_when, elapse, hide?: () => void) => {
+    vi.useFakeTimers();
+    hide?.();
+    const hook = await openSession("sess-batch");
+
+    lastSocket().deliver(delta("a", 1));
+    lastSocket().deliver(delta("b", 2));
+    expect(ids(hook)).toEqual([]);
+    act(() => void elapse());
+    expect(ids(hook)).toEqual(["a", "b"]);
+
+    lastSocket().deliver(delta("c", 3));
+    lastSocket().deliver({ kind: "transcript_snapshot", seq: 4, rows: [row("c"), row("d")] });
+    expect(ids(hook)).toEqual(["a", "b", "c", "d"]);
+  });
+
+  it("never applies a buffered row to the Session switched to", async () => {
+    vi.useFakeTimers();
+    const hook = renderHook((id: string) => useAcpSession(id), {
+      wrapper: profileWrapper,
+      initialProps: "sess-batch-a",
+    });
+    await flushAsync();
+    lastSocket().open();
+
+    lastSocket().deliver(delta("a", 1));
+    hook.rerender("sess-batch-b");
+    await flushAsync();
+    act(() => void vi.advanceTimersByTime(FLUSH_FALLBACK_MS));
+    expect(ids(hook)).toEqual([]);
   });
 });
 
