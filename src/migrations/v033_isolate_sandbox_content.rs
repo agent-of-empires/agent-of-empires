@@ -6065,9 +6065,13 @@ mod tests {
                     let unknown = error.contains("set it up for Claude Code and Codex");
                     assert_eq!(unknown, tool == "view", "{error}");
                 }
-                // A refused switch changes nothing.
+                // A refused switch changes nothing. A minimal v1.31 receipt
+                // has neither a saved conversation nor its binding.
                 if !refused {
-                    next.agent_session_id = Some(tool.to_owned());
+                    next.agent_session_id = (!launch.contains('*')).then(|| tool.to_owned());
+                    if launch.contains('*') {
+                        next.agent_session_binding = None;
+                    }
                     let root = instance_roots(&next).unwrap().remove(0);
                     if launch.contains('@') {
                         next.agent_session_binding = serde_json::from_value(serde_json::json!({
