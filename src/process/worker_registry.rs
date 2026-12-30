@@ -2,6 +2,7 @@
 //! Writes and owned deletes serialize on a per-session lock so a superseded runner cannot
 //! unlink its replacement's record.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -589,7 +590,50 @@ fn load_strict_unlocked(session_id: &str) -> Result<Option<WorkerRecord>> {
 }
 
 pub fn remove_dead_logs() -> Result<usize> {
-    Ok(0)
+    let dir = workers_dir()?;
+    let reading = || format!("reading {}", dir.display());
+    let mut logs = Vec::new();
+    let mut recorded = HashSet::new();
+    // Listed before the sessions are read: a session's row is stored before its log exists.
+    for entry in std::fs::read_dir(&dir).with_context(reading)? {
+        let name = entry.with_context(reading)?.file_name();
+        let Some((id, suffix)) = name.to_str().and_then(|name| name.split_once('.')) else {
+            continue;
+        };
+        if id.len() != 16 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            continue;
+        }
+        let rotated = suffix
+            .strip_prefix("log.")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if suffix == "json" {
+            recorded.insert(id.to_string());
+        } else if suffix == "log" || rotated {
+            logs.push((id.to_string(), dir.join(&name)));
+        }
+    }
+    if logs.is_empty() {
+        return Ok(0);
+    }
+    let owned = {
+        let _identity = crate::session::acquire_session_identity_lock()?;
+        let app_dir = crate::session::get_app_dir()?;
+        crate::session::sandbox_store_reclaim::owned_ids(&app_dir, &[])?
+    };
+    let mut removed = 0;
+    for (id, path) in logs {
+        if owned.contains(&id) || recorded.contains(&id) {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                warn!(target: "acp.registry", path = %path.display(), %error, "failed to delete a dead session's log")
+            }
+        }
+    }
+    Ok(removed)
 }
 
 pub fn list() -> Result<Vec<WorkerRecord>> {

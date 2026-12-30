@@ -1386,6 +1386,22 @@ pub(crate) async fn start_server(
     if !state.read_only {
         let work = &state.runtime.work;
         work.spawn("server.unused", super::unused::watch(state.clone()));
+        work.spawn("server.dead_worker_logs", async {
+            match tokio::task::spawn_blocking(crate::process::worker_registry::remove_dead_logs)
+                .await
+            {
+                Ok(Ok(0)) => {}
+                Ok(Ok(removed)) => {
+                    tracing::info!(target: "acp.registry", removed, "deleted logs of deleted sessions");
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(target: "acp.registry", "failed to delete logs of deleted sessions: {error:#}");
+                }
+                Err(error) => {
+                    tracing::warn!(target: "acp.registry", %error, "dead worker log cleanup task failed");
+                }
+            }
+        });
     }
 
     // Trash retention sweep.
