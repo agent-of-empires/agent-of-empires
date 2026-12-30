@@ -846,10 +846,34 @@ pub async fn plugin_updates(State(state): State<std::sync::Arc<AppState>>) -> Re
     if let Some(resp) = super::cityhall_block(&state) {
         return resp;
     }
-    let (updates, saved) = if state.read_only {
-        (plugin::update_check::outdated_unsaved().await, false)
-    } else {
-        plugin::update_check::outdated_saving().await
+    let shutdown = state.shutdown.clone();
+    let save = !state.read_only;
+    let (updates, saved) = match state
+        .runtime
+        .work
+        .run("server.plugin_update_check", async move {
+            plugin::update_check::check_now(&shutdown, save).await
+        })
+        .await
+    {
+        Ok(_) if state.shutdown.is_cancelled() => {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => {
+            tracing::warn!(target: "plugin.install", "could not check plugins for updates: {error:#}");
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "config_error",
+                "Cannot read plugin configuration or lockfile",
+            );
+        }
+        Err(crate::runtime_work::RuntimeWorkError::ShuttingDown) => {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        Err(crate::runtime_work::RuntimeWorkError::Interrupted) => {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
     };
     // `saved`: the cache now holds this check, or a newer one.
     Json(json!({ "updates": updates, "saved": saved })).into_response()
@@ -862,7 +886,15 @@ pub async fn cached_plugin_updates(State(state): State<std::sync::Arc<AppState>>
         return resp;
     }
     match tokio::task::spawn_blocking(plugin::update_check::snapshot).await {
-        Ok(snapshot) => Json(snapshot).into_response(),
+        Ok(Ok(snapshot)) => Json(snapshot).into_response(),
+        Ok(Err(error)) => {
+            tracing::warn!(target: "plugin.install", "could not read cached plugin updates: {error:#}");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "config_error",
+                "Cannot read plugin configuration or lockfile",
+            )
+        }
         Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
     }
 }

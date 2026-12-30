@@ -1204,7 +1204,7 @@ fn settle_install(
         &p.fetched.manifest,
         node_env,
         log,
-        p.fetched.budget,
+        &p.fetched.budget,
     )
     .and_then(|()| {
         ensure_build_kept_adapter_inputs(&p.id, final_dir, &p.fetched.manifest, &p.adapter_digests)
@@ -3184,7 +3184,7 @@ fn build_in_place(
     manifest: &PluginManifest,
     node_env: &NodeEnv,
     log: &OperationLog,
-    budget: super::execution::Budget,
+    budget: &super::execution::Budget,
 ) -> Result<()> {
     run_build(plugin_id, dir, build_steps(manifest), node_env, log, budget)?;
     if let Some(RuntimeSpec::Command {
@@ -3249,7 +3249,7 @@ fn run_build(
     steps: &[BuildStep],
     node_env: &NodeEnv,
     log: &OperationLog,
-    budget: super::execution::Budget,
+    budget: &super::execution::Budget,
 ) -> Result<()> {
     let os = std::env::consts::OS;
     let resolver = super::launch::OsLaunchResolver::new(node_env.clone());
@@ -3332,7 +3332,7 @@ fn replace_and_build(
                 &fetched.manifest,
                 node_env,
                 log,
-                fetched.budget,
+                &fetched.budget,
             )?;
             #[cfg(any(test, debug_assertions))]
             fetch::test_gate::reach(final_dir, "metadata-commit");
@@ -5814,18 +5814,10 @@ primitive_schema_version = 3
 
     #[tokio::test]
     #[serial]
-    async fn budget_timeout_settles_descendant_before_rollback_and_lease_release() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    async fn budget_cancellation_settles_descendant_before_rollback_and_lease_release() {
         use std::time::Duration;
-        static EXPIRED: AtomicBool = AtomicBool::new(false);
-        EXPIRED.store(false, Ordering::SeqCst);
-        struct ExpireOnDrop;
-        impl Drop for ExpireOnDrop {
-            fn drop(&mut self) {
-                EXPIRED.store(true, Ordering::SeqCst);
-            }
-        }
-        let _expire = ExpireOnDrop;
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let _cancel = shutdown.clone().drop_guard();
         let _reload = super::super::ReloadRegistryOnDrop;
         let _home = isolate_app_dir();
         let source = tempfile::tempdir().unwrap();
@@ -5880,7 +5872,7 @@ else:
         let mut prepared = prepare_update("acme.budget", true, Some(operation.clone()))
             .await
             .unwrap();
-        prepared.fetched.budget = super::super::execution::Budget::new().stopped_by(&EXPIRED);
+        prepared.fetched.budget = super::super::execution::Budget::new().stopped_by(&shutdown);
         let mut rollback = fetch::test_gate::install(&final_dir, "rollback");
         let log_path = effects.path().join("operation.log");
         let log = OperationLog::file(&log_path).unwrap();
@@ -5925,8 +5917,7 @@ else:
             crate::process::CapturedProcessTree::capture(pid).unwrap(),
         ));
         assert!(begin_operation().is_err());
-        // Trigger deadline only after the controlled descendant has begun writing.
-        EXPIRED.store(true, Ordering::SeqCst);
+        shutdown.cancel();
         tokio::time::timeout(Duration::from_secs(10), &mut rollback.entered)
             .await
             .unwrap()
@@ -5947,7 +5938,7 @@ else:
         let error = task.await.unwrap().unwrap_err();
         assert!(
             error
-                .downcast_ref::<super::super::execution::Exhausted>()
+                .downcast_ref::<super::super::execution::Cancelled>()
                 .is_some(),
             "{error:#}"
         );

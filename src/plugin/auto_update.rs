@@ -12,6 +12,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use tokio_util::sync::CancellationToken;
+
 use crate::session::Config;
 
 use super::{install, update_check};
@@ -67,14 +69,23 @@ pub struct SweepSummary {
 /// instead of only logging a CLI instruction, unless the user already dismissed
 /// that exact version. Without one, a running daemon is asked to reload each
 /// applied update.
-pub async fn sweep(notifier: Option<&Arc<dyn UpdateNotifier>>, read_only: bool) -> SweepSummary {
+pub async fn sweep(
+    notifier: Option<&Arc<dyn UpdateNotifier>>,
+    read_only: bool,
+    shutdown: &CancellationToken,
+) -> SweepSummary {
     let mut summary = SweepSummary::default();
-    let statuses = if read_only {
-        update_check::outdated_unsaved().await
-    } else {
-        update_check::outdated().await
+    let statuses = match update_check::check_now(shutdown, !read_only).await {
+        Ok((statuses, _)) => statuses,
+        Err(error) => {
+            tracing::warn!(target: "plugin.auto_update", "could not check plugins for updates: {error:#}");
+            return summary;
+        }
     };
     for status in statuses {
+        if shutdown.is_cancelled() {
+            break;
+        }
         if let Some(error) = &status.error {
             tracing::warn!(
                 target: "plugin.auto_update",
@@ -161,11 +172,12 @@ pub async fn run_if_enabled(
     config: &Config,
     notifier: Option<Arc<dyn UpdateNotifier>>,
     read_only: bool,
+    shutdown: &CancellationToken,
 ) {
     if !config.updates.auto_update_plugins {
         return;
     }
-    let summary = sweep(notifier.as_ref(), read_only).await;
+    let summary = sweep(notifier.as_ref(), read_only, shutdown).await;
     tracing::info!(
         target: "plugin.auto_update",
         applied = summary.applied.len(),

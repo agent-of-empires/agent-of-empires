@@ -616,7 +616,8 @@ None of these install anything. All four return 403 in `cityhall_mode`.
 - `GET /api/plugins/updates` checks now and returns `{"updates": [status],
   "saved": bool}`. A status is `{"id", "source", "current", "available",
   "needs_update", "error"}`. `saved` is `false` on a read-only Daemon, which
-  keeps its cache unchanged, and when the cache could not be written.
+  keeps its cache unchanged, and when the cache could not be written. A check
+  interrupted by Daemon shutdown returns `503`.
 - `GET /api/plugins/updates/cached` reads the last check with no network:
   `{"updates": [status], "pending": [{"id", "source", "version"}],
   "checked_at": timestamp | null}`. `pending` lists the updates to announce and

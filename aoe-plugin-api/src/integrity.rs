@@ -1,39 +1,82 @@
 //! Deterministic content hash over a plugin's source tree. Featured-index pins
 //! and installs both verify against it.
 
-use std::io::{Error, ErrorKind, Result};
+use std::fs::File;
+use std::io::{Error, ErrorKind, Read, Result};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
 const HASH_PREFIX: &[u8] = b"aoe-plugin-tree-hash-v1\0";
+const CHUNK_SIZE: usize = 64 * 1024;
 
 pub const BUILD_OUTPUT_DIR: &str = ".aoe-build";
 
 /// Hashes every file under `dir` except `.git` and the top-level build output.
-/// A symlink is an error, so the hash covers only bytes the tree ships.
+/// Symlinks and other non-regular file entries are errors.
 pub fn tree_hash(dir: &Path) -> Result<String> {
+    tree_hash_interruptible(dir, || false)
+}
+
+/// Computes the same digest as [`tree_hash`], returning [`ErrorKind::Interrupted`]
+/// if `cancelled` returns true at a checkpoint. Cancellation is cooperative;
+/// it does not interrupt an in-progress filesystem operation.
+pub fn tree_hash_interruptible(dir: &Path, cancelled: impl Fn() -> bool) -> Result<String> {
     let mut files = Vec::new();
-    collect(dir, dir, &mut files)?;
+    collect(dir, dir, &mut files, &cancelled)?;
+    check_cancelled(&cancelled)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hasher = Sha256::new();
     hasher.update(HASH_PREFIX);
     for (rel, contents) in &files {
+        check_cancelled(&cancelled)?;
         hasher.update(b"file\0");
         hasher.update(rel.as_bytes());
         hasher.update(b"\0");
         hasher.update((contents.len() as u64).to_le_bytes());
-        hasher.update(contents);
+        for chunk in contents.chunks(CHUNK_SIZE) {
+            check_cancelled(&cancelled)?;
+            hasher.update(chunk);
+        }
     }
+    check_cancelled(&cancelled)?;
     Ok(format_digest(&hasher.finalize()))
 }
 
-fn collect(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
-    let reading = |error: Error, path: &Path| {
-        Error::new(error.kind(), format!("reading {}: {error}", path.display()))
-    };
+fn check_cancelled(cancelled: &impl Fn() -> bool) -> Result<()> {
+    if cancelled() {
+        return Err(Error::new(
+            ErrorKind::Interrupted,
+            "plugin tree hash cancelled",
+        ));
+    }
+    Ok(())
+}
+
+fn reading(error: Error, path: &Path) -> Error {
+    Error::new(error.kind(), format!("reading {}: {error}", path.display()))
+}
+
+fn non_regular_file(path: &Path) -> Error {
+    Error::new(
+        ErrorKind::InvalidData,
+        format!(
+            "plugin tree contains a non-regular file ({})",
+            path.display()
+        ),
+    )
+}
+
+fn collect(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, Vec<u8>)>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<()> {
+    check_cancelled(cancelled)?;
     for entry in std::fs::read_dir(dir).map_err(|e| reading(e, dir))? {
+        check_cancelled(cancelled)?;
         let entry = entry.map_err(|e| reading(e, dir))?;
         if entry.file_name() == ".git" {
             continue;
@@ -53,8 +96,8 @@ fn collect(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<
             ));
         }
         if file_type.is_dir() {
-            collect(root, &path, out)?;
-        } else {
+            collect(root, &path, out, cancelled)?;
+        } else if file_type.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .expect("entry path is under root")
@@ -66,11 +109,35 @@ fn collect(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<
                     )
                 })?
                 .replace('\\', "/");
-            let contents = std::fs::read(&path).map_err(|e| reading(e, &path))?;
+            let contents = read_file(&path, cancelled)?;
             out.push((rel, contents));
+        } else {
+            return Err(non_regular_file(&path));
         }
     }
     Ok(())
+}
+
+fn read_file(path: &Path, cancelled: &impl Fn() -> bool) -> Result<Vec<u8>> {
+    check_cancelled(cancelled)?;
+    // The entry type check rejects stable FIFOs before this open. The tree
+    // must not be concurrently modified: a replacement can race the check.
+    let mut file = File::open(path).map_err(|e| reading(e, path))?;
+    if !file.metadata().map_err(|e| reading(e, path))?.is_file() {
+        return Err(non_regular_file(path));
+    }
+
+    let mut contents = Vec::new();
+    let mut chunk = [0; CHUNK_SIZE];
+    loop {
+        check_cancelled(cancelled)?;
+        match file.read(&mut chunk) {
+            Ok(0) => return Ok(contents),
+            Ok(n) => contents.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(reading(e, path)),
+        }
+    }
 }
 
 fn format_digest(digest: &[u8]) -> String {
@@ -142,6 +209,44 @@ mod tests {
             expected,
             "only the top-level build output dir is skipped"
         );
+    }
+
+    #[test]
+    fn cancellation_is_observed_during_hashing() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "large", &vec![b'x'; 8 * CHUNK_SIZE]);
+        let checkpoints = std::cell::Cell::new(0);
+        let err = tree_hash_interruptible(dir.path(), || {
+            let count = checkpoints.get() + 1;
+            checkpoints.set(count);
+            count == 5
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Interrupted);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_is_rejected_without_waiting_for_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(dir.path().join("pipe"))
+            .status()
+            .unwrap()
+            .success());
+
+        let path = dir.path().to_path_buf();
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = send.send(tree_hash(&path));
+        });
+        let err = receive
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("tree_hash blocked on a FIFO with no writer")
+            .unwrap_err();
+        worker.join().unwrap();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains("non-regular file"));
     }
 
     #[cfg(unix)]

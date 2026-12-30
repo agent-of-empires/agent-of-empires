@@ -610,10 +610,8 @@ pub(crate) async fn start_server(
         }
     }
 
-    // Single live `FileWatchService` per daemon. The token is the one
-    // `state.shutdown.cancel()` fires, created here so the dispatcher can
-    // watch it before `SessionService` exists.
-    let shutdown = CancellationToken::new();
+    // Propagate signals even before the listeners and shutdown task start.
+    let shutdown = terminated.child_token();
     let file_watch = FileWatchService::new_with_shutdown(shutdown.clone()).unwrap_or_else(|e| {
         tracing::warn!(
             target: "server.file_watch",
@@ -1595,18 +1593,16 @@ pub(crate) async fn start_server(
         .runtime
         .work
         .spawn("server.plugin_auto_update", async move {
-            let _ = crate::plugin::auto_update::run_if_enabled(
+            crate::plugin::auto_update::run_if_enabled(
                 &crate::session::Config::load_or_warn(),
                 update_notifier,
                 read_only,
+                &update_check_shutdown,
             )
             .await;
             let _ = auto_update_complete_tx.send(());
             if announce_plugin_updates {
-                update_check_shutdown
-                    .run_until_cancelled(refresh_plugin_updates_loop())
-                    .await;
-                crate::plugin::update_check::stop();
+                refresh_plugin_updates_loop(&update_check_shutdown).await;
             }
         });
 
@@ -1870,7 +1866,7 @@ fn browser_url(
 
 /// Keeps the cached plugin update check fresh for every Client. A tick costs no
 /// network until a result is older than the AoE update interval.
-async fn refresh_plugin_updates_loop() {
+async fn refresh_plugin_updates_loop(shutdown: &CancellationToken) {
     // Not at once: the first check holds the plugin lock, and whatever started
     // this Daemon may be about to take it.
     let mut tick = tokio::time::interval_at(
@@ -1878,12 +1874,16 @@ async fn refresh_plugin_updates_loop() {
         std::time::Duration::from_secs(3600),
     );
     loop {
-        tick.tick().await;
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            _ = tick.tick() => {}
+        }
         if crate::session::get_update_settings()
             .update_check_mode
             .is_enabled()
         {
-            crate::plugin::update_check::refresh_stale().await;
+            crate::plugin::update_check::refresh_stale(shutdown).await;
         }
     }
 }

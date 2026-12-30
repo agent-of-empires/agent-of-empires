@@ -563,7 +563,7 @@ async fn run_discover(query: Option<&str>) -> Result<()> {
 }
 
 async fn run_outdated() -> Result<()> {
-    let statuses = crate::plugin::update_check::outdated_unsaved().await;
+    let statuses = crate::plugin::update_check::outdated_unsaved().await?;
     if statuses.is_empty() {
         println!("No external plugins installed.");
         return Ok(());

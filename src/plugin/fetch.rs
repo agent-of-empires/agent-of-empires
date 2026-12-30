@@ -271,6 +271,10 @@ pub(super) async fn fetch_within(
     budget: super::execution::Budget,
 ) -> Result<FetchedPlugin> {
     let fetched = fetch_source(source, operation.clone(), budget).await?;
+    if let Err(error) = fetched.budget.check_shutdown() {
+        fetched.cleanup().await?;
+        return Err(error);
+    }
     if matches!(&fetched.source, PluginSource::Github { .. })
         && matches!(
             &fetched.manifest.runtime,
@@ -284,8 +288,7 @@ pub(super) async fn fetch_within(
     }
 }
 
-/// The source tree alone, with no release binary: enough to judge a candidate,
-/// and safe to abandon, since only blocking work writes to it.
+/// Stages the source tree without downloading a release binary.
 pub(super) async fn fetch_source(
     source: &PluginSource,
     operation: Option<Arc<crate::session::StorageFlock>>,
@@ -297,6 +300,7 @@ pub(super) async fn fetch_source(
     let stage_operation = operation.clone();
     let fetched = tokio::task::spawn_blocking(move || {
         let result = super::execution::catch_panic(|| {
+            budget.check_shutdown()?;
             stage_with_limits(
                 source,
                 plugins_root,
@@ -422,7 +426,7 @@ fn stage_with_limits(
                     reference.as_deref(),
                     &tree,
                     &staging,
-                    budget,
+                    &budget,
                 )?;
                 (source.reference().map(String::from), Some(sha))
             }
@@ -648,7 +652,7 @@ fn run_git(
     args: &[&str],
     cwd: &Path,
     staging: &Staging,
-    budget: super::execution::Budget,
+    budget: &super::execution::Budget,
 ) -> Result<String> {
     let mut cmd = git_command(args, cwd, staging);
     let output = budget
@@ -665,7 +669,7 @@ fn run_git_discarding_stdout(
     args: &[&str],
     cwd: &Path,
     staging: &Staging,
-    budget: super::execution::Budget,
+    budget: &super::execution::Budget,
 ) -> Result<()> {
     let mut cmd = git_command(args, cwd, staging);
     let output = budget
@@ -677,20 +681,27 @@ fn run_git_discarding_stdout(
     Ok(())
 }
 
-pub fn ls_remote(url: &str, reference: Option<&str>) -> Result<String> {
+pub(super) fn ls_remote(
+    url: &str,
+    reference: Option<&str>,
+    budget: &super::execution::Budget,
+) -> Result<String> {
+    budget.check_shutdown()?;
     if let Some(r) = reference {
         if is_full_commit_sha(r) {
             return Ok(r.to_ascii_lowercase());
         }
     }
-    ls_remote_with_operation(url, reference, super::install::begin_operation()?)
+    ls_remote_with_operation(url, reference, super::install::begin_operation()?, budget)
 }
 
 pub(super) fn ls_remote_with_operation(
     url: &str,
     reference: Option<&str>,
     operation: Arc<crate::session::StorageFlock>,
+    budget: &super::execution::Budget,
 ) -> Result<String> {
+    budget.check_shutdown()?;
     // Credential helpers and trusted transport configuration can write, even
     // for a reference listing. Share preparation's backend and exclusion.
     let sandbox = crate::session::Config::load()?
@@ -729,7 +740,7 @@ pub(super) fn ls_remote_with_operation(
             &staging.mount,
             &staging,
         );
-        let output = super::update_check::step_budget().run(&mut command)?;
+        let output = budget.run(&mut command)?;
         if !output.status.success() {
             return Err(git_failure(&["ls-remote"], &output));
         }
@@ -784,7 +795,7 @@ fn git_clone_checkout(
     reference: Option<&str>,
     dest: &Path,
     staging: &Staging,
-    budget: super::execution::Budget,
+    budget: &super::execution::Budget,
 ) -> Result<String> {
     // Native Git runs inside the volume's namespace; ordinary Git uses this path directly.
     let native_tree = staging.mount.join("tree");
@@ -1156,8 +1167,8 @@ async fn download_release_binary(
         .as_ref()
         .and_then(|staging| staging.volume.as_ref())
         .map_or(STAGING_LIMIT, crate::process::StagingVolume::limit);
-    // A cancelled Tokio file write can outlive its future. Until flush returns,
-    // cancellation must retain the mount and its mutation lock, not clean them.
+    // Dropping a Tokio file write can leave it running. Only race network reads
+    // against shutdown, and await file I/O before allowing staging cleanup.
     fetched.cleanup_safe = false;
     let download = async {
         let (owner, repo) = match &fetched.source {
@@ -1177,7 +1188,15 @@ async fn download_release_binary(
             timeout: Duration::from_secs(60),
         })?;
 
-        let release = find_release(&client, owner, repo, fetched.requested_ref.as_deref()).await?;
+        let release = fetched
+            .budget
+            .network(find_release(
+                &client,
+                owner,
+                repo,
+                fetched.requested_ref.as_deref(),
+            ))
+            .await?;
         let wanted = render_asset_template(asset_template, &fetched.manifest.version);
         let asset = release
             .assets
@@ -1197,7 +1216,14 @@ async fn download_release_binary(
             .parent()
             .ok_or_else(|| anyhow!("plugin staging tree has no parent directory"))?;
         let asset_path = staging.join(".asset-download");
-        download_asset(&asset.browser_download_url, &asset_path, limit).await?;
+        download_asset(
+            &asset.browser_download_url,
+            &asset_path,
+            limit,
+            &fetched.budget,
+        )
+        .await?;
+        fetched.budget.check_shutdown()?;
         Ok::<_, anyhow::Error>((
             asset_path.to_path_buf(),
             asset.name.clone(),
@@ -1218,6 +1244,7 @@ async fn download_release_binary(
         let _operation = operation;
         let mut fetched = fetched;
         let result = super::execution::catch_panic(|| {
+            fetched.budget.check_shutdown()?;
             #[cfg(any(test, debug_assertions))]
             test_gate::reach_observed(
                 &fetched.staging.as_ref().expect("staged asset").directory,
@@ -1287,23 +1314,35 @@ pub(super) fn render_asset_template<'a>(
     }
 }
 
-async fn download_asset(url: &str, dest: &Path, limit: u64) -> Result<()> {
+async fn download_asset(
+    url: &str,
+    dest: &Path,
+    limit: u64,
+    budget: &super::execution::Budget,
+) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     let client = reqwest::Client::builder()
         .user_agent(DEFAULT_USER_AGENT)
         .timeout(Duration::from_secs(300))
         .build()?;
-    let mut response = client.get(url).send().await?;
+    let mut response = budget
+        .network(async { Ok(client.get(url).send().await?) })
+        .await?;
     let status = response.status();
     if !status.is_success() {
         bail!("downloading {url} failed: HTTP {status}");
     }
+    budget.check_shutdown()?;
     let mut file = tokio::fs::File::create(dest)
         .await
         .with_context(|| format!("creating {}", dest.display()))?;
     let result: Result<()> = async {
         let mut remaining = limit;
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = budget
+            .network(async { Ok(response.chunk().await?) })
+            .await?
+        {
+            budget.check_shutdown()?;
             let len = u64::try_from(chunk.len()).context("asset chunk size exceeds u64")?;
             if len > remaining {
                 bail!("plugin staging budget exceeded");
@@ -1710,11 +1749,12 @@ mod tests {
         let _path = path_without_native_tools(&fixture.path().join("path"));
         let source = PluginSource::parse("gh:acme/stage@v1").unwrap();
         let url = source.github_clone_url().unwrap();
-        assert_eq!(ls_remote(&url, None).unwrap(), commit);
-        assert_eq!(ls_remote(&url, Some("v1")).unwrap(), commit);
+        let budget = super::super::execution::Budget::lasting(super::super::CHECK_BUDGET);
+        assert_eq!(ls_remote(&url, None, &budget).unwrap(), commit);
+        assert_eq!(ls_remote(&url, Some("v1"), &budget).unwrap(), commit);
         let operation = super::super::install::begin_operation().unwrap();
         assert_eq!(
-            ls_remote_with_operation(&url, Some("v1"), operation.clone()).unwrap(),
+            ls_remote_with_operation(&url, Some("v1"), operation.clone(), &budget).unwrap(),
             commit
         );
         let mut fetched = fetch(&source, Some(operation)).await.unwrap();
@@ -1816,7 +1856,8 @@ mod tests {
         .err()
         .expect("strict preparation must not fall back to ordinary Git");
         assert!(format!("{error:#}").contains("acquiring strict plugin staging filesystem"));
-        let error = ls_remote(&url, None).unwrap_err();
+        let budget = super::super::execution::Budget::lasting(super::super::CHECK_BUDGET);
+        let error = ls_remote(&url, None, &budget).unwrap_err();
         assert!(format!("{error:#}").contains("acquiring strict plugin staging filesystem"));
         assert_eq!(std::fs::read_dir(plugins).unwrap().count(), 0);
         assert!(!crate::session::get_app_dir()
@@ -1847,7 +1888,8 @@ mod tests {
                 .expect("invalid config");
             assert_eq!(format!("{error:#}"), expected);
         }
-        let error = ls_remote_with_operation("unused://", None, operation).unwrap_err();
+        let budget = super::super::execution::Budget::lasting(super::super::CHECK_BUDGET);
+        let error = ls_remote_with_operation("unused://", None, operation, &budget).unwrap_err();
         assert_eq!(format!("{error:#}"), expected);
         assert!(!plugins.exists() || std::fs::read_dir(plugins).unwrap().next().is_none());
     }
@@ -2022,10 +2064,20 @@ mod tests {
             ("GIT_CONFIG_GLOBAL", global.to_str().unwrap()),
             ("GIT_CONFIG_NOSYSTEM", "1"),
         ]);
-        assert_eq!(ls_remote(url, Some("feature/review")).unwrap(), tag_commit);
+        let probe_budget = super::super::execution::Budget::lasting(super::super::CHECK_BUDGET);
+        assert_eq!(
+            ls_remote(url, Some("feature/review"), &probe_budget).unwrap(),
+            tag_commit
+        );
         let operation = super::super::install::begin_operation().unwrap();
         assert_eq!(
-            ls_remote_with_operation(url, Some("feature/review"), operation.clone()).unwrap(),
+            ls_remote_with_operation(
+                url,
+                Some("feature/review"),
+                operation.clone(),
+                &probe_budget
+            )
+            .unwrap(),
             tag_commit
         );
         let staging = Arc::new(
@@ -2037,7 +2089,7 @@ mod tests {
                 &["config", "--get", "http.extraHeader"],
                 &staging.mount,
                 &staging,
-                budget
+                &budget
             )
             .unwrap(),
             "X-AOE-Fixture: preserved"
@@ -2047,7 +2099,7 @@ mod tests {
                 &["config", "--get", "credential.helper"],
                 &staging.mount,
                 &staging,
-                budget
+                &budget
             )
             .unwrap(),
             "!printf trusted-helper"
@@ -2057,7 +2109,7 @@ mod tests {
                 &["config", "--get", "clone.defaultRemoteName"],
                 &staging.mount,
                 &staging,
-                budget
+                &budget
             )
             .unwrap(),
             "upstream"
@@ -2077,13 +2129,14 @@ mod tests {
             let task_staging = staging.clone();
             let reference = reference.map(str::to_owned);
             let destination = tree.clone();
+            let budget = super::super::execution::Budget::new();
             let task = tokio::task::spawn_blocking(move || {
                 git_clone_checkout(
                     url,
                     reference.as_deref(),
                     &destination,
                     &task_staging,
-                    budget,
+                    &budget,
                 )
             });
             // A clone and a checkout, slow on a busy Mac.
@@ -2608,10 +2661,15 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let work = tempfile::tempdir().unwrap();
         let complete = work.path().join("complete");
-        download_asset(&url, &complete, 1024).await.unwrap();
+        let budget = super::super::execution::Budget::new();
+        download_asset(&url, &complete, 1024, &budget)
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(complete).unwrap(), vec![b'x'; 1024]);
         let limited = work.path().join("limited");
-        let error = download_asset(&url, &limited, 512).await.unwrap_err();
+        let error = download_asset(&url, &limited, 512, &budget)
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("plugin staging budget exceeded"));
         assert!(std::fs::metadata(limited).unwrap().len() <= 512);
         server.abort();

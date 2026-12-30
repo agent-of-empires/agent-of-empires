@@ -1,14 +1,16 @@
 //! Update-availability checks for installed external plugins.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
+use super::execution::Budget;
 use super::fetch::FetchedPlugin;
 use super::install::ReservedNamespaceRefusal;
 use super::lockfile::{LockedPlugin, Lockfile};
 use super::source::PluginSource;
+use crate::session::Config;
 use crate::update::{is_newer_version, UPDATE_CHECK_INTERVAL_HOURS};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,80 +50,83 @@ struct Entry {
     status: UpdateStatus,
 }
 
-struct Target {
-    id: String,
-    source: String,
+struct Target<'a> {
+    id: &'a str,
+    source: &'a str,
 }
 
-/// Checks every installed external plugin now and saves the result. Daemon only:
-/// a Client asks the Daemon, or uses [`outdated_unsaved`].
-pub async fn outdated() -> Vec<UpdateStatus> {
-    outdated_saving().await.0
+/// Checks every installed external plugin and reports whether the result was saved.
+pub async fn check_now(
+    shutdown: &CancellationToken,
+    save: bool,
+) -> anyhow::Result<(Vec<UpdateStatus>, bool)> {
+    check_all(shutdown, true, save).await
 }
 
-/// [`outdated`], also telling whether the shared cache took the result.
-pub async fn outdated_saving() -> (Vec<UpdateStatus>, bool) {
-    check_all(true, true).await
+/// Standalone CLI check, without Daemon cancellation or a shared cache write.
+pub async fn outdated_unsaved() -> anyhow::Result<Vec<UpdateStatus>> {
+    Ok(check_now(&CancellationToken::new(), false).await?.0)
 }
 
-/// [`outdated`] that leaves the shared cache alone, for a read-only Daemon and
-/// a standalone CLI check.
-pub async fn outdated_unsaved() -> Vec<UpdateStatus> {
-    check_all(true, false).await.0
+/// Probes non-local plugins whose checks are missing or older than the update interval.
+pub async fn refresh_stale(shutdown: &CancellationToken) {
+    if let Err(error) = check_all(shutdown, false, true).await {
+        tracing::warn!(target: "plugin.install", "could not refresh plugin updates: {error:#}");
+    }
 }
 
-/// The periodic check: probes only the plugins whose cached result is older than
-/// the AoE update interval.
-pub async fn refresh_stale() {
-    check_all(false, true).await;
+fn step_budget(shutdown: &CancellationToken) -> Budget {
+    Budget::lasting(super::CHECK_BUDGET).stopped_by(shutdown)
 }
 
-static STOPPED: AtomicBool = AtomicBool::new(false);
-
-/// Ends a running check's Git step, for a Daemon that is exiting. Dropping the check
-/// does not: the step is on a blocking thread, which runtime teardown waits for.
-pub fn stop() {
-    STOPPED.store(true, Ordering::SeqCst);
-}
-
-pub(super) fn step_budget() -> super::execution::Budget {
-    super::execution::Budget::lasting(super::CHECK_BUDGET).stopped_by(&STOPPED)
-}
-
-/// Read from disk rather than the registry, which does not see an install made
-/// by another process until this one reloads.
-fn targets() -> Vec<Target> {
-    crate::session::Config::load_or_warn()
-        .plugins
-        .into_iter()
-        .filter_map(|(id, plugin)| {
-            Some(Target {
-                id,
-                source: plugin.source?,
-            })
+fn targets(config: &Config) -> impl Iterator<Item = Target<'_>> {
+    config.plugins.iter().filter_map(|(id, plugin)| {
+        Some(Target {
+            id,
+            source: plugin.source.as_deref()?,
         })
-        .collect()
+    })
 }
 
 /// `force` judges every plugin now, release assets included.
-async fn check_all(force: bool, save: bool) -> (Vec<UpdateStatus>, bool) {
-    let targets = targets();
+async fn check_all(
+    shutdown: &CancellationToken,
+    force: bool,
+    save: bool,
+) -> anyhow::Result<(Vec<UpdateStatus>, bool)> {
+    if shutdown.is_cancelled() {
+        return Ok((Vec::new(), false));
+    }
+    // Read from disk rather than the registry, which may miss another process's install.
+    let config = Config::load()?;
     let lock = Lockfile::load();
     let mut cache = load_cache();
     let now = crate::time::Timestamp::now();
     let max_age = crate::time::Duration::hours(UPDATE_CHECK_INTERVAL_HOURS as i64);
-    let mut out = Vec::with_capacity(targets.len());
+    let mut out = Vec::new();
     let mut entries = BTreeMap::new();
-    for target in targets {
-        let installed = lock.as_ref().ok().and_then(|l| installed(l, &target.id));
+    for target in targets(&config) {
+        if shutdown.is_cancelled() {
+            return Ok((Vec::new(), false));
+        }
+        // Periodic checks do not walk local source trees. The merge retains valid manual checks.
+        if !force
+            && matches!(
+                PluginSource::parse(target.source),
+                Ok(PluginSource::Local(_))
+            )
+        {
+            continue;
+        }
+        let installed = lock.as_ref().ok().and_then(|l| installed(l, target.id));
         let previous = cache
             .entries
-            .remove(&target.id)
-            .filter(|e| e.matches(&target.source, installed.as_deref()));
+            .remove(target.id)
+            .filter(|e| e.matches(target.source, installed.as_deref()));
         let status = match previous {
             Some(entry) if !force && now - entry.checked_at < max_age => {
                 out.push(entry.status.clone());
-                entries.insert(target.id, entry);
+                entries.insert(target.id.to_owned(), entry);
                 continue;
             }
             previous => {
@@ -131,24 +136,39 @@ async fn check_all(force: bool, save: bool) -> (Vec<UpdateStatus>, bool) {
                     // under the same tag.
                     !force && e.status.error.is_none() && e.status.available.is_none()
                 });
-                let (status, remote) = check_one(&target, lock.as_ref(), known, force).await;
+                let Some((status, remote)) =
+                    check_one(&target, lock.as_ref(), known, force, shutdown).await
+                else {
+                    return Ok((Vec::new(), false));
+                };
                 if let Some(entry) = settle(previous, &status, remote, installed, now) {
-                    entries.insert(target.id, entry);
+                    entries.insert(target.id.to_owned(), entry);
                 }
                 status
             }
         };
         out.push(status);
     }
-    // With no lockfile nothing can be matched, so keep what is stored.
-    let saved = save && lock.is_ok() && merge_and_save(entries);
+    if shutdown.is_cancelled() {
+        return Ok((Vec::new(), false));
+    }
+    let saved = save && lock.is_ok() && merge_and_save(entries, shutdown)?;
+    if shutdown.is_cancelled() && !saved {
+        return Ok((Vec::new(), false));
+    }
     out.sort_by(|a, b| a.id.cmp(&b.id));
-    (out, saved)
+    Ok((out, saved))
 }
 
 /// Saves this run's entries without overwriting a newer one another process
 /// saved meanwhile.
-fn merge_and_save(mut entries: BTreeMap<String, Entry>) -> bool {
+fn merge_and_save(
+    mut entries: BTreeMap<String, Entry>,
+    shutdown: &CancellationToken,
+) -> anyhow::Result<bool> {
+    if shutdown.is_cancelled() {
+        return Ok(false);
+    }
     // Held from the read to the write; released when dropped.
     let _lock = cache_path()
         .and_then(|path| {
@@ -159,19 +179,29 @@ fn merge_and_save(mut entries: BTreeMap<String, Entry>) -> bool {
         .inspect_err(|e| {
             tracing::warn!(target: "plugin.install", "saving the plugin update cache unlocked: {e:#}");
         });
-    let installed: Vec<String> = targets().into_iter().map(|t| t.id).collect();
+    let config = Config::load()?;
+    let lockfile = Lockfile::load()?;
+    let still_installed = |id: &str, entry: &Entry| {
+        config
+            .plugins
+            .get(id)
+            .and_then(|plugin| plugin.source.as_deref())
+            .is_some_and(|source| entry.matches(source, installed(&lockfile, id).as_deref()))
+    };
+    entries.retain(|id, entry| still_installed(id, entry));
     for (id, stored) in load_cache().entries {
         let newer = entries
             .get(&id)
             .is_none_or(|e| e.checked_at < stored.checked_at);
-        if newer && installed.contains(&id) {
+        if newer && still_installed(&id, &stored) {
             entries.insert(id, stored);
         }
     }
-    save_cache(&Cache {
-        build: build_key(),
-        entries,
-    })
+    Ok(!shutdown.is_cancelled()
+        && save_cache(&Cache {
+            build: build_key(),
+            entries,
+        }))
 }
 
 /// What a check leaves in the cache. A candidate that was judged, even as a
@@ -196,25 +226,17 @@ fn settle(
 }
 
 /// The cached entries that still describe what is installed. No network.
-fn current_entries() -> Vec<Entry> {
-    let Ok(lock) = Lockfile::load() else {
-        return Vec::new();
-    };
+fn current_entries(config: &Config, lock: &Lockfile) -> Vec<Entry> {
     let mut cache = load_cache();
-    targets()
-        .into_iter()
+    targets(config)
         .filter_map(|t| {
-            let installed = installed(&lock, &t.id);
+            let installed = installed(lock, t.id);
             cache
                 .entries
-                .remove(&t.id)
-                .filter(|e| e.matches(&t.source, installed.as_deref()))
+                .remove(t.id)
+                .filter(|e| e.matches(t.source, installed.as_deref()))
         })
         .collect()
-}
-
-pub fn cached() -> Vec<UpdateStatus> {
-    statuses(current_entries())
 }
 
 fn statuses(entries: Vec<Entry>) -> Vec<UpdateStatus> {
@@ -234,26 +256,21 @@ pub struct Snapshot {
 }
 
 /// One read of the cache, so a concurrent save cannot mix two results.
-pub fn snapshot() -> Snapshot {
-    let entries = current_entries();
+pub fn snapshot() -> anyhow::Result<Snapshot> {
+    let config = Config::load()?;
+    let entries = current_entries(&config, &Lockfile::load()?);
     let checked_at = entries.iter().map(|e| e.checked_at).min();
     let updates = statuses(entries);
-    let enabled = crate::session::get_update_settings()
-        .update_check_mode
-        .is_enabled();
-    let pending = if enabled {
-        let dismissed = crate::session::Config::load_or_warn()
-            .app_state
-            .dismissed_plugin_updates;
-        announce(updates.clone(), &dismissed)
+    let pending = if config.updates.update_check_mode.is_enabled() {
+        announce(updates.clone(), &config.app_state.dismissed_plugin_updates)
     } else {
         Vec::new()
     };
-    Snapshot {
+    Ok(Snapshot {
         updates,
         pending,
         checked_at,
-    }
+    })
 }
 
 fn announce(
@@ -301,14 +318,12 @@ pub(super) fn notice_version(source: &str, version: &str, commit: Option<&str>) 
 /// Stops announcing these versions; a newer one is announced again. Only adds,
 /// so a late dismissal of an older version never restores a newer notice.
 pub fn dismiss(updates: &[PendingUpdate]) -> anyhow::Result<()> {
-    crate::session::update_app_state(|state| {
+    crate::session::update_app_state(|state| -> anyhow::Result<()> {
         // Read under the lock: a late write for a replaced source must not
         // land over its successor's dismissal.
-        let installed = targets();
+        let config = Config::load()?;
         let current = updates.iter().filter(|u| {
-            installed
-                .iter()
-                .any(|t| t.id == u.id && t.source == u.source)
+            config.plugins.get(&u.id).and_then(|p| p.source.as_deref()) == Some(u.source.as_str())
         });
         for update in current {
             state
@@ -317,7 +332,8 @@ pub fn dismiss(updates: &[PendingUpdate]) -> anyhow::Result<()> {
                 .or_default()
                 .insert(dismissal(&update.source, &update.version));
         }
-    })
+        Ok(())
+    })?
 }
 
 /// The line a CLI command appends after its output, like the AoE update notice.
@@ -379,29 +395,33 @@ fn save_cache(cache: &Cache) -> bool {
 }
 
 async fn check_one(
-    target: &Target,
+    target: &Target<'_>,
     lock: Result<&Lockfile, &anyhow::Error>,
     known: Option<&Entry>,
     with_binary: bool,
-) -> (UpdateStatus, Option<String>) {
+    shutdown: &CancellationToken,
+) -> Option<(UpdateStatus, Option<String>)> {
+    if shutdown.is_cancelled() {
+        return None;
+    }
     let lock = match lock {
         Ok(lock) => lock,
         Err(e) => {
-            return (
+            return Some((
                 failure(target, format!("reading plugins.lock: {e:#}")),
                 None,
-            )
+            ));
         }
     };
-    let Some(locked) = lock.get(&target.id) else {
+    let Some(locked) = lock.get(target.id) else {
         let message = format!(
             "no lockfile entry for {}; reinstall to record one",
             target.id
         );
-        return (failure(target, message), None);
+        return Some((failure(target, message), None));
     };
 
-    let source = PluginSource::parse(&target.source);
+    let source = PluginSource::parse(target.source);
     // A branch-tracked plugin reports commits on both sides; every other source
     // reports its manifest version.
     let current = match &source {
@@ -417,15 +437,27 @@ async fn check_one(
     let mut probed = None;
     let available = match source {
         Ok(source @ PluginSource::Github { .. }) => {
-            github_available(target, &source, locked, known, with_binary, &mut probed).await
+            github_available(
+                target,
+                &source,
+                locked,
+                known,
+                with_binary,
+                &mut probed,
+                shutdown,
+            )
+            .await
         }
-        Ok(PluginSource::Local(path)) => local_available(&path, locked).await,
+        Ok(PluginSource::Local(path)) => local_available(&path, locked, shutdown).await,
         Err(e) => Err(format!("unparseable source {:?}: {e:#}", target.source)),
     };
+    if shutdown.is_cancelled() {
+        return None;
+    }
     let status = match available {
         Ok(available) => UpdateStatus {
-            id: target.id.clone(),
-            source: target.source.clone(),
+            id: target.id.to_owned(),
+            source: target.source.to_owned(),
             current,
             needs_update: available.is_some(),
             available,
@@ -433,14 +465,14 @@ async fn check_one(
         },
         Err(msg) => failure(target, msg),
     };
-    (status, probed)
+    Some((status, probed))
 }
 
-fn failure(target: &Target, msg: String) -> UpdateStatus {
+fn failure(target: &Target<'_>, msg: String) -> UpdateStatus {
     tracing::warn!(target: "plugin.install", plugin = %target.id, error = %msg, "plugin update check failed");
     UpdateStatus {
-        id: target.id.clone(),
-        source: target.source.clone(),
+        id: target.id.to_owned(),
+        source: target.source.to_owned(),
         current: String::new(),
         available: None,
         needs_update: false,
@@ -449,12 +481,13 @@ fn failure(target: &Target, msg: String) -> UpdateStatus {
 }
 
 async fn github_available(
-    target: &Target,
+    target: &Target<'_>,
     source: &PluginSource,
     locked: &LockedPlugin,
     known: Option<&Entry>,
     with_binary: bool,
     probed: &mut Option<String>,
+    shutdown: &CancellationToken,
 ) -> Result<Option<String>, String> {
     let PluginSource::Github {
         owner,
@@ -474,7 +507,8 @@ async fn github_available(
     // the ref to fetch; never decode it as a version.
     let target_ref = match reference {
         Some(reference) => reference.clone(),
-        None => match super::fetch::latest_release_tag(owner, repo)
+        None => match step_budget(shutdown)
+            .network(super::fetch::latest_release_tag(owner, repo))
             .await
             .map_err(|e| format!("{e:#}"))?
         {
@@ -483,10 +517,13 @@ async fn github_available(
         },
     };
     let probe = target_ref.clone();
-    let remote = tokio::task::spawn_blocking(move || super::fetch::ls_remote(&url, Some(&probe)))
-        .await
-        .map_err(|e| format!("ls-remote task failed: {e}"))?
-        .map_err(|e| format!("{e:#}"))?;
+    let probe_budget = step_budget(shutdown);
+    let remote = tokio::task::spawn_blocking(move || {
+        super::fetch::ls_remote(&url, Some(&probe), &probe_budget)
+    })
+    .await
+    .map_err(|e| format!("ls-remote task failed: {e}"))?
+    .map_err(|e| format!("{e:#}"))?;
     if remote.eq_ignore_ascii_case(&current_commit) {
         return Ok(None);
     }
@@ -500,12 +537,9 @@ async fn github_available(
         repo: repo.clone(),
         reference: Some(target_ref),
     };
-    // Staging is shared with installs, so a check holds the operation lease it
-    // stages under, as preview and update do.
+    let budget = step_budget(shutdown);
+    budget.check_shutdown().map_err(|e| format!("{e:#}"))?;
     let operation = super::install::begin_operation().map_err(|e| format!("{e:#}"))?;
-    // The periodic check leaves the release binary to the update itself, so it
-    // holds the operation lock briefly and can be abandoned at any point.
-    let budget = step_budget();
     let fetched = if with_binary {
         super::fetch::fetch_within(&candidate, Some(operation), budget).await
     } else {
@@ -518,6 +552,10 @@ async fn github_available(
         }
         format!("{e:#}")
     })?;
+    if shutdown.is_cancelled() {
+        fetched.cleanup().await.map_err(|e| format!("{e:#}"))?;
+        return Err(super::execution::Cancelled.to_string());
+    }
     // The ref may have moved since the probe, so report the commit the reviewed
     // candidate actually resolved to.
     let reported_commit = fetched
@@ -530,7 +568,10 @@ async fn github_available(
         .flatten();
     fetched.cleanup().await.map_err(|e| format!("{e:#}"))?;
     let downloadable = match asset {
-        Some(asset) => asset.exists().await.map_err(|e| format!("{e:#}"))?,
+        Some(asset) => step_budget(shutdown)
+            .network(asset.exists())
+            .await
+            .map_err(|e| format!("{e:#}"))?,
         None => true,
     };
     *probed = Some(reported_commit.clone());
@@ -592,7 +633,10 @@ fn numeric_version(version: &str) -> Option<Vec<u64>> {
 
 /// The fetched candidate's version, or `None` when the update path would refuse
 /// it: an uninstallable candidate is not an update, and not a check error.
-fn candidate_version(target: &Target, fetched: &FetchedPlugin) -> anyhow::Result<Option<String>> {
+fn candidate_version(
+    target: &Target<'_>,
+    fetched: &FetchedPlugin,
+) -> anyhow::Result<Option<String>> {
     anyhow::ensure!(
         fetched.manifest.id.as_str() == target.id,
         "source now resolves to plugin {:?}, not {}",
@@ -609,10 +653,15 @@ fn candidate_version(target: &Target, fetched: &FetchedPlugin) -> anyhow::Result
 async fn local_available(
     path: &std::path::Path,
     locked: &LockedPlugin,
+    shutdown: &CancellationToken,
 ) -> Result<Option<String>, String> {
     let pinned = locked.tree_hash.clone();
     let probe = path.to_path_buf();
-    let rehash = tokio::task::spawn_blocking(move || super::integrity::tree_hash(&probe)).await;
+    let shutdown = shutdown.clone();
+    let rehash = tokio::task::spawn_blocking(move || {
+        super::integrity::tree_hash_interruptible(&probe, || shutdown.is_cancelled())
+    })
+    .await;
     match rehash {
         Ok(Ok(hash)) => {
             let needs = !pinned.is_empty() && hash != pinned;
@@ -657,12 +706,14 @@ mod tests {
     #[tokio::test]
     async fn errors_are_redacted() {
         let target = Target {
-            id: "p".into(),
-            source: "gh:o/r".into(),
+            id: "p",
+            source: "gh:o/r",
         };
         let cause =
             anyhow::anyhow!("clone https://user:hunter2@example.com/o/r failed token=hunter2");
-        let (status, _) = check_one(&target, Err(&cause), None, true).await;
+        let (status, _) = check_one(&target, Err(&cause), None, true, &CancellationToken::new())
+            .await
+            .unwrap();
         let error = status.error.unwrap();
         assert!(!error.contains("hunter2"), "{error}");
         assert!(error.contains("reading plugins.lock"), "{error}");
@@ -790,23 +841,27 @@ mod tests {
                 remote: None,
                 status,
             };
-            merge_and_save(BTreeMap::from([("acme.kit".to_string(), entry)]));
+            assert!(merge_and_save(
+                BTreeMap::from([("acme.kit".to_string(), entry)]),
+                &CancellationToken::new(),
+            )
+            .unwrap());
         };
         save("1.1.0");
-        assert_eq!(snapshot().pending[0].version, "1.1.0");
-        dismiss(&snapshot().pending).unwrap();
-        assert!(snapshot().pending.is_empty());
+        assert_eq!(snapshot().unwrap().pending[0].version, "1.1.0");
+        dismiss(&snapshot().unwrap().pending).unwrap();
+        assert!(snapshot().unwrap().pending.is_empty());
         save("1.2.0");
-        let mut stale = snapshot().pending;
+        let mut stale = snapshot().unwrap().pending;
         stale[0].source = "gh:other/kit".into();
         dismiss(&stale).unwrap();
-        let newer = snapshot().pending;
+        let newer = snapshot().unwrap().pending;
         assert_eq!(newer[0].version, "1.2.0");
         // A tab still showing 1.1.0 submits after 1.2.0 was dismissed.
         let mut older = newer.clone();
         older[0].version = "1.1.0".into();
         dismiss(&newer).unwrap();
         dismiss(&older).unwrap();
-        assert!(snapshot().pending.is_empty());
+        assert!(snapshot().unwrap().pending.is_empty());
     }
 }
