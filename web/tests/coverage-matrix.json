@@ -3424,6 +3424,32 @@
       "components": ["web/src/components/WorkspaceSidebar.tsx"]
     },
     {
+      "id": "sidebar.menu-escape-owner",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": [
+        "tests/sidebar-context-menu.spec.ts",
+        "tests/session-trash.spec.ts",
+        "tests/sidebar-project-pin.spec.ts",
+        "tests/terminal-switcher.spec.ts"
+      ],
+      "components": [
+        "web/src/App.tsx",
+        "web/src/components/ContextMenu.tsx",
+        "web/src/components/PanelControl.tsx",
+        "web/src/components/useOutsideDismiss.ts",
+        "web/src/components/ProjectsSection.tsx",
+        "web/src/components/TerminalSwitcher.tsx",
+        "web/src/components/PaneDndController.tsx",
+        "web/src/components/diff/FileContextMenu.tsx",
+        "web/src/components/sidebar/GroupLists.tsx",
+        "web/src/components/sidebar/TrashMenu.tsx",
+        "web/src/components/sidebar/dnd.ts",
+        "web/src/lib/menuBus.ts"
+      ],
+      "notes": "One Escape closes one surface: an active drag, then a dialog or dropdown in front of the menu, then the menu. The file behind them stays open, wherever focus is, also behind the menu of a file row. A held Escape closes only the first. A cancelled drag sends no reorder, whether the menu was open before it or opened during it with Shift+F10. When the focused menu item goes with the menu, focus returns to its Project or Trash row."
+    },
+    {
       "id": "sidebar.longpress-menu-persists",
       "kind": "mocked-playwright",
       "risk": "high",
@@ -3653,7 +3679,7 @@
         "web/src/lib/pluginBridge.ts",
         "web/src/lib/tabFit.ts"
       ],
-      "notes": "A page's header.tabs request puts its tabs in place of its title, also read-only: after Back for a header page, in the title's pill on a phone. Unselected tabs lose their titles first, then the last ones move behind a +N menu; the selected one always shows, and each tab is in the bar or the menu. Focus stays in the tabs when the +N menu goes and when the bar moves across 768px, on the +N button for a tab that moved behind it. Tab and Shift+Tab leave the +N menu and close it. Vitest covers a refused list, picks (the selected tab's too), the keyboard, a maximized session pane, and the title coming back when the page reloads itself."
+      "notes": "A page's header.tabs request puts its tabs in place of its title, also read-only: after Back for a header page, in the title's pill on a phone. Unselected tabs lose their titles first, then the last ones move behind a +N menu; the selected one always shows, and each tab is in the bar or the menu. Focus stays in the tabs when the +N menu goes and when the bar moves across 768px, on the +N button for a tab that moved behind it. Tab and Shift+Tab leave the +N menu and close it. A movable tab is dragged to another one's place with a mouse, or with a finger that rests first, and is not picked by it, not even after Escape; a tab that is not movable keeps its place in the order, also between two that are. Vitest covers a refused list, picks (the selected tab's too), the keyboard, a maximized session pane, and the title coming back when the page reloads itself."
     },
     {
       "id": "plugins.page-dictation",

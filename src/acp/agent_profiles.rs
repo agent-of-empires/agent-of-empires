@@ -14,7 +14,6 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use crate::acp::resolved_agent::Provenance;
-use crate::json_probe::JsonProbe;
 
 /// Option labels that ask for typed text, and the marker of the highlighted option.
 #[derive(Debug, Clone, Default)]
@@ -293,8 +292,6 @@ pub struct AgentProfile {
     pub use_agent_wording: bool,
     pub sign_in: Option<SignInWire>,
     pub startup_error_hints: Vec<StartupErrorHintWire>,
-    /// Daemon-side probe of the agent's fullscreen renderer setting. Never sent to clients.
-    pub fullscreen_probe: Option<JsonProbe>,
     /// The banner dropped from a terminal capture before auto-naming. Never sent to clients.
     pub startup_banner: Option<AgentStartupBannerDeclaration>,
     /// Shortest silent-orphan grace, for an agent that can work for minutes without reporting
@@ -339,13 +336,6 @@ impl AgentProfile {
         None
     }
 
-    /// Evaluate the fullscreen probe through `memo`, false without one.
-    pub fn probe_fullscreen(&self, memo: &crate::json_probe::Memo) -> bool {
-        self.fullscreen_probe
-            .as_ref()
-            .is_some_and(|probe| memo.matches(probe))
-    }
-
     /// True iff the agent surfaces session-start memory recall through
     /// the tool channel with the `_meta.claudeCode.toolName` namespace
     /// claude-agent-acp adopted in v0.37.0 (upstream).
@@ -356,7 +346,7 @@ impl AgentProfile {
     }
 }
 
-pub fn to_wire(profile: &AgentProfile, fullscreen: bool) -> AgentProfileWire {
+pub fn to_wire(profile: &AgentProfile) -> AgentProfileWire {
     let cards = &profile.card_aliases;
     let titles = &profile.special_titles;
     let execution = &profile.execution;
@@ -405,7 +395,6 @@ pub fn to_wire(profile: &AgentProfile, fullscreen: bool) -> AgentProfileWire {
                 selected: options.selected.clone(),
                 labels: options.labels.clone(),
             }),
-        fullscreen,
         use_agent_wording: profile.use_agent_wording,
         sign_in: profile.sign_in.clone(),
         startup_error_hints: profile.startup_error_hints.clone(),
@@ -480,7 +469,6 @@ impl AgentProfile {
             use_agent_wording: true,
             sign_in: None,
             startup_error_hints: Vec::new(),
-            fullscreen_probe: None,
             startup_banner: None,
             silent_orphan_grace_floor: Duration::ZERO,
             reports_background_jobs: false,
@@ -490,8 +478,8 @@ impl AgentProfile {
 
     /// A plugin's presentation fields and startup banner, which is core's for `key` when it
     /// declares none. The other fields keep the base values, so a plugin never inherits
-    /// host-trust settings; [`client_profile`] adds the execution and fullscreen probe the
-    /// session runs with.
+    /// host-trust settings; [`client_profile`] adds the execution the session
+    /// runs with.
     fn from_declaration(
         key: &str,
         decl: &aoe_plugin_api::agent_integration::AgentProfileDeclaration,
@@ -691,11 +679,6 @@ pub static CLAUDE: CoreProfile = LazyLock::new(|| {
                 "No, keep planning",
                 "tell Claude what to change",
             ]),
-        });
-        p.fullscreen_probe = Some(JsonProbe {
-            path: ".claude/settings.json",
-            pointer: "/tui",
-            equals: "fullscreen",
         });
         p.use_agent_wording = false;
         p.sign_in = Some(SignInWire {
@@ -941,10 +924,7 @@ pub fn client_profile(
     let executed = resolve_session(agents, session, key);
     let resolved = resolve_for(registry, key, custom_agent_names(session));
     let mut profile = match resolved.source {
-        ProfileSource::Plugin => AgentProfile {
-            fullscreen_probe: executed.profile.fullscreen_probe,
-            ..(*resolved.profile).clone()
-        },
+        ProfileSource::Plugin => Arc::unwrap_or_clone(resolved.profile),
         ProfileSource::Core | ProfileSource::Default => executed.profile.clone(),
     };
     profile.execution = executed.execution;
@@ -1110,18 +1090,6 @@ pub fn resolve_for<'a>(
             source: ProfileSource::Default,
         },
     }
-}
-
-/// The wire form of [`client_profile`]. Every endpoint that serves `agent_profile` builds it here.
-pub fn wire_for(
-    registry: Arc<crate::plugin::PluginRegistry>,
-    agents: &crate::acp::AgentRegistry,
-    key: &str,
-    session: &crate::session::config::SessionConfig,
-    probes: &crate::json_probe::Memo,
-) -> AgentProfileWire {
-    let profile = client_profile(registry, agents, key, session);
-    to_wire(&profile, profile.probe_fullscreen(probes))
 }
 
 /// True when `text` is a clear or compact command of the client profile `wire`.
@@ -1309,14 +1277,13 @@ mod tests {
 
     #[test]
     fn agent_profile_wire_shape_is_versioned() {
-        const KEYS: [&str; 27] = [
+        const KEYS: [&str; 26] = [
             "card_aliases",
             "clear_aliases",
             "clear_requires_driven_reset",
             "compact_aliases",
             "emits_heartbeat_keepalives",
             "free_text_options",
-            "fullscreen",
             "key",
             "legacy_mode_fallback",
             "mcp_prefixes",
@@ -1355,7 +1322,7 @@ mod tests {
             "my-agent",
         ] {
             let profile = client(key, &session);
-            let value = serde_json::to_value(to_wire(&profile, false)).unwrap();
+            let value = serde_json::to_value(to_wire(&profile)).unwrap();
             let mut keys: Vec<&str> = value
                 .as_object()
                 .unwrap()
@@ -1364,12 +1331,11 @@ mod tests {
                 .collect();
             keys.sort_unstable();
             // Changing the shape needs a WIRE_VERSION bump and a new `v` here.
-            assert_eq!(value["v"], 2, "{key}");
+            assert_eq!(value["v"], 3, "{key}");
             assert_eq!(keys, KEYS, "{key}");
         }
-        let claude = serde_json::to_value(to_wire(&CLAUDE, true)).unwrap();
+        let claude = serde_json::to_value(to_wire(&CLAUDE)).unwrap();
         assert_eq!(claude["clear_aliases"], serde_json::json!(["/clear"]));
-        assert_eq!(claude["fullscreen"], true);
         assert!(claude["memory_path_regex"].is_string());
         assert_eq!(claude["memory_path_bounded"], false);
         assert_eq!(
@@ -1386,7 +1352,7 @@ mod tests {
                 ],
             })
         );
-        let plain = serde_json::to_value(to_wire(&DEFAULT, false)).unwrap();
+        let plain = serde_json::to_value(to_wire(&DEFAULT)).unwrap();
         assert!(plain["free_text_options"].is_null());
         let custom = client("my-agent", &session);
         assert_eq!(custom.execution.clear_aliases, ["/new"]);
@@ -1472,7 +1438,7 @@ mod tests {
             ("unknown", plain(&[], false, &[], json!({}))),
         ];
         for (key, expected) in cases {
-            let wire = serde_json::to_value(to_wire(resolve(key), false)).unwrap();
+            let wire = serde_json::to_value(to_wire(resolve(key))).unwrap();
             for (field, want) in expected.as_object().unwrap() {
                 assert_eq!(&wire[field], want, "{key}.{field}");
             }

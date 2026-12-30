@@ -8,6 +8,7 @@ import {
   type ActivityRow,
   type Approval,
   type Elicitation,
+  type FormElicitation,
   type StartupCause,
 } from "../../lib/acpTypes";
 import type { ServerQueuedPrompt } from "../../lib/api";
@@ -87,6 +88,25 @@ describe("locally resolved cards", () => {
     expect(row?.id).toBe("elicitation-e-1");
     expect(row?.elicitationAnswers).toEqual([{ question: "Proceed?", answer: "Yes" }]);
     expect(next.activity).toHaveLength(0);
+  });
+
+  it.each<[Record<string, string>, string]>([
+    [{ question_0: "yes_internal", question_0__other: " later " }, "Yes; Other: later"],
+    [{ question_0__other: "later" }, "later"],
+  ])("the optimistic row for %j reads %s", (answers, answer) => {
+    const card = elicitation("e-1", true) as FormElicitation;
+    card.questions.push({
+      field_key: "question_0__other",
+      required: false,
+      kind: "free_text",
+      options: [],
+      other_for: "question_0",
+    });
+    const next = reducer(
+      { ...empty(), pendingElicitations: [card] },
+      { kind: "elicitation_resolved_locally", nonce: "e-1", resolution: { action: "accept", answers } },
+    );
+    expect(next.optimisticRows[0]?.elicitationAnswers).toEqual([{ question: "Proceed?", answer }]);
   });
 
   it("keeps canonical typed and legacy failures through local and remote card resolution, including a failed HTTP retry", () => {
