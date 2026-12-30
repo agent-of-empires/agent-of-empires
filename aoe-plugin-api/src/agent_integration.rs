@@ -138,7 +138,7 @@ pub const TOOL_PRESENTATION_OMIT_ARG_MAX: usize = 48;
 
 /// The only `compat.capability_min_versions` key the host enforces: it floors `_session/steering`.
 pub const ACP_STEERING_CAPABILITY: &str = "steering";
-pub const ACP_PRIMITIVE_SCHEMA_VERSION: u32 = 4;
+pub const ACP_PRIMITIVE_SCHEMA_VERSION: u32 = 5;
 
 /// How a plugin supplies an agent's ACP adapter and proxy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -869,6 +869,11 @@ pub struct AgentLaunchDeclaration {
     /// means a bundled or the host's generic table, not "accept anything".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_argv: Option<ManagedArgvDeclaration>,
+    /// Requires API 75: the agent reads bare positional words as startup turns.
+    /// Present makes positional words turns; absent means the agent has none.
+    /// A takeover without this table keeps its bundled fallback's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_turns: Option<AgentStartupTurnsDeclaration>,
     /// Requires API 75: how the agent forks a conversation. Absent means a
     /// bundled agent's own fork, else no fork.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -948,6 +953,24 @@ pub const MANAGED_ARGV_LIST_MAX: usize = 64;
 /// Bytes per `managed_argv` token.
 pub const MANAGED_ARGV_TOKEN_MAX: usize = 64;
 
+/// How an agent's command-line options consume words, so the host can find
+/// the bare positional startup turns among them. Unknown long options fail
+/// open and consume a following non-flag word.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentStartupTurnsDeclaration {
+    /// Options whose value is the next word, even a flag-shaped one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_options: Vec<String>,
+    /// Options whose value is optional: the next word is theirs unless it
+    /// starts with `-`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional_value_options: Vec<String>,
+    /// Options that take no value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switches: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentYoloDeclaration {
@@ -997,6 +1020,9 @@ pub enum AgentCaptureBackend {
     Kimi,
     Pi,
     PrimeAgent,
+    /// Deprecated: kept for manifests that still ask for it; the bundled OMP
+    /// fallback still launches through it. New declarations use
+    /// `extension_sidecar`, a store declaration and `startup_turns`.
     Omp,
 }
 

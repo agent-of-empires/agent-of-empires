@@ -99,10 +99,10 @@ export const BUTTON_GHOST_SM = compact(BUTTON_GHOST);
 /** A small action set in a banner, notice or sentence, held at the 32px desktop floor. */
 export const BUTTON_INLINE = `${BUTTON_SECONDARY_SM} min-h-8 align-middle shrink-0 whitespace-nowrap`;
 
-/** An action on a warning-tinted strip or card. */
+/** An action on a warning-tinted strip or card. Its fill is opaque, so the tint behind it can't lower the contrast. */
 export const BUTTON_WARNING_SM = BUTTON_SECONDARY_SM.replace(
   "border-surface-600/70 bg-surface-800 text-text-primary hover:bg-surface-700/60",
-  "border-status-warning/40 bg-status-warning/20 text-status-warning hover:bg-status-warning/30",
+  "border-status-warning/40 bg-surface-900 text-status-warning-text hover:bg-surface-850",
 );
 
 /** A quiet action that removes something, beside others in a row. */

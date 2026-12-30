@@ -475,6 +475,36 @@ fn cli_session_attach_switches_its_client_to_an_archived_shell_pane() {
     );
 }
 
+/// A hook of the user can hold tmux's queue, so none may run between the checks and the attach.
+#[test]
+#[parallel]
+fn cli_session_attach_takes_the_theme_color_off_after_the_handoff() {
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("cli_attach_color");
+    h.stop_daemon_on_drop();
+    let title = "Attach color";
+    let id = stopped_session(&h, title);
+    h.run_cli_ok(&["session", "start", &id]);
+    let target = session_target(&id, title);
+    let window = format!("{target}:");
+    let style = || tmux(&h, &["display-message", "-pt", &window, "#{window-style}"]);
+    assert!(style().starts_with("bg=#"), "{}", style());
+    let log = h.home_path().join("attached");
+    let hook = format!(
+        "if-shell -F '#{{&&:#{{hook_flag_u}},#{{==:#{{hook_argument_0}},window-style}}}}' \
+         \"run-shell 'echo #{{session_attached}} >> {}'\"",
+        log.display()
+    );
+    tmux(&h, &["set-hook", "-g", "after-set-option", &hook]);
+    attach_from_pty(&h, &id, &h.home_path().join("status"));
+    wait_attached(&h, &target);
+    let seen = wait_until(TIMEOUT, POLL, || {
+        fs::read_to_string(&log).map_err(|error| error.to_string())
+    });
+    assert_eq!(seen.lines().next(), Some("1"));
+    assert_eq!(style(), "default");
+}
+
 #[test]
 #[parallel]
 fn cli_session_attach_keeps_the_pane_when_its_foreground_changes() {

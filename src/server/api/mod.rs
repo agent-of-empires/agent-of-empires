@@ -42,8 +42,9 @@ pub use acp::{
     acp_disable, acp_enable, acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments,
     acp_replay, acp_set_config_option, acp_set_mode, acp_task_output, acp_terminal_check,
     acp_worker_log, agent_install_info, apply_quickstart, get_option_catalog, install_agent,
-    list_acp_agents, list_importable_sessions, resolve_approval, resolve_elicitation, restart_acp,
-    shutdown_acp, spawn_acp, stop_acp_worker, switch_acp_agent, switch_acp_provider,
+    list_acp_agents, list_acp_launches, list_importable_sessions, resolve_approval,
+    resolve_elicitation, restart_acp, shutdown_acp, spawn_acp, stop_acp_worker, switch_acp_agent,
+    switch_acp_provider,
 };
 pub(crate) use acp::{
     admit_startup_error, publish_startup_error_if_current,
@@ -831,12 +832,7 @@ mod tests {
         (
             "push.rs",
             include_str!("../push.rs"),
-            &[
-                "push::action",
-                "push::subscribe",
-                "push::test",
-                "push::unsubscribe",
-            ],
+            &["push::action", "push::subscribe", "push::test"],
         ),
         (
             "telemetry.rs",
@@ -989,6 +985,12 @@ mod tests {
             "/api/sessions/worktree-cleanup/plan",
             "api::plan_worktree_cleanup",
             "Preview reads Session rows and checkouts; read-only Daemons cannot issue an applicable plan.",
+        ),
+        (
+            "POST",
+            "/api/push/unsubscribe",
+            "push::unsubscribe",
+            "Only ends notifications to the caller's own device.",
         ),
         (
             "POST",
@@ -2046,7 +2048,6 @@ mod tests {
             ("PATCH", "/api/app-state/web-ui-state"),
             ("PATCH", "/api/theme"),
             ("POST", "/api/push/subscribe"),
-            ("POST", "/api/push/unsubscribe"),
             ("POST", "/api/push/test"),
             ("PATCH", "/api/log-level"),
             ("POST", "/api/telemetry/consent"),
