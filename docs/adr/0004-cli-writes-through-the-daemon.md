@@ -21,8 +21,6 @@ Today almost every mutating CLI command writes `sessions.json`, tmux, worktrees 
 - **The `aoe serve` flags stay the control surface** (`--foreground`, `--stop`, `--status`, `--restart`; plain `aoe serve` starts in the background). `--stop` stops the Daemon only until the next Client call auto-starts it, unless `--no-autostart` is set; Workers and tmux sessions outlive it.
 - **Web serving and Tunnel are Daemon settings,** so an auto-started Daemon honors their persisted values. They are written through the Daemon like other config it reads, and changing one makes the Daemon perform the coordinated restart from #3838. `aoe serve` exposure flags (`--remote`, `--host`, `--port`, `--auth`) against a running Daemon update these settings instead of bailing.
 
-[ADR 0011](0011-separate-dashboard-hosting-from-the-daemon.md) proposes superseding the dashboard-hosting rule, not this exposure behavior during coexistence.
-
 ## Considered options
 
 - **Error instead of auto-start.** Rejected: `aoe add` in a fresh shell would fail, breaking "`aoe` with no config keeps working", and ADR 0003's read fallback could never be removed.
