@@ -205,6 +205,19 @@ export interface ElicitationQuestion {
   minimum?: number | null;
   maximum?: number | null;
   default?: AnswerValue | null;
+  /** Field key of the question this free-text box is the "Other" answer of. */
+  other_for?: string | null;
+}
+
+/** The non-blank text typed in `question`'s "Other" box. */
+export function otherText(
+  question: ElicitationQuestion,
+  questions: ElicitationQuestion[],
+  answerOf: (fieldKey: string) => AnswerValue | undefined,
+): string | undefined {
+  const other = questions.find((q) => q.other_for === question.field_key);
+  const text = other && answerOf(other.field_key);
+  return typeof text === "string" ? text.trim() || undefined : undefined;
 }
 
 /** Mirror of `Elicitation` in src/acp/elicitations.rs. */
@@ -291,12 +304,14 @@ export function summarizeAnswers(elicitation: Elicitation, answers: Record<strin
   if (elicitation.mode === "url") return [];
   const out: ElicitationAnswer[] = [];
   for (const question of elicitation.questions) {
+    if (question.other_for != null) continue;
     const value = answers[question.field_key];
-    if (value === undefined) continue;
-    out.push({
-      question: question.title || question.field_key,
-      answer: renderAnswerValue(question, value),
-    });
+    const parts = [
+      value === undefined ? undefined : renderAnswerValue(question, value),
+      otherText(question, elicitation.questions, (key) => answers[key]),
+    ].filter((part) => part !== undefined);
+    if (parts.length === 0) continue;
+    out.push({ question: question.title || question.field_key, answer: parts.join(", ") });
   }
   return out;
 }

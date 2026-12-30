@@ -33,15 +33,16 @@ use super::terminal_handlers::{
 use super::{SessionResources, SessionState};
 use crate::acp::agent_compat::ExpectedAgent;
 use crate::acp::agent_profiles::AgentProfile;
+use crate::acp::elicitations::ElicitationRequest;
 use crate::acp::event_sender::EventSender;
 use crate::acp::state::{
     AcpConnectionCause, AcpConnectionPhase, AcpConnectionSource, AcpConnectionUnavailability,
     Event, StartupCause,
 };
 use agent_client_protocol::v1::schema::{
-    CreateElicitationRequest, CreateElicitationResponse, CreateTerminalRequest,
-    CreateTerminalResponse, ElicitationScope, KillTerminalRequest, KillTerminalResponse, McpServer,
-    ReadTextFileRequest, ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
+    CreateElicitationResponse, CreateTerminalRequest, CreateTerminalResponse, ElicitationScope,
+    KillTerminalRequest, KillTerminalResponse, McpServer, ReadTextFileRequest,
+    ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
     RequestPermissionRequest, RequestPermissionResponse, SessionId, TerminalOutputRequest,
     TerminalOutputResponse, WaitForTerminalExitRequest, WaitForTerminalExitResponse,
     WriteTextFileRequest, WriteTextFileResponse,
@@ -1289,7 +1290,7 @@ pub(super) async fn run_connection_task<W, R>(
                 let shared = shared.clone();
                 let pending = pending_responders.clone();
                 let control = control.clone();
-                move |request: CreateElicitationRequest,
+                move |request: ElicitationRequest,
                       responder: Responder<CreateElicitationResponse>,
                       conn: ConnectionTo<Agent>| {
                     let (shared, pending) = (shared.clone(), pending.clone());
@@ -1313,7 +1314,7 @@ pub(super) async fn run_connection_task<W, R>(
                                     Some(callback) => shared.event_tx.with_context(callback.context.clone()),
                                     None => shared.event_tx.clone(),
                                 };
-                                let id = match request.scope() {
+                                let id = match request.request.scope() {
                                     ElicitationScope::Session(scope) => Some(scope.session_id.clone()),
                                     _ => None,
                                 };
