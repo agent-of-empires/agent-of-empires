@@ -1341,19 +1341,30 @@ async fn check_switch_target(
         )
             .into_response());
     }
+    let launched_base = state
+        .acp_supervisor
+        .cached_always_yolo_base(&instance.id)
+        .await;
     let profile = instance.source_profile.clone();
     let config_path = instance.repo_config_path().to_path_buf();
+    let target = target.to_owned();
     tokio::task::spawn_blocking(move || {
         let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
             &profile,
             &config_path,
         );
-        let clear_yolo = crate::acp::runs_always_yolo(
-            &from_agent,
-            crate::session::View::Structured,
-            &config.session.agent_acp_cmd,
-            &config.session.agent_detect_as,
-        );
+        let always_yolo_base = |agent| {
+            crate::acp::always_yolo_base(
+                agent,
+                crate::session::View::Structured,
+                &config.session.agent_acp_cmd,
+                &config.session.agent_detect_as,
+            )
+        };
+        let source = launched_base
+            .as_ref()
+            .map_or_else(|| always_yolo_base(&from_agent), |base| base.as_deref());
+        let clear_yolo = source.is_some() && source != always_yolo_base(&target);
         (from_agent, clear_yolo)
     })
     .await
@@ -3584,10 +3595,18 @@ mod tests {
         use crate::session::test_support::isolate_app_dir;
         let profile = "default";
 
-        for (requested, tool, outgoing, yolo, clears_yolo) in [
-            (Some("gpt-5.6-sol"), "claude", "claude", false, false),
-            (None, "pi", "claude", true, false),
-            (None, "claude", "work-pi", true, true),
+        for (requested, tool, outgoing, target, yolo, clears_yolo) in [
+            (
+                Some("gpt-5.6-sol"),
+                "claude",
+                "claude",
+                "codex",
+                false,
+                false,
+            ),
+            (None, "pi", "claude", "codex", true, false),
+            (None, "claude", "work-pi", "codex", true, true),
+            (None, "pi", "work-pi", "pi", true, false),
         ] {
             let _tmp = isolate_app_dir();
             crate::session::config::update_config(|config| {
@@ -3616,7 +3635,7 @@ mod tests {
 
             crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
             let launch_row = find_instance(&state, &id).await.unwrap();
-            let (_, clear_yolo) = check_switch_target(&state, &launch_row, "codex")
+            let (_, clear_yolo) = check_switch_target(&state, &launch_row, target)
                 .await
                 .unwrap();
             assert_eq!(clear_yolo, clears_yolo, "switching from {outgoing}");
@@ -3628,13 +3647,13 @@ mod tests {
                 .await
                 .unwrap();
             let _exclusion =
-                persist_agent_switch(native, &id, "codex", requested, exclusion, clear_yolo)
+                persist_agent_switch(native, &id, target, requested, exclusion, clear_yolo)
                     .await
                     .unwrap();
 
             let on_disk = crate::server::test_support::load_instances_from_disk_for_test(profile);
             let stored = on_disk.iter().find(|i| i.id == id).expect("seeded row");
-            assert_eq!(stored.agent_name.as_deref(), Some("codex"));
+            assert_eq!(stored.agent_name.as_deref(), Some(target));
             assert_eq!(
                 stored.agent_model.as_deref(),
                 requested,
@@ -3651,7 +3670,7 @@ mod tests {
             let memory = state.instances.read().await;
             let live = memory.iter().find(|i| i.id == id).expect("instance");
             assert_eq!(live.agent_model.as_deref(), requested);
-            assert_eq!(live.agent_name.as_deref(), Some("codex"));
+            assert_eq!(live.agent_name.as_deref(), Some(target));
             assert_eq!(live.yolo_mode, stored.yolo_mode);
         }
     }
