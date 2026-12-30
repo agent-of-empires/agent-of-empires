@@ -1234,6 +1234,12 @@ pub(super) async fn respawn_drained_stale_workers(state: &Arc<AppState>) {
                 continue;
             }
         };
+        let supervisor = &state.acp_supervisor;
+        let Some(lease) = supervisor.running_lease(&id) else {
+            continue;
+        };
+        let admissions = lease.admissions();
+        let activity = supervisor.settled_seq(&id);
         // A failed or indeterminate probe cannot authorize retirement.
         let busy = query_flushed(
             &state.acp_supervisor,
@@ -1989,7 +1995,7 @@ while True:
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_drained_stale_host_worker_stays_when_a_sandbox_is_required() {
+    async fn a_drained_stale_host_worker_requires_both_save_evidence_and_sandbox_policy() {
         crate::server::managed::with_managed(|scope| {
             Box::pin(async move {
                 let mut live = crate::server::test_support::managed_control_session(
@@ -2030,6 +2036,13 @@ while True:
                 stale.build_version = format!("{}-stale", current.build_version);
                 worker_registry::save(&stale).unwrap();
                 state.acp_supervisor.mark_build_respawn_pending(&id);
+
+                respawn_drained_stale_workers(&state).await;
+                assert_eq!(state.acp_supervisor.respawn_pending_ids(), [id.as_str()]);
+                assert_eq!(state.acp_supervisor.running_identity(&id), Some(owner));
+                assert_eq!(worker_registry::peek_restart_marker(&id), None);
+
+                live.save_claude_transcript();
                 crate::session::update_config(|config| config.sandbox.required = true).unwrap();
 
                 respawn_drained_stale_workers(&state).await;

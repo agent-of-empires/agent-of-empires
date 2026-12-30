@@ -343,7 +343,7 @@ pub(super) async fn reap_idle_workers(state: &Arc<AppState>) {
         {
             continue;
         }
-        if state.acp_supervisor.waits_for_native_save(&lease).await {
+        if !state.acp_supervisor.has_native_save_evidence(&lease).await {
             continue;
         }
         let receipt = match state.session_service.mark_idle_dormant(&id, scope).await {
@@ -514,7 +514,7 @@ mod tests {
                         if saved {
                             live.save_claude_transcript();
                         }
-                        assert_eq!(supervisor.waits_for_native_save(lease).await, !saved);
+                        assert_eq!(supervisor.has_native_save_evidence(lease).await, saved);
                         if reason == "mcp" {
                             assert_mcp_retirement(&live, saved).await;
                         } else {

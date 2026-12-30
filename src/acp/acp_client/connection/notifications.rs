@@ -508,6 +508,15 @@ impl Shared {
         }
     }
 
+    #[cfg(any(test, debug_assertions))]
+    pub(super) async fn wait_after_cancel_send(&self) {
+        let gate = self.state.cancel_after_send.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+    }
+
     pub(super) async fn emit_lifecycle(
         &self,
         events: impl IntoIterator<Item = Event>,

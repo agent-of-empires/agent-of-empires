@@ -540,8 +540,21 @@ async fn first_message_stop_keeps_its_exact_prompt_after_a_pane_closes() {
                 .find(|stored| matches!(stored.event.as_ref(), Event::ThinkingStarted))
                 .expect("causal journal admission precedes the first Native prompt");
             let prompt_correlation = original.metadata.operation.unwrap().correlation;
-            assert_eq!(original.metadata.native_origin.unwrap().owner, Some(owner));
+            let original_origin = original.metadata.native_origin.unwrap();
+            assert_eq!(original_origin.owner, Some(owner));
 
+            let store_state = Arc::clone(&live.state);
+            let advance_pane_generation = || async {
+                let mut row = store_state.instances.read().await.iter().find(|row| row.id == id).unwrap().clone();
+                let storage = crate::session::Storage::open_reference(&row.source_profile).unwrap();
+                let generation = {
+                    let _guard = storage.acquire_instance_lifecycle_lock(&id).unwrap();
+                    row.advance_auxiliary_generation_in(&storage).unwrap()
+                };
+                *store_state.instances.write().await.iter_mut().find(|row| row.id == id).unwrap() = row;
+                generation
+            };
+            assert!(advance_pane_generation().await > original_origin.generation);
             assert_eq!(live.cancel(Some(uuid::Uuid::new_v4())).await, StatusCode::CONFLICT);
             assert_eq!(live.cancel(Some(intent)).await, StatusCode::ACCEPTED);
             let cancel = live.next_request("session/cancel").await;
@@ -560,16 +573,11 @@ async fn first_message_stop_keeps_its_exact_prompt_after_a_pane_closes() {
             let stop = grace.scope.as_ref().unwrap();
             assert_ne!(stop.correlation(), Some(prompt_correlation));
 
-            let mut row = live.state.instances.read().await.iter().find(|row| row.id == id).unwrap().clone();
-            let storage = crate::session::Storage::open_reference(&row.source_profile).unwrap();
-            let generation = {
-                let _guard = storage.acquire_instance_lifecycle_lock(&id).unwrap();
-                row.advance_auxiliary_generation_in(&storage).unwrap()
-            };
-            *live.state.instances.write().await.iter_mut().find(|row| row.id == id).unwrap() = row.clone();
+            let generation = advance_pane_generation().await;
+            let cwd = live.state.instances.read().await.iter().find(|row| row.id == id).unwrap().project_path.clone();
             let sid = live.sid.clone();
             let (config, replacement_peer) = scope.native_peer(
-                row.project_path.into(), "claude", "claude", move |request| {
+                cwd.into(), "claude", "claude", move |request| {
                     let result = match request["method"].as_str().unwrap() {
                         "initialize" => json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
                         "session/load" => {

@@ -1258,7 +1258,7 @@ async fn active_turn_can_be_cancelled_and_force_stopped_after_tool_pane_generati
 
 #[tokio::test]
 #[serial_test::serial]
-async fn local_cancel_grace_escalates_after_tool_pane_generation_change() {
+async fn cancel_grace_escalates_local_and_adopted_turns_after_pane_closes() {
     use crate::acp::acp_client::CancelOutcome;
     use crate::acp::establishment::{
         AcpEstablishment, EstablishmentDispatch, EstablishmentRefusal, EstablishmentTarget,
@@ -1267,11 +1267,14 @@ async fn local_cancel_grace_escalates_after_tool_pane_generation_change() {
     use crate::process::worker_registry::RegistryBusy;
     use crate::session::Storage;
 
-    for named in [false, true] {
+    for (adopted, named) in [(false, false), (false, true), (true, false), (true, true)] {
         with_managed(|scope| {
         Box::pin(async move {
             let mut runner = Runner::new(scope).await;
             let original = runner.start("cancel ignored across pane closure").await;
+            if adopted {
+                runner = runner.adopt(scope, &original).await;
+            }
             let state = runner.state();
             let actual = runner.actual();
             let turn = actual.turns().current().unwrap();

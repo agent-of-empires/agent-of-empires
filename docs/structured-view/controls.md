@@ -93,6 +93,8 @@ Workers and transcripts outlive an `aoe serve` restart, a closed laptop, and a r
 
 An Agent that supports session restoration keeps its context across restarts. See [Structured View Internals](../development/internals/structured-view.md#worker-lifecycle).
 
+AoE keeps an idle Worker running if it cannot verify that the selected conversation was saved. This can defer an idle stop, an MCP reload, or a restart for a Worker update. An explicit stop or restart is still your choice.
+
 If a provider cannot load the selected conversation, reconnecting does not authorize replacing it. AoE keeps the transcript. When the outcome of an interrupted turn is unknown, it holds automatic retries rather than risk sending the prompt twice.
 
 Use `/clear` only to start a new conversation deliberately. Let pending decisions and configuration changes settle first. A timeout does not cancel a reset already sent to the agent. Check the session before trying again.

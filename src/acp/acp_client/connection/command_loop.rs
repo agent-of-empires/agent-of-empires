@@ -718,24 +718,55 @@ impl Session {
                             }
                             continue;
                         }
-                        let sender = scoped_sender(&shared, self.control.is_some(), &grace.scope);
+                        let native = self.control.is_some();
+                        let mut sender = scoped_sender(&shared, native, &grace.scope);
+                        if let Some(window) = grace.adopted_window {
+                            sender.set_native_stop_window(window);
+                        }
                         let permit = sender.reserve().await
                             .map_err(|_| acp_internal_error("agent connection unavailable".into()))?;
-                        let published = current_effect(&grace.scope, self.control.is_some(), || {
-                            shared.connection_state.admit(|| {
-                                shared.terminal_claim.claim_and_publish(
-                                    grace.turn,
-                                    || shared.prompt_in_flight.load(Ordering::Acquire),
-                                    || {
-                                        shared.adopted_turn_active.store(false, Ordering::Release);
-                                        permit.send(Event::Stopped {reason:"agent_unresponsive".into() ,initiator:None});
-                                        shared.prompt_in_flight.store(false, Ordering::Release);
-                                        *shared.cancel_deadline.lock().unwrap() = None;
-                                        shared.local_prompt_settled.notify_waiters();
-                                    },
-                                )
-                            })
-                        }).ok().and_then(Result::ok).unwrap_or(false);
+                        let authority = grace.scope.as_ref()
+                            .map(NativeRequestContext::try_turn_continuation_guard)
+                            .transpose();
+                        let published = match authority {
+                            Ok(_guard) => {
+                                shared.connection_state.admit(|| {
+                                    shared.terminal_claim.claim_and_publish(
+                                        grace.turn,
+                                        || shared.adopted_turn_active.load(Ordering::Acquire)
+                                            && shared.prompt_in_flight.load(Ordering::Acquire)
+                                            && shared.turns.current() == owner,
+                                        || {
+                                            shared.adopted_turn_active.store(false, Ordering::Release);
+                                            permit.send(Event::Stopped {
+                                                reason: "agent_unresponsive".into(),
+                                                initiator: None,
+                                            });
+                                            shared.prompt_in_flight.store(false, Ordering::Release);
+                                            shared.local_prompt_settled.notify_waiters();
+                                        },
+                                    )
+                                })
+                                .unwrap_or(false)
+                            }
+                            Err(error) if error.is::<crate::process::worker_registry::RegistryBusy>() => {
+                                drop(permit);
+                                drop(publication);
+                                tokio::select! {
+                                    biased;
+                                    _ = shared.connection_state.wait_callback_end() => {}
+                                    _ = tokio::time::sleep(super::prompt::AUTHORITY_RECHECK) => {}
+                                }
+                                continue;
+                            }
+                            Err(_) => false,
+                        };
+                        {
+                            let mut current = shared.cancel_deadline.lock().unwrap();
+                            if current.as_ref().is_some_and(|current| current.turn == grace.turn) {
+                                *current = None;
+                            }
+                        }
                         if published {
                             shared.between_prompt.deactivate();
                         }
@@ -870,13 +901,18 @@ impl Session {
                     let adopted = shared.adopted_turn_active.load(Ordering::Acquire)
                         && shared.prompt_in_flight.load(Ordering::Acquire);
                     let turn = shared.terminal_claim.current_turn();
-                    let mut grace = None;
-                    if adopted && expect.is_none() {
-                        match self.request_cancel(&scope, turn, None).await {
-                            Ok(armed) => grace = Some(armed),
-                            Err(_) => continue,
+                    let adopted_stop = if adopted {
+                        match self.adopted_stop_scope(&scope, turn) {
+                            Ok(stop) => stop,
+                            Err(error) => {
+                                shared.turns.release_cancel(claimed);
+                                let _ = respond_to.send(Err(control_write_failed(&error)));
+                                continue;
+                            }
                         }
-                    }
+                    } else {
+                        None
+                    };
                     if let Err(error) = self.send_cancel(scope.clone()).await {
                         shared.turns.release_cancel(claimed);
                         let _ = respond_to.send(Err(control_write_failed(&error)));

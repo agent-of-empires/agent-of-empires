@@ -1684,7 +1684,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         .ok_or_else(|| SupervisorError::Superseded(session_id.into()))
     }
 
-    pub async fn waits_for_native_save(&self, lease: &Lease) -> bool {
+    pub async fn has_native_save_evidence(&self, lease: &Lease) -> bool {
         let client = self
             .workers
             .lock()
@@ -1692,7 +1692,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             .get(lease.session_id())
             .filter(|handle| &handle.lease == lease)
             .map(|handle| Arc::clone(&handle.client));
-        client.is_some_and(|client| client.waits_for_native_save())
+        client.is_some_and(|client| client.has_native_save_evidence())
     }
 
     /// Retire an observed idle worker for MCP reload without changing its saved Native choice.
@@ -3750,7 +3750,7 @@ mod tests {
             supervisor
                 .test_insert_attested_native_worker_cmd_recording(&row, identity)
                 .await;
-            let lease = supervisor.running_lease("s").unwrap();
+            supervisor.test_bind_native_scope(&lease, &row);
             let observed = Observed {
                 lease: &lease,
                 admissions: lease.admissions(),

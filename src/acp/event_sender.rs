@@ -822,6 +822,29 @@ impl std::fmt::Debug for ProjectionState {
 }
 
 impl ProjectionState {
+    #[cfg(test)]
+    pub(crate) fn for_applied_test(
+        receipt: Arc<NativeEstablishmentReceipt>,
+        postimage: EstablishmentPostimage,
+    ) -> Self {
+        let state = Self::default();
+        let mut window = ProjectionWindow::new(Arc::clone(&receipt.attempt), 0, false);
+        window.receipt = Some(Arc::clone(&receipt));
+        window.delivery = Some(Arc::new(EstablishmentDelivery {
+            attempt: Arc::clone(&receipt.attempt),
+            receipt: Some(receipt),
+            failure: None,
+            first: 0,
+            through: 0,
+            original: false,
+            complete: true,
+            sealed_unissued: false,
+            resolution: watch::channel(EstablishmentResolution::Applied(Arc::new(postimage))).0,
+        }));
+        state.emissions.lock().unwrap().window = Some(window);
+        state
+    }
+
     pub fn new(attempt: Option<Arc<EstablishmentAttempt>>) -> Self {
         let state = Self::default();
         if let Some(attempt) = attempt {

@@ -2580,6 +2580,7 @@ impl<S: BroadcastSink> Drain<S> {
         } else {
             None
         };
+        let predecessor_gone = retire_prime || crashed.is_some();
         respawn_lease.record_prime(crate::acp::runner_lifecycle::PrimeOwnership::NotPrime);
         // The MCP launch commit must use the exact retained admission, not the dead
         // producer's old row generation. Nothing has issued the new Load yet.
@@ -2600,7 +2601,7 @@ impl<S: BroadcastSink> Drain<S> {
                     Some(admission)
                 }
                 Err(SupervisorError::RegistryBusy) => {
-                    self.settle_refused_respawn(lease, &respawn_lease, previous, retire_prime)
+                    self.settle_refused_respawn(lease, &respawn_lease, previous, predecessor_gone)
                         .await;
                     return None;
                 }
@@ -2651,7 +2652,7 @@ impl<S: BroadcastSink> Drain<S> {
             Ok(notices) => notices,
             Err(AcpError::RegistryBusy) => {
                 if !self
-                    .settle_refused_respawn(lease, &respawn_lease, previous, retire_prime)
+                    .settle_refused_respawn(lease, &respawn_lease, previous, predecessor_gone)
                     .await
                 {
                     reservation.preserve_refused_owner();
@@ -2765,7 +2766,7 @@ impl<S: BroadcastSink> Drain<S> {
             Ok(client) => client,
             Err(error @ (AcpError::RegistryBusy | AcpError::RetainedRuntimeUnavailable(_))) => {
                 if self
-                    .settle_refused_respawn(lease, &respawn_lease, previous, retire_prime)
+                    .settle_refused_respawn(lease, &respawn_lease, previous, predecessor_gone)
                     .await
                 {
                     debug!(target: "acp.supervisor", session = %session_id, %error,
@@ -2794,7 +2795,7 @@ impl<S: BroadcastSink> Drain<S> {
                 if matches!(&e, AcpError::AttachInterrupted | AcpError::AttachTimedOut)
                     && respawn_lease.spawned_runner().is_none()
                     && self
-                        .settle_refused_respawn(lease, &respawn_lease, previous, retire_prime)
+                        .settle_refused_respawn(lease, &respawn_lease, previous, predecessor_gone)
                         .await
                 {
                     debug!(target: "acp.supervisor", session = %session_id, %e,
@@ -3302,14 +3303,13 @@ impl<S: BroadcastSink> Drain<S> {
         }
     }
 
-    /// A refusal grants no authority to retire the predecessor. Keep its exact
-    /// lease and handle paired unless Stop already captured this construction.
+    /// A refusal can never retire a live predecessor or restore a dead one.
     async fn settle_refused_respawn(
         &self,
         original: &Lease,
         respawn: &Lease,
         previous: Option<RunnerIdentity>,
-        predecessor_retired: bool,
+        predecessor_gone: bool,
     ) -> bool {
         let cancelled = {
             let mut workers = self.workers.lock().await;
@@ -3326,10 +3326,13 @@ impl<S: BroadcastSink> Drain<S> {
             if lifecycle.cancel_requested(respawn).is_some() {
                 lifecycle.convert_to_stopping(respawn)
             } else {
-                let restored = if predecessor_retired || respawn.has_retired_proxy_birth() {
+                let restored = if predecessor_gone || respawn.has_retired_proxy_birth() {
                     let abandoned = lifecycle.abandon_unborn_respawn(respawn);
                     if abandoned {
                         workers.remove(&self.session_id);
+                        if original.admission().is_some() {
+                            lock_recover(&self.startup_requeues).insert(self.session_id.clone());
+                        }
                     }
                     abandoned
                 } else {

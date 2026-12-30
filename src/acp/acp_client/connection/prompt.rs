@@ -981,9 +981,8 @@ impl Session {
         Ok(Flow::Break)
     }
 
-    /// Starts the cancel escalation grace once and returns its deadline; a
-    /// repeated cancel keeps the original deadline.
-    pub(super) async fn request_cancel(
+    /// Repeated cancellation keeps the original deadline.
+    pub(super) fn arm_cancel_grace(
         &self,
         scope: &Option<NativeRequestContext>,
         epoch: u64,
@@ -1004,6 +1003,7 @@ impl Session {
                             deadline,
                             turn: epoch,
                             scope: scope.clone(),
+                            adopted_window,
                         });
                         Some((deadline, true))
                     }
@@ -1019,7 +1019,6 @@ impl Session {
             current_effect_wait(scope.as_ref(), native, state, arm).await
         };
         armed?
-            .flatten()
             .ok_or_else(|| acp_internal_error("NotIssued: cancellation turn was superseded".into()))
     }
 
@@ -1085,7 +1084,7 @@ impl Session {
                     .shared
                     .connection_state
                     .initial_prompt_matches(*id, *expected)
-                || current_effect(&turn.scope, native, || ()).is_err()
+                || self.shared.turns.current() != Some(turn.identity)
             {
                 return Ok(Flow::Continue);
             }
@@ -1137,13 +1136,7 @@ impl Session {
                         return Ok(Flow::Continue);
                     }
                     #[cfg(any(test, debug_assertions))]
-                    {
-                        let gate = self.shared.state.cancel_after_send.lock().unwrap().take();
-                        if let Some((entered, release)) = gate {
-                            let _ = entered.send(());
-                            let _ = release.await;
-                        }
-                    }
+                    self.shared.wait_after_cancel_send().await;
                 }
                 let (deadline, newly_armed) = match self
                     .request_cancel(&scope, turn.terminal_epoch, expect)

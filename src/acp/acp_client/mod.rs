@@ -191,6 +191,7 @@ pub struct CancelGrace {
     pub deadline: tokio::time::Instant,
     pub turn: u64,
     pub scope: Option<crate::acp::establishment::NativeRequestContext>,
+    adopted_window: Option<crate::acp::protocol::AcpPromptWindowId>,
 }
 /// The neutral profile when a failed proxy left the adapter unmediated.
 fn launch_profile(agent_key: &str, degraded: bool) -> &'static agent_profiles::AgentProfile {
@@ -941,6 +942,19 @@ impl AcpClient {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_applied_receipt(
+        mut self,
+        receipt: Arc<crate::acp::establishment::NativeEstablishmentReceipt>,
+        postimage: crate::acp::establishment::EstablishmentPostimage,
+    ) -> Self {
+        self.connected_runner = Some(receipt.owner);
+        self.establishment_projection = Some(Arc::new(
+            crate::acp::event_sender::ProjectionState::for_applied_test(receipt, postimage),
+        ));
+        self
+    }
+
     #[cfg(any(test, debug_assertions))]
     pub fn test_observe_native_ready(&self) {
         self.connection_state.established();
@@ -1609,27 +1623,18 @@ impl AcpClient {
         .ok()
     }
 
-    pub(crate) fn waits_for_native_save(&self) -> bool {
-        use crate::acp::establishment::EstablishmentTarget;
+    pub(crate) fn has_native_save_evidence(&self) -> bool {
         use crate::session::capture::store;
-        let Some(spec) = self.reattach.as_deref() else {
-            return false;
-        };
-        let agent = agent_profiles::resolve(&spec.agent_key)
-            .native_config_agent
-            .unwrap_or(&spec.agent_key);
-        if agent != "claude" || spec.sandbox.is_some() {
-            return false;
-        }
         let Some(projection) = self.establishment_projection() else {
             return false;
         };
         let Some(receipt) = projection.receipt_snapshot().filter(|receipt| {
-            Some(receipt.owner) == self.connected_runner
-                && receipt.attempt.target == EstablishmentTarget::New
-                && projection
-                    .applied()
-                    .is_some_and(|applied| applied.attempt_id == receipt.attempt.id)
+            receipt.owner.birth_fingerprint.is_some()
+                && Some(receipt.owner) == self.connected_runner
+                && projection.applied().is_some_and(|applied| {
+                    applied.attempt_id == receipt.attempt.id
+                        && applied.choice.acp_session_id.as_deref() == receipt.session_id()
+                })
         }) else {
             return false;
         };
@@ -1639,13 +1644,13 @@ impl AcpClient {
             let [root] = execution.stores.as_slice() else {
                 return None;
             };
-            if execution.agent != agent
+            if execution.agent != "claude"
                 || execution.filesystem != "host"
                 || execution.cwd_filesystem != "host"
             {
                 return None;
             }
-            let layout = store::transcript_layout(agent)?;
+            let layout = store::transcript_layout(&execution.agent)?;
             let leaf = store::transcript_name(layout, sid).ok()?;
             let relative = std::path::Path::new(layout.directory)
                 .join(store::encode_claude_project_path(execution.cwd.to_str()?))
@@ -1664,7 +1669,7 @@ impl AcpClient {
                 path != relative && matches!(lookup, Ok(Some(true))) && nonempty(&path)
             }))
         };
-        saved() != Some(true)
+        saved() == Some(true)
     }
 
     pub fn connection_ready(&self) -> bool {

@@ -248,14 +248,14 @@ async fn advance(state: &Arc<AppState>, id: &str, mut check: McpCheck) -> Option
     if !drained {
         return Some(check);
     }
-    if supervisor.waits_for_native_save(&lease).await {
+    if !supervisor.has_native_save_evidence(&lease).await {
         if !check.announced {
             check.announced = supervisor.publish_notice(
                 &fence,
                 id,
                 "info",
                 "MCP change pending",
-                "The changed MCP settings are not in use yet. Send a message so the agent can save the conversation, or open a separate session to use the new settings now.",
+                "The changed MCP settings are not in use yet. This conversation has not been verified as saved. Open a separate session to use the new settings now.",
             );
         }
         check.not_before = Some(Instant::now() + UNANSWERED_RETRY);
@@ -668,7 +668,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_changed_set_restarts_only_an_idle_session_that_keeps_its_conversation() {
+    async fn a_changed_set_cannot_restart_a_session_without_save_evidence() {
         #[derive(Debug, Clone, Copy, PartialEq)]
         enum Work {
             Idle,
@@ -689,11 +689,11 @@ mod tests {
             NewVariable,
             LiteralHeader,
         }
-        const RELOADED: &str = "MCP servers reloading";
+        const PENDING: &str = "MCP change pending";
         for (changed, work, keeps, prompted, expected) in [
             (false, Work::Idle, true, true, None),
-            (true, Work::Idle, true, true, Some(RELOADED)),
-            (true, Work::Idle, true, false, Some(RELOADED)),
+            (true, Work::Idle, true, true, Some(PENDING)),
+            (true, Work::Idle, true, false, Some(PENDING)),
             (true, Work::Turn, true, true, None),
             (
                 true,
@@ -702,7 +702,7 @@ mod tests {
                 true,
                 Some("MCP change pending"),
             ),
-            (true, Work::ExpiredMonitor, true, false, Some(RELOADED)),
+            (true, Work::ExpiredMonitor, true, false, Some(PENDING)),
             (true, Work::Admitted, true, true, None),
             (
                 true,
@@ -751,7 +751,7 @@ mod tests {
                 Some("MCP servers changed"),
             ),
             (true, Work::UnsentHeader, true, true, None),
-            (true, Work::NewVariable, true, true, Some(RELOADED)),
+            (true, Work::NewVariable, true, true, Some(PENDING)),
             (true, Work::LiteralHeader, true, true, None),
         ] {
             let case = format!("changed={changed} work={work:?} keeps={keeps} prompted={prompted}");
@@ -933,14 +933,10 @@ mod tests {
             );
             assert_eq!(
                 McpStamp::reload_held("s-mcp"),
-                expected == Some(RELOADED) || work == Work::Unestablished,
+                work == Work::Unestablished,
                 "{case}"
             );
-            assert_eq!(
-                supervisor.take_respawn_requests().len(),
-                usize::from(expected == Some(RELOADED)),
-                "{case}"
-            );
+            assert!(supervisor.take_respawn_requests().is_empty(), "{case}");
             let ends_work = match work {
                 Work::Idle
                 | Work::ExpiredMonitor
@@ -963,6 +959,7 @@ mod tests {
                         ["s-mcp"],
                         "{case}: the prompt settled"
                     );
+                    assert!(supervisor.take_respawn_requests().is_empty(), "{case}");
                     continue;
                 }
                 Work::Unestablished => {
@@ -973,6 +970,7 @@ mod tests {
                         ["s-mcp"],
                         "{case}: the hold no longer delays comparison"
                     );
+                    assert!(supervisor.take_respawn_requests().is_empty(), "{case}");
                     continue;
                 }
                 Work::Turn => Event::Stopped {
@@ -1019,6 +1017,7 @@ mod tests {
                 ["s-mcp"],
                 "{case}: the work ended"
             );
+            assert!(supervisor.take_respawn_requests().is_empty(), "{case}");
         }
     }
 
