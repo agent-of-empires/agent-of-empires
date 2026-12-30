@@ -101,6 +101,7 @@ impl Instance {
             pending_attach_move: None,
             plugin_meta: std::collections::BTreeMap::new(),
             created_by_plugin: None,
+            created_from: Default::default(),
             plugin_create_idempotency: None,
             suggestion: None,
             plugin_revival_pending: false,

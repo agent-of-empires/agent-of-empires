@@ -1533,20 +1533,21 @@ async fn trigger_new_login_push(state: &AppState, user_agent: &str) {
             return;
         }
     };
-    for sub in subs {
-        let Some(url) = super::push::build_push_url(&sub, "/") else {
-            continue;
-        };
-        let payload = super::push_send::PushPayload {
-            kind: None,
-            title: title.clone(),
-            body: body.clone(),
-            url,
-            tag: "aoe-new-login".to_string(),
-            session_id: String::new(),
-        };
-        super::push::deliver(push, &state.login_manager, &client, &sub, &payload, 60).await;
-    }
+    let messages = subs
+        .into_iter()
+        .filter_map(|sub| {
+            let payload = super::push_send::PushPayload {
+                kind: None,
+                title: title.clone(),
+                body: body.clone(),
+                url: super::push::build_push_url(&sub, "/")?,
+                tag: "aoe-new-login".to_string(),
+                session_id: String::new(),
+            };
+            Some((sub, payload))
+        })
+        .collect();
+    super::push::deliver_all(push, &state.login_manager, &client, messages, 60, false).await;
 }
 
 /// Build a Set-Cookie header for the login session.
@@ -1998,11 +1999,11 @@ mod tests {
             &push, &mgr, &row
         ));
         assert!(futures_util::poll!(check.as_mut()).is_pending());
-        let mut removal = Box::pin(push.store.remove_if_owner(
-            endpoint,
-            &row.owner_token_hash,
-            None,
-        ));
+        let mut removal =
+            Box::pin(
+                push.store
+                    .remove_if_owner(endpoint, &row.owner_token_hash, None, None),
+            );
         assert!(futures_util::poll!(removal.as_mut()).is_pending());
         drop(sessions);
         assert!(check.await);

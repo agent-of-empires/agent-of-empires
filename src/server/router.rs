@@ -696,10 +696,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             "/api/push/subscribe",
             post(push::subscribe).layer(read_only.clone()),
         )
-        .route(
-            "/api/push/unsubscribe",
-            post(push::unsubscribe).layer(read_only.clone()),
-        )
+        .route("/api/push/unsubscribe", post(push::unsubscribe))
         .route("/api/push/test", post(push::test).layer(read_only.clone()))
         .route(
             "/api/push/action",

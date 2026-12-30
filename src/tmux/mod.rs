@@ -13,6 +13,7 @@ pub mod status_rules;
 mod terminal_session;
 #[cfg(any(test, debug_assertions))]
 pub mod test_helpers;
+pub mod theme_background;
 pub mod tool_retirement;
 mod tool_session;
 pub mod utils;
@@ -786,17 +787,20 @@ pub fn any_owned_live_pane<'a>(
     session_id: &str,
     pane_dead: impl Fn(&str) -> bool,
 ) -> bool {
-    let suffix = id_suffix(session_id);
-    live.into_iter().any(|name| {
-        name.starts_with(SESSION_PREFIX)
-            && name.rsplit_once(&suffix).is_some_and(|(_, tail)| {
+    live.into_iter()
+        .any(|name| is_owned_name(name, session_id) && !pane_dead(name))
+}
+
+fn is_owned_name(name: &str, session_id: &str) -> bool {
+    name.starts_with(SESSION_PREFIX)
+        && name
+            .rsplit_once(&id_suffix(session_id))
+            .is_some_and(|(_, tail)| {
                 tail.is_empty()
                     || tail.strip_prefix("_t").is_some_and(|index| {
                         !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
                     })
             })
-            && !pane_dead(name)
-    })
 }
 
 /// [`any_owned_live_pane`] restricted to the agent's own session, so a paired

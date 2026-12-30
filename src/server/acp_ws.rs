@@ -1826,17 +1826,16 @@ async fn send_acp_push<T, F>(
             return;
         }
     };
-    for sub in subs {
-        let Some(url) = super::push::build_push_url(&sub, &path) else {
-            continue;
-        };
-        let payload = make_payload(&sub, url);
-        let outcome =
-            super::push::deliver(push, &state.login_manager, &client, &sub, &payload, 60).await;
-        if silent && outcome == super::push_send::SendOutcome::Delivered {
-            push.count_silent(&sub.endpoint, false);
-        }
-    }
+    let messages = subs
+        .into_iter()
+        .filter_map(|sub| {
+            let url = super::push::build_push_url(&sub, &path)?;
+            let payload = make_payload(&sub, url);
+            Some((sub, payload))
+        })
+        .collect();
+    let login = &state.login_manager;
+    super::push::deliver_all(push, login, &client, messages, 60, silent).await;
 }
 
 #[cfg(test)]
@@ -2485,6 +2484,7 @@ mod tests {
                     output: Vec::new(),
                     completed_at: at,
                     async_subagent: false,
+                    output_redacted: false,
                 }
             } else {
                 Event::ThinkingEnded
@@ -2986,6 +2986,7 @@ mod tests {
                 output: Vec::new(),
                 completed_at: crate::time::Timestamp::from_unix_secs(1).unwrap(),
                 async_subagent: false,
+                output_redacted: false,
             });
             record(chunk("a"));
             record(chunk("b"));
@@ -3081,6 +3082,7 @@ mod tests {
                 output: Vec::new(),
                 completed_at: crate::time::Timestamp::from_unix_secs(1).unwrap(),
                 async_subagent: false,
+                output_redacted: false,
             },
             8 if turn.is_multiple_of(11) => Event::AgentSwitched {
                 from: "claude".into(),
@@ -4525,6 +4527,7 @@ mod tests {
                 output: Vec::new(),
                 completed_at: Timestamp::now(),
                 async_subagent: false,
+                output_redacted: false,
             });
         }
 

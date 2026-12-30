@@ -387,6 +387,7 @@ export type AcpEvent =
         completed_at?: string;
         /** Synchronous launch of an async sub-agent whose real work never reports back on this stream. */
         async_subagent?: boolean;
+        output_redacted?: boolean;
       };
     }
   | {
@@ -1131,6 +1132,8 @@ export interface ActivityRow {
   output?: ToolOutputBlock[];
   elicitationAnswers?: ElicitationAnswer[];
   asyncSubagent?: boolean;
+  /** The agent withheld this call's output; `text` says so. */
+  outputRedacted?: boolean;
   /** A `message` row that opens a new agent message, so its text starts a new paragraph. */
   messageStart?: boolean;
   /** On rows of a Turn no prompt opened: the seq that opened it. */
@@ -1141,6 +1144,9 @@ export interface ActivityRow {
 }
 
 export type PromptOrigin = "dashboard" | "tui" | "cli" | "mcp" | "plugin" | "aoe" | "history" | "unknown";
+
+/** Names the dashboard to the Daemon: the origin of a prompt, and whose theme a new session starts with. */
+export const PROMPT_ORIGIN_HEADERS = { "X-Aoe-Prompt-Origin": "dashboard" };
 
 /** Wire mirror of the Rust `TranscriptRow` (src/acp/transcript.rs). */
 export interface TranscriptRow {
@@ -1166,6 +1172,7 @@ export interface TranscriptRow {
   };
   elicitation_answers?: ElicitationAnswer[];
   async_subagent?: boolean;
+  output_redacted?: boolean;
   message_start?: boolean;
   unprompted_turn?: number;
   imported?: boolean;
@@ -1261,6 +1268,7 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
       ? { elicitationAnswers: row.elicitation_answers }
       : {}),
     ...(row.async_subagent ? { asyncSubagent: true } : {}),
+    ...(row.output_redacted ? { outputRedacted: true } : {}),
     ...(row.message_start ? { messageStart: true } : {}),
     ...(row.unprompted_turn !== undefined ? { unpromptedTurn: row.unprompted_turn } : {}),
     ...(row.imported ? { imported: true } : {}),

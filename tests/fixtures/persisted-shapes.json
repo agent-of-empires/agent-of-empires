@@ -542,6 +542,7 @@
       "command": "string",
       "created_at": "string",
       "created_by_plugin": "string",
+      "created_from": "string",
       "created_without_setup": "boolean",
       "default_instructions_sent": "boolean",
       "detect_as": "string",

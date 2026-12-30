@@ -1031,6 +1031,7 @@ impl Instance {
                     &prepared.launch_env.pane,
                     &prepared.launch_env.container,
                     scope.as_ref(),
+                    self.created_from,
                     |command| match prepared
                         .execution
                         .as_ref()
