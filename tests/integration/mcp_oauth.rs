@@ -2344,6 +2344,40 @@ async fn project_local_logins_are_per_project_root() {
             listed.body
         );
     }
+
+    // Adding a static Authorization header in one project's .mcp.json marks only that login unused.
+    std::fs::write(
+        roots[0].join(".mcp.json"),
+        serde_json::json!({
+            "mcpServers": {
+                "docs": {
+                    "type": "http",
+                    "url": fake.resource(),
+                    "headers": { "Authorization": "Bearer static" }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let after = list_logins(&app).await;
+    let by_id: std::collections::HashMap<_, _> = after.json()["logins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["id"].as_str().unwrap().to_string(), row.clone()))
+        .collect();
+    assert_eq!(by_id[keys[0].id().as_str()]["unused"], true);
+    assert_eq!(
+        by_id[keys[0].id().as_str()]["unused_reason"],
+        "authorization_header"
+    );
+    assert_eq!(by_id[keys[1].id().as_str()]["unused"], false);
+    assert!(
+        !after.body.contains(roots[0].to_string_lossy().as_ref()),
+        "{}",
+        after.body
+    );
 }
 
 #[tokio::test]
@@ -5563,4 +5597,124 @@ async fn behind_a_proxy_only_a_direct_loopback_agent_reaches_the_proxy() {
             assert_eq!(fake.mcp_requests().len(), before, "{case}");
         }
     }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn cli_login_refusal_and_auth_status_expose_unused_login_and_source() {
+    let home = crate::common::setup_temp_home();
+    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
+    agent_of_empires::session::create_profile("work").unwrap();
+    serve_docs(&fake);
+    let address = serve_cli_daemon().await;
+    let login = cli_login_docs(&home, address).await;
+    assert_eq!(login.output.exit, 0, "{}", login.output.stderr);
+
+    // Static Authorization header in global mcp.json makes the stored login unused and names the fix.
+    for header in ["Authorization", "authorization"] {
+        write_global_servers(serde_json::json!({
+            "docs": {
+                "type": "http",
+                "url": fake.resource(),
+                "headers": { header: "Bearer static-secret" }
+            },
+            "local": { "command": "local-mcp" },
+            "events": { "type": "sse", "url": "https://events.example.com/sse" },
+        }));
+
+        let table = run_cli(&home, address, &["mcp", "auth"]).await;
+        assert_eq!(table.exit, 0, "{}", table.stderr);
+        assert!(
+            table.stdout.contains("unused (Authorization header)"),
+            "{header}: {}",
+            table.stdout
+        );
+        assert!(
+            !table.stdout.contains("  ok  "),
+            "{header}: {}",
+            table.stdout
+        );
+
+        let json_out = run_cli(&home, address, &["mcp", "auth", "--json"]).await;
+        assert_eq!(json_out.exit, 0, "{}", json_out.stderr);
+        let parsed: serde_json::Value = serde_json::from_str(&json_out.stdout).unwrap();
+        let row = &parsed["logins"][0];
+        assert_eq!(row["unused"], true, "{header}: {row}");
+        assert_eq!(
+            row["unused_reason"], "authorization_header",
+            "{header}: {row}"
+        );
+        assert!(
+            !json_out.stdout.contains("static-secret"),
+            "{}",
+            json_out.stdout
+        );
+
+        let refusal = run_cli(&home, address, &["mcp", "login", "docs"]).await;
+        assert_ne!(refusal.exit, 0);
+        for want in [
+            "the global mcp.json",
+            header,
+            &format!("aoe mcp edit docs --unset-header {header}"),
+        ] {
+            assert!(
+                refusal.stderr.contains(want),
+                "{header}: {}",
+                refusal.stderr
+            );
+        }
+        assert!(
+            !refusal.stderr.contains("static-secret"),
+            "{}",
+            refusal.stderr
+        );
+    }
+
+    // Profile definition with static Authorization header names the profile file without suggesting global edit.
+    write_profile_servers(
+        "work",
+        serde_json::json!({
+            "docs": {
+                "type": "http",
+                "url": fake.resource(),
+                "headers": { "Authorization": "Bearer work-secret" }
+            }
+        }),
+    );
+    let profile_refusal = run_cli(&home, address, &["-p", "work", "mcp", "login", "docs"]).await;
+    assert_ne!(profile_refusal.exit, 0);
+    assert!(
+        profile_refusal.stderr.contains("profile work's mcp.json")
+            && profile_refusal.stderr.contains("Authorization"),
+        "{}",
+        profile_refusal.stderr
+    );
+    assert!(
+        !profile_refusal.stderr.contains("aoe mcp edit"),
+        "{}",
+        profile_refusal.stderr
+    );
+
+    // Non-HTTP transports name the source file and transport.
+    for (server, transport) in [("local", "stdio"), ("events", "sse")] {
+        let refusal = run_cli(&home, address, &["mcp", "login", server]).await;
+        assert_ne!(refusal.exit, 0);
+        assert!(
+            refusal.stderr.contains("the global mcp.json") && refusal.stderr.contains(transport),
+            "{server}: {}",
+            refusal.stderr
+        );
+    }
+
+    // Removing the Authorization header returns the stored login to active (`ok`).
+    serve_docs(&fake);
+    let restored = run_cli(&home, address, &["mcp", "auth", "--json"]).await;
+    assert_eq!(restored.exit, 0, "{}", restored.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(&restored.stdout).unwrap();
+    assert_eq!(parsed["logins"][0]["unused"], false, "{}", restored.stdout);
+    assert!(
+        parsed["logins"][0].get("unused_reason").is_none(),
+        "{}",
+        restored.stdout
+    );
 }

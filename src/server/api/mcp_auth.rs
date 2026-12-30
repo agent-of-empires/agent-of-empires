@@ -18,17 +18,18 @@ use super::{api_error, api_error_with_code_header, AppState};
 use crate::daemon::{
     ApiErrorCode, McpLoginAction, McpLoginAttemptState, McpLoginAttemptStatus, McpLoginComplete,
     McpLoginCompleted, McpLoginList, McpLoginStart, McpLoginStarted, McpLoginSummary,
-    McpLoginSupport, McpLogoutResult, McpRedirectMode, McpRedirectRequest,
+    McpLoginSupport, McpLoginUnusedReason, McpLogoutResult, McpRedirectMode, McpRedirectRequest,
 };
 use crate::mcp_oauth::OAuthError;
 use crate::server::auth::{CallerAddress, CredentialFreeCaller};
 use crate::server::mcp_auth::{AttemptStatus, CallbackInput, Completed, LoginError, RedirectMode};
 use crate::server::mcp_probe::{Probe, ProbeReason};
-use crate::session::mcp::mcp_auth::{McpAuthKey, McpAuthKeyError, McpAuthKeyId};
+use crate::session::mcp::mcp_auth::{
+    login_url, LoginUsageCheck, McpAuthKey, McpAuthKeyError, McpAuthKeyId, McpLoginIneligible,
+};
 use crate::session::mcp::mcp_auth_store::StoredLoginSummary;
 use crate::session::mcp::mcp_model::{self, McpProvenance, ResolvedMcpServer};
 use crate::session::mcp::mcp_toggle::{self, McpToggles};
-use crate::session::mcp::project_mcp::ProjectMcpTransport;
 
 macro_rules! dashboard_mcp_path {
     () => {
@@ -93,14 +94,65 @@ fn server_not_found(name: &str) -> Response {
     )
 }
 
-fn server_unsupported(name: &str) -> Response {
-    api_error_with_code_header(
-        ApiErrorCode::McpServerUnsupported,
-        format!(
-            "MCP server \"{}\" has no login: only an http server without an Authorization header can log in",
-            name.escape_debug()
+fn source_label(provenance: &McpProvenance) -> String {
+    match provenance {
+        McpProvenance::Global => "the global mcp.json".to_string(),
+        McpProvenance::Profile { name } if name.is_empty() => "the profile's mcp.json".to_string(),
+        McpProvenance::Profile { name } => format!("profile {}'s mcp.json", name.escape_debug()),
+        McpProvenance::ProjectLocal => "the project's .mcp.json".to_string(),
+        other => other.label(),
+    }
+}
+
+fn server_unsupported(
+    name: &str,
+    provenance: &McpProvenance,
+    reason: &McpLoginIneligible,
+) -> Response {
+    let code = ApiErrorCode::McpServerUnsupported;
+    let escaped_name = name.escape_debug();
+    let source = source_label(provenance);
+    let message = match reason {
+        McpLoginIneligible::AuthorizationHeader(header) => {
+            if matches!(provenance, McpProvenance::Global) {
+                format!(
+                    "MCP server \"{escaped_name}\" in {source} has a static {header} header, so aoe cannot log in to it; remove it with `aoe mcp edit {escaped_name} --unset-header {header}`"
+                )
+            } else {
+                format!(
+                    "MCP server \"{escaped_name}\" in {source} has a static {header} header, so aoe cannot log in to it; remove that header from {source}"
+                )
+            }
+        }
+        McpLoginIneligible::Transport(transport) => format!(
+            "MCP server \"{escaped_name}\" in {source} uses {transport} transport; only http servers can log in"
         ),
-    )
+        McpLoginIneligible::Url(McpAuthKeyError::UnsupportedScheme) => format!(
+            "MCP server \"{escaped_name}\" in {source} has a URL that does not use http or https; only http and https URLs can log in"
+        ),
+        McpLoginIneligible::Url(McpAuthKeyError::HasUserinfo) => format!(
+            "MCP server \"{escaped_name}\" in {source} has credentials in its URL; remove them from the URL to log in"
+        ),
+        McpLoginIneligible::Url(_) => {
+            format!("MCP server \"{escaped_name}\" in {source} does not have a valid URL")
+        }
+    };
+    let mut payload = serde_json::json!({
+        "error": code.as_str(),
+        "message": message,
+        "provenance": provenance.label(),
+        "reason": reason.reason_code(),
+    });
+    match reason {
+        McpLoginIneligible::AuthorizationHeader(header) => {
+            payload["header"] = serde_json::Value::String(header.clone());
+        }
+        McpLoginIneligible::Transport(transport) => {
+            payload["transport"] = serde_json::Value::String((*transport).to_string());
+        }
+        McpLoginIneligible::Url(_) => {}
+    }
+    (code.status(), code.header(), Json(payload)).into_response()
 }
 
 fn agent_native(name: &str, agent: &str) -> Response {
@@ -121,12 +173,6 @@ fn agent_native(name: &str, agent: &str) -> Response {
         .into_response()
 }
 
-fn has_authorization(headers: &std::collections::BTreeMap<String, String>) -> bool {
-    headers
-        .keys()
-        .any(|name| name.eq_ignore_ascii_case("authorization"))
-}
-
 pub(super) struct LoginTarget {
     pub id: McpAuthKeyId,
     pub url: String,
@@ -139,17 +185,12 @@ pub(super) fn login_target(server: &ResolvedMcpServer) -> Option<LoginTarget> {
     ) {
         return None;
     }
-    let ProjectMcpTransport::Http { url, headers } = &server.def.transport else {
-        return None;
-    };
-    if has_authorization(headers) {
-        return None;
-    }
+    let url = login_url(&server.def).ok()?;
     McpAuthKey::new(&server.provenance, None, &server.def.name, url)
         .ok()
         .map(|key| LoginTarget {
             id: key.id(),
-            url: url.clone(),
+            url: url.to_string(),
         })
 }
 
@@ -287,9 +328,9 @@ fn pick(
     if provenance.is_some_and(|chosen| chosen != server.provenance.label()) {
         return Err(server_not_found(name));
     }
-    let url = match &server.def.transport {
-        ProjectMcpTransport::Http { url, headers } if !has_authorization(headers) => url,
-        _ => return Err(server_unsupported(name)),
+    let url = match login_url(&server.def) {
+        Ok(url) => url,
+        Err(reason) => return Err(server_unsupported(name, &server.provenance, &reason)),
     };
     let project = matches!(server.provenance, McpProvenance::ProjectLocal)
         .then_some(project)
@@ -298,9 +339,9 @@ fn pick(
         McpAuthKey::new(&server.provenance, project, name, url).map_err(|error| match error {
             McpAuthKeyError::ProjectRequired => project_required(name),
             McpAuthKeyError::ProjectRootUnreadable => project_not_found(),
-            _ => server_unsupported(name),
+            other => server_unsupported(name, &server.provenance, &McpLoginIneligible::Url(other)),
         })?;
-    Ok((key, url.clone()))
+    Ok((key, url.to_string()))
 }
 
 async fn resolve_key(
@@ -633,7 +674,10 @@ fn origin(resource: &str) -> String {
         .unwrap_or_default()
 }
 
-fn summary(login: StoredLoginSummary) -> McpLoginSummary {
+fn summary(
+    login: StoredLoginSummary,
+    unused_reason: Option<McpLoginUnusedReason>,
+) -> McpLoginSummary {
     McpLoginSummary {
         id: login.id.as_str().to_string(),
         server: login.key.name().to_string(),
@@ -642,6 +686,8 @@ fn summary(login: StoredLoginSummary) -> McpLoginSummary {
         resource_origin: origin(login.key.resource()),
         needs_login: login.needs_login,
         expires_at: login.expires_at,
+        unused: unused_reason.is_some(),
+        unused_reason,
     }
 }
 
@@ -680,24 +726,31 @@ pub async fn list_mcp_logins(
         None => None,
     };
     let manager = state.mcp_auth.clone();
-    match tokio::task::spawn_blocking(move || manager.logins()).await {
-        Ok(Ok(logins)) => Json(McpLoginList {
-            logins: logins
-                .into_iter()
-                .filter(|login| {
-                    let provenance = login.key.provenance();
-                    !provenance.starts_with("agent-native:")
-                        && !provenance.starts_with("kept-on-removal:")
-                })
-                .map(summary)
-                .filter(|login| {
-                    label
-                        .as_deref()
-                        .is_none_or(|label| login.project.as_deref() == Some(label))
-                })
-                .collect(),
-        })
-        .into_response(),
+    match tokio::task::spawn_blocking(move || {
+        let logins = manager.logins()?;
+        let mut usage = LoginUsageCheck::default();
+        let summaries = logins
+            .into_iter()
+            .filter(|login| {
+                let provenance = login.key.provenance();
+                !provenance.starts_with("agent-native:")
+                    && !provenance.starts_with("kept-on-removal:")
+            })
+            .filter(|login| {
+                label
+                    .as_deref()
+                    .is_none_or(|label| login.key.project_label() == Some(label))
+            })
+            .map(|login| {
+                let unused_reason = usage.unused_reason(&login.key);
+                summary(login, unused_reason)
+            })
+            .collect();
+        Ok::<_, LoginError>(McpLoginList { logins: summaries })
+    })
+    .await
+    {
+        Ok(Ok(list)) => Json(list).into_response(),
         Ok(Err(error)) => login_error(error),
         Err(_) => internal_error(),
     }
@@ -735,7 +788,7 @@ mod tests {
     use crate::acp::mcp_oauth_inject::{inject_oauth_proxies, OAuthLogins, ProxyRoute};
     use crate::server::session_credential::McpSessionSecret;
     use crate::session::mcp::mcp_auth_store::McpAuthStore;
-    use crate::session::mcp::project_mcp::ProjectMcpServer;
+    use crate::session::mcp::project_mcp::{ProjectMcpServer, ProjectMcpTransport};
 
     #[tokio::test]
     async fn guessed_callback_states_spend_the_callers_auth_budget() {

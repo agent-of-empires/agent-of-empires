@@ -1,11 +1,16 @@
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
+use aoe_daemon_client::McpLoginUnusedReason;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::mcp_model::McpProvenance;
+use super::mcp_model::{load_global_mcp_servers, McpProvenance};
+use super::project_mcp::{
+    load_project_mcp_servers, load_standard_mcp_servers, ProjectMcpServer, ProjectMcpTransport,
+};
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
 pub enum McpAuthKeyError {
     #[error("unsupported scheme in MCP server URL")]
     UnsupportedScheme,
@@ -53,6 +58,10 @@ pub struct McpProjectScope(String);
 impl McpProjectScope {
     pub fn of(project: &Path) -> Result<Self, McpAuthKeyError> {
         project_hash(project).map(Self)
+    }
+
+    pub fn hash(&self) -> &str {
+        &self.0
     }
 }
 
@@ -112,6 +121,10 @@ impl McpAuthKey {
             command.push_str(" --project <project>");
         }
         command
+    }
+
+    pub fn project_hash(&self) -> Option<&str> {
+        self.project.as_deref()
     }
 
     pub fn project_label(&self) -> Option<&str> {
@@ -176,6 +189,144 @@ pub fn canonical_resource_url(url: &str) -> Result<String, McpAuthKeyError> {
         out.push_str(query);
     }
     Ok(out)
+}
+
+/// Why an AoE-owned server definition cannot use an OAuth login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpLoginIneligible {
+    Transport(&'static str),
+    AuthorizationHeader(String),
+    Url(McpAuthKeyError),
+}
+
+impl McpLoginIneligible {
+    pub fn reason_code(&self) -> &'static str {
+        match self {
+            Self::AuthorizationHeader(_) => "authorization_header",
+            Self::Transport(_) => "unsupported_transport",
+            Self::Url(McpAuthKeyError::UnsupportedScheme) => "unsupported_url_scheme",
+            Self::Url(McpAuthKeyError::HasUserinfo) => "url_has_credentials",
+            Self::Url(_) => "invalid_url",
+        }
+    }
+
+    pub fn unused_reason(&self) -> McpLoginUnusedReason {
+        match self {
+            Self::AuthorizationHeader(_) => McpLoginUnusedReason::AuthorizationHeader,
+            Self::Transport(_) => McpLoginUnusedReason::UnsupportedTransport,
+            Self::Url(_) => McpLoginUnusedReason::InvalidUrl,
+        }
+    }
+}
+
+pub fn authorization_header(headers: &BTreeMap<String, String>) -> Option<&str> {
+    headers
+        .keys()
+        .find(|name| name.eq_ignore_ascii_case("authorization"))
+        .map(String::as_str)
+}
+
+/// Single eligibility check shared by login start, runtime proxy injection, UI login actions,
+/// and stored-login status reporting.
+pub fn login_url(server: &ProjectMcpServer) -> Result<&str, McpLoginIneligible> {
+    match &server.transport {
+        ProjectMcpTransport::Stdio { .. } => Err(McpLoginIneligible::Transport("stdio")),
+        ProjectMcpTransport::Sse { .. } => Err(McpLoginIneligible::Transport("sse")),
+        ProjectMcpTransport::Http { url, headers } => {
+            if let Some(header) = authorization_header(headers) {
+                return Err(McpLoginIneligible::AuthorizationHeader(header.to_string()));
+            }
+            canonical_resource_url(url).map_err(McpLoginIneligible::Url)?;
+            Ok(url.as_str())
+        }
+    }
+}
+
+/// Returns why a stored login is unused against the current server definitions in its source
+/// file, or `None` when the definition still matches this login.
+pub fn unused_reason_in(
+    key: &McpAuthKey,
+    source_servers: &[ProjectMcpServer],
+) -> Option<McpLoginUnusedReason> {
+    let Some(server) = source_servers.iter().find(|s| s.name == key.name()) else {
+        return Some(McpLoginUnusedReason::ServerRemoved);
+    };
+    let url = match login_url(server) {
+        Ok(url) => url,
+        Err(reason) => return Some(reason.unused_reason()),
+    };
+    match canonical_resource_url(url) {
+        Ok(canonical) if canonical == key.resource() => None,
+        Ok(_) => Some(McpLoginUnusedReason::UrlChanged),
+        Err(_) => Some(McpLoginUnusedReason::InvalidUrl),
+    }
+}
+
+/// Cached lookup of whether each stored login is currently unused by its source config file.
+/// Unreadable configs or unregistered project roots return `None` rather than falsely flagging.
+#[derive(Default)]
+pub struct LoginUsageCheck {
+    global: Option<Result<Vec<ProjectMcpServer>, ()>>,
+    profiles: HashMap<String, Result<Vec<ProjectMcpServer>, ()>>,
+    projects: Option<HashMap<String, PathBuf>>,
+    project_servers: HashMap<String, Result<Vec<ProjectMcpServer>, ()>>,
+}
+
+impl LoginUsageCheck {
+    pub fn unused_reason(&mut self, key: &McpAuthKey) -> Option<McpLoginUnusedReason> {
+        let servers = self.source_servers(key)?;
+        unused_reason_in(key, servers)
+    }
+
+    fn source_servers(&mut self, key: &McpAuthKey) -> Option<&[ProjectMcpServer]> {
+        let provenance = key.provenance();
+        if provenance == "global" {
+            let loaded = self.global.get_or_insert_with(|| {
+                crate::session::get_app_dir()
+                    .and_then(|dir| load_global_mcp_servers(&dir))
+                    .map_err(|_| ())
+            });
+            return loaded.as_deref().ok();
+        }
+        if let Some(profile) = provenance.strip_prefix("profile:") {
+            if !profile.is_empty() && crate::session::validate_profile_name(profile).is_err() {
+                return None;
+            }
+            let loaded = self.profiles.entry(profile.to_string()).or_insert_with(|| {
+                crate::session::get_profile_dir_path(profile)
+                    .and_then(|dir| load_standard_mcp_servers(&dir.join("mcp.json")))
+                    .map_err(|_| ())
+            });
+            return loaded.as_deref().ok();
+        }
+        if provenance == "project-local" {
+            let hash = key.project_hash()?;
+            let root = self.registered_projects().get(hash)?.clone();
+            let loaded = self
+                .project_servers
+                .entry(hash.to_string())
+                .or_insert_with(|| load_project_mcp_servers(&root).map_err(|_| ()));
+            return loaded.as_deref().ok();
+        }
+        None
+    }
+
+    fn registered_projects(&mut self) -> &HashMap<String, PathBuf> {
+        self.projects.get_or_insert_with(|| {
+            let mut by_hash = HashMap::new();
+            let mut all = crate::session::projects::load_global().unwrap_or_default();
+            for profile in crate::session::list_profiles().unwrap_or_default() {
+                all.extend(crate::session::projects::load_profile(&profile).unwrap_or_default());
+            }
+            for project in all {
+                let root = project_scope_root(Path::new(&project.path));
+                if let Ok(scope) = McpProjectScope::of(&root) {
+                    by_hash.entry(scope.hash().to_string()).or_insert(root);
+                }
+            }
+            by_hash
+        })
+    }
 }
 
 #[cfg(test)]
@@ -314,5 +465,77 @@ mod tests {
             key(&McpProvenance::Global, "ab", url).id(),
             key(&McpProvenance::Global, "a", url).id()
         );
+    }
+
+    #[test]
+    fn login_url_and_unused_reason_share_eligibility_rules() {
+        let url = "https://example.com/mcp";
+        let stored = key(&McpProvenance::Global, "docs", url);
+        let http = |name: &str, u: &str, headers: &[(&str, &str)]| ProjectMcpServer {
+            name: name.into(),
+            transport: ProjectMcpTransport::Http {
+                url: u.into(),
+                headers: headers
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            },
+        };
+        let eligible = http("docs", "HTTPS://Example.com:443/mcp/", &[("X-Tenant", "a")]);
+        assert_eq!(login_url(&eligible), Ok("HTTPS://Example.com:443/mcp/"));
+        assert_eq!(unused_reason_in(&stored, &[eligible]), None);
+        assert_eq!(
+            unused_reason_in(&stored, &[http("other", url, &[])]),
+            Some(McpLoginUnusedReason::ServerRemoved)
+        );
+        assert_eq!(
+            unused_reason_in(&stored, &[http("docs", "https://example.com/v2", &[])]),
+            Some(McpLoginUnusedReason::UrlChanged)
+        );
+
+        let ineligible_cases = [
+            (
+                http("docs", url, &[("authorization", "Bearer tok")]),
+                McpLoginIneligible::AuthorizationHeader("authorization".into()),
+                McpLoginUnusedReason::AuthorizationHeader,
+            ),
+            (
+                ProjectMcpServer {
+                    name: "docs".into(),
+                    transport: ProjectMcpTransport::Stdio {
+                        command: "mcp".into(),
+                        args: Vec::new(),
+                        env: BTreeMap::new(),
+                    },
+                },
+                McpLoginIneligible::Transport("stdio"),
+                McpLoginUnusedReason::UnsupportedTransport,
+            ),
+            (
+                ProjectMcpServer {
+                    name: "docs".into(),
+                    transport: ProjectMcpTransport::Sse {
+                        url: url.into(),
+                        headers: BTreeMap::new(),
+                    },
+                },
+                McpLoginIneligible::Transport("sse"),
+                McpLoginUnusedReason::UnsupportedTransport,
+            ),
+            (
+                http("docs", "ftp://example.com/mcp", &[]),
+                McpLoginIneligible::Url(McpAuthKeyError::UnsupportedScheme),
+                McpLoginUnusedReason::InvalidUrl,
+            ),
+            (
+                http("docs", "https://user:pw@example.com/mcp", &[]),
+                McpLoginIneligible::Url(McpAuthKeyError::HasUserinfo),
+                McpLoginUnusedReason::InvalidUrl,
+            ),
+        ];
+        for (server, want_err, want_unused) in ineligible_cases {
+            assert_eq!(login_url(&server), Err(want_err));
+            assert_eq!(unused_reason_in(&stored, &[server]), Some(want_unused));
+        }
     }
 }

@@ -8,9 +8,9 @@ use super::serve::{DaemonStatus, ServeLaunch, ServeUrl};
 use crate::acp::client::{CodedError, HttpError};
 use crate::daemon::{
     ApiErrorCode, McpLoginAttemptState, McpLoginAttemptStatus, McpLoginComplete, McpLoginCompleted,
-    McpLoginList, McpLoginStart, McpLoginStarted, McpLoginSummary, McpLogoutResult,
-    McpPluginListStatus, McpPluginListing, McpRedirectMode, McpRedirectRequest, McpToggleLayer,
-    McpToggleList, McpToggleRow, McpToggleTarget, McpToggleWrite, ProjectResponse,
+    McpLoginList, McpLoginStart, McpLoginStarted, McpLoginSummary, McpLoginUnusedReason,
+    McpLogoutResult, McpPluginListStatus, McpPluginListing, McpRedirectMode, McpRedirectRequest,
+    McpToggleLayer, McpToggleList, McpToggleRow, McpToggleTarget, McpToggleWrite, ProjectResponse,
 };
 use crate::server::exposure_auth::AuthMode;
 use crate::server::ip_discovery::IpKind;
@@ -325,6 +325,70 @@ enum Step {
     List,
 }
 
+fn unsupported_source(provenance: &str) -> Option<(String, bool)> {
+    if provenance == "global" {
+        Some(("the global mcp.json".to_string(), true))
+    } else if provenance == "project-local" {
+        Some(("the project's .mcp.json".to_string(), false))
+    } else if let Some(profile) = provenance.strip_prefix("profile:") {
+        let source = if profile.is_empty() {
+            "the profile's mcp.json".to_string()
+        } else {
+            format!("profile {}'s mcp.json", printable(profile))
+        };
+        Some((source, false))
+    } else {
+        None
+    }
+}
+
+fn unsupported_login_message(name: &str, text: &str) -> String {
+    let fallback = || {
+        format!(
+            "MCP server \"{name}\" has no login: only an http server without an Authorization header can log in"
+        )
+    };
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(text) else {
+        return fallback();
+    };
+    let Some((source, is_global)) = body["provenance"].as_str().and_then(unsupported_source) else {
+        return fallback();
+    };
+    match body["reason"].as_str() {
+        Some("authorization_header") => {
+            let header = body["header"]
+                .as_str()
+                .filter(|h| h.eq_ignore_ascii_case("authorization"))
+                .unwrap_or("Authorization");
+            if is_global {
+                format!(
+                    "MCP server \"{name}\" in {source} has a static {header} header, so aoe cannot log in to it; remove it with `aoe mcp edit {name} --unset-header {header}`"
+                )
+            } else {
+                format!(
+                    "MCP server \"{name}\" in {source} has a static {header} header, so aoe cannot log in to it; remove that header from {source}"
+                )
+            }
+        }
+        Some("unsupported_transport") => match body["transport"].as_str() {
+            Some(transport @ ("stdio" | "sse")) => format!(
+                "MCP server \"{name}\" in {source} uses {transport} transport; only http servers can log in"
+            ),
+            _ => fallback(),
+        },
+        Some("unsupported_url_scheme") => format!(
+            "MCP server \"{name}\" in {source} has a URL that does not use http or https; only http and https URLs can log in"
+        ),
+        Some("url_has_credentials") => format!(
+            "MCP server \"{name}\" in {source} has credentials in its URL; remove them from the URL to log in"
+        ),
+        Some("invalid_url") => {
+            format!("MCP server \"{name}\" in {source} does not have a valid URL")
+        }
+        _ => fallback(),
+    }
+}
+
 fn login_failure(error: CodedError, step: Step, name: &str) -> anyhow::Error {
     let CodedError::Api {
         status,
@@ -342,9 +406,7 @@ fn login_failure(error: CodedError, step: Step, name: &str) -> anyhow::Error {
         Some(ApiErrorCode::McpServerNotFound) => anyhow!(
             "no MCP server named \"{name}\" can log in here; check `aoe mcp list`"
         ),
-        Some(ApiErrorCode::McpServerUnsupported) => anyhow!(
-            "MCP server \"{name}\" has no login: only an http server without an Authorization header can log in"
-        ),
+        Some(ApiErrorCode::McpServerUnsupported) => anyhow!(unsupported_login_message(name, text)),
         Some(ApiErrorCode::McpServerNotOwned) => {
             let agent = serde_json::from_str::<serde_json::Value>(text)
                 .ok()
@@ -721,6 +783,23 @@ fn expiry_text(expires_at: Option<u64>, now: u64) -> String {
     }
 }
 
+fn login_status_text(login: &McpLoginSummary) -> &'static str {
+    if login.unused {
+        match login.unused_reason {
+            Some(McpLoginUnusedReason::AuthorizationHeader) => "unused (Authorization header)",
+            Some(McpLoginUnusedReason::UnsupportedTransport) => "unused (not http)",
+            Some(McpLoginUnusedReason::InvalidUrl) => "unused (invalid URL)",
+            Some(McpLoginUnusedReason::UrlChanged) => "unused (URL changed)",
+            Some(McpLoginUnusedReason::ServerRemoved) => "unused (server removed)",
+            Some(McpLoginUnusedReason::Unknown) | None => "unused",
+        }
+    } else if login.needs_login {
+        "needs login"
+    } else {
+        "ok"
+    }
+}
+
 fn auth_table(logins: &McpLoginList, now: u64) -> String {
     use std::fmt::Write;
     if logins.logins.is_empty() {
@@ -744,12 +823,7 @@ fn auth_table(logins: &McpLoginList, now: u64) -> String {
                 .as_deref()
                 .map_or_else(|| "-".to_string(), printable),
             printable(&login.resource_origin),
-            if login.needs_login {
-                "needs login"
-            } else {
-                "ok"
-            }
-            .to_string(),
+            login_status_text(login).to_string(),
             expiry_text(login.expires_at, now),
         ]
     }));
@@ -2511,6 +2585,115 @@ mod tests {
             "{not_owned}"
         );
         assert!(!not_owned.contains('\u{202e}'), "{not_owned}");
+
+        let unsupported_cases = [
+            (
+                serde_json::json!({
+                    "provenance": "global",
+                    "reason": "authorization_header",
+                    "header": "authorization",
+                    "message": "secret"
+                }),
+                &[
+                    "the global mcp.json",
+                    "static authorization header",
+                    "aoe mcp edit docs --unset-header authorization",
+                ][..],
+                None,
+            ),
+            (
+                serde_json::json!({
+                    "provenance": "profile:work\u{202e}",
+                    "reason": "authorization_header",
+                    "header": "Authorization",
+                    "message": "secret"
+                }),
+                &["profile work?'s mcp.json", "static Authorization header"][..],
+                Some("aoe mcp edit"),
+            ),
+            (
+                serde_json::json!({
+                    "provenance": "project-local",
+                    "reason": "unsupported_transport",
+                    "transport": "sse",
+                    "message": "secret"
+                }),
+                &["the project's .mcp.json", "uses sse transport"][..],
+                None,
+            ),
+            (
+                serde_json::json!({
+                    "provenance": "global",
+                    "reason": "url_has_credentials",
+                    "message": "secret"
+                }),
+                &["the global mcp.json", "credentials in its URL"][..],
+                None,
+            ),
+        ];
+        for (body, wants, forbid) in unsupported_cases {
+            let msg = login_failure(
+                refusal(ApiErrorCode::McpServerUnsupported, body),
+                Step::Login,
+                "docs",
+            )
+            .to_string();
+            for want in wants {
+                assert!(msg.contains(want), "{msg}");
+            }
+            if let Some(forbid) = forbid {
+                assert!(!msg.contains(forbid), "{msg}");
+            }
+            assert!(
+                !msg.contains("secret") && !msg.contains('\u{202e}'),
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_table_marks_unused_logins_and_reasons() {
+        let row = |server: &str,
+                   needs_login: bool,
+                   unused: bool,
+                   unused_reason: Option<McpLoginUnusedReason>| McpLoginSummary {
+            id: "a".repeat(64),
+            server: server.into(),
+            provenance: "global".into(),
+            project: None,
+            resource_origin: "https://mcp.example.test".into(),
+            needs_login,
+            expires_at: None,
+            unused,
+            unused_reason,
+        };
+        let table = auth_table(
+            &McpLoginList {
+                logins: vec![
+                    row("active", false, false, None),
+                    row("expired", true, false, None),
+                    row(
+                        "keyed",
+                        true,
+                        true,
+                        Some(McpLoginUnusedReason::AuthorizationHeader),
+                    ),
+                    row(
+                        "removed",
+                        false,
+                        true,
+                        Some(McpLoginUnusedReason::ServerRemoved),
+                    ),
+                ],
+            },
+            0,
+        );
+        assert!(table.contains("active") && table.contains("  ok  "));
+        assert!(table.contains("expired") && table.contains("needs login"));
+        assert!(table.contains("keyed") && table.contains("unused (Authorization header)"));
+        assert!(table.contains("removed") && table.contains("unused (server removed)"));
+        let keyed_line = table.lines().find(|l| l.starts_with("keyed")).unwrap();
+        assert!(!keyed_line.contains("needs login"), "{keyed_line}");
     }
 
     #[test]
@@ -2551,6 +2734,8 @@ mod tests {
                     resource_origin: escape.into(),
                     needs_login: false,
                     expires_at: None,
+                    unused: false,
+                    unused_reason: None,
                 }],
             },
             0,
@@ -2569,6 +2754,8 @@ mod tests {
             resource_origin: "https://mcp.example.test".into(),
             needs_login: false,
             expires_at: None,
+            unused: false,
+            unused_reason: None,
         };
         let local = "project-local";
         let logins = vec![
