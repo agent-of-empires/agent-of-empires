@@ -913,6 +913,7 @@ fn summarize_live_sessions<'a>(
     }
 }
 
+#[tracing::instrument(target = "http.api.sessions", skip_all)]
 pub async fn get_sessions_summary(State(state): State<Arc<AppState>>) -> axum::response::Response {
     let snapshot = match state.runtime.snapshot(&state).await {
         Ok(snapshot) => snapshot,

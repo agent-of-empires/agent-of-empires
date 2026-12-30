@@ -156,8 +156,9 @@ Settings expose Theme without color-mode or idle-decay controls, field-filtered 
 
 For external monitoring, [GET /api/sessions/summary](../api.md#get-apisessionssummary)
 returns live structured-session counts, pending approvals, user activity and the
-latest error. It uses the normal authentication rules, including a bearer token
-on a token-authenticated Daemon. `GET /api/sessions/status/ws` is allowed for
+error from the most recently accessed session that has one. It uses the normal
+authentication rules, including a bearer token on a token-authenticated Daemon.
+`GET /api/sessions/status/ws` is allowed for
 status changes, but retain a slow summary poll because approvals and user
 activity can change without moving status.
 
