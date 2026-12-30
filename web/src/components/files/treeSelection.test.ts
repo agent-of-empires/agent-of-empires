@@ -66,12 +66,15 @@ describe("tree selection", () => {
     expect(deletedBy({ path: "link/a.rs", external: true }, entry, folderOf, "src/a.rs")).toBe(closed);
   });
 
-  it("uses a viewer's resolved tree path only for that same file of that Session", () => {
-    const seen = { sessionId: "s1", path: "link.txt", tree: "real.txt" };
-    expect(resolvedTreePath({ path: "link.txt", external: true }, seen, "s1")).toBe("real.txt");
-    // A Diff pick of the same name, or the same name in another Session, is another file.
-    expect(resolvedTreePath({ path: "link.txt" }, seen, "s1")).toBeNull();
-    expect(resolvedTreePath({ path: "link.txt", external: true }, seen, "s2")).toBeNull();
+  it("uses a viewer's resolved tree path only for the opening it read", () => {
+    const opened = { path: "link.txt", external: true };
+    const seen = { opening: opened, tree: "real.txt" };
+    expect(resolvedTreePath(opened, seen)).toBe("real.txt");
+    // The same alias opened again, after its target may have changed, must be read again.
+    expect(resolvedTreePath({ path: "link.txt", external: true }, seen)).toBeNull();
+    // A Diff pick is not a viewer's file.
+    const pick = { path: "link.txt" };
+    expect(resolvedTreePath(pick, { opening: pick, tree: "real.txt" })).toBeNull();
   });
 
   it.each([

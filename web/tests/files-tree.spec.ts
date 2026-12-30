@@ -139,6 +139,58 @@ test("closing a file from the Files sheet by its tab leaves the sheet closed", a
   await expect(page.getByTestId("right-dock-sheet-backdrop")).toHaveCount(0);
 });
 
+for (const change of ["deleted", "renamed"] as const) {
+  test(`a file opened through a link whose target is ${change} while it loads never shows what it read before`, async ({
+    page,
+  }) => {
+    await mockTerminalApis(page);
+    await openPanelsByDefault(page);
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.addInitScript(() =>
+      window.localStorage.setItem("aoe-web-settings", JSON.stringify({ fileEditing: true })),
+    );
+    const entries = [
+      { name: "link.rs", kind: "symlink" },
+      { name: "real.rs", kind: "file" },
+    ];
+    await page.route("**/api/sessions/*/files?*", (r) =>
+      r.request().method() === "DELETE"
+        ? r.fulfill({ status: 204 })
+        : r.fulfill({ json: { entries, truncated: false } }),
+    );
+    await page.route("**/api/sessions/*/files/move", (r) => r.fulfill({ status: 204 }));
+    const held = Promise.withResolvers<void>();
+    let reads = 0;
+    await page.route("**/api/sessions/*/file?*", async (r) => {
+      // The first read was served before the change; the link dangles after it.
+      if (++reads > 1) return r.fulfill({ status: 404 });
+      await held.promise;
+      await r.fulfill({ json: { content: "old text", is_binary: false, truncated: false, tree_path: "real.rs" } });
+    });
+
+    await page.goto("/session/pinch-test");
+    await page.getByTestId("pane-menu-toggle").click();
+    await page.getByTestId("pane-toggle-files").click();
+    await page.getByRole("button", { name: "link.rs", exact: true }).click();
+    await expect.poll(() => reads).toBe(1);
+    const real = page.getByRole("button", { name: "real.rs", exact: true });
+    const done = page.waitForResponse((r) => ["DELETE", "POST"].includes(r.request().method()));
+    if (change === "deleted") {
+      await real.press("Delete");
+      await page.getByTestId("delete-entry-confirm").click();
+    } else {
+      await real.press("F2");
+      await page.getByRole("textbox", { name: "New name" }).fill("moved.rs");
+      await page.getByRole("textbox", { name: "New name" }).press("Enter");
+    }
+    await done;
+    held.resolve();
+    await expect(page.getByText("Failed to load file")).toBeVisible();
+    expect(reads).toBe(2);
+    await expect(page.getByText("old text")).toHaveCount(0);
+  });
+}
+
 // The project files viewers read, in order.
 function filesRead(page: Page) {
   const read: string[] = [];

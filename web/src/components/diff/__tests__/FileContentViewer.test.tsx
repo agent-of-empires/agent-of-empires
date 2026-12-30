@@ -57,16 +57,58 @@ describe("FileContentViewer", () => {
     expect(container.querySelector("h1")).toBeNull();
   });
 
-  it("tells where a file opened through a symlink sits in the Files tree", async () => {
-    vi.spyOn(api, "getSessionFile").mockResolvedValue({
-      content: "a",
-      is_binary: false,
-      truncated: false,
-      tree_path: "src/a.ts",
-    });
+  const read = (content: string, tree_path: string) => ({ content, is_binary: false, truncated: false, tree_path });
+
+  it("tells where a file opened through a symlink sits in the Files tree, read once per opening", async () => {
+    const get = vi
+      .spyOn(api, "getSessionFile")
+      .mockResolvedValueOnce(read("a", "src/a.ts"))
+      .mockResolvedValue(read("a", "lib/a.ts"));
     const onTreePath = vi.fn();
-    render(<FileContentViewer sessionId="s1" filePath="link/a.ts" onTreePath={onTreePath} />);
-    await waitFor(() => expect(onTreePath).toHaveBeenCalledWith("src/a.ts"));
+    const [first, again] = [{}, {}];
+    const viewer = (opening: object) => (
+      <FileContentViewer
+        sessionId="s1"
+        filePath="link/a.ts"
+        opening={opening}
+        onTreePath={onTreePath}
+        treeEdits={() => 0}
+      />
+    );
+    const { rerender } = render(viewer(first));
+    await waitFor(() => expect(onTreePath).toHaveBeenCalledWith("src/a.ts", first));
+    expect(get).toHaveBeenCalledTimes(1);
+    // The same link opened again, after its target changed, reads again and reports for that opening.
+    rerender(viewer(again));
+    await waitFor(() => expect(onTreePath).toHaveBeenCalledWith("lib/a.ts", again));
+    expect(onTreePath).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["moved", read("moved text", "lib/a.ts")],
+    ["deleted", null],
+  ])("reads again when the tree's target is %s during the read, never showing what it read before", async (_, then) => {
+    const held = Promise.withResolvers<api.SessionFileResponse | null>();
+    const get = vi.spyOn(api, "getSessionFile").mockReturnValueOnce(held.promise).mockResolvedValue(then);
+    let edits = 0;
+    const [opening, onTreePath] = [{}, vi.fn()];
+    const { container } = render(
+      <FileContentViewer
+        sessionId="s1"
+        filePath="link/a.ts"
+        opening={opening}
+        onTreePath={onTreePath}
+        treeEdits={() => edits}
+      />,
+    );
+    await waitFor(() => expect(get).toHaveBeenCalledTimes(1));
+    edits += 1;
+    held.resolve(read("old text", "src/a.ts"));
+    if (then) await waitFor(() => expect(onTreePath).toHaveBeenCalledWith("lib/a.ts", opening));
+    else await screen.findByText("Failed to load file");
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(onTreePath).not.toHaveBeenCalledWith("src/a.ts", opening);
+    expect(container.textContent).not.toContain("old text");
   });
 
   it("parks a draft while editing is disabled and restores its opened version on re-enable", async () => {

@@ -83,8 +83,12 @@ interface Props {
   selectedFileFromTree: boolean;
   /** Why the open file cannot be edited, when the Daemon would not say (see FileContentViewer). */
   viewerReadOnly?: string;
+  /** The open file's selection, whose tree path the viewer reports (see FileContentViewer). */
+  fileOpening?: object;
   /** Told the open file's tree path once the viewer loads it (see FileContentViewer). */
-  onFileTreePath?: (treePath: string | null) => void;
+  onFileTreePath?: (treePath: string | null, opening: object) => void;
+  /** Counts the Files tree's completed moves and deletes (see FileContentViewer). */
+  fileTreeEdits?: () => number;
   selectedRepoName: string | undefined;
   selectedFileLine: number | undefined;
   revision: FileRevision;
@@ -149,7 +153,9 @@ export function MobileMainPane({
   selectedFileExternal,
   selectedFileFromTree,
   viewerReadOnly,
+  fileOpening,
   onFileTreePath,
+  fileTreeEdits,
   selectedRepoName,
   selectedFileLine,
   revision,
@@ -306,7 +312,9 @@ export function MobileMainPane({
                   filePath={selectedFilePath}
                   structured={activeSession?.view === "structured"}
                   readOnly={viewerReadOnly}
+                  opening={fileOpening}
                   onTreePath={onFileTreePath}
+                  treeEdits={fileTreeEdits}
                   onBack={onCloseFile}
                 />
               ) : (
@@ -382,7 +390,9 @@ export function MobileMainPane({
                   filePath={selectedFilePath}
                   structured={activeSession?.view === "structured"}
                   readOnly={viewerReadOnly}
+                  opening={fileOpening}
                   onTreePath={onFileTreePath}
+                  treeEdits={fileTreeEdits}
                   onBack={onCloseFile}
                 />
               </div>

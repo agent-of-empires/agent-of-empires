@@ -2413,28 +2413,23 @@ function AppContent({
 
   // The tree path the open file's viewer resolved it to: a path through a symlink lands elsewhere in the tree.
   const openTreePath = useRef<ResolvedTreePath | null>(null);
-  const handleFileTreePath = useCallback(
-    (tree: string | null) => {
-      if (selectedFilePath && activeSessionId)
-        openTreePath.current = { sessionId: activeSessionId, path: selectedFilePath, tree };
-    },
-    [selectedFilePath, activeSessionId],
-  );
+  const handleFileTreePath = useCallback((tree: string | null, opening: object) => {
+    openTreePath.current = { opening, tree };
+  }, []);
+  // Completed tree moves and deletes: a viewer read that overlaps one reads again.
+  const treeEdits = useRef(0);
+  const countTreeEdits = useCallback(() => treeEdits.current, []);
 
   const handleTreeEntryMoved = useCallback(
     (from: string, to: string) => {
       if (!treeSessionActive()) return;
+      treeEdits.current += 1;
       // One moved copy per file keeps the Agent tab's identity check with the selection.
       const moved = new Map<object, typeof selectedFile>();
       const follow = (file: typeof selectedFile) => {
         if (!file) return file;
         // Opened through a link whose target moved, its path no longer names the file.
-        const gone = movedAway(
-          file,
-          from,
-          treeFolderOf,
-          resolvedTreePath(file, openTreePath.current, activeSessionIdRef.current),
-        );
+        const gone = movedAway(file, from, treeFolderOf, resolvedTreePath(file, openTreePath.current));
         if (!moved.has(file)) moved.set(file, gone ? null : movedSelection(file, from, to, treeFolderOf));
         return moved.get(file)!;
       };
@@ -2444,18 +2439,19 @@ function AppContent({
       const origin = sheetClosedFor.current;
       if (origin !== null && isWithin(from, origin)) sheetClosedFor.current = to + origin.slice(from.length);
     },
-    [treeSessionActive, treeFolderOf, activeSessionIdRef],
+    [treeSessionActive, treeFolderOf],
   );
 
   const handleTreeEntryDeleted = useCallback(
     (path: string) => {
-      if (treeSessionActive())
-        setSelectedFile((file) => {
-          const resolved = file && resolvedTreePath(file, openTreePath.current, activeSessionIdRef.current);
-          return file && deletedBy(file, path, treeFolderOf, resolved) ? null : file;
-        });
+      if (!treeSessionActive()) return;
+      treeEdits.current += 1;
+      setSelectedFile((file) => {
+        const resolved = file && resolvedTreePath(file, openTreePath.current);
+        return file && deletedBy(file, path, treeFolderOf, resolved) ? null : file;
+      });
     },
-    [treeSessionActive, treeFolderOf, activeSessionIdRef],
+    [treeSessionActive, treeFolderOf],
   );
 
   const filesReadOnly = caps.readOnly || !!activeSession?.trashed_at || !!activeSession?.archived_at;
@@ -3396,7 +3392,9 @@ function AppContent({
                         sessionId={activeSessionId}
                         filePath={selectedFilePath}
                         readOnly={viewerReadOnly}
+                        opening={selectedFile ?? undefined}
                         onTreePath={handleFileTreePath}
+                        treeEdits={countTreeEdits}
                         onBack={handleBackFromFile}
                       />
                     ) : (
@@ -3711,7 +3709,9 @@ function AppContent({
           selectedFileExternal={selectedFileExternal}
           selectedFileFromTree={selectedFile?.fromTree ?? false}
           viewerReadOnly={viewerReadOnly}
+          fileOpening={selectedFile ?? undefined}
           onFileTreePath={handleFileTreePath}
+          fileTreeEdits={countTreeEdits}
           selectedRepoName={selectedRepoName}
           selectedFileLine={selectedFileLine}
           revision={openFileRevision}
