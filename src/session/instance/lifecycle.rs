@@ -408,9 +408,8 @@ impl Instance {
             fork_pending,
             agent_name,
         );
-        if restoring_switch && self.tool == before.tool && before.is_sandboxed() {
-            self.sandbox_pin.clone_from(&before.sandbox_pin);
-            self.left_sandbox_pins.clone_from(&before.left_sandbox_pins);
+        if restoring_switch && self.tool == before.tool {
+            self.restore_sandbox_pins(before);
         }
         restore_group!(command);
         restore_group!(extra_args);
@@ -442,8 +441,16 @@ impl Instance {
             self.resume_probe_failed_sid
                 .clone_from(&before.resume_probe_failed_sid);
             self.acp_load_session_capable = before.acp_load_session_capable;
+            self.restore_sandbox_pins(before);
         }
         true
+    }
+
+    fn restore_sandbox_pins(&mut self, before: &Instance) {
+        if before.is_sandboxed() {
+            self.sandbox_pin.clone_from(&before.sandbox_pin);
+            self.left_sandbox_pins.clone_from(&before.left_sandbox_pins);
+        }
     }
 
     pub(super) fn apply_indeterminate_launch(
@@ -1033,7 +1040,22 @@ mod tests {
         assert_eq!(row.unwritten_pin, before.unwritten_pin);
         assert_eq!(row.launch_declaration, before.launch_declaration);
 
-        // A failed copy gets its account back although a capture holds the group.
+        // A failed copy gets its account and sandbox pins back although a capture holds the group.
+        before.sandbox_info = Some(SandboxInfo {
+            provider: None,
+            enabled: true,
+            container_id: None,
+            image: "img".into(),
+            container_name: "guest".into(),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            container_workdir: None,
+            workspace_root_identity: None,
+        });
+        let pin = crate::session::test_support::fake_sandbox_pin(Path::new("/tmp"), "old", 0, "");
+        before.left_sandbox_pins = vec![pin.0];
         let mut admitted = admitted;
         admitted.tool = "b".into();
         let mut row = admitted.clone();
@@ -1041,6 +1063,7 @@ mod tests {
         assert!(row.restore_failed_carry_fields(&before, &admitted));
         assert_eq!(row.tool, before.tool);
         assert_eq!(row.agent_session_id.as_deref(), Some("captured"));
+        assert_eq!(row.left_sandbox_pins, before.left_sandbox_pins);
     }
 
     #[test]
