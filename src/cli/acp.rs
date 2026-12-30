@@ -51,6 +51,16 @@ pub enum AcpCommands {
         #[arg(long)]
         require_hello: bool,
     },
+    /// Delete structured view history recorded before a date, then shrink the file.
+    /// Each session keeps its last 1,000 events.
+    Prune {
+        /// Delete events recorded before local midnight starting this date (YYYY-MM-DD).
+        #[arg(long, value_name = "DATE")]
+        before: String,
+        /// Delete without asking.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Internal: trap for `aoe acp ps`, removed in favour of the unified
     /// `aoe ps --acp`. Redirects rather than 404ing on an unknown subcommand.
     /// Hidden from help.
@@ -270,6 +280,7 @@ pub async fn run(profile: &str, command: AcpCommands) -> Result<()> {
             all_adapters,
         } => doctor(profile, json, fix, adapter, all_adapters).await,
         AcpCommands::Agents => agents(),
+        AcpCommands::Prune { before, yes } => prune(&before, yes).await,
         AcpCommands::LintStream {
             path,
             json,
@@ -330,6 +341,16 @@ pub async fn run(profile: &str, command: AcpCommands) -> Result<()> {
             switch_provider(&session, &provider).await
         }
     }
+}
+
+/// Epoch milliseconds of the local midnight that starts `date`, in the zone of `now`.
+fn prune_before_ms(_date: &str, _now: &jiff::ZonedDateTime) -> Result<i64> {
+    anyhow::bail!("not implemented")
+}
+
+async fn prune(before: &str, _yes: bool) -> Result<()> {
+    prune_before_ms(before, &jiff::ZonedDateTime::now())?;
+    anyhow::bail!("not implemented")
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1622,6 +1643,34 @@ fn map_http(e: HttpError) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prune_date_is_local_midnight_and_never_in_the_future() {
+        let zone = jiff::tz::TimeZone::fixed(jiff::tz::offset(2));
+        let at = |y, m, d, minute| {
+            let time = jiff::civil::date(y, m, d).at(0, minute, 0, 0);
+            time.to_zoned_datetime(zone.clone()).unwrap()
+        };
+        let midnight = |y, m, d| at(y, m, d, 0);
+        // Still the 29th in UTC.
+        let now = at(2026, 12, 30, 30);
+        for (date, expected) in [
+            ("2026-01-02", Ok(midnight(2026, 1, 2))),
+            ("2026-12-30", Ok(midnight(2026, 12, 30))),
+            ("2026-12-31", Err("future")),
+            ("2026-13-01", Err("YYYY-MM-DD")),
+            ("last week", Err("YYYY-MM-DD")),
+        ] {
+            let got = prune_before_ms(date, &now).map_err(|error| error.to_string());
+            match expected {
+                Ok(at) => assert_eq!(got, Ok(at.timestamp().as_millisecond()), "{date}"),
+                Err(says) => {
+                    let error = got.expect_err(date);
+                    assert!(error.contains(says), "{date}: {error}");
+                }
+            }
+        }
+    }
 
     /// A pruned log (first retained seq 5) served in two pages of two frames.
     #[tokio::test]

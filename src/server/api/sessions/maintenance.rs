@@ -240,6 +240,7 @@ mod tests {
                 plan_id: uuid::Uuid::new_v4().to_string(),
             })
         };
+        let prune = || Json(crate::daemon::PruneHistoryBody { before_ms: 0 });
         let result = [
             super::super::plan_session_import(
                 state.clone(),
@@ -282,7 +283,11 @@ mod tests {
                 }),
             )
             .await,
-            super::super::apply_worktree_cleanup(state, headers, peer(), apply()).await,
+            super::super::apply_worktree_cleanup(state.clone(), headers.clone(), peer(), apply())
+                .await,
+            crate::server::api::plan_acp_prune(state.clone(), headers.clone(), peer(), prune())
+                .await,
+            crate::server::api::apply_acp_prune(state, headers, peer(), prune()).await,
         ];
         for response in result {
             assert_eq!(

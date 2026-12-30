@@ -1486,6 +1486,22 @@ impl DaemonClient {
         self.request_committed_outcome(request, epoch).await
     }
 
+    pub async fn plan_prune_history(
+        &self,
+        _body: &PruneHistoryBody,
+        _epoch: &str,
+    ) -> Result<PruneHistoryPlan, DaemonClientError> {
+        Err(DaemonClientError::Transport)
+    }
+
+    pub async fn apply_prune_history(
+        &self,
+        _body: &PruneHistoryBody,
+        _epoch: &str,
+    ) -> Result<PruneHistoryOutcome, DaemonClientError> {
+        Err(DaemonClientError::Transport)
+    }
+
     pub async fn plan_orphan_sessions(
         &self,
         body: &OrphanSessionPlanBody,
