@@ -392,6 +392,32 @@ describe("ToolCard expanded bodies", () => {
   it.each<[string, ToolCall, ActivityRow | undefined, RenderOpts, string[], string[]]>([
     ["bash output", fixtures.bash, makeCompletion({ text: "hello world\n" }), {}, ["hello world"], []],
     [
+      "eval with an args array keeps the code",
+      makeToolCall({
+        name: "Calculate",
+        tool_name: "eval",
+        kind: "execute",
+        args_preview: args({ code: "1+1", args: [] }),
+      }),
+      makeCompletion({ text: "2" }),
+      {},
+      ["eval", "1+1"],
+      ["bash"],
+    ],
+    [
+      "web_search with a null URL keeps the query",
+      makeToolCall({
+        name: "Look up",
+        tool_name: "web_search",
+        kind: "fetch",
+        args_preview: args({ query: "Rust news", url: null }),
+      }),
+      makeCompletion(),
+      {},
+      ["web_search", "Rust news"],
+      ["fetch"],
+    ],
+    [
       "omitted input args",
       fixtures.scheduleWakeup,
       makeCompletion(),

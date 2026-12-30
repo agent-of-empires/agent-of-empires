@@ -6,7 +6,7 @@ import type { ActivityRow, ToolCall } from "../../lib/acpTypes";
 import { useAgentProfile } from "../../lib/agentProfileContext";
 import type { AgentProfile, CardKind } from "../../lib/agentProfile";
 import { classifyMcp } from "../../lib/mcpClassify";
-import { parseJsonObject } from "../../lib/acpArgs";
+import { parseJsonObject, pickToolTarget } from "../../lib/acpArgs";
 import { classifyMemory } from "../../lib/memoryClassify";
 import { reclassifyBash } from "../../lib/toolReclassify";
 import {
@@ -110,19 +110,16 @@ function renderToolCard(tool: ToolCall, result: ActivityRow | undefined, profile
 
 const KNOWN_KINDS: ReadonlySet<string> = new Set(["execute", "read", "edit", "delete", "search", "fetch", "think"]);
 
-/** Input that says what an `execute` or `fetch` call ran, and input that only qualifies it. */
-const KIND_INPUT: Record<string, { target: string[]; context: string[] }> = {
-  execute: { target: ["command", "cmd", "args"], context: ["cwd", "description", "timeout"] },
-  fetch: { target: ["url", "uri", "endpoint"], context: [] },
-};
+const COMMAND_CONTEXT = ["cwd", "description", "timeout"];
 
-/** Whether a call has input its kind's card cannot show: an `execute` with no command, a `fetch` with
- *  no URL. */
+/** Keep the ordinary card while only context has arrived. */
 function lacksTarget(tool: ToolCall): boolean {
-  const input = Object.hasOwn(KIND_INPUT, tool.kind) ? KIND_INPUT[tool.kind] : undefined;
-  if (!input) return false;
-  const keys = Object.keys(parseJsonObject(tool.args_preview) ?? {}).filter((k) => !isAcpBookkeepingKey(k));
-  return keys.some((k) => !input.context.includes(k)) && !keys.some((k) => input.target.includes(k));
+  if (tool.kind !== "execute" && tool.kind !== "fetch") return false;
+  const args = parseJsonObject(tool.args_preview);
+  if (!args || pickToolTarget(tool.kind, args)) return false;
+  return Object.keys(args).some(
+    (key) => !isAcpBookkeepingKey(key) && (tool.kind !== "execute" || !COMMAND_CONTEXT.includes(key)),
+  );
 }
 
 /** Trust a concrete ACP kind; otherwise map the tool name through the profile's

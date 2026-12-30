@@ -3,7 +3,7 @@
 import { useMemo } from "react";
 import { FileText, Globe, Pencil, Search, Sparkles, Terminal, Trash2 } from "lucide-react";
 
-import { parseJsonObject, pickFirst, pickStr } from "../../lib/acpArgs";
+import { parseJsonObject, pickFirst, pickStr, pickToolTarget } from "../../lib/acpArgs";
 import type { ToolCall } from "../../lib/acpTypes";
 import { diffPair } from "../../lib/diffPair";
 import { relativeDisplayPath } from "../../lib/fileRef";
@@ -48,7 +48,7 @@ const PATH_KEYS = ["path", "file_path", "filePath", "filename"];
 export function ExecuteToolCard({ tool, result }: ToolCardProps) {
   const status = statusFor(result);
   const args = parseJsonObject(tool.args_preview);
-  const command = primaryArg(tool, args, "command", "cmd", "args") ?? "(no command)";
+  const command = pickToolTarget("execute", args) ?? primaryArg(tool, args) ?? "(no command)";
   const description = pickStr(args, "description");
   const output = result?.text ?? "";
   const unwrapped = unwrapMarkdownFence(output);
@@ -340,7 +340,7 @@ export function SearchToolCard({ tool, result, provenance }: ToolCardProps & { p
 export function FetchToolCard({ tool, result }: ToolCardProps) {
   const status = statusFor(result);
   const args = useToolArgs(tool);
-  const url = primaryArg(tool, args, "url", "uri", "endpoint") ?? "(no url)";
+  const url = pickToolTarget("fetch", args) ?? primaryArg(tool, args) ?? "(no url)";
   const output = result?.text ?? "";
   const [open, setOpen] = useToolCardExpansion(status);
   const hasInput = Boolean(args && Object.keys(args).some((k) => !isAcpBookkeepingKey(k) && !FETCH_OMIT.includes(k)));
