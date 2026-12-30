@@ -10064,6 +10064,76 @@ async fn group_move_rechecks_the_choice_against_the_stored_rows() -> anyhow::Res
     Ok(())
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn group_move_moves_only_the_sessions_the_client_named() -> anyhow::Result<()> {
+    use crate::daemon::{ApiErrorCode, GroupLocation, MoveGroupBody};
+    use crate::server::test_support::{build_test_app_state, refresh_canonical_metadata_for_test};
+
+    let _home = crate::session::test_support::isolate_app_dir();
+    let mut rows: Vec<Instance> = ["One", "Two", "Joining"]
+        .iter()
+        .map(|title| {
+            let mut row = Instance::new(title, &format!("/tmp/group-{title}"));
+            row.source_profile = "default".into();
+            row.group_path = "team/a".into();
+            row
+        })
+        .collect();
+    // A Session that joined while still being created: a membership change, not a busy Session.
+    rows[2].status = Status::Creating;
+    let ids: Vec<String> = rows[..2].iter().map(|row| row.id.clone()).collect();
+    let storage = Storage::new_unwatched("default")?;
+    storage.update(|stored, groups| {
+        stored.extend(rows.clone());
+        groups.push(crate::session::Group::new("a", "team/a"));
+        Ok(())
+    })?;
+    let state = build_test_app_state(rows);
+    refresh_canonical_metadata_for_test(&state).await;
+    let files = || -> anyhow::Result<_> {
+        let groups = storage.sessions_path().with_file_name("groups.json");
+        Ok((
+            std::fs::read(storage.sessions_path())?,
+            std::fs::read(groups)?,
+        ))
+    };
+    let before = files()?;
+    let location = |path: &str| GroupLocation {
+        profile: "default".into(),
+        path: path.into(),
+    };
+    let send = |source: &str, expected: Vec<String>| {
+        crate::server::api::move_group(
+            State(state.clone()),
+            Ok(Json(MoveGroupBody {
+                source: location(source),
+                target: location("team/b"),
+                expected_session_ids: Some(expected),
+            })),
+        )
+    };
+    for source in ["team/a", "team/A"] {
+        let response = send(source, ids.clone()).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{source}");
+        assert_eq!(
+            response.headers()["aoe-error-code"],
+            ApiErrorCode::GroupMembershipChanged.as_str()
+        );
+        assert_eq!(files()?, before, "{source}");
+    }
+    storage.update(|stored, _| {
+        stored.truncate(2);
+        Ok(())
+    })?;
+    let mut descending = ids.clone();
+    descending.sort_unstable_by(|a, b| b.cmp(a));
+    let response = send("team/a", descending).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(storage.load()?.iter().all(|row| row.group_path == "team/b"));
+    Ok(())
+}
+
 // --- #2066: web-API on_create hook trust + execution ---
 
 /// Write `.agent-of-empires/config.toml` with the given `on_create` hooks
@@ -14466,6 +14536,91 @@ async fn restart_admission_decides_on_the_incoming_tool() -> anyhow::Result<()> 
             crate::session::forget_before_start_resolution(&row.id);
         }
     }
+    Ok(())
+}
+
+/// A restart the user asked for may start a new conversation where an MCP reload may not.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_structured_restart_lifts_the_mcp_reload_hold() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })?;
+    let project = tempfile::tempdir()?;
+    let mut row = Instance::new("reload-hold", project.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.tool = "claude".into();
+    row.agent_name = Some("claude".into());
+    row.view = crate::session::View::Structured;
+    row.status = Status::Stopped;
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let (launcher, launches) = crate::server::test_support::counting_failing_launcher();
+    let state = crate::server::test_support::build_test_app_state_with_launcher(
+        vec![row.clone()],
+        launcher,
+    );
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    crate::acp::mcp_stamp::McpStamp::hold_reload(&row.id, true)?;
+
+    let response = restart_session(
+        State(state),
+        Path(row.id.clone()),
+        HeaderMap::new(),
+        Ok(None),
+    )
+    .await
+    .into_response();
+    let body = axum::body::to_bytes(response.into_body(), 8192).await?;
+
+    assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        !crate::acp::mcp_stamp::McpStamp::reload_held(&row.id),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn starting_a_running_session_keeps_the_mcp_reload_hold() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })?;
+    let project = tempfile::tempdir()?;
+    let mut row = Instance::new("reload-hold", project.path().to_str().unwrap());
+    row.source_profile = "default".into();
+    row.tool = "claude".into();
+    row.agent_name = Some("claude".into());
+    row.view = crate::session::View::Structured;
+    crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+    let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    state.acp_supervisor.test_insert_worker(&row.id).await;
+    crate::acp::mcp_stamp::McpStamp::hold_reload(&row.id, true)?;
+
+    let response = start_session(
+        State(state.clone()),
+        Path(row.id.clone()),
+        HeaderMap::new(),
+        None,
+        Ok(None),
+    )
+    .await
+    .into_response();
+
+    assert!(response.status().is_success(), "{}", response.status());
+    assert_eq!(
+        state.acp_supervisor.take_respawn_requests(),
+        [row.id.clone()]
+    );
+    assert!(crate::acp::mcp_stamp::McpStamp::reload_held(&row.id));
     Ok(())
 }
 

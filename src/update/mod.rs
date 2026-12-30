@@ -108,6 +108,25 @@ fn load_cache_for(current_version: &str) -> Option<UpdateCache> {
     })
 }
 
+/// A cache young enough to answer without asking GitHub.
+fn load_fresh_cache_for(current_version: &str) -> Option<UpdateCache> {
+    let cache = load_cache_for(current_version)?;
+    let age = crate::time::Timestamp::now() - cache.checked_at;
+    let max_age = crate::time::Duration::hours(UPDATE_CHECK_INTERVAL_HOURS as i64);
+    // The user upgraded past the cached latest, so the cache is stale.
+    let current_is_newer = is_newer_version(current_version, &cache.latest_version);
+    if age >= max_age || current_is_newer {
+        return None;
+    }
+    tracing::debug!(
+        target: "update.cache",
+        age_hours = age.whole_hours(),
+        latest = %cache.latest_version,
+        "update cache hit"
+    );
+    Some(cache)
+}
+
 fn save_cache(cache: &UpdateCache) -> Result<()> {
     let path = cache_path()?;
     let content = serde_json::to_string_pretty(cache)?;
@@ -147,35 +166,15 @@ async fn check(
     }
 
     if !force {
-        if let Some(cache) = load_cache_for(current_version) {
-            let age = crate::time::Timestamp::now() - cache.checked_at;
-            let max_age = crate::time::Duration::hours(UPDATE_CHECK_INTERVAL_HOURS as i64);
-
-            // The user upgraded past the cached latest, so the cache is stale.
-            let current_is_newer = is_newer_version(current_version, &cache.latest_version);
-
-            if age < max_age && !current_is_newer {
-                tracing::debug!(
-                    target: "update.cache",
-                    age_hours = age.whole_hours(),
-                    latest = %cache.latest_version,
-                    "update cache hit"
-                );
-                let available = is_newer_version(&cache.latest_version, current_version);
-                let info = UpdateInfo {
-                    available,
-                    current_version: current_version.to_string(),
-                    latest_version: cache.latest_version,
-                };
-                return Ok((info, None));
-            }
-            tracing::info!(
-                target: "update.cache",
-                age_hours = age.whole_hours(),
-                current_is_newer,
-                "update cache miss; refetching"
-            );
+        if let Some(cache) = load_fresh_cache_for(current_version) {
+            let info = UpdateInfo {
+                available: is_newer_version(&cache.latest_version, current_version),
+                current_version: current_version.to_string(),
+                latest_version: cache.latest_version,
+            };
+            return Ok((info, None));
         }
+        tracing::info!(target: "update.cache", "no fresh update cache; fetching");
     }
 
     let client = github_client()?;
@@ -488,6 +487,31 @@ pub fn cached_version_health(current: &str) -> (UpdateStatus, ReleasesBehind) {
     )
 }
 
+const NOTICE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+fn notice_attempt_path() -> Result<PathBuf> {
+    Ok(get_app_dir()?.join("update_notice_attempt"))
+}
+
+/// Whether a notice may ask GitHub now. The attempt is stamped before the request, because
+/// a caller that gives up waiting drops the check before it can record a failure.
+fn start_notice_attempt() -> bool {
+    let Ok(path) = notice_attempt_path() else {
+        return true;
+    };
+    let last_attempt = fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+    if last_attempt
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|age| age < NOTICE_RETRY_INTERVAL)
+    {
+        return false;
+    }
+    if let Err(e) = fs::write(&path, "\n") {
+        warn!(target: "update.cache", "Failed to record the update check attempt: {e}");
+    }
+    true
+}
+
 /// The notice a command appends after its output, or `None` when the check is
 /// off, fails, or nothing is newer. Returned rather than printed so a caller
 /// that owns its own streams can place it after them.
@@ -495,15 +519,16 @@ pub async fn update_notice() -> Option<String> {
     if !get_update_settings().update_check_mode.notifies() {
         return None;
     }
-    let info = check_for_update(env!("CARGO_PKG_VERSION"), false)
-        .await
-        .ok()?;
-    info.available.then(|| {
-        format!(
-            "\n💡 Update available: v{} → v{} (run: aoe update)\n",
-            info.current_version, info.latest_version
-        )
-    })
+    let current = env!("CARGO_PKG_VERSION");
+    let latest = match load_fresh_cache_for(current) {
+        Some(cache) => cache.latest_version,
+        None if start_notice_attempt() => {
+            check_for_update(current, false).await.ok()?.latest_version
+        }
+        None => return None,
+    };
+    is_newer_version(&latest, current)
+        .then(|| format!("\n💡 Update available: v{current} → v{latest} (run: aoe update)\n"))
 }
 
 pub async fn print_update_notice() {
@@ -588,6 +613,48 @@ mod tests {
             let info = check_for_update(current, false).await.unwrap();
             assert_eq!(info.latest_version, expected, "{current}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_hung_notice_check_is_not_retried_within_the_hour() {
+        let github = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", github.local_addr().unwrap());
+        let home = tempfile::TempDir::new().unwrap();
+        let _env = crate::session::test_support::EnvGuard::set(&[
+            ("HOME", home.path().as_os_str()),
+            ("XDG_CONFIG_HOME", home.path().as_os_str()),
+            ("AOE_UPDATE_API_BASE", std::ffi::OsStr::new(&base)),
+        ]);
+        let reaches_github = || async {
+            tokio::select! {
+                _ = github.accept() => true,
+                notice = update_notice() => {
+                    assert_eq!(notice, None);
+                    false
+                }
+            }
+        };
+
+        assert!(reaches_github().await);
+        assert!(!reaches_github().await, "retried at once");
+
+        let hour_ago = std::time::SystemTime::now() - NOTICE_RETRY_INTERVAL;
+        fs::File::options()
+            .write(true)
+            .open(notice_attempt_path().unwrap())
+            .unwrap()
+            .set_modified(hour_ago)
+            .unwrap();
+        assert!(reaches_github().await, "never retried");
+
+        save_cache(&UpdateCache {
+            checked_at: crate::time::Timestamp::now(),
+            latest_version: "9999.0.0".to_string(),
+            releases: vec![],
+            nightly: is_nightly(env!("CARGO_PKG_VERSION")),
+        })
+        .unwrap();
+        assert!(update_notice().await.unwrap().contains("9999.0.0"));
     }
 
     #[test]

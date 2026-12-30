@@ -1,7 +1,10 @@
 import { isNativeApp } from "./platform";
 
-/** Opens the web address `url` in a new tab cut off from the dashboard. False when the browser blocked the tab. */
+/** Opens the web address `url` in a new tab cut off from the dashboard. False when it did not open: the user then gets the link. */
 export function openWebTab(url: string): boolean {
+  // The phone app opens an address of this server over the page, and can ask about unsaved changes first. It can't tell
+  // whether it did.
+  if (isNativeApp() && new URL(url, window.location.href).origin === window.location.origin) return false;
   // Not `noopener`: with it window.open returns null even when the tab opens, hiding a blocked tab.
   const tab = window.open(url, "_blank");
   if (tab) tab.opener = null;

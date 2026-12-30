@@ -236,6 +236,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/sessions/{id}/ensure", post(api::ensure_session))
         .route(
+            "/api/sessions/terminal-attach",
+            get(api::terminal_attach_target),
+        )
+        .route(
             "/api/sessions/{id}/send",
             post(api::send_message).layer(read_only.clone()),
         )
@@ -478,6 +482,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/plugins/{id}/pages/{page_id}/ticket",
             post(api::mint_plugin_page_ticket),
+        )
+        .route(
+            "/api/plugins/{id}/pages/{page_id}/search",
+            get(api::search_plugin_page),
         )
         .route(
             "/api/plugins/{id}/pages/{page_id}/terminal",

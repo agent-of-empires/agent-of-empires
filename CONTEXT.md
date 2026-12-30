@@ -250,7 +250,7 @@ A scheduled re-invocation of an Agent, started by the Agent itself rather than b
 _Avoid_: monitor
 
 **Attach**:
-Entering a Session's tmux pane from the TUI. Unrelated to attaching a Worktree to an existing branch.
+Entering a Session's tmux pane from the TUI or CLI. Unrelated to attaching a Worktree to an existing branch.
 
 **Live-send**:
 An attach mode that keeps the TUI on the home view and forwards keystrokes to whichever pane is on screen: agent, Paired terminal or Tool session.
@@ -264,6 +264,10 @@ _Avoid_: server, agent daemon
 **Client**:
 A program that pilots a Daemon: the TUI, the CLI or the Web dashboard. Target (#2734): reaches the Daemon only through its API, holding no Session runtime state. Today the Web dashboard and both local and remote TUI use the Daemon for canonical Session state; the CLI cutover is incomplete.
 _Avoid_: surface (that is what a Client draws), frontend
+
+**Phone app**:
+The app in `mobile/`: a list of Daemons and, for each, its Web dashboard in a web view. The dashboard is the Client; the app adds what a page can't do on a phone, and never sees a passphrase.
+_Avoid_: mobile client, native client
 
 **Client-only build**:
 An `aoe` build without the Daemon. It cannot start one, so it only pilots a Daemon that is already running. Target (#4504): what Windows ships.

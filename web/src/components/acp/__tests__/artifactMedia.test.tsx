@@ -28,8 +28,10 @@ describe("openWebTab", () => {
   it.each([
     ["the app opened a web address", APP, "https://example.org/", true],
     ["the app ignored another scheme", APP, "data:text/html,x", false],
+    ["the app may still ask about this server's own address", APP, `${window.location.origin}/session/1`, false],
     ["a browser blocked the tab", "Mozilla/5.0 (iPhone) Safari/604.1", "https://example.org/", false],
   ])("tells whether %s when window.open answers null", (_, userAgent, url, opened) => {
+    vi.unstubAllGlobals();
     vi.spyOn(navigator, "userAgent", "get").mockReturnValue(userAgent);
     vi.stubGlobal(
       "open",

@@ -403,6 +403,7 @@ describe("installFetchErrorToasts", () => {
     // Every view that loads suggestions shows its own error.
     ["the suggestions snapshot", json(500, {}), "/api/suggestions", undefined, false, null],
     ["plugin discovery", json(503, {}), "/api/plugins/discover?q=x", undefined, false, null],
+    ["a page's search", json(504, {}), "/api/plugins/acme.a/pages/p/search?q=x", undefined, false, null],
     ["the About watch", json(503, {}), "/api/about", undefined, false, null],
     ["the key for notifications", json(500, {}), "/api/push/vapid-public-key", undefined, false, null],
     ["turning notifications off", json(500, {}), "/api/push/unsubscribe", { method: "POST" }, false, null],

@@ -24,8 +24,8 @@ interface AppSubscription {
 
 /**
  * The phone app's side, put on the window before the page loads. The app sets it on the dashboard's
- * own page only, never in a frame, so a plugin page cannot ask for the phone's address. Unused until
- * the app has it.
+ * own page only, never in a frame, so a plugin page cannot ask for the phone's address
+ * (`mobile/src/bridge.ts`).
  */
 export interface AppPush {
   /** Never prompts. */
