@@ -261,7 +261,9 @@ impl HomeView {
             && self.pending_creation.is_none()
             && self.runtime_outcome_messages.is_empty()
             && self.runtime_command_diagnostics.is_empty()
-            && self.runtime_command_prompt.is_none()
+            && self.runtime_command_prompts.is_empty()
+            && !self.namespace_dialog_pending
+            && !self.retained_reveal_dialog_pending
             && self.deferred_refusal_dialog.is_empty()
             && self
                 .info_dialog
@@ -479,10 +481,17 @@ impl HomeView {
             }
             if !error.outcome_unknown {
                 let title = self.runtime_error_title(&error.id);
-                self.runtime_command_diagnostics.push(format!(
-                    "Change to {title} failed: {} was refused.",
-                    error.operation
-                ));
+                let mut summary = format!("{} did not complete for {title}", error.operation);
+                if let Some(reason) = error.reason.as_deref() {
+                    summary.push_str(": ");
+                    summary.push_str(reason);
+                    if !matches!(reason.chars().last(), Some('.' | '!' | '?')) {
+                        summary.push('.');
+                    }
+                } else {
+                    summary.push_str(". Check the Session before you retry.");
+                }
+                self.runtime_command_diagnostics.push(summary);
                 continue;
             }
             let known = self
@@ -496,11 +505,7 @@ impl HomeView {
             if !known {
                 self.pending_indeterminate_queue
                     .push((error.id.clone(), error.operation.to_owned()));
-                if self.pending_indeterminate_resolution.is_none()
-                    && self.runtime_command_prompt.is_none()
-                {
-                    self.runtime_command_prompt = Some(error.id.clone());
-                }
+                self.runtime_command_prompts.push(error.id.clone());
             }
         }
 
@@ -508,7 +513,7 @@ impl HomeView {
         had_errors | (!self.defer_runtime_dialogs && self.promote_runtime_command_dialogs())
     }
 
-    fn runtime_error_title(&self, id: &str) -> String {
+    pub(super) fn runtime_error_title(&self, id: &str) -> String {
         self.get_instance(id)
             .map(|instance| instance.title.clone())
             .or_else(|| {
@@ -563,7 +568,14 @@ impl HomeView {
             ));
             return true;
         }
-        if let Some(id) = self.runtime_command_prompt.take() {
+        if std::mem::take(&mut self.namespace_dialog_pending)
+            && self.session_feed.namespace_indeterminate()
+        {
+            self.open_namespace_indeterminate_dialog();
+            return true;
+        }
+        while !self.runtime_command_prompts.is_empty() {
+            let id = self.runtime_command_prompts.remove(0);
             if let Some((id, operation)) = self
                 .pending_indeterminate_queue
                 .iter()
@@ -574,18 +586,33 @@ impl HomeView {
                 return true;
             }
         }
+        if self.retained_reveal_dialog_pending {
+            self.offer_retained_reveal();
+            changed |= self.confirm_dialog.is_some();
+        }
         changed
     }
 
     fn open_indeterminate_dialog(&mut self, id: &str, operation: &str) {
-        self.runtime_command_prompt = None;
+        self.runtime_command_prompts.retain(|queued| queued != id);
         self.pending_indeterminate_resolution = Some(id.to_string());
         let title = self.runtime_error_title(id);
+        let others: Vec<_> = self
+            .pending_indeterminate_queue
+            .iter()
+            .filter(|(queued, _)| queued != id)
+            .map(|(queued, _)| self.runtime_error_title(queued))
+            .collect();
+        let other_sessions = if others.is_empty() {
+            String::new()
+        } else {
+            format!("\n\nOther blocked Sessions: {}.", others.join(", "))
+        };
         self.confirm_dialog = Some(
             ConfirmDialog::new(
                 "Resolve Unknown Outcome",
                 &format!(
-                    "The previous change to {title} has an unknown outcome: {operation}.\n\nVerify the current canonical state, then unlock this row for a new action. Resolution submits no mutation. To reopen after Keep Blocked, use Ctrl+K: Resolve unknown runtime change."
+                    "The previous change to {title} has an unknown outcome: {operation}.{other_sessions}\n\nVerify the current canonical state, then unlock this row for a new action. Resolution submits no mutation. To reopen after Keep Blocked, use Ctrl+K: Resolve unknown runtime change."
                 ),
                 "resolve_indeterminate",
             )
@@ -1525,7 +1552,9 @@ impl HomeView {
             let intent = self.pending_namespace_intent.take();
             match result {
                 Err(
-                    CommandFailure::Rejected(message) | CommandFailure::CreateHookFailed(message),
+                    CommandFailure::Rejected(message)
+                    | CommandFailure::RejectedWithReason(message)
+                    | CommandFailure::CreateHookFailed(message),
                 ) => {
                     if matches!(&intent, Some(NamespaceIntent::Reveal { .. })) {
                         self.retained_reveal = intent;
@@ -1539,7 +1568,7 @@ impl HomeView {
                     }
                     self.pending_created_attach = None;
                     self.namespace_unknown_message = Some(message);
-                    self.open_namespace_indeterminate_dialog();
+                    self.namespace_dialog_pending = true;
                 }
                 Ok(receipt) => match receipt.outcome {
                     NamespaceOutcome::Committed => match intent {
@@ -1613,6 +1642,9 @@ impl HomeView {
             self.flash_status(purge_flash_text(&purge_notes));
             changed = true;
         }
+        if promote_dialogs {
+            changed |= self.promote_runtime_command_dialogs();
+        }
         if promote_dialogs
             && !self.has_non_live_send_overlay()
             && !self.runtime_outcome_messages.is_empty()
@@ -1628,6 +1660,7 @@ impl HomeView {
     }
 
     pub(super) fn open_namespace_indeterminate_dialog(&mut self) {
+        self.namespace_dialog_pending = false;
         if !self.session_feed.namespace_indeterminate() {
             return;
         }

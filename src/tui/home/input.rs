@@ -1533,8 +1533,8 @@ impl HomeView {
                 match self.session_feed.resolve_namespace_indeterminate() {
                     Ok(()) => {
                         self.namespace_unknown_message = None;
-                        self.promote_next_indeterminate();
-                        self.offer_retained_reveal();
+                        // Only the draw pass may offer unseen outcomes or a retained reveal.
+                        self.retained_reveal_dialog_pending = self.retained_reveal.is_some();
                     }
                     Err(error) => {
                         self.info_dialog = Some(InfoDialog::new(
@@ -1564,7 +1564,8 @@ impl HomeView {
                         self.pending_indeterminate_queue.remove(at);
                     }
                 }
-                self.promote_next_indeterminate();
+                // Already presented outcomes remain quarantined until explicitly reopened.
+                // The next draw may offer another, as yet unseen, outcome.
                 self.reopen_refused_send();
                 None
             }

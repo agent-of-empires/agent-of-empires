@@ -1535,7 +1535,17 @@ fn an_admitted_resend_clears_its_unshown_refusal() {
     let id = &ids[0];
     // The Daemon has refused the first preparation, and native interaction is
     // revoked before the feed pass that wakes input observes the refusal.
-    assert!(native(Err("preparation refused".into()), None).is_some());
+    let target = crate::daemon::TerminalTarget {
+        tmux_session: "unused".into(),
+        status: crate::daemon::TerminalTargetStatus::Alive,
+        agent_process_confirmed: false,
+        agent_pane_id: None,
+        agent_pane_identity: None,
+        input_pane: None,
+        lifecycle_generation: 0,
+        profile: "test".into(),
+    };
+    assert!(native(Err("preparation refused".into()), Some(target)).is_some());
     env.view.session_feed.set_native_permission_for_test(false);
     env.view.apply_session_feed_before_input();
     assert!(env.view.info_dialog.is_none());
@@ -1569,6 +1579,41 @@ fn an_admitted_resend_clears_its_unshown_refusal() {
         "old diagnostic cannot interrupt the new send"
     );
     assert!(env.view.pending_native_attachment.is_some());
+}
+
+#[test]
+#[serial]
+fn submit_after_native_access_drops_reports_the_actual_target() {
+    use crate::tui::home::live_send::LiveSendTarget;
+    for (target, destination) in [
+        (LiveSendTarget::Agent, "agent"),
+        (LiveSendTarget::Terminal, "terminal"),
+    ] {
+        let mut env = create_test_env_with_sessions(1);
+        let id = env.view.instance_at(0).id.clone();
+        let title = env.view.instance_at(0).title.clone();
+        let _driver = env.view.session_feed.engagement_native_driver_for_test();
+        env.view.select_session_by_id(&id);
+        env.view
+            .open_send_dialog_for(id.clone(), &title, target.clone(), Some("hello"));
+        env.view.session_feed.set_native_permission_for_test(false);
+        let Some(Action::SendMessage(session, text)) =
+            env.view.handle_key(key(KeyCode::Enter), None)
+        else {
+            panic!("submit the draft");
+        };
+        assert_eq!(session, id);
+        let error = env
+            .view
+            .prepare_send_target(&id, target, text, None)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Native interaction is unavailable");
+        let dialog = env.view.info_dialog.as_ref().unwrap();
+        assert!(dialog
+            .message()
+            .contains(&format!("cannot type into the {destination} right now.")));
+        assert_eq!(env.view.send_title("missing-internal-id"), "the Session");
+    }
 }
 
 /// A send the person's own action supersedes keeps its text without a dialog: the next send

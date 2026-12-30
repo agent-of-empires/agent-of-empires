@@ -66,15 +66,20 @@ fn cancelled_or_failed_resolution_keeps_the_real_quarantine_recoverable() {
     env.view.info_dialog = None;
     publish_canonical_rows(&mut env, &[], 2);
     assert!(env.view.instances().next().is_none());
+    assert_eq!(
+        env.view.pending_indeterminate_resolution.as_deref(),
+        Some(second.as_str())
+    );
+    env.view
+        .handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), None);
     reopen_resolution(&mut env, &first);
     env.view.confirm_dialog = None;
     env.view.dispatch_confirm_submit("resolve_indeterminate");
     assert!(env.view.session_feed.can_submit(&first));
     assert!(!env.view.session_feed.can_submit(&second));
-    assert_eq!(
-        env.view.pending_indeterminate_resolution.as_deref(),
-        Some(second.as_str())
-    );
+    env.view.apply_session_feed();
+    assert!(env.view.confirm_dialog.is_none());
+    reopen_resolution(&mut env, &second);
     assert_eq!(
         env.view
             .pending_indeterminate_queue
@@ -138,7 +143,7 @@ fn known_command_error_preserves_visible_send_refusal() {
     use crate::tui::home::live_send::LiveSendTarget;
     let mut env = create_test_env_with_sessions(1);
     let id = env.view.instance_at(0).id.clone();
-    let mut command = env.view.session_feed.command_driver_for_test();
+    let mut command = env.view.session_feed.capture_request_driver_for_test();
     env.view.refuse_send(
         &id,
         LiveSendTarget::Agent,
@@ -150,10 +155,14 @@ fn known_command_error_preserves_visible_send_refusal() {
         .session_feed
         .submit(id.clone(), SessionMutation::Stop)
         .unwrap();
-    assert_eq!(
-        command(Err("Stop was refused".into())).map(|(id, _)| id),
-        Some(id.clone())
-    );
+    let stop = command().unwrap();
+    assert_eq!(stop.id, id);
+    stop.fail_client(crate::daemon::DaemonClientError::Status {
+        status: reqwest::StatusCode::CONFLICT,
+        code: Some(crate::daemon::ApiErrorCode::LifecycleLocked),
+        body: "private diagnostic".into(),
+        truncated: false,
+    });
     assert!(env.view.apply_session_feed_before_input());
     let visible = env.view.info_dialog.as_ref().unwrap();
     assert_eq!(visible.title(), "Send Failed");
@@ -161,7 +170,7 @@ fn known_command_error_preserves_visible_send_refusal() {
         "Your message to session was not sent: aoe cannot type into the agent right now."
     ));
     assert!(
-        !visible.message().contains("Stop was refused"),
+        !visible.message().contains("Stop did not complete"),
         "diagnostics wait until draw"
     );
     env.view.apply_session_feed();
@@ -170,7 +179,11 @@ fn known_command_error_preserves_visible_send_refusal() {
     assert!(dialog.message().starts_with(
         "Your message to session was not sent: aoe cannot type into the agent right now."
     ));
-    assert!(dialog.message().contains("Stop was refused"));
+    assert!(dialog.message().contains("Stop did not complete"));
+    assert!(dialog.message().contains(
+        "Session is busy with another operation; nothing changed, retry when it finishes"
+    ));
+    assert!(!dialog.message().contains("private diagnostic"));
     assert!(env.view.confirm_dialog.is_none());
     env.view
         .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), None);
@@ -228,7 +241,12 @@ fn matching_attach_failure_replaces_progress_only_on_draw() {
     env.view.apply_session_feed();
     let failure = env.view.info_dialog.as_ref().unwrap();
     assert_ne!(failure.title(), "Attaching Project");
-    assert!(failure.message().contains("Attach Project was refused"));
+    assert!(failure
+        .message()
+        .contains("Attach Project did not complete"));
+    assert!(failure
+        .message()
+        .contains("Check the Session before you retry"));
     assert!(!failure.message().contains("private attach cause"));
     assert!(!failure.message().contains(&id));
 }
@@ -273,6 +291,8 @@ fn second_unknown_arriving_under_a_confirmation_is_not_offered_twice() {
     env.view
         .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), None);
     assert!(env.view.session_feed.can_submit(&first));
+    assert!(env.view.confirm_dialog.is_none());
+    env.view.apply_session_feed();
     assert_eq!(
         env.view.pending_indeterminate_resolution.as_deref(),
         Some(second.as_str())
@@ -288,6 +308,108 @@ fn second_unknown_arriving_under_a_confirmation_is_not_offered_twice() {
         .pending_indeterminate_queue
         .iter()
         .any(|(id, _)| id == &second));
+}
+
+#[test]
+#[serial]
+fn keeping_first_unknown_blocked_offers_the_other_once() {
+    let mut env = create_test_env_with_sessions(2);
+    let first = env.view.instance_at(0).id.clone();
+    let second = env.view.instance_at(1).id.clone();
+    let mut driver = env.view.session_feed.capture_request_driver_for_test();
+    env.view
+        .session_feed
+        .submit(first.clone(), SessionMutation::Stop)
+        .unwrap();
+    let a = driver().unwrap();
+    env.view
+        .session_feed
+        .submit(second.clone(), SessionMutation::Stop)
+        .unwrap();
+    let b = driver().unwrap();
+    drop(a);
+    env.view.apply_session_feed();
+    assert_eq!(
+        env.view.pending_indeterminate_resolution.as_deref(),
+        Some(first.as_str())
+    );
+    drop(b);
+    env.view.apply_session_feed_before_input();
+    env.view
+        .handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), None);
+    assert!(!env.view.session_feed.can_submit(&first));
+    assert!(env.view.confirm_dialog.is_none());
+    env.view.apply_session_feed();
+    assert_eq!(
+        env.view.pending_indeterminate_resolution.as_deref(),
+        Some(second.as_str())
+    );
+    let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, &second, "Idle");
+    env.view.session_feed.publish_for_test(snapshot);
+    env.view.apply_session_feed();
+    assert!(env.view.session_feed.current_snapshot_applied());
+    env.view
+        .handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), None);
+    env.view
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), None);
+    assert!(env.view.session_feed.can_submit(&second));
+    assert!(!env.view.session_feed.can_submit(&first));
+    assert!(env.view.confirm_dialog.is_none());
+    env.view.apply_session_feed();
+    assert!(env.view.confirm_dialog.is_none());
+    assert!(env.view.pending_indeterminate_resolution.is_none());
+    reopen_resolution(&mut env, &first);
+    assert!(!env.view.session_feed.can_submit(&first));
+}
+
+#[test]
+#[serial]
+fn namespace_refusal_and_unknown_confirmations_wait_for_draw() {
+    use crate::daemon::GroupLocation;
+    for unknown in [false, true] {
+        let mut env = create_test_env_with_sessions(1);
+        let id = env.view.instance_at(0).id.clone();
+        let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, &id, "Idle");
+        env.view.session_feed.publish_for_test(snapshot);
+        env.view.apply_session_feed();
+        let row = env.view.session_feed.applied_session(&id).unwrap();
+        let group = GroupLocation {
+            profile: row.profile.clone(),
+            path: row.group_path.clone(),
+        };
+        let intent = NamespaceIntent::Reveal {
+            epoch: env.view.session_feed.applied_epoch().unwrap().into(),
+            profile: row.profile.clone(),
+            id: row.id.clone(),
+            generation: row.lifecycle_generation,
+            created_at: row.created_at.clone(),
+            group: row.group_path.clone(),
+            attach: false,
+        };
+        let mut driver = env.view.session_feed.namespace_driver_for_test();
+        env.view.set_group_collapsed(group, false, intent).unwrap();
+        if unknown {
+            drop(driver);
+        } else {
+            assert!(driver(Err("reveal refused".into())).is_some());
+        }
+        env.view.apply_session_feed_before_input();
+        assert!(env.view.confirm_dialog.is_none());
+        assert_eq!(env.view.session_feed.namespace_indeterminate(), unknown);
+        env.view
+            .handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), None);
+        assert_eq!(env.view.session_feed.namespace_indeterminate(), unknown);
+        env.view.apply_session_feed();
+        let dialog = env.view.confirm_dialog.as_ref().unwrap();
+        assert_eq!(
+            dialog.action(),
+            if unknown {
+                "resolve_namespace_indeterminate"
+            } else {
+                "resume_reveal"
+            }
+        );
+    }
 }
 
 fn reopen_resolution(env: &mut TestEnv, expected: &str) {

@@ -124,10 +124,9 @@ impl HomeView {
         )
     }
 
-    /// The name a reopened send dialog shows: the row's title, or the id once the row is gone.
+    /// The Session title, without exposing an internal id when the row is gone.
     pub(super) fn send_title(&self, session_id: &str) -> String {
-        self.get_instance(session_id)
-            .map_or_else(|| session_id.to_owned(), |inst| inst.title.clone())
+        self.runtime_error_title(session_id)
     }
 
     /// Shows why a send was refused before or at delivery, keeping its text for the dialog that
@@ -141,9 +140,14 @@ impl HomeView {
         message: &str,
         refusal: &str,
     ) {
-        let refusal = if refusal == NATIVE_UNAVAILABLE {
+        let refusal = if refusal.trim_end_matches('.') == NATIVE_UNAVAILABLE.trim_end_matches('.') {
+            let destination = if matches!(&target, live_send::LiveSendTarget::Agent) {
+                "agent"
+            } else {
+                "terminal"
+            };
             format!(
-                "Your message to {title} was not sent: aoe cannot type into the agent right now."
+                "Your message to {title} was not sent: aoe cannot type into the {destination} right now."
             )
         } else {
             refusal.to_owned()
@@ -278,7 +282,7 @@ impl HomeView {
             // A confirmation waiting behind this refusal must be visible before the
             // send reopens; otherwise Enter could unlock the row through the send.
             self.promote_runtime_command_dialogs();
-            if self.runtime_command_prompt.is_some()
+            if !self.runtime_command_prompts.is_empty()
                 || self.pending_indeterminate_resolution.is_some()
             {
                 return;
