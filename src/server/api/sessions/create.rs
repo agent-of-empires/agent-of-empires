@@ -1641,7 +1641,6 @@ pub async fn create_session(
     .await;
     let wait_ready = query.wait.as_deref() == Some("ready");
     let prompt_origin = crate::server::api::prompt_origin(&headers);
-    crate::tmux::theme_background::follow_client(prompt_origin);
     create_session_with(
         state,
         local_owner,
@@ -2675,6 +2674,7 @@ pub(crate) async fn create_session_with(
     if let (Some((claimed, _, _)), Some(origin)) = (link.as_ref(), spec.suggestion.as_mut()) {
         origin.source_url = claimed.source_url.clone();
     }
+    crate::tmux::theme_background::follow_client(body_prompt_origin);
 
     // Detached so a client that drops the connection mid-create (a backgrounded
     // mobile tab) cannot cancel it between persisting and publishing. The guard

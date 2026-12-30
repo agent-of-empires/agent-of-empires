@@ -1,7 +1,6 @@
 //! Gives the tmux windows aoe owns the background of aoe's theme, so tmux can answer an agent
 //! that asks its terminal for light or dark, and tell it of a change (tmux 3.6 and later).
 
-use std::cell::LazyCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -184,13 +183,8 @@ impl<'a> Window<'a> {
     }
 
     /// The tmux command that brings this window up to date, if it isn't. `user_style` is whether
-    /// tmux has a style of the user for all windows, `user_config` whether their config sets one.
-    fn update(
-        &self,
-        config: &Config,
-        user_style: bool,
-        user_config: &LazyCell<bool>,
-    ) -> Option<[String; 6]> {
+    /// the user styles all windows.
+    fn update(&self, config: &Config, user_style: bool) -> Option<[String; 6]> {
         let current = self.source.as_ref().filter(|_| self.painted);
         let clear = || current.map(|_| clear_args(self.id));
         if user_style || !self.ours {
@@ -210,9 +204,6 @@ impl<'a> Window<'a> {
         };
         if settled {
             return None;
-        }
-        if **user_config {
-            return clear();
         }
         if held != Some(view) {
             LAST_VIEW_IS_WEB.store(view == View::Web, Ordering::Relaxed);
@@ -260,8 +251,8 @@ pub fn sync(session_ids: &[impl AsRef<str>]) {
     let now_ms = crate::time::Timestamp::now().as_millis();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut lines = stdout.lines();
-    let user_style = [lines.next(), lines.next()] != [Some("default"); 2];
-    let user_config: LazyCell<bool> = LazyCell::new(user_sets_window_style);
+    let user_style =
+        [lines.next(), lines.next()] != [Some("default"); 2] || user_sets_window_style();
     let updates: Vec<_> = lines
         .filter_map(|line| Window::parse(line, now_ms))
         .filter(|window| {
@@ -271,7 +262,7 @@ pub fn sync(session_ids: &[impl AsRef<str>]) {
                     .iter()
                     .any(|id| super::is_owned_name(name, id.as_ref()))
         })
-        .filter_map(|window| window.update(&config, user_style, &user_config))
+        .filter_map(|window| window.update(&config, user_style))
         .collect();
     let run = |updates: &[[String; 6]]| {
         let args = updates.join(&";".to_owned());
@@ -437,12 +428,17 @@ mod tests {
         require_tmux!();
         let (home, _app_dir) = zinc_home();
         let conf = home.path().join(".tmux.conf");
-        std::fs::write(&conf, "set -g window-style default\n").unwrap();
+        let turn_off = || std::fs::write(&conf, "set -g window-style default\n").unwrap();
+        turn_off();
         let window = start();
         assert_eq!(synced(&window), "default");
+        std::fs::remove_file(&conf).unwrap();
+        assert_eq!(synced(&window), style_of("zinc"));
+        turn_off();
+        assert_eq!(synced(&window), "default", "turned off later");
 
         // A sourced file sets it after aoe painted the window.
-        std::fs::remove_file(conf).unwrap();
+        std::fs::remove_file(&conf).unwrap();
         assert_eq!(synced(&window), style_of("zinc"));
         tmux(&["set-option", "-gw", "window-style", "bg=red"]);
         let style = synced(&window);
