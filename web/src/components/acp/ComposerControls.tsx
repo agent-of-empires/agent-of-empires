@@ -308,7 +308,10 @@ export function AuthStatusHint({
 export function UsageHint({ usage }: { usage: AcpState["sessionUsage"] }) {
   if (!usage || usage.size <= 0) return null;
   const pct = Math.min(100, Math.round((usage.used / usage.size) * 100));
-  const tone = pct >= 90 ? "text-rose-400" : pct >= 75 ? "text-amber-400" : "text-text-subtle";
+  const tone =
+    pct >= 75
+      ? `${pct >= 90 ? "text-rose-400" : "text-amber-400"} light-theme:text-status-warning-text`
+      : "text-text-subtle";
   const cost = usage.cost ? formatCost(usage.cost.amount, usage.cost.currency) : null;
   const explanation =
     `Context window: ${usage.used.toLocaleString()} of ${usage.size.toLocaleString()} tokens used (${pct}%). ` +

@@ -385,6 +385,14 @@ pub struct WorkerHandle {
     pinned: Option<Classified>,
 }
 
+/// A lifecycle snapshot enriched with the live worker's native session identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerSnapshot {
+    pub state: AcpWorkerState,
+    pub start: Option<AcpWorkerStart>,
+    pub native_session_id: Option<String>,
+}
+
 impl From<WorkerStart> for AcpWorkerStart {
     fn from(start: WorkerStart) -> Self {
         Self {
@@ -1174,9 +1182,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         out
     }
 
-    pub async fn worker_states_snapshot(
-        &self,
-    ) -> HashMap<String, (AcpWorkerState, Option<AcpWorkerStart>)> {
+    pub async fn worker_states_snapshot(&self) -> HashMap<String, WorkerSnapshot> {
         #[cfg(any(test, debug_assertions))]
         {
             let hook = BEFORE_WORKER_STATES_SNAPSHOT.with(|hook| hook.borrow_mut().take());
@@ -1184,10 +1190,23 @@ impl<S: BroadcastSink> Supervisor<S> {
                 hook();
             }
         }
+        let workers = self.workers.lock().await;
         lock_recover(&self.lifecycle)
             .snapshot()
             .into_iter()
-            .map(|(id, (phase, start))| (id, (phase.into(), start.map(Into::into))))
+            .map(|(id, (phase, start))| {
+                let native_session_id = workers
+                    .get(&id)
+                    .and_then(|worker| worker.native_session_id.clone());
+                (
+                    id,
+                    WorkerSnapshot {
+                        state: phase.into(),
+                        start: start.map(Into::into),
+                        native_session_id,
+                    },
+                )
+            })
             .collect()
     }
 

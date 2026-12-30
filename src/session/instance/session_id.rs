@@ -470,6 +470,16 @@ impl Instance {
                 .is_some_and(|parent| parent.session_id != binding.session_id))
         .then_some(binding.session_id.as_str())
     }
+    /// A store fork writes its child before the launch starts, so the launch
+    /// must open that child with a resume selector. Without one it would start
+    /// a fresh conversation after the store already minted and recorded the
+    /// child.
+    fn store_fork_can_open_child(&self, agent: &crate::agents::AgentDef) -> bool {
+        self.launch_invokes_resolved_agent_directly(agent)
+            && self.managed_user_argv(agent).is_ok()
+            && agent.session_support.is_some()
+    }
+
     /// A store fork runs `opencode serve` against the launch's own store, so it
     /// needs a host launch that invokes the resolved binary directly and shares
     /// no container store with it. "Directly" is the launch's own command
@@ -486,8 +496,8 @@ impl Instance {
                     && execution.inputs.container.is_none()
                     && execution
                         .agent
-                        .builtin()
-                        .is_some_and(|agent| self.launch_invokes_resolved_agent_directly(agent))
+                        .with_definition(|agent| self.launch_invokes_resolved_agent_directly(agent))
+                        .unwrap_or(false)
             }
             None => false,
         }
@@ -988,6 +998,11 @@ impl Instance {
                 agent.name
             );
             if matches!(fork_strategy, crate::agents::ForkStrategy::ServeFork) {
+                anyhow::ensure!(
+                    self.store_fork_can_open_child(agent),
+                    "{} cannot open the forked conversation because this launch has no usable resume option; the fork was refused rather than started as a new conversation",
+                    agent.name
+                );
                 if self.stored_fork_child().is_none() {
                     self.fork_session_in_store(execution, &from, expected)
                         .with_context(|| format!("{} could not fork this conversation, so the fork was refused rather than started as a fresh session", agent.name))?;
@@ -1461,6 +1476,37 @@ mod tests {
         // Outside a fork nothing is reused either.
         inst.resume_intent = ResumeIntent::Default;
         assert_eq!(inst.stored_fork_child(), None);
+    }
+
+    /// A launch-only OpenCode takeover inherits the store fork but has no
+    /// resume selector, so the fork must be refused before minting and
+    /// recording a child the launch could not open.
+    #[test]
+    fn store_fork_refuses_a_launch_without_a_resume_selector() {
+        let opencode = crate::agents::get_agent("opencode").unwrap().clone();
+        let mut launch_only = opencode.clone();
+        launch_only.session_support = None;
+        let parent = "ses_parent00000000000000000000000";
+        let mut inst = tool_instance("opencode", "/tmp/test");
+        inst.resume_intent = ResumeIntent::Fork {
+            from: parent.to_string(),
+        };
+        let mut cmd = "opencode".to_string();
+        let context = super::super::execution::AgentLaunchContext::resolved(
+            crate::agents::AgentGeneration::Current,
+        );
+        let error = inst
+            .apply_session_flags(
+                &mut cmd,
+                Some(&launch_only),
+                None,
+                &context,
+                &mut inst.conversation_state(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no usable resume option"), "{error}");
+        assert_eq!(cmd, "opencode", "a refused fork must not alter the launch");
     }
 
     /// Prime mints the child id, so the fork carries only the parent, and only a

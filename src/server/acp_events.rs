@@ -1643,14 +1643,18 @@ pub(crate) async fn commit_background_bindings(state: &Arc<AppState>) {
     if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
         return;
     }
-    for (id, target) in state.acp_supervisor.retired_binding_targets() {
-        let _namespace = state.profile_namespace.read().await;
-        let instance = state.instance_lock(&id).await;
-        let _instance = instance.lock().await;
+    for (id, captured) in state.acp_supervisor.retired_binding_targets() {
+        // Leave the exact retirement target pending when another operation owns the row.
+        let Ok(namespace) = state.profile_namespace.clone().try_read_owned() else {
+            continue;
+        };
+        let Ok(instance) = state.instance_lock(&id).await.try_lock_owned() else {
+            continue;
+        };
         let owner = state.clone();
-        let captured = target.clone();
         let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             use crate::session::SessionStore as _;
+            let (_namespace, _instance) = (namespace, instance);
             let Some(row) = owner
                 .instances
                 .blocking_read()
@@ -1669,7 +1673,10 @@ pub(crate) async fn commit_background_bindings(state: &Arc<AppState>) {
                 &row.source_profile,
                 None,
             )?;
-            let _lifecycle = native.storage().acquire_instance_lifecycle_lock(&id)?;
+            let Some(_lifecycle) = native.storage().try_acquire_instance_lifecycle_lock(&id)?
+            else {
+                return Ok(());
+            };
             // A live restart owns the checkpoint it prepared under this same lock.
             // Maintenance may recover the delegated debt once the restart exits.
             if owner.acp_supervisor.restart_in_progress(&id)

@@ -83,17 +83,10 @@ pub(crate) async fn queue_control_states(
 /// Project from the caller's worker snapshot and queue state sampled before publication exclusion.
 pub(crate) async fn project_sessions(
     state: &Arc<AppState>,
-    worker_states: &HashMap<
-        String,
-        (
-            crate::daemon::AcpWorkerState,
-            Option<crate::daemon::AcpWorkerStart>,
-        ),
-    >,
+    worker_states: &HashMap<String, crate::acp::supervisor::WorkerSnapshot>,
     queue_controls: &HashMap<String, crate::acp::state::AcpState>,
 ) -> anyhow::Result<Vec<SessionResponse>> {
     let instances = state.instances.read().await;
-    let probes = crate::json_probe::Memo::default();
     // Every positional overlay shares this filtered view.
     let scoped_instances: Vec<&Instance> = instances
         .iter()
@@ -134,20 +127,20 @@ pub(crate) async fn project_sessions(
             } else {
                 None
             };
-            let (acp_worker_state, acp_worker_start) = worker_states
-                .get(&inst.id)
-                .cloned()
-                .unwrap_or((crate::daemon::AcpWorkerState::Absent, None));
+            let worker = worker_states.get(&inst.id);
+            let acp_worker_state = worker
+                .map(|worker| worker.state)
+                .unwrap_or(crate::daemon::AcpWorkerState::Absent);
+            let native_parent_id = worker.and_then(|worker| worker.native_session_id.as_deref());
             let mut session = session_response_from_instance_with_plan(
                 &acp_registry,
                 inst,
-                &probes,
                 plan_summary,
                 acp_worker_state,
                 (next_wakeup_at, next_wakeup_reason),
                 active_monitor,
             );
-            session.acp_worker_start = acp_worker_start;
+            session.acp_worker_start = worker.and_then(|worker| worker.start.clone());
             let unused_since = state.unused.since(inst, &pinned);
             session.unused_since = unused_since.map(|at| at.to_rfc3339());
             session.access_request = state.access_requests.get(&inst.id).map(Box::new);
@@ -163,10 +156,13 @@ pub(crate) async fn project_sessions(
                 }));
             }
             if structured_live {
-                // Children work only under a running worker; stopped sessions
-                // skip the scan.
-                if acp_worker_state == crate::daemon::AcpWorkerState::Running {
-                    let mut active = state.acp_event_store.active_subagents(&inst.id);
+                // Only a running worker's live native identity can own active children.
+                if let (crate::daemon::AcpWorkerState::Running, Some(native_parent_id)) =
+                    (acp_worker_state, native_parent_id)
+                {
+                    let mut active = state
+                        .acp_event_store
+                        .active_subagents(&inst.id, native_parent_id);
                     session.subagents_total = active.len();
                     session.subagents = active
                         .split_off(active.len().saturating_sub(5))
@@ -322,8 +318,7 @@ pub(crate) async fn project_sessions(
                 }
                 None => profile,
             };
-            resp.agent_profile =
-                crate::acp::agent_profiles::to_wire(&profile, profile.probe_fullscreen(&probes));
+            resp.agent_profile = crate::acp::agent_profiles::to_wire(&profile);
         } else if crate::acp::agent_profiles::resolve_undeclared(agent_key).is_none() {
             // A terminal row's tool a plugin declares: a custom agent of that name shadows it.
             let (session_cfg, _) =
@@ -334,8 +329,7 @@ pub(crate) async fn project_sessions(
                 agent_key,
                 session_cfg,
             );
-            resp.agent_profile =
-                crate::acp::agent_profiles::to_wire(&profile, profile.probe_fullscreen(&probes));
+            resp.agent_profile = crate::acp::agent_profiles::to_wire(&profile);
         }
         // Only a terminal session that could switch needs the setting resolved.
         if resp.acp_capable && !inst.is_structured() {
@@ -1689,6 +1683,7 @@ mod workspace_ordering_tests {
 
     fn mock_response(id: &str, project_path: &str, branch: Option<&str>) -> SessionResponse {
         SessionResponse {
+            agent_launch_at: None,
             agent_pane: Default::default(),
             auxiliary: Vec::new(),
             acp_provider: None,
@@ -1888,7 +1883,11 @@ mod workspace_ordering_tests {
             if present {
                 workers.insert(
                     row.id.clone(),
-                    (crate::daemon::AcpWorkerState::Running, None),
+                    crate::acp::supervisor::WorkerSnapshot {
+                        state: crate::daemon::AcpWorkerState::Running,
+                        start: None,
+                        native_session_id: None,
+                    },
                 );
             }
             let input = prompt("interrupted main");

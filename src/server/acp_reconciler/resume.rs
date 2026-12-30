@@ -89,10 +89,11 @@ impl ResumeTarget {
         }
     }
 
-    pub(super) async fn freeze_native_scope(
+    /// Busy custody is not a stale scope. Keep any prior authority for a later tick.
+    pub(super) async fn try_freeze_native_scope(
         &mut self,
         previous: Option<crate::acp::state::NativeObservationScope>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let (profile, id, created_at, generation) = (
             self.source_profile.clone(),
             self.id.clone(),
@@ -120,13 +121,18 @@ impl ResumeTarget {
                     )?,
                 }
             };
-            let _guard = scope.fence.lock_observation()?;
+            let Some(_guard) = scope.fence.try_lock_observation_matching(|_| true)? else {
+                return Ok(None);
+            };
             drop(_guard);
-            Ok(scope)
+            Ok(Some(scope))
         })
         .await??;
+        let Some(scope) = scope else {
+            return Ok(false);
+        };
         self.native_scope = Some(scope);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -330,8 +336,12 @@ pub(super) async fn resume_one(state: Arc<AppState>, mut target: ResumeTarget) -
     }
     let id = target.id.clone();
     let in_flight_turn = target.in_flight_turn;
-    if target.native_scope.is_none() && target.freeze_native_scope(None).await.is_err() {
-        return ResumeOutcome::Retry;
+    if target.native_scope.is_none() {
+        match target.try_freeze_native_scope(None).await {
+            Ok(true) => {}
+            Ok(false) => return ResumeOutcome::AdmissionDeferred,
+            Err(_) => return ResumeOutcome::Retry,
+        }
     }
 
     let probe_id = id.clone();

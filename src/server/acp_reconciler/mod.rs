@@ -684,13 +684,23 @@ pub async fn reconcile_acp_workers(
         if worker_state == AcpWorkerState::Absent
             || (worker_state == AcpWorkerState::Resuming && previous.is_some())
         {
-            if let Err(error) = target
-                .freeze_native_scope(previous.as_ref().map(|(scope, _, _)| scope.clone()))
+            match target
+                .try_freeze_native_scope(previous.as_ref().map(|(scope, _, _)| scope.clone()))
                 .await
             {
-                tracing::debug!(target: "acp.supervisor", session = %id, %error,
-                    "native scope changed before resume admission");
-                continue;
+                Ok(true) => {}
+                Ok(false) => {
+                    // Neither replace a retained deferral nor consume an explicit retry.
+                    if restart_requested.contains(&id) {
+                        supervisor.note_explicit_retry(&id);
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    tracing::debug!(target: "acp.supervisor", session = %id, %error,
+                        "native scope changed before resume admission");
+                    continue;
+                }
             }
             let scope = target
                 .native_scope
@@ -1663,7 +1673,46 @@ mod tests {
             };
             if matches!(outcome, ConstructorOutcome::SupervisorStop) {
                 // Physical Stop leaves the canonical binding commit to maintenance.
+                let lease = &original_client.as_ref().unwrap().lease;
+                let retirement_pending = || {
+                    state.acp_supervisor.retired_binding_targets().iter().any(
+                        |(session, target)| session == id && target.lease.as_ref() == Some(lease),
+                    )
+                };
+                assert!(retirement_pending(), "the original actor owes a checkpoint");
+                let deadline = Duration::from_secs(5);
+
+                let namespace = state.profile_namespace.write().await;
+                let pass = tokio::time::timeout(
+                    deadline,
+                    crate::server::acp_events::commit_background_bindings(&state),
+                )
+                .await;
+                drop(namespace);
+                pass.expect("binding maintenance cannot wait for the namespace");
+                assert!(retirement_pending());
+
+                // The checkpoint is independent of whether the row needs a new worker.
+                tick.attempted.insert(id.into());
+                let instance = state.instance_lock(id).await;
+                let guard = instance.lock().await;
+                let pass = tokio::time::timeout(deadline, tick.run(&state)).await;
+                drop(guard);
+                pass.expect("reconcile cannot wait for a retired session's operation");
+                assert!(retirement_pending());
+
+                let storage = crate::session::Storage::open_reference("default").unwrap();
+                let lifecycle = storage.acquire_instance_lifecycle_lock(id).unwrap();
+                let pass = tokio::time::timeout(deadline, tick.run(&state)).await;
+                drop(lifecycle);
+                pass.expect("reconcile cannot wait for a retired session's native row");
+                assert!(retirement_pending());
+
                 crate::server::acp_events::commit_background_bindings(&state).await;
+                assert!(
+                    !retirement_pending(),
+                    "maintenance must acknowledge that exact actor"
+                );
             }
             let record_absent = runner_record(id).await.is_none();
             let calls = agent.calls();
@@ -3150,6 +3199,40 @@ mod tests {
         }
         assert_eq!(tick.respawn_history.get("s-cap").map(Vec::len), Some(2));
         assert_eq!(capacity_startup_errors(&state, "s-cap"), 1);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn reconcile_resumes_other_rows_while_native_observation_is_busy() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let project = tempfile::tempdir().unwrap();
+        let busy = "native-observation-busy";
+        let ready = "native-observation-ready";
+        let rows = [busy, ready]
+            .into_iter()
+            .map(|id| test_fixtures::structured_instance(id, &project.path().to_string_lossy()))
+            .collect::<Vec<_>>();
+        crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+        let state = crate::server::test_support::build_test_app_state(rows);
+        let mut tick = Tick::default();
+
+        let storage = crate::session::Storage::open_reference("default").unwrap();
+        let lifecycle = storage.acquire_instance_lifecycle_lock(busy).unwrap();
+        let pass = tokio::time::timeout(Duration::from_secs(5), tick.run(&state)).await;
+        drop(lifecycle);
+        pass.expect("reconcile must finish before the busy row is released");
+        assert_eq!(startup_errors(&state, ready), 1, "the other launch ran");
+        assert_eq!(startup_errors(&state, busy), 0);
+        assert!(!tick.attempted.contains(busy));
+        assert!(!tick.respawn_history.contains_key(busy));
+
+        tick.run(&state).await;
+        assert_eq!(startup_errors(&state, busy), 1, "the deferred launch ran");
+        assert_eq!(
+            startup_errors(&state, ready),
+            1,
+            "the first launch was not repeated"
+        );
     }
 
     /// A respawn request made while the worker is still mid-teardown is kept

@@ -3084,8 +3084,6 @@ pub(super) fn sample_memory() -> super::metrics::MemorySample {
 
     let psi_mem_some_avg10 =
         parse_psi_some_avg10(&fs::read_to_string("/proc/pressure/memory").unwrap_or_default());
-    let psi_io_some_avg10 =
-        parse_psi_some_avg10(&fs::read_to_string("/proc/pressure/io").unwrap_or_default());
 
     // Old kernels and WSL1 omit MemAvailable; report unknown rather than a false 100% used.
     let (total_bytes, available_bytes) = match (total, avail) {
@@ -3097,7 +3095,6 @@ pub(super) fn sample_memory() -> super::metrics::MemorySample {
         total_bytes,
         available_bytes,
         psi_mem_some_avg10,
-        psi_io_some_avg10,
         macos_pressure_level: None,
     }
 }

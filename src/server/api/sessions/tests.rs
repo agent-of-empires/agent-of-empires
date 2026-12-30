@@ -11104,7 +11104,14 @@ async fn list_sessions_projects_pending_approvals_only_for_running_workers() {
         "a pending approval on a non-running worker must not be projected"
     );
 
-    workers.insert(id.clone(), (crate::daemon::AcpWorkerState::Running, None));
+    workers.insert(
+        id.clone(),
+        crate::acp::supervisor::WorkerSnapshot {
+            state: crate::daemon::AcpWorkerState::Running,
+            start: None,
+            native_session_id: None,
+        },
+    );
     let response = project_sessions(&state, &workers, &queue_control_states(&state).await)
         .await
         .expect("project canonical sessions");
@@ -17695,6 +17702,83 @@ async fn project_current(state: &Arc<AppState>) -> anyhow::Result<Vec<SessionRes
 }
 
 #[tokio::test]
+async fn subagent_rows_use_the_live_root_when_assignment_storage_fails() {
+    use crate::acp::state::Event;
+
+    let home = crate::session::test_support::isolate_app_dir();
+    let project = crate::session::test_support::project_dir(home.as_ref());
+    for prior_root in [None, Some("old-root")] {
+        let mut row = Instance::new("Subagents", &project);
+        row.view = crate::session::View::Structured;
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let metadata = crate::acp::event_sender::EventMetadata::history();
+        let assigned = |root: &str| Event::AcpSessionAssigned {
+            acp_session_id: root.into(),
+            connection_ready: false,
+            native_subject: None,
+        };
+        if let Some(prior) = prior_root {
+            state
+                .acp_event_store
+                .record(&id, 1, &assigned(prior), &metadata)
+                .unwrap();
+        }
+        state
+            .acp_supervisor
+            .test_insert_worker_with_native_handoff(&id, "live-root", None)
+            .await;
+        state.acp_event_store.test_set_writes_failing(true);
+        assert!(state
+            .acp_event_store
+            .record(&id, 2, &assigned("live-root"), &metadata)
+            .is_err());
+        state.acp_event_store.test_set_writes_failing(false);
+        // The load announced this grandchild's parent without a state, so it has no row.
+        for (seq, child, parent) in [
+            (3, "direct", "live-root"),
+            (4, "grandchild", "unlogged-parent"),
+            (5, "old-child", "old-root"),
+        ] {
+            let event = Event::SubagentUpdated {
+                subagent: serde_json::from_value(serde_json::json!({
+                    "session_id": child, "parent_session_id": parent, "state": "running"
+                }))
+                .unwrap(),
+                at: crate::time::Timestamp::now(),
+            };
+            state
+                .acp_event_store
+                .record(&id, seq, &event, &metadata)
+                .unwrap();
+        }
+        let rows = project_current(&state).await.unwrap();
+        assert_eq!(rows[0].subagents_total, 1, "prior root: {prior_root:?}");
+        assert_eq!(
+            rows[0]
+                .subagents
+                .iter()
+                .map(|child| child.id.as_str())
+                .collect::<Vec<_>>(),
+            ["direct"]
+        );
+
+        // A running replacement with no assigned root must not revive the stored roster.
+        state
+            .acp_event_store
+            .record(&id, 6, &assigned("live-root"), &metadata)
+            .unwrap();
+        state.acp_supervisor.test_remove_worker(&id).await;
+        state.acp_supervisor.test_insert_worker(&id).await;
+        let rows = project_current(&state).await.unwrap();
+        assert_eq!(rows[0].subagents_total, 0);
+        assert!(rows[0].subagents.is_empty());
+    }
+}
+
+/// The list says how many messages each daemon queue holds and what it waits on, as a prompt
+/// sent now would be told, so a sidebar row shows both without the session being opened.
+#[tokio::test]
 #[serial_test::serial]
 async fn the_list_projects_each_queues_count_and_what_it_waits_on() {
     use crate::acp::dispatch::QueueReason;
@@ -17796,7 +17880,11 @@ async fn the_list_projects_each_queues_count_and_what_it_waits_on() {
             // not mutate the real original's Current owner, proof, or readiness.
             workers.insert(
                 ids[6].clone(),
-                (crate::daemon::AcpWorkerState::Resuming, None),
+                crate::acp::supervisor::WorkerSnapshot {
+                    state: crate::daemon::AcpWorkerState::Resuming,
+                    start: None,
+                    native_session_id: None,
+                },
             );
             let controls = queue_control_states(&state).await;
             let projected = project_sessions(&state, &workers, &controls).await.unwrap();

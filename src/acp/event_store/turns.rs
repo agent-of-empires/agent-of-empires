@@ -212,8 +212,9 @@ const OPEN_SUBAGENTS_SQL: &str = "SELECT latest.event_json
            IN ('running', 'requires_action')
      ORDER BY latest.seq ASC";
 
-/// The latest snapshot of each working subagent, by first announcement, after
-/// the last `AgentSwitched`. A subagent's own children are left out.
+/// The latest snapshot of each working child of the current ACP session, by
+/// first announcement, after the last `AgentSwitched`. A subagent's own
+/// children name it as their parent, so they stay out even when it has no row.
 const ACTIVE_SUBAGENTS_SQL: &str = "WITH g AS (
        SELECT json_extract(event_json, '$.SubagentUpdated.subagent.session_id') AS id,
               MIN(seq) AS first, MAX(seq) AS last
@@ -228,8 +229,7 @@ const ACTIVE_SUBAGENTS_SQL: &str = "WITH g AS (
      FROM g JOIN acp_events e ON e.session_id = ?1 AND e.seq = g.last
      WHERE json_extract(e.event_json, '$.SubagentUpdated.subagent.state')
            IN ('running', 'requires_action')
-       AND json_extract(e.event_json, '$.SubagentUpdated.subagent.parent_session_id')
-           NOT IN (SELECT id FROM g)
+       AND json_extract(e.event_json, '$.SubagentUpdated.subagent.parent_session_id') = ?2
      ORDER BY g.first ASC";
 
 /// Every subagent the log holds after the last `AgentSwitched`.
@@ -808,22 +808,29 @@ impl EventStore {
         .collect()
     }
 
-    /// The session's working subagents, oldest first, for the session list.
-    pub fn active_subagents(&self, session_id: &str) -> Vec<SubagentRecord> {
-        query_strings(
-            &self.conn(),
-            ACTIVE_SUBAGENTS_SQL,
-            "active_subagents",
-            session_id,
-        )
-        .iter()
-        .filter_map(
-            |json| match decode_logged(json, session_id, "active_subagents")? {
+    /// The live native session's working children, oldest first, for the session list.
+    pub fn active_subagents(
+        &self,
+        session_id: &str,
+        native_parent_id: &str,
+    ) -> Vec<SubagentRecord> {
+        let conn = self.conn();
+        let what = "active_subagents";
+        let Some(mut stmt) = logged(conn.prepare(ACTIVE_SUBAGENTS_SQL), what, session_id) else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map(params![session_id, native_parent_id], |row| {
+            row.get::<_, String>(0)
+        });
+        let Some(rows) = logged(rows, what, session_id) else {
+            return Vec::new();
+        };
+        rows.filter_map(|row| row.ok())
+            .filter_map(|json| match decode_logged(&json, session_id, what)? {
                 Event::SubagentUpdated { subagent, .. } => Some(subagent),
                 _ => None,
-            },
-        )
-        .collect()
+            })
+            .collect()
     }
 
     /// Every subagent the log holds, so a `session/load` replay leaves them as logged.
@@ -1878,20 +1885,22 @@ mod tests {
         };
         let ids = ["a", "b", "c"];
         let announced = ids.iter().map(|id| child(id, SubagentState::Running));
-        let grandchild = match child("g", SubagentState::Running) {
-            Event::SubagentUpdated { mut subagent, at } => {
-                subagent.parent_session_id = "b".into();
-                Event::SubagentUpdated { subagent, at }
+        let grandchild = |id: &str, parent: &str| {
+            let mut event = child(id, SubagentState::Running);
+            if let Event::SubagentUpdated { subagent, .. } = &mut event {
+                subagent.parent_session_id = parent.into();
             }
-            other => other,
+            event
         };
         let events = announced.chain([
-            grandchild,
+            grandchild("g", "b"),
+            // Its parent was announced without a state, so it has no row.
+            grandchild("h", "unlogged"),
             child("b", SubagentState::Idle),
             child("a", SubagentState::RequiresAction),
         ]);
         record_from(&store, "s", 1, events);
-        let active = store.active_subagents("s");
+        let active = store.active_subagents("s", "root");
         let got: Vec<_> = active.iter().map(|c| c.session_id.as_str()).collect();
         assert_eq!(got, ["a", "c"]);
         assert_eq!(active[0].state, SubagentState::RequiresAction);
