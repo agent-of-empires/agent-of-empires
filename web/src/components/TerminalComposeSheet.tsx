@@ -113,18 +113,14 @@ export function TerminalComposeSheet({
     { hints: [title], enabled: dictating },
   );
 
-  // A tapped notification ends the dictation as Stop does, and leads away once the final text is in the draft.
-  const going = useRef<(() => void) | null>(null);
-  const goOn = () => {
-    if (going.current) setTimeout(going.current);
-    going.current = null;
-  };
+  // A tapped notification ends the dictation as Stop does, and hears from here whether it may lead away. The first
+  // answer counts.
+  const leave = useRef<((may: boolean) => void) | null>(null);
   const hold = useEffectEvent((event: Event) => {
     if (!["listening", "finishing"].includes(dictation.current())) return;
-    event.preventDefault();
-    // One sheet at a time: `detail` asks again, and the next one holds it then.
-    event.stopImmediatePropagation();
-    going.current = (event as CustomEvent<() => void>).detail;
+    // Another tap takes the place of an earlier one.
+    leave.current?.(false);
+    (event as CustomEvent<Promise<boolean>[]>).detail.push(new Promise((answer) => (leave.current = answer)));
     dictation.stop();
   });
   useEffect(() => {
@@ -135,8 +131,7 @@ export function TerminalComposeSheet({
   const ended = useEffectEvent(() => {
     const { problem } = dictation;
     // It stays for Try again, which closing would take away.
-    if (!active || (problem?.retry && !problem.anew)) going.current = null;
-    goOn();
+    leave.current?.(active && !(problem?.retry && !problem.anew));
   });
   useEffect(() => {
     if (dictation.phase === "idle") ended();
@@ -148,7 +143,7 @@ export function TerminalComposeSheet({
   const dismiss = () => {
     textRef.current?.blur();
     onClose(false);
-    goOn();
+    leave.current?.(true);
   };
   const swipe = useSwipeToClose(dialogRef, dismiss);
 
@@ -168,6 +163,7 @@ export function TerminalComposeSheet({
     if (readOnly || dictation.busy || !text.trim()) return;
     if (!onSubmit(text)) {
       setRefused(notSentReason);
+      leave.current?.(false);
       return;
     }
     dictation.sent(text);

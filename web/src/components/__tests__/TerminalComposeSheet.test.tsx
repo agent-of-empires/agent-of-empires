@@ -389,9 +389,11 @@ describe("TerminalComposeSheet", () => {
     ["failed", { ok: false, code: "speech_changed", message: "No answer." }, "Please run"],
     ["cancelled", "Cancel dictation", "Please"],
     ["minimized", MINIMIZE, "Please run"],
+    ["refused", { ok: true, text: "run clippy" }, "Please run clippy"],
     ["beside another", { ok: true, text: "run clippy" }, "Please run clippy"],
+    ["beside another, failed", { ok: false, code: null, message: "No answer." }, "Please run"],
   ] as const)("a tapped notification waits for the dictation to end: %s", async (key, end, draft) => {
-    const other = key === "beside another" ? Promise.withResolvers<SpeechText>() : null;
+    const other = key.startsWith("beside") ? Promise.withResolvers<SpeechText>() : null;
     if (other) {
       const first = renderSheet("other");
       first.onClose.mockImplementation(first.unmount);
@@ -406,7 +408,7 @@ describe("TerminalComposeSheet", () => {
       onDraft("run");
       return { levels: [], stop: () => transcribe, cancel: () => {} };
     });
-    const { onClose, type, unmount } = renderSheet(key, true, !other);
+    const { onClose, type, unmount } = renderSheet(key, key !== "refused", !other);
     onClose.mockImplementation(unmount);
     const went = vi.fn(() => expect(closeModals()).toBe(true));
     renderHook(() => usePhoneAppLinks(went));
@@ -419,20 +421,23 @@ describe("TerminalComposeSheet", () => {
     fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
     const stop = await screen.findByRole("button", { name: "Stop dictating" });
     if (key === "finishing") fireEvent.click(stop);
+    if (key === "refused") fireEvent.click(screen.getByRole("button", { name: "Stop and send" }));
     await tap();
-    if (other) {
-      other.resolve({ ok: true, text: "and push" });
-      await vi.waitFor(() => expect(getComposeDraft("other")).toBe("and push"));
+    const failed = key.endsWith("failed");
+    const otherEnds = async () => {
+      other?.resolve({ ok: true, text: "and push" });
+      if (other) await vi.waitFor(() => expect(getComposeDraft("other")).toBe("and push"));
       await act(() => new Promise((done) => setTimeout(done)));
-    }
+    };
+    if (!failed) await otherEnds();
     expect(went).not.toHaveBeenCalled();
 
     if (typeof end === "string") fireEvent.click(screen.getByRole("button", { name: end }));
     else final.resolve(end);
-    if (key === "failed") {
-      await screen.findByRole("button", { name: "Try again" });
-      await act(() => new Promise((done) => setTimeout(done)));
-      expect(went, "it stays for Try again, until the next tap").not.toHaveBeenCalled();
+    if (failed || key === "refused") {
+      await (failed ? screen.findByRole("button", { name: "Try again" }) : screen.findByText(/^Not sent/));
+      await otherEnds();
+      expect(went, "it stays, until the next tap").not.toHaveBeenCalled();
       await tap();
     }
     await vi.waitFor(() => expect(went).toHaveBeenCalledOnce());

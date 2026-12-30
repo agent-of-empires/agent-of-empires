@@ -50,7 +50,7 @@ export function usePhoneAppPageState(signedOut: boolean): void {
   useEffect(() => phoneApp()?.pageIs?.(state), [state]);
 }
 
-/** Something under way may take it with `preventDefault` and call its `detail`, which goes on, once it is done. */
+/** Something under way adds a promise to its `detail`: whether the page may go, once it is done. */
 export const BEFORE_GOING = "aoe-before-going";
 
 /** Has `open` show the address of a tapped notification. The app loads one that the page does not take. */
@@ -64,8 +64,12 @@ export function usePhoneAppLinks(open: (path: string) => void): void {
       if (path !== currentPath() && hasOtherUnsavedChanges()) return;
       event.preventDefault();
       // The app gets its answer first: a question about a file edit would hold it up.
-      const go = () => {
-        if (window.dispatchEvent(new CustomEvent(BEFORE_GOING, { cancelable: true, detail: go }))) show(path);
+      const go = async () => {
+        const ends: Promise<boolean>[] = [];
+        window.dispatchEvent(new CustomEvent(BEFORE_GOING, { detail: ends }));
+        if (!ends.length) show(path);
+        // Asks again, as something else may have begun meanwhile.
+        else if ((await Promise.all(ends)).every(Boolean)) void go();
       };
       setTimeout(go);
     };
