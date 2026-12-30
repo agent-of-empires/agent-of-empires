@@ -5593,6 +5593,7 @@ mod tests {
     async fn a_dismissed_plugin_update_stays_hidden_when_the_daemon_repeats_it() {
         let _home = crate::session::test_support::isolate_app_dir();
         let (mut app, mut terminal) = key_app();
+        app.follow_plugin_updates_daemon();
         let update = PendingUpdate {
             id: "acme.demo".into(),
             source: "gh:acme/demo".into(),
@@ -5650,6 +5651,7 @@ mod tests {
     async fn a_failed_plugin_poll_clears_the_home_banner() {
         let _home = crate::session::test_support::isolate_app_dir();
         let (mut app, _) = key_app();
+        app.follow_plugin_updates_daemon();
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.plugin_updates_rx = Some(rx);
         tx.send(vec![PendingUpdate {
