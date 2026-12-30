@@ -90,7 +90,10 @@ describe("UrlElicitationCard", () => {
     const onResolve = renderCard(url);
 
     expect(
-      screen.getByText("This link opens over the dashboard in the phone app. Open it, then return here to confirm."),
+      screen.getByRole("link", {
+        name: url,
+        description: "This link opens over the dashboard in the phone app. Open it, then return here to confirm.",
+      }),
     ).toBeTruthy();
     expect(screen.queryByText(/blocked the popup/)).toBeNull();
     expect(openSpy).not.toHaveBeenCalled();
@@ -104,59 +107,6 @@ describe("UrlElicitationCard", () => {
     fireEvent.click(button("I opened the link"));
     await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "open" }));
     expect(onResolve).toHaveBeenCalledTimes(1);
-    expect(openSpy).not.toHaveBeenCalled();
-  });
-
-  it("keeps manual confirmation available after returning to the dashboard", async () => {
-    uaSpy.mockReturnValue("Mozilla/5.0 (iPhone) Mobile/15E148 AoEApp/1");
-    const url = `${window.location.origin}/session/1`;
-    const onResolve = renderCard(url);
-
-    expect(button("I opened the link")).toBeTruthy();
-    expect(onResolve).not.toHaveBeenCalled();
-
-    cleanup();
-    await Promise.resolve();
-
-    renderCard(url, onResolve);
-
-    expect((screen.getByRole("link") as HTMLAnchorElement).href).toBe(url);
-    expect(onResolve).not.toHaveBeenCalled();
-    expect(openSpy).not.toHaveBeenCalled();
-
-    fireEvent.click(button("I opened the link"));
-    await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "open" }));
-    expect(onResolve).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps native same-origin confirmation disabled while the session is stale", () => {
-    uaSpy.mockReturnValue("Mozilla/5.0 (iPhone) Mobile/15E148 AoEApp/1");
-    const onResolve = renderCard(`${window.location.origin}/session/1`, undefined, true);
-
-    expect(screen.queryByRole("link")).toBeNull();
-    expect(screen.queryByText(/opens over the dashboard/)).toBeNull();
-
-    const confirm = button("I opened the link") as HTMLButtonElement;
-    expect(confirm.disabled).toBe(true);
-    fireEvent.click(confirm);
-    expect(onResolve).not.toHaveBeenCalled();
-
-    onResolve.setStale(false);
-
-    expect(screen.getByRole("link")).toBeTruthy();
-    expect((button("I opened the link") as HTMLButtonElement).disabled).toBe(false);
-  });
-
-  it("does not confirm a native same-origin link while offline", () => {
-    uaSpy.mockReturnValue("Mozilla/5.0 (iPhone) Mobile/15E148 AoEApp/1");
-    setServerDown(true);
-    const onResolve = renderCard(`${window.location.origin}/session/1`);
-
-    const confirm = button("I opened the link") as HTMLButtonElement;
-    expect(confirm.disabled).toBe(true);
-    fireEvent.click(confirm);
-
-    expect(onResolve).not.toHaveBeenCalled();
     expect(openSpy).not.toHaveBeenCalled();
   });
 

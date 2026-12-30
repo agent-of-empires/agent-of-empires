@@ -1,7 +1,7 @@
 // Inline card for a pending ACP URL-mode elicitation. "Open link" opens the URL and sends
 // an explicit `open` (consent, not completion); it never opens by itself.
 
-import { useCallback, useMemo, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useId, useMemo, useRef, useState, type MouseEvent } from "react";
 import { flushSync } from "react-dom";
 import { ExternalLink } from "lucide-react";
 import type { ElicitationResolution, UrlElicitation } from "../../lib/acpTypes";
@@ -43,6 +43,7 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
   const [phase, setPhase] = useRequestState<RequestPhase>(elicitation.nonce, "phase", () => "pending");
   const url = useMemo(() => parseWebUrl(elicitation.url), [elicitation.url]);
   const cardRef = useRef<HTMLDivElement>(null);
+  const instructionId = useId();
   const [opened, setOpened] = useRequestState(elicitation.nonce, "opened", () => false);
   const [blocked, setBlocked] = useState(false);
   const nativeSameOrigin = !!url && isNativeApp() && url.origin === window.location.origin;
@@ -94,7 +95,7 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
   return (
     <div
       ref={cardRef}
-      className={`${PROMPT_CARD} border-surface-700/50 bg-surface-850`}
+      className={`${PROMPT_CARD} shrink-0 border-surface-700/50 bg-surface-850`}
       role="alertdialog"
       data-nonce={elicitation.nonce}
       aria-label="Link requested by the agent"
@@ -114,6 +115,7 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
             href={url.href}
             target="_blank"
             rel="noopener noreferrer"
+            aria-describedby={instructionId}
             className="select-text break-all font-mono text-[12px] md:text-meta text-text-secondary underline"
           >
             {url.href}
@@ -144,7 +146,7 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
         </p>
       )}
       {manualConfirmation && !stale && (
-        <p className="px-3 pb-1 text-meta text-text-secondary">
+        <p id={instructionId} className="px-3 pb-1 text-meta text-text-secondary">
           {nativeSameOrigin
             ? "This link opens over the dashboard in the phone app. Open it, then return here to confirm."
             : "Your browser blocked the popup. Open the link above, then confirm."}
