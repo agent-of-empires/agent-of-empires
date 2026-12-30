@@ -1278,6 +1278,17 @@ store is ready. An ID no session records counts as on the host, so the fork is
 accepted and fails when the agent starts if the host does not have that
 conversation.
 
+A Terminal view fork of a sandboxed Claude session with `"sandbox": true` is
+sandboxed, with the source's image, extra env and hook env. Leave
+`sandbox_image`, `extra_env` and `hook_env` out: any of them returns `400
+fork_unsupported`. So do a `tool` other than the source's, a `path` other than
+the source's folder, `worktree_enabled`, `worktree_branch`, `scratch`, and a
+source whose sandbox store hasn't moved to its own folder yet, whose
+conversation is waiting to be reset or isn't stored on this machine. So does
+`"sandbox": true` on a fork of a host Claude session. The conversation is copied
+during the create, which returns `400 fork_unsupported` and creates no session
+if the copy fails. Without `"sandbox": true` the fork runs on the host.
+
 The `acp_can_fork` field of `GET /api/sessions` says whether a Structured view
 session's ACP adapter forks, independently of terminal
 fork. A user `agent_acp_cmd` that replaces a plugin's adapter makes it `false`,
