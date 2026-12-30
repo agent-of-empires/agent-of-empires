@@ -6305,7 +6305,7 @@ pub(crate) mod tests {
     /// the last one was killed failed (#7773).
     #[test]
     #[serial_test::serial]
-    fn a_kill_and_a_listing_wait_for_an_exiting_server() {
+    fn a_kill_a_listing_and_a_test_create_wait_for_an_exiting_server() {
         use std::os::unix::fs::PermissionsExt;
         let home = crate::session::test_support::isolate_app_dir();
         let drops = home.path().join("drops");
@@ -6339,6 +6339,10 @@ exit 1
 
         drop_clients();
         assert_eq!(refresh_session_cache(), SessionCacheRefresh::NoServer);
+
+        drop_clients();
+        test_helpers::create_session("next", &[]);
+        assert_eq!(std::fs::read_to_string(&drops).unwrap().trim(), "0");
     }
 
     #[test]

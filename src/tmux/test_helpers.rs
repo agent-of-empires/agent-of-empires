@@ -36,6 +36,24 @@ impl Drop for TmuxTestSession {
     }
 }
 
+#[track_caller]
+pub fn create_session(name: &str, args: &[&str]) {
+    let mut command: Vec<String> = ["-f", "/dev/null", "new-session", "-d", "-s", name]
+        .iter()
+        .chain(args)
+        .map(|arg| (*arg).to_owned())
+        .collect();
+    super::utils::append_pane_base_index_args(&mut command, name);
+    let mut cmd = crate::tmux::tmux_command();
+    cmd.args(&command);
+    let output = crate::tmux::run_tmux_command_with_timeout(&mut cmd).expect("tmux new-session");
+    assert!(
+        output.status.success(),
+        "tmux new-session {name}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// Waits until this process's tmux server is running or gone, not exiting, so a following
 /// `new-session` can't reach a server that is exiting after its last session was killed: tmux can
 /// accept that connection and then drop it ("server exited unexpectedly"). Dropping a
