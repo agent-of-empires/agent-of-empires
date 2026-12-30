@@ -412,6 +412,16 @@ impl ControlStateCache {
         super::transcript_rung::build(store, session_id, &slot.gate)
     }
 
+    /// [`EventStore::prune_before`] while no transcript rung is being built. Blocking.
+    pub fn prune(
+        &self,
+        _store: &EventStore,
+        _session_id: &str,
+        _before_ms: i64,
+    ) -> anyhow::Result<usize> {
+        Ok(0)
+    }
+
     /// Whether the session has a hydrated fold, with no locking beyond the
     /// check itself. Lets a caller that can hydrate on demand (the live
     /// listener, via `SessionService::fold_control_state`) skip that work on

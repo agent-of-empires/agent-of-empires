@@ -6,6 +6,7 @@ mod checkpoint;
 #[cfg(test)]
 mod corpus;
 pub(crate) mod identity;
+mod prune;
 mod rate_limit;
 pub mod read_stats;
 mod replay;
@@ -31,6 +32,7 @@ use crate::events;
 pub use account_limits::{AccountState, WindowLimit};
 pub use attachments::AttachmentBlob;
 pub use checkpoint::{CheckpointHead, CheckpointWrite, StoredCheckpoint};
+pub use prune::{store_bytes, PrunePlan};
 pub use rate_limit::{RateLimitPark, ResetProvenance};
 pub use replay::last_replay_gap_end;
 pub(super) use replay::ControlReplay;
