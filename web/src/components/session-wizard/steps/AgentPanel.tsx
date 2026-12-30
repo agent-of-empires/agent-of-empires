@@ -58,7 +58,7 @@ export function AgentPanel({ data, onChange, agents, commandMaps = EMPTY_COMMAND
         placeholder="e.g. --port 8080"
       >
         {extraArgsIgnored && (
-          <p className="mt-1.5 text-[13px] md:text-xs text-status-warning" data-testid="extra-args-ignored">
+          <p className="mt-1.5 text-[13px] md:text-xs text-status-warning-text" data-testid="extra-args-ignored">
             Extra args are ignored for structured-view sessions; use the command override to change the launch command.
           </p>
         )}

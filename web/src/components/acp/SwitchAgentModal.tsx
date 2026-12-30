@@ -251,7 +251,7 @@ export function SwitchAgentModal({
                         )}
                         {a.lifecycle?.state === "deprecated" && (
                           <span
-                            className="ml-2 text-xs md:text-meta text-status-warning"
+                            className="ml-2 text-xs md:text-meta text-status-warning-text"
                             data-testid={`switch-agent-deprecated-${a.name}`}
                           >
                             (deprecated)

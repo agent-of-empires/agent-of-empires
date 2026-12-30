@@ -2,10 +2,13 @@
 // are counted in red. The unread and error counts read at 4.5:1 on the sidebar. Checked in a dark and a light builtin,
 // on a phone and a desktop, and the toggles' counts in a grey user palette.
 
-import type { Locator } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
+import { mockAcpSession, openStructuredSession, usageUpdated } from "./helpers/acpMock";
+import { mockSettingsApis, mockStaticApis } from "./helpers/apiMocks";
 import { test, expect } from "./helpers/mockedTest";
 import { sessionResponse } from "./helpers/sessions";
 import { iPhone13 } from "./helpers/viewports";
+import { MOCK_AGENT, openPanel, startWizard, wizard } from "./helpers/wizard";
 
 // What resolved.rs projects for these builtins: the roles the counts use, and the surfaces and text around them.
 const THEMES = {
@@ -43,6 +46,8 @@ const THEMES = {
       "--color-surface-850": "#f5f6f9",
       "--color-surface-800": "#e8eaee",
       "--color-surface-700": "#bcc0cc",
+      "--color-status-warning": "#fe640b",
+      "--color-status-warning-text": "#9d3e07",
       "--color-status-waiting": "#da5609",
       "--color-status-waiting-text": "#943a06",
       "--color-status-unread": "#7287fd",
@@ -175,6 +180,77 @@ for (const [name, theme] of Object.entries(THEMES)) {
         await expectGroupCounts(page);
       });
     });
+  });
+}
+
+const PLUGIN = {
+  id: "acme.dev",
+  name: "Dev plugin",
+  version: "0.1.0",
+  description: "",
+  enabled: true,
+  builtin: false,
+  validation: "dev",
+  source: null,
+  icon: null,
+  icon_asset_url: null,
+  capabilities: [],
+  ui_contributions: [],
+  granted: true,
+  needs_reapproval: true,
+};
+
+// #7116: each warning text measured in Latte, with how to reach it.
+const WARNINGS: Record<string, (page: Page) => Promise<Locator[]>> = {
+  "the debug badge and a warning strip's actions": async (page) => {
+    const session = await mockAcpSession(page, {
+      about: { read_only: false, build_flavor: "debug", acp_compaction_reminder: true },
+      reducedState: { available_commands: [{ name: "compact", description: "Compact the context" }] },
+      initialEvents: [usageUpdated({ used: 80, size: 100, cost: null })],
+    });
+    await openStructuredSession(page, session);
+    return [
+      page.getByLabel("Debug build", { exact: true }),
+      page.getByRole("button", { name: "Compact now" }),
+      page.getByRole("button", { name: "Dismiss compaction reminder" }),
+    ];
+  },
+  "a plugin's approval pill": async (page) => {
+    await mockStaticApis(page);
+    await mockSettingsApis(page);
+    await page.route("**/api/plugins", (route) => route.fulfill({ json: { plugins: [PLUGIN], load_errors: [] } }));
+    await page.route("**/api/plugins/updates", (route) => route.fulfill({ json: { updates: [] } }));
+    await page.goto("/settings/plugins");
+    return [page.getByTestId("plugin-needs-approval-acme.dev")];
+  },
+  "the wizard's Deprecated badge": async (page) => {
+    await startWizard(page, {
+      agents: [{ ...MOCK_AGENT, lifecycle: { state: "deprecated", since: "2026-06-18", note: "", replacement: null } }],
+    });
+    await openPanel(page, "Agent");
+    return [wizard(page).getByTestId("wizard-agent-deprecated-badge-mock-agent")];
+  },
+};
+
+for (const [what, open] of Object.entries(WARNINGS)) {
+  test(`Latte: ${what} can be read`, async ({ page }) => {
+    const name = "catppuccin-latte";
+    const { appearance, cssVars } = THEMES[name];
+    await serveTheme(name, appearance, cssVars)(page);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const texts = await open(page);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", name);
+    // Sample settled hover colors, not the resting colors at the start of a transition.
+    await page.addStyleTag({ content: "* { transition: none !important; }" });
+    for (const text of texts) {
+      await expect(text).toHaveCSS("color", rgb(cssVars["--color-status-warning-text"]));
+      expect((await ink(text)).contrast).toBeGreaterThanOrEqual(4.5);
+      // The pointer goes where the text is: a card's click layer may cover a pill, which `hover()` would wait out.
+      const box = (await text.boundingBox())!;
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      expect((await ink(text)).contrast).toBeGreaterThanOrEqual(4.5);
+      await page.mouse.move(0, 0);
+    }
   });
 }
 
