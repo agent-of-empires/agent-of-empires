@@ -351,8 +351,11 @@ fn macos_app_dirs(xdg_name: &str, legacy_name: &str) -> Option<(PathBuf, PathBuf
 #[cfg(target_os = "macos")]
 fn macos_app_dir(xdg_name: &str, legacy_name: &str) -> Option<PathBuf> {
     let (xdg, legacy) = macos_app_dirs(xdg_name, legacy_name)?;
-    let fresh_xdg = starts_fresh_in_xdg(&xdg);
-    Some(resolve_app_dir_with_fallback(xdg, legacy, fresh_xdg))
+    Some(resolve_app_dir_with_fallback(
+        xdg,
+        legacy,
+        starts_fresh_in_xdg,
+    ))
 }
 
 #[cfg(target_os = "macos")]
@@ -381,7 +384,8 @@ fn holds_install(dir: &Path) -> bool {
     let used = |dir: &Path| {
         ["config.toml", "sessions.json", "projects.json", "mcp.json"]
             .iter()
-            .any(|file| dir.join(file).exists())
+            // A link counts too: the dotfiles it points into may not be mounted yet.
+            .any(|file| dir.join(file).symlink_metadata().is_ok())
     };
     let profiles = fs::read_dir(dir.join("profiles")).into_iter().flatten();
     used(dir) || profiles.flatten().any(|profile| used(&profile.path()))
@@ -389,15 +393,20 @@ fn holds_install(dir: &Path) -> bool {
 
 /// The macOS app dir, without ever moving data. The one that holds an install wins, and the XDG
 /// one if both do, so that a `~/.config` tree synced from Linux is picked up (#1948). If neither
-/// does, the one that exists wins, XDG first. `fresh_xdg` decides if there is none yet.
+/// does, the one that exists wins, XDG first. Only if there is none yet, `fresh_xdg` decides: it
+/// looks up the account, which can be slow.
 #[cfg(any(target_os = "macos", test))]
-fn resolve_app_dir_with_fallback(xdg: PathBuf, legacy: PathBuf, fresh_xdg: bool) -> PathBuf {
+fn resolve_app_dir_with_fallback(
+    xdg: PathBuf,
+    legacy: PathBuf,
+    fresh_xdg: impl FnOnce(&Path) -> bool,
+) -> PathBuf {
     let use_xdg = if holds_install(&xdg) {
         true
     } else if holds_install(&legacy) {
         false
     } else {
-        xdg.exists() || (fresh_xdg && !legacy.exists())
+        xdg.exists() || (!legacy.exists() && fresh_xdg(&xdg))
     };
     if use_xdg {
         xdg
@@ -419,10 +428,7 @@ fn remembered_app_dir(
     let mut chosen = CHOSEN.lock().unwrap_or_else(|error| error.into_inner());
     let dir = chosen
         .entry((xdg.clone(), legacy.clone()))
-        .or_insert_with(|| {
-            let fresh_xdg = fresh_xdg(&xdg);
-            resolve_app_dir_with_fallback(xdg, legacy, fresh_xdg)
-        });
+        .or_insert_with(|| resolve_app_dir_with_fallback(xdg, legacy, fresh_xdg));
     dir.clone()
 }
 
@@ -1482,12 +1488,25 @@ mod tests {
                     fill(dir, files);
                 }
             }
+            let fresh = |_: &Path| {
+                assert!(xdg_files.is_none() && legacy_files.is_none());
+                fresh_xdg
+            };
             assert_eq!(
-                resolve_app_dir_with_fallback(xdg.clone(), legacy, fresh_xdg) == xdg,
+                resolve_app_dir_with_fallback(xdg.clone(), legacy, fresh) == xdg,
                 xdg_wins,
                 "xdg {xdg_files:?}, legacy {legacy_files:?}, fresh_xdg {fresh_xdg}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_that_links_to_missing_dotfiles_still_counts_as_an_install() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("gone"), tmp.path().join("config.toml"))
+            .unwrap();
+        assert!(holds_install(tmp.path()));
     }
 
     #[test]
@@ -1506,14 +1525,14 @@ mod tests {
         let fresh_xdg = xdg_belongs_to(&xdg, &other_home, Some(&home));
         let other = other_home.join(".agent-of-empires");
         assert_eq!(
-            resolve_app_dir_with_fallback(xdg.clone(), other.clone(), fresh_xdg),
+            resolve_app_dir_with_fallback(xdg.clone(), other.clone(), |_| fresh_xdg),
             other
         );
 
         // A version without this rule still creates the XDG dir, and then a session in it.
         fill(&xdg, &[".schema_version", "state.toml"]);
         assert_eq!(
-            resolve_app_dir_with_fallback(xdg.clone(), legacy.clone(), true),
+            resolve_app_dir_with_fallback(xdg.clone(), legacy.clone(), |_| true),
             legacy
         );
         fill(&xdg, &["profiles/main/sessions.json"]);
