@@ -574,7 +574,10 @@ async fn spawn_fake_connection_with(
 
 /// `init_extra` is spliced into the `initialize` result after
 /// `agentCapabilities`, e.g. a `_meta` hello.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Tests vary the wire handshake and the prompt callback independently"
+)]
 async fn spawn_fake_connection_raw(
     session_id: &'static str,
     mode: Option<ConnectMode>,
@@ -602,7 +605,10 @@ async fn spawn_fake_connection_raw(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The same handshake fixture covers multiple agent profiles"
+)]
 async fn spawn_fake_connection_for(
     profile: &'static crate::acp::agent_profiles::AgentProfile,
     expected_agent: ExpectedAgent,
@@ -2065,6 +2071,108 @@ async fn a_cancel_naming_another_turn_changes_nothing() {
 
     fake.connection.abort();
     fake.agent.abort();
+}
+
+/// omp holds `session/prompt` open, sending nothing, while a background job
+/// runs, also for a turn after the one that started it (#8459).
+#[tokio::test(start_paused = true)]
+async fn a_running_background_job_holds_later_turns_until_it_ends() {
+    let _app = crate::session::test_support::isolate_app_dir();
+    let job = |state: &str, age_minutes: i64| {
+        let at = crate::time::Timestamp::now().as_millis() - age_minutes * 60_000;
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-job","update":{{"sessionUpdate":"tool_call_update","toolCallId":"c1","rawOutput":{{"details":{{"async":{{"state":"{state}","jobId":"j"}}}}}}}},"_meta":{{"_aoe/received_at":{at}}}}}}}"#
+        )
+    };
+    let chunk = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-job","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"waiting"}}}}"#;
+    let usage = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-job","update":{"sessionUpdate":"usage_update","used":1,"size":2}}}"#;
+    async fn stopped(events: &mut mpsc::Receiver<Event>) {
+        while !matches!(
+            events.recv().await.expect("connection must stay open"),
+            Event::Stopped { .. }
+        ) {}
+    }
+    let prompt = || {
+        let text = ContentBlock::Text(TextContent::new("hi"));
+        ClientCmd::Prompt(PromptInput::from(vec![text]))
+    };
+    const PROXY_OWNS_TASKS: &str = r#","_meta":{"aoe":{"proxy":{"plugin_id":"p","protocol_version":2,"primitive_schema_version":4,"handles":["background_task"]}}}"#;
+    // A local command also ends its turn with `end_turn`; only a run's end reports usage.
+    // Columns: hello, age of the report, the first turn's usage, idle wait, held.
+    for (hello, age, first_turn_usage, idle_minutes, holds) in [
+        ("", 0, None, 0, true),
+        ("", 0, Some(usage), 0, false),
+        ("", 0, None, 31, false),
+        // Queued in the runner while the daemon was away.
+        ("", 31, None, 0, false),
+        (PROXY_OWNS_TASKS, 0, None, 0, false),
+    ] {
+        let case =
+            format!("hello {hello:?}, age {age}m, {first_turn_usage:?}, idle {idle_minutes}m");
+        let running = job("running", age);
+        let prompts = AtomicBool::new(false);
+        let (ready, mut fake) = spawn_fake_connection_for(
+            &crate::acp::agent_profiles::OMP,
+            ExpectedAgent::Gemini,
+            "s-job",
+            None,
+            false,
+            hello,
+            None,
+            None,
+            None,
+            None,
+            move |id| {
+                if prompts.swap(true, Ordering::SeqCst) {
+                    return vec![chunk.to_string()];
+                }
+                let reply = format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"end_turn"}}}}"#
+                );
+                let mut lines = vec![running.clone()];
+                lines.extend(first_turn_usage.map(str::to_string));
+                lines.push(reply);
+                lines
+            },
+        )
+        .await;
+        ready.expect("handshake ok");
+        fake.cmd_tx.send(prompt()).await.unwrap();
+        stopped(&mut fake.event_rx).await;
+        if idle_minutes > 0 {
+            tokio::time::sleep(Duration::from_secs(idle_minutes * 60)).await;
+        }
+        fake.cmd_tx.send(prompt()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match fake
+                    .event_rx
+                    .recv()
+                    .await
+                    .expect("connection must stay open")
+                {
+                    Event::AgentMessageChunk { text, .. } if text == "waiting" => break,
+                    Event::Stopped { reason, .. } => panic!("second turn stopped early: {reason}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("second turn shows progress");
+
+        let wait = Duration::from_secs(20 * 60);
+        let early = tokio::time::timeout(wait, stopped(&mut fake.event_rx)).await;
+        assert_eq!(early.is_err(), holds, "{case}");
+        if holds {
+            write_line(&fake.agent_write, &job("completed", 0)).await;
+            // Well under the floor, so only the job's end can stop the turn in time.
+            tokio::time::timeout(Duration::from_secs(8 * 60), stopped(&mut fake.event_rx))
+                .await
+                .expect("the finished job no longer holds the turn");
+        }
+        fake.connection.abort();
+        fake.agent.abort();
+    }
 }
 
 /// A child cancel reaches the agent addressed to the child and only when the

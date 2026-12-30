@@ -1871,6 +1871,16 @@ pub struct WorkspaceOrdering {
 #[error("{0}")]
 pub struct ProfileMoveRejected(&'static str);
 
+const MEMBERSHIP_CHANGED_WHILE_PENDING: &str =
+    "group membership changed while the cross-profile move was pending";
+
+impl ProfileMoveRejected {
+    /// The Group's Sessions changed after the caller collected them.
+    pub fn is_membership_change(&self) -> bool {
+        self.0 == MEMBERSHIP_CHANGED_WHILE_PENDING
+    }
+}
+
 #[derive(Debug)]
 pub struct ProfileMoveCommit {
     pub source: (Vec<Instance>, Vec<Group>),
@@ -3340,10 +3350,7 @@ impl Storage {
                 }
             }
             if locked_members != ids {
-                return Err(ProfileMoveRejected(
-                    "group membership changed while the cross-profile move was pending",
-                )
-                .into());
+                return Err(ProfileMoveRejected(MEMBERSHIP_CHANGED_WHILE_PENDING).into());
             }
         }
         {

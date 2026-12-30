@@ -1459,6 +1459,7 @@ impl App {
             // Drag scrolling uses diffed repaint, not a full terminal clear.
             needs_full_refresh |= self.home.tick_preview_autoscroll();
             needs_full_refresh |= self.home.tick_hover_preview(std::time::Instant::now());
+            needs_full_refresh |= self.home.tick_palette_search(std::time::Instant::now());
             if self.home.tick_unread_dwell(std::time::Instant::now()) {
                 refresh_needed = true;
             }

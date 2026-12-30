@@ -363,6 +363,7 @@ pub(super) async fn settle_rename_group(
             profile: new_profile,
             path: new_path,
         },
+        expected_session_ids: None,
     });
     settle_namespace(state, view, mutation, |view| {
         view.rename_selected_group(name, profile)

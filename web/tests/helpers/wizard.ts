@@ -10,20 +10,14 @@ export function wizard(page: Page): Locator {
 }
 
 export async function openWizard(page: Page) {
-  // Navigation/body actionability can precede AppContent mounting past the
-  // login-status gate. Match the scratch-shortcut readiness guard before
-  // sending a one-shot key event that would otherwise be lost during startup.
   // A phone's drawer holds a New session too, hidden until ☰ opens it.
-  await expect(
-    page
-      .getByRole("button", { name: /New session/ })
-      .filter({ visible: true })
-      .first(),
-  ).toBeVisible();
-  // Blur rather than click the body: a centre click lands on the empty dashboard's New session card,
-  // which opens the wizard early and the "n" then types into its autofocused search.
-  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
-  await page.keyboard.press("n");
+  const newSession = page
+    .getByRole("button", { name: /New session/ })
+    .filter({ visible: true })
+    .first();
+  await expect(page.locator("html[data-shortcuts-ready]")).toBeAttached();
+  // Pressed on the button, not the body: a new composer takes focus back from the body, and the "n" with it.
+  await newSession.press("n");
   await expect(page.getByTestId("session-wizard")).toBeVisible();
 }
 

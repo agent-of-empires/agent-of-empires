@@ -45,6 +45,7 @@ pub mod principal;
 #[cfg(test)]
 mod publication_recovery_tests;
 pub mod push;
+pub mod push_expo;
 pub mod push_send;
 pub mod rate_limit;
 pub(crate) mod reload;

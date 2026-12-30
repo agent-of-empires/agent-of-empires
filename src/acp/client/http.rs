@@ -1142,20 +1142,6 @@ impl HttpClient {
         Ok(())
     }
 
-    /// Wait for the one-shot and canonical title publication.
-    pub async fn smart_rename(&self, session_id: &str) -> Result<(), HttpError> {
-        let url = format!(
-            "{}/api/sessions/{}/smart-rename",
-            self.endpoint.base_url,
-            path_segment(session_id)?
-        );
-        let timeout =
-            crate::daemon::deadlines::RENAME_DEADLINE + std::time::Duration::from_secs(15);
-        let res = self.execute(self.http.post(&url).timeout(timeout)).await?;
-        check_status(res, session_id)?;
-        Ok(())
-    }
-
     /// `POST /api/sessions/{id}/acp/mode`: set the active session
     /// permission mode (an ACP `session/set_mode` round-trip). The new
     /// mode echoes back over the WebSocket as `CurrentModeChanged`;
@@ -1501,6 +1487,13 @@ impl HttpClient {
         let response = check_status(response, "<about>")?;
         let about = crate::daemon::decode_json::<MessageTimesAbout>(response).await?;
         Ok(about.acp_show_message_times)
+    }
+
+    pub async fn acp_launches(&self) -> Result<crate::acp::version_probe::AcpLaunches, HttpError> {
+        let url = format!("{}/api/acp/launches", self.endpoint.base_url);
+        let response = self.execute(self.http.get(&url)).await?;
+        let response = check_status(response, "<acp-launches>")?;
+        Ok(crate::daemon::decode_json(response).await?)
     }
 
     /// The daemon's notice display policy, for the same reason as

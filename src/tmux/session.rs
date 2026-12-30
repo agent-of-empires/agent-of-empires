@@ -77,6 +77,10 @@ impl PaneEnvMutation {
 const SIZE_OWNER_OPT: &str = "@aoe_size_owner";
 const SIZE_OWNER_HB_OPT: &str = "@aoe_size_owner_hb";
 
+/// Whether every link of a window is in its own tmux session or group. Each group member links
+/// it; any extra winlink lengthens the comma-joined list.
+pub(super) const OWN_LINKS: &str = "#{==:#{n:window_linked_sessions_list},#{?session_grouped,#{n:session_group_list},#{n:session_name}}}";
+
 pub(crate) enum VtPipeScope<'a> {
     Grid,
     Unpiped,
@@ -605,11 +609,13 @@ impl Session {
             extra_env,
             container_env,
             scope,
+            crate::daemon::PromptOrigin::Unknown,
             std::process::Command::spawn,
         )
     }
 
     /// The scope is frozen and durably recorded by the caller before physical pane birth.
+    /// `client` is the one that created the Session; the agent starts with its theme.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_with_pane_spawn(
         &self,
@@ -620,6 +626,7 @@ impl Session {
         extra_env: &[PaneEnvMutation],
         container_env: &[(String, String)],
         scope: Option<&crate::process::systemd::ScopePrefix>,
+        client: crate::daemon::PromptOrigin,
         spawn: impl FnOnce(&mut std::process::Command) -> std::io::Result<std::process::Child>,
     ) -> Result<Option<crate::session::LegacyToolObservation>> {
         if self.exists_live() {
@@ -655,10 +662,12 @@ impl Session {
         );
 
         let config = super::tmux_option_config(profile);
+        let view = super::theme_background::view_of(client);
 
         // Forward the host desktop env so agents and browsers they open reach it.
-        let mut protected_env =
-            launch_script_env(crate::session::environment::inherited_host_env(profile));
+        let mut protected_env = launch_script_env(
+            crate::session::environment::inherited_host_env_in(profile, view),
+        );
         let mut tmux_env: Vec<(&str, &str)> = Vec::new();
         for mutation in extra_env {
             let key = mutation.key();
@@ -682,7 +691,10 @@ impl Session {
         }
 
         let mut env_file = EphemeralEnvFile::create(&protected_env, container_env)?;
-        let wrapped_command = env_file.wrap_command(command, scope)?;
+        let target = format!("={}:", self.name);
+        let command =
+            command.map(|command| super::theme_background::launch_line(&target, view) + command);
+        let wrapped_command = env_file.wrap_command(command.as_deref(), scope)?;
         let mut args = build_create_args(
             &self.name,
             working_dir,
@@ -698,7 +710,6 @@ impl Session {
                 "#{session_id}|#{pane_id}|#{pane_pid}|#{pid}|#{socket_path}".to_owned(),
             ],
         );
-        let target = format!("={}:", self.name);
         append_session_setup_args(&mut args, &target, &config, None);
         crate::tmux::append_session_kind_args(&mut args, &target, crate::tmux::SessionKind::Agent);
         if let Some(source) = extra_env.iter().find_map(|mutation| match mutation {
@@ -910,6 +921,9 @@ impl Session {
         } else {
             command.args([verb, "-t", &target]);
         }
+        command
+            .arg(";")
+            .args(super::theme_background::clear_args(&target));
         check()?;
         let status = command.status()?;
         if !status.success() {
@@ -1007,8 +1021,6 @@ impl Session {
             crate::tmux::utils::is_pane_id(&pane),
             "Could not verify the caller's tmux pane."
         );
-        // Each group member links this window; any extra winlink lengthens the comma-joined list.
-        const SOURCE: &str = "#{==:#{n:window_linked_sessions_list},#{?session_grouped,#{n:session_group_list},#{n:session_name}}}";
         let deadline = crate::tmux::TmuxCommandDeadline::new();
         let mut command = crate::tmux::tmux_query_command_for_socket(socket);
         command.args([
@@ -1018,7 +1030,7 @@ impl Session {
             &pane,
             "-F",
             &format!(
-                "#{{pane_id}}|#{{pid}}|{SOURCE}|#{{session_attached}}|#{{session_id}}|\
+                "#{{pane_id}}|#{{pid}}|{OWN_LINKS}|#{{session_attached}}|#{{session_id}}|\
                  #{{client_name}}|#{{client_pid}}|#{{client_session}}|#{{L:1}}|#{{client_flags}}"
             ),
         ]);
@@ -1082,7 +1094,7 @@ impl Session {
         let origin_identity = format!(
             "#{{&&:#{{==:#{{session_id}},{caller_session}}},#{{==:#{{pane_id}},{caller_pane}}}}}"
         );
-        let origin_owner = format!("#{{&&:#{{==:#{{session_name}},{session}}},{SOURCE}}}");
+        let origin_owner = format!("#{{&&:#{{==:#{{session_name}},{session}}},{OWN_LINKS}}}");
         Ok(Some(NativeSwitchClient {
             name: InputPane::word(name),
             condition: format!("#{{==:#{{L:#{{?#{{&&:{same},{shared_pane}}},1,}}}},1}}"),
@@ -1098,10 +1110,13 @@ impl Session {
         let (target, condition) = Self::native_attach_scope(receipt)?;
         let target_word = InputPane::word(&target);
         let refuse = "display-message -p aoe-attach-refused";
+        let clear = super::theme_background::clear_args(&target)
+            .map(|word| InputPane::word(&word))
+            .join(" ");
         let native = |verb: &str| {
             let [refresh, preserve] = Self::attach_commands(verb, &target_word);
             format!(
-                "if-shell -t {target_word} -F {} {} {}",
+                "if-shell -t {target_word} -F {} {} {} ; {clear}",
                 InputPane::quoted(Self::SAFE_ATTACH_ENV),
                 InputPane::quoted(&refresh),
                 InputPane::quoted(&preserve),
@@ -2780,6 +2795,12 @@ impl Session {
             "set-option",
             "-t",
             &target,
+            super::theme_background::HOLDER_OPTION,
+            owner_id,
+            ";",
+            "set-option",
+            "-t",
+            &target,
             opt,
             owner_id,
             ";",
@@ -2812,8 +2833,14 @@ impl Session {
         let condition = Self::owner_pair_condition(opt, hb_opt, observed.0, observed.1);
         let owner_id = Self::tmux_command_string_literal(owner_id);
         let target = Self::tmux_command_string_literal(&format!("={}:", self.name));
+        let holder = if opt == SIZE_OWNER_OPT {
+            let option = super::theme_background::HOLDER_OPTION;
+            format!("set-option -t {target} {option} {owner_id} ; ")
+        } else {
+            String::new()
+        };
         let replace = format!(
-            "set-option -t {target} {opt} {owner_id} ; set-option -t {target} {hb_opt} {heartbeat} ; display-message -p aoe-owner-replaced"
+            "{holder}set-option -t {target} {opt} {owner_id} ; set-option -t {target} {hb_opt} {heartbeat} ; display-message -p aoe-owner-replaced"
         );
         let mut command = crate::tmux::tmux_command();
         command.args([
@@ -3930,7 +3957,7 @@ impl<'a> InputPane<'a> {
 
     /// Quote for command parsing only. `if-shell` branches and `-F` conditions nest
     /// without a format pass between the levels, so `#` must not be doubled.
-    fn quoted(word: &str) -> String {
+    pub(super) fn quoted(word: &str) -> String {
         Session::tmux_command_format_string(word)
     }
 

@@ -1585,6 +1585,7 @@ last_seen_version = "{}"
             .env_remove("AOE_NO_AUTOSTART")
             .env_remove("AOE_DAEMON_URL")
             .env_remove("AOE_DAEMON_TOKEN")
+            .env_remove("AOE_SERVE_TOKEN")
             // The harness creates only the `default` profile.
             .env_remove("AGENT_OF_EMPIRES_PROFILE")
             // AoE reads the Claude store from this before `$HOME/.claude`.

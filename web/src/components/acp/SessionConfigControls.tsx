@@ -557,7 +557,7 @@ export function ConfigOptionSwitchFailedNotice({ failure, configOptions, onDismi
     <div
       data-testid="config-option-switch-failed-notice"
       role="status"
-      className="flex items-start gap-3 rounded-md border border-amber-700/60 bg-amber-900/30 px-3 py-2 text-[12px] md:text-meta text-amber-100"
+      className="flex items-start gap-3 rounded-md border border-amber-700/60 bg-amber-900/30 px-3 py-2 text-[12px] md:text-meta text-amber-100 light-theme:border-status-warning/30 light-theme:bg-status-warning/10 light-theme:**:text-status-warning-text"
     >
       <div className="flex-1">
         <div className="font-medium">
@@ -569,7 +569,7 @@ export function ConfigOptionSwitchFailedNotice({ failure, configOptions, onDismi
         type="button"
         onClick={onDismiss}
         aria-label="Dismiss notice"
-        className="rounded px-1.5 py-0.5 text-amber-100 hover:bg-amber-700/30"
+        className="rounded px-1.5 py-0.5 text-amber-100 hover:bg-amber-700/30 light-theme:hover:bg-status-warning/10"
       >
         Dismiss
       </button>

@@ -367,7 +367,10 @@ impl TaskTailer {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The launcher serves both task tailers and workflows that also need agent tracking"
+)]
 pub(crate) async fn spawn_task_tailer(
     launch: BackgroundTaskLaunch,
     session_id: String,

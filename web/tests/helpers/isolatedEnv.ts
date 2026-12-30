@@ -70,6 +70,7 @@ export const HOST_STATE_VARS = new Set([
   "AOE_SERVE_INSTANCE_ID", // identifies a host daemon process as this one
   "AOE_SERVE_PASSPHRASE", // host credential for the daemon's own auth
   "AOE_SERVE_PORT", // would move the private daemon off the port the harness probes
+  "AOE_SERVE_TOKEN", // would replace the fixture's Daemon credential
   // Names one launch's publication. The launch routes its own value into the
   // pane, so a host shell exporting it would only make a hook or an
   // `extract-session-id` call read a launch that is not this run's.

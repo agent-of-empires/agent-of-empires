@@ -42,7 +42,9 @@ pub use agents::{
 };
 pub use drain::container_remains;
 pub use launch::enabled_container;
-pub use launch::{declared_config_key, host_spawn_environment, with_durable_launch};
+pub use launch::{
+    apply_declared_config_dir, declared_config_key, host_spawn_environment, with_durable_launch,
+};
 pub use sink::{BroadcastSink, ChannelSink, DrainWriteQueue, Persisted};
 
 /// Post-startup respawns allowed within `RESTART_WINDOW` before the session is parked.
@@ -334,6 +336,14 @@ struct WorkerHandle {
     /// attach, so a plugin change cannot make prompts disagree with the running adapter.
     /// `None` only for test fixtures, which resolve live.
     pinned: Option<Classified>,
+}
+
+/// A lifecycle snapshot enriched with the live worker's native session identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerSnapshot {
+    pub state: AcpWorkerState,
+    pub start: Option<AcpWorkerStart>,
+    pub native_session_id: Option<String>,
 }
 
 impl From<WorkerStart> for AcpWorkerStart {
@@ -938,13 +948,24 @@ impl<S: BroadcastSink> Supervisor<S> {
         out
     }
 
-    pub async fn worker_states_snapshot(
-        &self,
-    ) -> HashMap<String, (AcpWorkerState, Option<AcpWorkerStart>)> {
+    pub async fn worker_states_snapshot(&self) -> HashMap<String, WorkerSnapshot> {
+        let workers = self.workers.lock().await;
         lock_recover(&self.lifecycle)
             .snapshot()
             .into_iter()
-            .map(|(id, (phase, start))| (id, (phase.into(), start.map(Into::into))))
+            .map(|(id, (phase, start))| {
+                let native_session_id = workers
+                    .get(&id)
+                    .and_then(|worker| worker.native_session_id.clone());
+                (
+                    id,
+                    WorkerSnapshot {
+                        state: phase.into(),
+                        start: start.map(Into::into),
+                        native_session_id,
+                    },
+                )
+            })
             .collect()
     }
 
