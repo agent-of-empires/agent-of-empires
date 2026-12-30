@@ -15,16 +15,19 @@ import {
   useDndContext,
   useSensor,
   useSensors,
+  type CollisionDetection,
   type Modifier,
 } from "@dnd-kit/core";
-import { SortableContext, horizontalListSortingStrategy, useSortable } from "@dnd-kit/sortable";
+import { SortableContext, useSortable, type SortingStrategy } from "@dnd-kit/sortable";
 
 import { countText } from "../../lib/countText";
 import type { PageTab, PageTabs as PageTabList } from "../../lib/pluginBridge";
+import { reorderTabs } from "../../lib/reorderTabs";
 import { fitTabs, type TabWidth } from "../../lib/tabFit";
 import { DropdownMenu, MenuItem } from "../ContextMenu";
 import { moveMenuFocus } from "../menuFocus";
 import { PluginIdentityIcon } from "../settings/PluginIdentityIcon";
+import { dragEnded, dragStarted, newDragClickGuard, useSuppressClickAfterDrag } from "../sidebar/dnd";
 import { useOutsideDismiss } from "../useOutsideDismiss";
 
 // The gaps `faceClass` and the bar draw: inside a tab, and between tabs.
@@ -74,6 +77,13 @@ function Face({ tab, titled, titleClass }: { tab: PageTab; titled: boolean; titl
 
 const alongBar: Modifier = ({ transform }) => ({ ...transform, y: 0 });
 
+/** The other tabs are drop targets too, or dnd-kit would not measure them. */
+const closestMovable: CollisionDetection = (args) =>
+  closestCenter({
+    ...args,
+    droppableContainers: args.droppableContainers.filter((c) => c.data.current?.movable),
+  });
+
 /** A tab in the bar. A movable one is its own handle, as a sidebar row is. */
 function BarTab({
   id,
@@ -84,7 +94,8 @@ function BarTab({
 }: ComponentPropsWithRef<"button"> & { id: string; movable: boolean; tabRef: (el: HTMLButtonElement | null) => void }) {
   const { listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id,
-    disabled: { draggable: !movable, droppable: !movable },
+    disabled: { draggable: !movable },
+    data: { movable },
   });
   return (
     <button
@@ -107,10 +118,34 @@ function BarTab({
   );
 }
 
-/** Over the page's frame, which would otherwise keep the pointer to itself. */
+/** Draws the bar during a drag as the drop will leave it. */
+const asDropped =
+  (tabs: PageTab[], gap: number): SortingStrategy =>
+  ({ rects, activeIndex, overIndex, index }) => {
+    let left = rects[0]?.left ?? 0;
+    for (const tab of reorderTabs(tabs, activeIndex, overIndex)) {
+      const rect = rects[tabs.indexOf(tab)];
+      if (!rect) return null;
+      if (tab === tabs[index]) return { x: left - rect.left, y: 0, scaleX: 1, scaleY: 1 };
+      left += rect.width + gap;
+    }
+    return null;
+  };
+
+/** Over the page's frame, which would otherwise keep the pointer to itself. Its release picks no tab, not even
+ *  after Escape. */
 function DragCover() {
-  const { active } = useDndContext();
-  return active && <div aria-hidden="true" className="fixed inset-0 z-40 cursor-grabbing pointer-events-auto" />;
+  const dragging = useDndContext().active !== null;
+  const clicks = useRef(newDragClickGuard());
+  useSuppressClickAfterDrag(clicks);
+  // Here and not in the context's events: the page can take the bar away during a drag, which fires none.
+  useLayoutEffect(() => {
+    const guard = clicks.current;
+    if (!dragging) return;
+    dragStarted(guard);
+    return () => dragEnded(guard);
+  }, [dragging]);
+  return dragging && <div aria-hidden="true" className="fixed inset-0 z-40 cursor-grabbing pointer-events-auto" />;
 }
 
 function MoreFace({ tabs }: { tabs: PageTab[] }) {
@@ -208,7 +243,7 @@ export function PageTabs({
   );
   const shown = inBar.filter((_, i) => fit.shown.has(i));
   const hidden = tabs.filter((t) => !shown.includes(t));
-  const movable = shown.filter((t) => t.movable).map((t) => t.id);
+  const canMove = shown.filter((t) => t.movable).length > 1;
   const stop = shown.some((t) => t.id === selected) ? selected : shown[0]?.id;
 
   useLayoutEffect(() => {
@@ -258,7 +293,7 @@ export function PageTabs({
       <DndContext
         sensors={sensors}
         modifiers={[alongBar]}
-        collisionDetection={closestCenter}
+        collisionDetection={closestMovable}
         onDragEnd={({ active, over }) => {
           if (over && over.id !== active.id) onMove(String(active.id), String(over.id));
         }}
@@ -270,14 +305,14 @@ export function PageTabs({
             onKeyDown={onKeyDown}
             className={`min-w-0 flex items-center ${compact ? "" : "gap-1"}`}
           >
-            <SortableContext items={movable} strategy={horizontalListSortingStrategy}>
+            <SortableContext items={shown.map((t) => t.id)} strategy={asDropped(shown, gaps.tab)}>
               {shown.map((tab) => {
                 const current = tab.id === selected;
                 return (
                   <BarTab
                     key={tab.id}
                     id={tab.id}
-                    movable={!!tab.movable && movable.length > 1}
+                    movable={canMove && !!tab.movable}
                     tabRef={(el) => {
                       if (el) tabRefs.current.set(tab.id, el);
                       else tabRefs.current.delete(tab.id);

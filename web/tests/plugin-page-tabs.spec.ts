@@ -56,6 +56,8 @@ async function openDesks(
   await page.goto("/plugins/acme.desks/desks");
   const tablist = page.getByRole("tablist", { name: "Desks" });
   await expect(tablist).toBeVisible();
+  // Each icon loads on its own and moves the tabs after it.
+  await expect(tablist.locator("[role=tab]:not(:has(svg))")).toHaveCount(0);
   return {
     tablist,
     tab: (name: string) => tablist.getByRole("tab", { name, exact: true }),
@@ -143,50 +145,65 @@ test("Tab and Shift+Tab leave the +N menu and close it", async ({ page }) => {
   }
 });
 
+/** The desks with every tab movable but `fixed`. */
+async function openMovable(page: Page, fixed: string[]) {
+  const movable = TABS.map((t) => ({ ...t, movable: !fixed.includes(t.id) }));
+  const desks = await openDesks(page, { width: 1600, height: 700 }, "sidebar", fixture(movable, "all"));
+  const all = desks.tablist.getByRole("tab");
+  const at = async (name: string) => {
+    const box = (await desks.tab(name).boundingBox())!;
+    return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  };
+  return {
+    ...desks,
+    movable,
+    at,
+    ids: () => all.evaluateAll((tabs) => tabs.map((t) => (t as HTMLElement).dataset.tab)),
+    /** Holds `name` over `other`, `below` px under it. */
+    hold: async (name: string, other: string, below = 0) => {
+      const [from, to] = [await at(name), await at(other)];
+      await page.mouse.move(from.x, from.y);
+      await page.mouse.down();
+      await page.mouse.move(to.x, to.y + below, { steps: 12 });
+    },
+  };
+}
+
 test("a movable tab is dragged to another one's place, with a mouse and with a finger that rests first", async ({
   page,
 }) => {
-  const fixed = ["all", "manage"];
-  const movable = TABS.map((t) => ({ ...t, movable: !fixed.includes(t.id) }));
-  const { tablist, tab, picks } = await openDesks(
-    page,
-    { width: 1600, height: 700 },
-    "sidebar",
-    fixture(movable, "all"),
-  );
-  const ids = () => tablist.getByRole("tab").evaluateAll((all) => all.map((t) => (t as HTMLElement).dataset.tab));
-  const at = async (name: string) => {
-    const box = (await tab(name).boundingBox())!;
-    return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
-  };
-  let [from, to] = [await at("Triage desk"), await at("Build desk")];
-  await page.mouse.move(from.x, from.y);
-  await page.mouse.down();
+  const { tab, picks, at, ids, hold } = await openMovable(page, ["all", "docs", "manage"]);
   // Low enough to be over the page's frame.
-  await page.mouse.move(to.x, to.y + 300, { steps: 12 });
+  await hold("Triage desk", "Build desk", 300);
+  const order = ["all", "triage", "build", "docs", "review", "release", "manage"];
   await page.mouse.up();
-  expect(await ids()).toEqual(["all", "triage", "build", "review", "docs", "release", "manage"]);
   await expect(picks).toHaveText("picks: triage>build");
+  expect(await ids()).toEqual(order);
 
-  // A tab that stays: neither it nor what is dropped on it moves.
-  for (const [one, other] of [
+  // Neither a tab that stays nor one that is dropped on it moves, and Escape puts a tab back.
+  for (const [one, other, key] of [
     ["All", "Review desk"],
     ["Triage desk", "All"],
+    ["Triage desk", "Review desk", "Escape"],
   ] as const) {
-    [from, to] = [await at(one), await at(other)];
-    await page.mouse.move(from.x, from.y);
-    await page.mouse.down();
-    await page.mouse.move(to.x, to.y, { steps: 12 });
+    await hold(one, other);
+    if (key) {
+      await page.keyboard.press(key);
+      const { x, y } = await at(one);
+      await page.mouse.move(x, y);
+    }
     await page.mouse.up();
-    expect(await ids()).toEqual(["all", "triage", "build", "review", "docs", "release", "manage"]);
-    await expect(picks).toHaveText("picks: triage>build");
+    expect(await ids()).toEqual(order);
   }
+  // Any pick or move of those would be in the list before this one.
+  await tab("Review desk").click();
+  await expect(picks).toHaveText("picks: triage>build review");
 
+  const [from, to] = [await at("Triage desk"), await at("Build desk")];
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true });
   const touch = (type: "touchStart" | "touchMove" | "touchEnd", x?: number) =>
     cdp.send("Input.dispatchTouchEvent", { type, touchPoints: x === undefined ? [] : [{ x, y: from.y }] });
-  [from, to] = [await at("Triage desk"), await at("Build desk")];
   // A finger that moves at once swipes. Its first move is in the task of its start, so the hold can't end before it.
   await tab("Triage desk").evaluate(
     async (el, [x, by, y]) => {
@@ -209,48 +226,48 @@ test("a movable tab is dragged to another one's place, with a mouse and with a f
   await expect(tab("Triage desk")).toHaveClass(/shadow-lg/); // picked up
   for (let i = 1; i <= 10; i++) await touch("touchMove", from.x + ((to.x - from.x) * i) / 10);
   await touch("touchEnd");
-  await expect(picks).toHaveText("picks: triage>build triage>build");
+  await expect(picks).toHaveText("picks: triage>build review triage>build");
   expect((await ids()).slice(0, 3)).toEqual(["all", "build", "triage"]);
 });
 
-test("a tab that the page takes away while it is dragged moves nothing, and the page gets the pointer back", async ({
+test("during a drag the other tabs stand where the drop leaves them, around one that stays", async ({ page }) => {
+  const { tab, ids, hold } = await openMovable(page, ["all", "review", "manage"]);
+  const left = async (name: string) => Math.round((await tab(name).boundingBox())!.x);
+  const others = () => Promise.all(["All", "Documentation desk", "Review desk", "Triage desk"].map(left));
+  const first = await left("Build desk");
+  await hold("Build desk", "Documentation desk");
+  await expect.poll(() => left("Documentation desk")).toBe(first);
+  const held = await others();
+  await page.mouse.up();
+  await expect.poll(ids).toEqual(["all", "docs", "review", "build", "triage", "release", "manage"]);
+  await expect.poll(others).toEqual(held);
+});
+test("a tab or the whole bar that the page takes away during a drag moves nothing, and gives the pointer back", async ({
   page,
 }) => {
-  const movable = TABS.map((t) => ({ ...t, movable: !["all", "manage"].includes(t.id) }));
-  const { tablist, tab, picks } = await openDesks(
-    page,
-    { width: 1600, height: 700 },
-    "sidebar",
-    fixture(movable, "all"),
-  );
-  const ids = () => tablist.getByRole("tab").evaluateAll((all) => all.map((t) => (t as HTMLElement).dataset.tab));
+  const { tablist, tab, picks, movable, hold } = await openMovable(page, ["all", "manage"]);
   const show = (tabs: object[]) =>
     picks.evaluate(
       (_, list) => (0, eval)(`send(${list})`), // the fixture's own
       JSON.stringify({ tabs, selected: "all" }),
     );
-  const pickUp = async (name: string, to: string) => {
-    const [from, on] = [(await tab(name).boundingBox())!, (await tab(to).boundingBox())!];
-    await page.mouse.move(from.x + from.width / 2, from.y + 10);
-    await page.mouse.down();
-    await page.mouse.move(on.x + on.width / 2, on.y + 10, { steps: 12 });
-    await expect(tab(name)).toHaveClass(/shadow-lg/);
-  };
-  await pickUp("Build desk", "Documentation desk");
-  await show(movable.filter((t) => t.id !== "build"));
-  await expect(tab("Build desk")).toHaveCount(0);
-  await page.mouse.up();
-  expect(await ids()).toEqual(["all", "review", "docs", "triage", "release", "manage"]);
-  await expect(picks).toHaveText("picks:");
-
   // One tab is a heading, which nothing is dragged in.
-  await pickUp("Review desk", "Triage desk");
-  await show([TABS[0]!]);
-  await expect(tablist).toHaveCount(0);
-  await page.mouse.up();
-  await show(movable);
-  await expect(tablist).toBeVisible();
-  await page.mouse.move(800, 400);
-  expect(await page.evaluate(() => document.elementFromPoint(800, 400)?.tagName)).toBe("IFRAME");
-  await expect(picks).toHaveText("picks:");
+  for (const [left, bars] of [
+    [movable.filter((t) => t.id !== "build"), 1],
+    [[TABS[0]!], 0],
+  ] as const) {
+    await hold("Build desk", "Documentation desk");
+    await expect(tab("Build desk")).toHaveClass(/shadow-lg/);
+    await show([...left]);
+    await expect(tab("Build desk")).toHaveCount(0);
+    await expect(tablist).toHaveCount(bars);
+    await page.mouse.up();
+    await page.mouse.move(800, 400);
+    expect(await page.evaluate(() => document.elementFromPoint(800, 400)?.tagName)).toBe("IFRAME");
+    await expect(picks).toHaveText("picks:");
+    await show(movable);
+    await expect(tab("Build desk")).toBeVisible();
+  }
+  await tab("Build desk").click();
+  await expect(picks).toHaveText("picks: build");
 });

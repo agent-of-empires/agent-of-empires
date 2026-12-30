@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { arrayMove } from "@dnd-kit/sortable";
 import { ChevronLeft, Columns2, ExternalLink, Maximize2, Minimize2, Rows2, X } from "lucide-react";
 import { mintPluginPageTicket } from "../../lib/api";
 import {
@@ -28,6 +27,7 @@ import { usePluginPages, usePluginUiRead } from "../../lib/pluginUiContext";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
 import { NAVIGATE_EVENT, openSessionTab, requestOpenSession } from "../../lib/sessionRoute";
 import { pluginPagePath } from "../../lib/pluginPages";
+import { reorderTabs } from "../../lib/reorderTabs";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { getResolvedTheme, subscribeTheme, type ResolvedTheme } from "../../lib/theme";
 import { feedDrawerSwipe, subscribeDrawerEngage } from "../../hooks/useDrawerSwipe";
@@ -394,7 +394,7 @@ export function PluginPageView({
     const list = latestTabs.current;
     const at = (tab: string) => list?.tabs.findIndex((t) => t.id === tab && t.movable) ?? -1;
     if (!list || at(id) < 0 || at(to) < 0) return;
-    setTabs({ ...list, tabs: arrayMove(list.tabs, at(id), at(to)) });
+    setTabs({ ...list, tabs: reorderTabs(list.tabs, at(id), at(to)) });
     port.current?.postMessage(bridgePush("tabMoved", { id, to }));
   };
 
