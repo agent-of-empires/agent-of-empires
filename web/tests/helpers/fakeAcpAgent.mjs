@@ -290,6 +290,10 @@ async function emitSessionUpdates(sessionId, updates) {
       }
       continue;
     }
+    if (u && u.sessionUpdate === "burst") {
+      for (const update of u.updates) sendNotification("session/update", { sessionId, update });
+      continue;
+    }
     if (u && u.sessionUpdate === "wait_ms") {
       // Clamped to 0..60s so bad fixture data cannot fire instantly or hang CI; sliced so a cancel lands promptly.
       const raw = typeof u.ms === "number" && Number.isFinite(u.ms) ? u.ms : 200;
