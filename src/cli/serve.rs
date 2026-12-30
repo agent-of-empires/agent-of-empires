@@ -312,14 +312,19 @@ impl ServeArgs {
         !control && detaches(self, supervisor) != Ok(true)
     }
 
-    /// Consume CLI-only secret inputs before any daemon lock is taken.
-    pub fn take_cli_secrets(&mut self) -> Result<()> {
+    /// Consume CLI-only secret inputs before any runtime signal handlers or daemon locks exist.
+    ///
+    /// # Safety
+    /// Call during single-threaded CLI startup; terminal input temporarily owns signals.
+    pub unsafe fn take_cli_secrets(&mut self) -> Result<()> {
         if self.take_cli_secrets_from(|| {
             if std::io::stdin().is_terminal() {
-                let value = rpassword::prompt_password("Passphrase: ").context(
-                    "Cannot read the passphrase from the terminal. No Daemon was started. \
-                     Try again, pipe a passphrase into --passphrase-stdin, or set AOE_SERVE_PASSPHRASE",
-                )?;
+                // SAFETY: the caller guarantees single-threaded, pre-runtime startup.
+                let value = unsafe { crate::process::read_terminal_passphrase("Passphrase: ") }
+                    .context(
+                        "Cannot read the passphrase from the terminal. No Daemon was started. \
+                         Try again, pipe a passphrase into --passphrase-stdin, or set AOE_SERVE_PASSPHRASE",
+                    )?;
                 validate_passphrase_input(&value)?;
                 Ok(value)
             } else {

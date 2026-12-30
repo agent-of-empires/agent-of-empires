@@ -11,6 +11,83 @@ pub(super) use super::unix::{
 
 use super::unix::mark_close_on_exec;
 
+/// Native terminal settings stay here; the input and signal lifecycle is shared Unix code.
+pub(super) struct PassphraseTerminalState(libc::termios);
+
+impl PassphraseTerminalState {
+    pub(super) fn read(fd: std::os::fd::RawFd) -> std::io::Result<Self> {
+        // SAFETY: tcgetattr initializes the supplied native termios structure.
+        let mut state = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut state) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(state))
+    }
+
+    pub(super) fn hide(&self, fd: std::os::fd::RawFd) -> std::io::Result<()> {
+        let mut hidden = self.0;
+        hidden.c_lflag &=
+            !(libc::ECHO | libc::ECHONL | libc::ICANON | libc::IEXTEN | libc::EXTPROC);
+        hidden.c_lflag |= libc::ISIG;
+        hidden.c_iflag &= !(libc::IGNBRK
+            | libc::BRKINT
+            | libc::PARMRK
+            | libc::ISTRIP
+            | libc::INLCR
+            | libc::IGNCR
+            | libc::ICRNL
+            | libc::IXON
+            | libc::IXOFF
+            | libc::IXANY
+            | libc::INPCK
+            | libc::IGNPAR);
+        hidden.c_cflag = (hidden.c_cflag & !(libc::CSIZE | libc::PARENB)) | libc::CS8;
+        hidden.c_cc[libc::VMIN] = 1;
+        hidden.c_cc[libc::VTIME] = 0;
+        Self::apply(fd, &hidden)
+    }
+
+    pub(super) fn controls(&self) -> super::terminal::EditingControls {
+        let control = |index: usize| {
+            let byte = self.0.c_cc[index];
+            (byte != libc::_POSIX_VDISABLE as libc::cc_t).then_some(byte)
+        };
+        super::terminal::EditingControls {
+            eof: control(libc::VEOF),
+            erase: control(libc::VERASE),
+            kill: control(libc::VKILL),
+        }
+    }
+
+    pub(super) fn restore(
+        &self,
+        fd: std::os::fd::RawFd,
+        discard_input: bool,
+    ) -> std::io::Result<()> {
+        // Do not hand a shell queued partial secret input after an aborted prompt.
+        // Restore settings even when a disconnected terminal refuses the input flush.
+        let flushed = if discard_input && unsafe { libc::tcflush(fd, libc::TCIFLUSH) } < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        };
+        Self::apply(fd, &self.0).and(flushed)
+    }
+
+    fn apply(fd: std::os::fd::RawFd, state: &libc::termios) -> std::io::Result<()> {
+        loop {
+            // SAFETY: state is a complete native terminal snapshot, valid for this call.
+            if unsafe { libc::tcsetattr(fd, libc::TCSANOW, state) } == 0 {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+}
+
 pub(super) fn supervisor_signals() -> super::SupervisorSignals {
     super::SupervisorSignals {
         xpc_service_name: std::env::var_os("XPC_SERVICE_NAME"),

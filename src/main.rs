@@ -137,8 +137,12 @@ fn main() -> Result<()> {
     }
     agent_of_empires::cli::daemon_start::set_autostart_disabled(cli.no_autostart);
     if let Some(Commands::Serve(args)) = &mut cli.command {
-        // SAFETY: no runtime or background work has started.
-        unsafe { args.take_env_secrets() };
+        // The terminal reader temporarily owns signals; do not move this after Runtime::new.
+        // SAFETY: no runtime, signal handlers or background work has started.
+        unsafe {
+            args.take_env_secrets();
+            args.take_cli_secrets()?;
+        }
     }
     seed_cityhall_env(&cli);
     tokio::runtime::Runtime::new()?.block_on(run_cli(cli, read_source))
@@ -500,7 +504,6 @@ async fn run(
 
     let serve_lock = match &mut cli.command {
         Some(Commands::Serve(args)) => {
-            args.take_cli_secrets()?;
             let startup = cli::serve::lock_for_startup(&profile, args, true).await?;
             if startup.is_none() {
                 return Ok(0);

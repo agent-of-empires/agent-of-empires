@@ -27,7 +27,6 @@ aoe-core = { path = "aoe-core" }
 # CLI
 clap = { version = "4.6", features = ["derive", "env", "string"] }
 clap_complete = "4.6"
-rpassword = "8.0"
 
 # TUI
 ratatui = { version = "0.30", features = ["crossterm"] }

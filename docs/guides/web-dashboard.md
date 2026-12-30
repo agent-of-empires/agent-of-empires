@@ -146,6 +146,8 @@ In `--remote` mode the token rotates every four hours; a `--tailnet` token is re
 
 `--auth=none` always requires `--behind-proxy` or `--tailnet`: a loopback TCP peer can be a sandbox container (Docker Desktop, OrbStack and Podman machine forward `host.docker.internal` to host `127.0.0.1`) or another local user, so it cannot be trusted as the owner. `--auth=passphrase` on a non-loopback bind requires `--behind-proxy` or `--tailnet`. Passphrase mode requires `--passphrase`, `--passphrase-stdin`, or `AOE_SERVE_PASSPHRASE`; combining a passphrase with `--auth=none` is refused. Public `--remote` tunnels require both token auth and a passphrase of at least 8 characters, and refuse reduced-auth modes. See [Authentication](#authentication).
 
+At the terminal passphrase prompt, spaces, tabs and Unicode are preserved and nothing is echoed. Press Enter to submit or Ctrl+C to cancel without starting a Daemon. Suspending the prompt restores the terminal; bringing it back to the foreground cancels that entry. Forced stops or kills (`SIGSTOP` and `SIGKILL`) cannot restore terminal settings.
+
 ### CityHall client mode
 
 Set `AOE_CITYHALL_MODE` to any value, or pass `--cityhall`, for a locked-down end-user client. Only the message composer and structured view are reachable. Terminal/raw-output and diff routes, git probes, project/profile management, agent/worker/config controls, MCP keep/drop/resolve, and plugin lifecycle are hidden and refused server-side. Mutating routes are default-deny unless explicitly allowlisted.
