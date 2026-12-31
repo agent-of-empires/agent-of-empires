@@ -2462,6 +2462,7 @@ mod tests {
                     completed_at: at,
                     async_subagent: false,
                     output_redacted: false,
+                    subagent_report_id: None,
                 }
             } else {
                 Event::ThinkingEnded
@@ -2964,6 +2965,7 @@ mod tests {
                 completed_at: crate::time::Timestamp::from_unix_secs(1).unwrap(),
                 async_subagent: false,
                 output_redacted: false,
+                subagent_report_id: None,
             });
             record(chunk("a"));
             record(chunk("b"));
@@ -3060,6 +3062,7 @@ mod tests {
                 completed_at: crate::time::Timestamp::from_unix_secs(1).unwrap(),
                 async_subagent: false,
                 output_redacted: false,
+                subagent_report_id: None,
             },
             8 if turn.is_multiple_of(11) => Event::AgentSwitched {
                 from: "claude".into(),
@@ -4483,6 +4486,7 @@ mod tests {
                 completed_at: Timestamp::now(),
                 async_subagent: false,
                 output_redacted: false,
+                subagent_report_id: None,
             });
         }
 

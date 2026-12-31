@@ -162,6 +162,7 @@ impl Shared {
                 cancel_capable: false,
                 model: None,
                 background: false,
+                report_id: None,
                 runs: 0,
             });
         record.cancel_capable = self
@@ -200,8 +201,33 @@ impl Shared {
         let child = update.session_id.clone();
         self.note_child_activity(&child, local_prompt_signals, epoch, received_ms)
             .await;
-        self.publish_subagent(&parent, &child, |record| {
+        let mut resumed_card = None;
+        let record = self.merge_subagent(&parent, &child, |record| {
+            let was_idle = record.state == SubagentState::Idle;
             merge_update(record, &parent, update);
+            if was_idle && record.background && record.state.is_active() {
+                record.report_id = None;
+                resumed_card = record.parent_tool_call_id.clone();
+            }
+        });
+        if let Some(tool_call_id) = resumed_card {
+            // A new run owns a fresh answer, even if cancellation left the
+            // previous report open. Repeated active updates keep its chunks.
+            self.background_reports
+                .lock()
+                .expect("background reports mutex poisoned")
+                .insert(
+                    child.0.to_string(),
+                    BackgroundReport {
+                        tool_call_id,
+                        message_id: None,
+                        text: String::new(),
+                    },
+                );
+        }
+        self.emit(Event::SubagentUpdated {
+            subagent: record,
+            at: crate::time::Timestamp::now(),
         })
         .await;
         self.finish_background_report(&child).await;
@@ -350,7 +376,7 @@ impl Shared {
             Some(error) if is_error => error,
             _ => report.text,
         };
-        self.emit_card_completion(report.tool_call_id, text, is_error)
+        self.emit_card_completion(child, report.tool_call_id, text, is_error)
             .await;
     }
 
@@ -466,7 +492,9 @@ impl Shared {
                 .lines()
                 .any(|line| line.trim_start().starts_with(ASYNC_AGENT_LAUNCHED));
         if !launch_notice {
-            return self.emit_card_completion(tool_call_id, reply, false).await;
+            return self
+                .emit_card_completion(child, tool_call_id, reply, false)
+                .await;
         }
         self.background_reports
             .lock()
@@ -486,10 +514,41 @@ impl Shared {
         }
     }
 
-    async fn emit_card_completion(&self, tool_call_id: String, reply: String, is_error: bool) {
+    async fn emit_card_completion(
+        &self,
+        child: &SessionId,
+        tool_call_id: String,
+        reply: String,
+        is_error: bool,
+    ) {
+        let subagent = {
+            let mut subagents = self.subagents.lock().expect("subagents mutex poisoned");
+            subagents
+                .get_mut(child.0.as_ref())
+                .filter(|record| record.background)
+                .map(|record| {
+                    record.report_id = Some(uuid::Uuid::new_v4().to_string());
+                    record.clone()
+                })
+        };
+        let subagent_report_id = subagent
+            .as_ref()
+            .and_then(|record| record.report_id.clone());
+        if let Some(subagent) = subagent {
+            self.background_reports
+                .lock()
+                .expect("background reports mutex poisoned")
+                .remove(child.0.as_ref());
+            self.emit(Event::SubagentUpdated {
+                subagent,
+                at: crate::time::Timestamp::now(),
+            })
+            .await;
+        }
         self.emit(Event::ToolCallCompleted {
             tool_call_id,
             is_error,
+            subagent_report_id,
             output: vec![ToolOutputBlock::Text {
                 text: reply.clone(),
             }],
@@ -671,7 +730,7 @@ mod tests {
 
     fn harness() -> (Arc<SessionIngress>, Shared, mpsc::Receiver<Event>) {
         let ingress = Arc::new(SessionIngress::new(Some("root".to_string().into())));
-        let (event_tx, events) = mpsc::channel(16);
+        let (event_tx, events) = mpsc::channel(32);
         let (lifecycle_tx, _lifecycle) = mpsc::channel(16);
         let shared = Shared::new(
             event_tx,
@@ -949,6 +1008,176 @@ mod tests {
         )));
     }
 
+    /// Text-only resumes replace a background card's prior answer. Only an
+    /// idle-to-active live update starts a new report, not replay or repeated
+    /// active snapshots between chunks.
+    #[tokio::test]
+    async fn resumed_background_child_replaces_its_answer_only_for_live_updates() {
+        let chunk = |text: &str| {
+            serde_json::json!({
+                "sessionId": "child",
+                "update": { "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": text } },
+            })
+        };
+        let idle = |stop: Option<&str>| {
+            let mut frame = subagent_state("child", "idle");
+            if let Some(stop) = stop {
+                frame["update"]["state"]["stopReason"] = stop.into();
+            }
+            frame
+        };
+        for (first_stop, first_error) in [
+            (Some("end_turn"), Some(false)),
+            (Some("error"), Some(true)),
+            (Some("cancelled"), None),
+            (None, None),
+        ] {
+            for (resume, second_stop, second_error) in [
+                ("running", "end_turn", false),
+                ("requires_action", "error", true),
+            ] {
+                for suppressed in [false, true] {
+                    let (ingress, shared, events) = harness();
+                    for frame in [
+                        subagent_state("child", "running"),
+                        delegation("tool-1", "child", "dig"),
+                        to_parent(
+                            "tool-1:reply",
+                            "child",
+                            "Async agent launched successfully. (internal metadata) agentId: a1",
+                        ),
+                        chunk("old answer"),
+                        idle(first_stop),
+                        idle(first_stop),
+                    ] {
+                        feed(&ingress, &shared, frame).await;
+                    }
+                    shared
+                        .suppress_history_replay
+                        .store(suppressed, Ordering::Relaxed);
+                    for frame in [
+                        subagent_state("child", resume),
+                        chunk("new "),
+                        subagent_state("child", "running"),
+                        subagent_state("child", "requires_action"),
+                        subagent_state("child", "running"),
+                        chunk("answer"),
+                        idle(Some(second_stop)),
+                        idle(Some(second_stop)),
+                    ] {
+                        feed(&ingress, &shared, frame).await;
+                    }
+                    let events = drain(shared, events).await;
+                    let completions: Vec<_> = events
+                        .iter()
+                        .filter_map(|event| match event {
+                            Event::ToolCallCompleted {
+                                tool_call_id,
+                                content,
+                                is_error,
+                                ..
+                            } if tool_call_id == "tool-1" => Some((content.as_str(), *is_error)),
+                            _ => None,
+                        })
+                        .collect();
+                    let mut expected = Vec::new();
+                    if let Some(is_error) = first_error {
+                        expected.push(("old answer", is_error));
+                    }
+                    if !suppressed {
+                        expected.push(("new answer", second_error));
+                    }
+                    assert_eq!(
+                        completions, expected,
+                        "{first_stop:?} -> {resume} -> {second_stop}, suppressed={suppressed}"
+                    );
+                    let mut state = crate::acp::state::AcpState::default();
+                    let mut report_ids = Vec::new();
+                    for (seq, event) in events.into_iter().enumerate() {
+                        if let Event::ToolCallCompleted {
+                            subagent_report_id, ..
+                        } = &event
+                        {
+                            report_ids
+                                .push(subagent_report_id.clone().expect("background report id"));
+                        }
+                        state.apply_event(seq as u64 + 1, event).unwrap();
+                    }
+                    let restored = crate::acp::state::AcpState::from_checkpoint(
+                        &state.to_checkpoint().unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(restored.subagents[0].report_id.as_ref(), report_ids.last());
+                    if report_ids.len() == 2 {
+                        assert_ne!(report_ids[0], report_ids[1]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn background_handback_retires_the_buffer_and_replaces_the_report() {
+        for before_idle in [true, false] {
+            let (ingress, shared, events) = harness();
+            let mut idle = subagent_state("child", "idle");
+            idle["update"]["state"]["stopReason"] = "end_turn".into();
+            for frame in [
+                subagent_state("child", "running"),
+                delegation("tool-1", "child", "dig"),
+                to_parent(
+                    "tool-1:reply",
+                    "child",
+                    "Async agent launched successfully. agentId: a1",
+                ),
+                to_parent("first-handback", "child", "first answer"),
+                idle.clone(),
+                subagent_state("child", "running"),
+                serde_json::json!({
+                    "sessionId": "child",
+                    "update": { "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "buffered answer" } },
+                }),
+            ] {
+                feed(&ingress, &shared, frame).await;
+            }
+            let handback = to_parent("second-handback", "child", "latest handback");
+            for frame in if before_idle {
+                [handback, idle.clone()]
+            } else {
+                [idle.clone(), handback]
+            } {
+                feed(&ingress, &shared, frame).await;
+            }
+            feed(&ingress, &shared, idle).await;
+            let events = drain(shared, events).await;
+            let completions: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::ToolCallCompleted {
+                        content,
+                        subagent_report_id,
+                        ..
+                    } => Some((content.as_str(), subagent_report_id)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(completions.len(), if before_idle { 2 } else { 3 });
+            let (content, report_id) = completions.last().unwrap();
+            assert_eq!(*content, "latest handback");
+            let last = events
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    Event::SubagentUpdated { subagent, .. } => Some(subagent),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(&last.report_id, *report_id);
+        }
+    }
+
     /// A foreground reply and a hand-back report both complete the card with
     /// the child's text; a stranger's message or one before the link does not.
     #[tokio::test]
@@ -985,6 +1214,24 @@ mod tests {
             to_parent("handback-9", "child", "the report"),
         )
         .await;
+        // A foreground child's later run still needs its hand-back message;
+        // its private prose and idle snapshot must not complete the card.
+        for frame in [
+            subagent_state("child", "idle"),
+            subagent_state("child", "running"),
+            serde_json::json!({
+                "sessionId": "child",
+                "update": { "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "private answer" } },
+            }),
+            serde_json::json!({
+                "sessionId": "root",
+                "update": { "sessionUpdate": "subagent_update", "sessionId": "child",
+                            "state": { "state": "idle", "stopReason": "end_turn" } },
+            }),
+        ] {
+            feed(&ingress, &shared, frame).await;
+        }
 
         let events = drain(shared, events).await;
         let completions: Vec<_> = events
@@ -1076,6 +1323,7 @@ mod tests {
             cancel_capable: true,
             model: None,
             background: false,
+            report_id: None,
             runs: 0,
         };
         for (id, state, seen) in [

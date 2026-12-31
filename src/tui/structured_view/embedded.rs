@@ -824,6 +824,7 @@ mod retained_tests {
                     completed_at: at,
                     async_subagent: false,
                     output_redacted: false,
+                    subagent_report_id: None,
                 },
             )
             .unwrap();
@@ -1018,6 +1019,7 @@ mod retained_tests {
                 completed_at: at,
                 async_subagent: false,
                 output_redacted: false,
+                subagent_report_id: None,
             },
         );
         state.transcript.set_rows(model.into_rows());
@@ -1178,6 +1180,7 @@ mod retained_tests {
                         completed_at: at,
                         async_subagent: false,
                         output_redacted: false,
+                        subagent_report_id: None,
                     },
                 );
                 state.transcript.set_rows(model.into_rows());
@@ -1318,6 +1321,7 @@ mod retained_tests {
                         completed_at: crate::time::Timestamp::now(),
                         async_subagent: false,
                         output_redacted: false,
+                        subagent_report_id: None,
                     },
                 );
                 state.transcript.set_rows(model.into_rows());

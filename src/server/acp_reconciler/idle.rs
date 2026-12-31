@@ -473,6 +473,7 @@ mod tests {
                         model: None,
                         background: true,
                         runs: 0,
+                        report_id: None,
                     };
                     state
                         .acp_event_store
@@ -662,6 +663,7 @@ mod tests {
                 model: None,
                 background: true,
                 runs: 0,
+                report_id: None,
             },
             at: Timestamp::now(),
         };
@@ -935,6 +937,7 @@ mod tests {
                     completed_at: Timestamp::now(),
                     async_subagent: false,
                     output_redacted: false,
+                    subagent_report_id: None,
                 },
                 Event::AgentMessageChunk {
                     text: "Done.".to_string(),

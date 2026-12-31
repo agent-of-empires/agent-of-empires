@@ -1,0 +1,82 @@
+import { describe, expect, it } from "vitest";
+
+import { transcriptRowToActivity, type ActivityRow, type SubagentRecord } from "../../lib/acpTypes";
+import { paneAgents } from "./backgroundAgentsContext";
+
+const startedAt = "2026-01-01T00:00:00Z";
+const finishedAt = "2026-01-01T00:04:00.123456Z";
+const launch: ActivityRow = {
+  id: "start-launch",
+  kind: "tool_start",
+  text: "Explore",
+  at: startedAt,
+  tool: { id: "launch", name: "Explore", kind: "think", args_preview: "{}", started_at: startedAt },
+};
+const current = transcriptRowToActivity(
+  {
+    id: "done-launch",
+    group_id: "tool-launch",
+    kind: "tool_complete",
+    tool_call_id: "launch",
+    text: "second text-only report",
+    at: finishedAt,
+    subagent_report_id: "current-completion",
+  },
+  "root",
+);
+const roster = (over: Partial<SubagentRecord> = {}): SubagentRecord => ({
+  session_id: "child",
+  parent_session_id: "root",
+  parent_tool_call_id: "launch",
+  state: "idle",
+  stop_reason: "end_turn",
+  cancel_capable: true,
+  background: true,
+  runs: 2,
+  report_id: "current-completion",
+  ...over,
+});
+
+describe("paneAgents resumed background reports", () => {
+  it.each([
+    ["launch and latest result", [launch, current]],
+    ["only the latest result", [current]],
+  ] as const)("shows the second text-only report and finish time from a cold roster with %s", (_label, rows) => {
+    const [agent] = paneAgents([], [roster()], rows);
+    expect(agent).toMatchObject({
+      status: "completed",
+      result: "second text-only report",
+      endedAt: finishedAt,
+      record: { report: "second text-only report", endedAt: finishedAt },
+    });
+    expect(agent!.record!.earlierReport).toBeUndefined();
+  });
+
+  it("does not present a stale first result as the current report before its replacement row arrives", () => {
+    const first = {
+      ...current,
+      text: "first report",
+      at: "2026-01-01T00:01:00Z",
+      subagentReportId: "first-completion",
+    };
+    const [agent] = paneAgents([], [roster()], [launch, first]);
+    expect(agent!.status).toBe("completed");
+    expect(agent!.result).toBeNull();
+    expect(agent!.endedAt).toBeNull();
+    expect(agent!.record!.earlierReport).toBe("first report");
+  });
+
+  it("shows the current resumed error rather than older roster error text", () => {
+    const failed: ActivityRow = { ...current, kind: "tool_error", text: "current failure" };
+    const [agent] = paneAgents([], [roster({ stop_reason: "error", error: "earlier failure" })], [launch, failed]);
+    expect(agent).toMatchObject({ status: "error", error: "current failure", endedAt: finishedAt });
+    expect(agent!.record!.error).toBe("current failure");
+  });
+
+  it("does not reuse the previous completion after cancellation clears its marker", () => {
+    const [agent] = paneAgents([], [roster({ stop_reason: "cancelled", report_id: null })], [launch, current]);
+    expect(agent!.status).toBe("stopped");
+    expect(agent!.result).toBeNull();
+    expect(agent!.endedAt).toBeNull();
+  });
+});

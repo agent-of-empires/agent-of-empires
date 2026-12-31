@@ -21,6 +21,7 @@ import * as openInNewTabModule from "../../lib/openInNewTab";
 import type { ActivityRow, ToolCall } from "../../lib/acpTypes";
 import { activityToThreadMessages, SUBAGENT_TASK_NAME, TODO_GROUP_NAME, TOOL_GROUP_NAME } from "./activityMessages";
 import { DismissLabelledPromptContext, PutBackLabelledPromptContext } from "./dismissLabelledPrompt";
+import { BackgroundAgentsContext } from "./backgroundAgentsContext";
 import { AssistantMessage, SendResultStatus, UserMessage } from "./ThreadMessages";
 
 vi.mock("../../lib/clipboard", () => ({ writeClipboard: vi.fn().mockResolvedValue(true) }));
@@ -476,6 +477,45 @@ describe("AssistantMessage group parts", () => {
     const { container } = show([task, done("task-1", { text: note, asyncSubagent: true, outputRedacted })]);
     expect(screen.queryAllByText(note)).toHaveLength(outputRedacted ? 1 : 0);
     expect(container.textContent).toMatch(/running/i);
+  });
+
+  it("renders the current resumed background report through the grouped subagent card", () => {
+    const finishedAt = "2026-05-12T00:04:00.123456Z";
+    const rows = [
+      task,
+      done("task-1", {
+        text: "second text-only report",
+        at: finishedAt,
+        subagentReportId: "current-completion",
+      }),
+    ];
+    const { container } = render(
+      <BackgroundAgentsContext.Provider
+        value={{
+          agents: [],
+          subagents: [
+            {
+              session_id: "child",
+              parent_session_id: "root",
+              parent_tool_call_id: "task-1",
+              state: "idle",
+              stop_reason: "end_turn",
+              cancel_capable: true,
+              background: true,
+              runs: 2,
+              report_id: "current-completion",
+            },
+          ],
+        }}
+      >
+        <Harness messages={activityToThreadMessages(rows, false)} />
+      </BackgroundAgentsContext.Provider>,
+    );
+    const toggle = container.querySelector('[data-testid="subagent-detail"] button[aria-expanded]')!;
+    if (toggle.getAttribute("aria-expanded") === "false") fireEvent.click(toggle);
+    expect(screen.getByText("second text-only report")).toBeTruthy();
+    expect(container.textContent).not.toContain("Final report not captured.");
+    expect(container.textContent).not.toContain("Output from an earlier run");
   });
 
   it.each<[string, string, ActivityRow[]]>([

@@ -4601,6 +4601,18 @@
       ]
     },
     {
+      "id": "acp.resumed-background-report",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/acp-stories/agent-status.spec.ts"],
+      "components": [
+        "web/src/components/acp/GroupToolCards.tsx",
+        "web/src/components/acp/subagents/SubagentDetail.tsx",
+        "web/src/components/acp/BackgroundAgentsPanel.tsx"
+      ],
+      "notes": "A real daemon receives an RFD child announcement, delegation and async launch notice, then two text-only child answers across a resumed run. A causal gate proves both the thread card and Background detail become running before the second answer. Both surfaces replace the initial report with the latest one live and after a full document reload; replay retains the backend-issued completion identities and finish time. The case attaches both final surfaces together."
+    },
+    {
       "id": "acp.background-agents",
       "kind": "vitest",
       "risk": "medium",

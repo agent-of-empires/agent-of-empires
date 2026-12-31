@@ -813,6 +813,7 @@ mod tests {
             model: None,
             background: false,
             runs: 0,
+            report_id: None,
         };
         let cases = [
             (vec![], None),

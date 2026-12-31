@@ -1,4 +1,4 @@
-// Agent status surfaces: rate-limit resume, plan removal, and a refused request.
+// Agent status surfaces: rate-limit resume, plan removal, resumed children, and a refused request.
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -7,15 +7,18 @@ import { test, expect } from "../../helpers/liveTest";
 import {
   chunk,
   endTurn,
+  HOLD,
   idleComposer,
   openStructuredView,
   postPrompt,
+  releaseTurn,
   replayFrames,
   script,
   startAcpSession,
   waitForReplayContains,
 } from "../../helpers/acp";
 import { appDirFor, resolveAoeBinary } from "../../helpers/aoeServe";
+import { openReviewPane } from "../../helpers/panes";
 
 // The fake reports the reset only on a usage_update's meta, like claude-agent-acp.
 const rateLimitedTurn = (resetsAt: number) => ({
@@ -135,6 +138,152 @@ test("a removed plan and /clear drop the PlanStrip and the sidebar PlanProgressM
   // The composer's slash menu would take the Enter.
   expect((await postPrompt(serve.baseUrl, sessionId, "/clear")).status).toBe(202);
   await expectNoPlan();
+});
+
+test("a resumed background child replaces its report in the card and Background pane after reload", async ({
+  page,
+  spawnServe,
+}) => {
+  const child = "resumed-background-child";
+  const launch = "background-delegation";
+  const description = "Investigate the background result";
+  const firstReport = "The initial investigation found one candidate.";
+  const latestReport = "The resumed investigation confirmed the final candidate.";
+  const childState = (state: "running" | "idle") => ({
+    sessionUpdate: "subagent_update",
+    sessionId: child,
+    title: "Explore",
+    description,
+    state: state === "idle" ? { state, stopReason: "end_turn" } : { state },
+    capabilities: { cancel: {} },
+  });
+  const childAnswer = (messageId: string, text: string) => ({
+    sessionUpdate: "child_update",
+    sessionId: child,
+    update: { ...chunk(text), messageId },
+  });
+  const { serve, sessionId } = await startAcpSession(spawnServe, {
+    title: "resumed-background-report",
+    tool: "claude",
+    fakeAcpScript: script(
+      endTurn(
+        childState("running"),
+        {
+          sessionUpdate: "session_message",
+          messageId: launch,
+          senderSessionId: "$root",
+          recipientSessionId: child,
+          recipientMessageId: launch,
+          content: [{ type: "text", text: "Investigate the candidate in the background." }],
+        },
+        {
+          sessionUpdate: "session_message",
+          messageId: `${launch}:reply`,
+          senderSessionId: child,
+          recipientSessionId: "$root",
+          content: [
+            { type: "text", text: "Async agent launched successfully. (internal metadata) agentId: report-child" },
+          ],
+        },
+        childAnswer("first-answer", firstReport),
+        childState("idle"),
+        chunk("The initial background investigation is complete."),
+      ),
+      endTurn(
+        childState("running"),
+        HOLD,
+        // No tool calls or hand-back message: an addressed text-only answer must replace the old completion.
+        childAnswer("second-answer", latestReport),
+        childState("idle"),
+        chunk("The resumed background investigation is complete."),
+      ),
+    ),
+  });
+  type Completion = {
+    tool_call_id: string;
+    content: string;
+    completed_at: string;
+    subagent_report_id?: string;
+  };
+  type Roster = { session_id: string; state: string; report_id?: string };
+  type Frame = { event?: { ToolCallCompleted?: Completion; SubagentUpdated?: { subagent: Roster } } };
+  const completions = async () =>
+    ((await replayFrames(serve.baseUrl, sessionId)) as Frame[]).flatMap(({ event }) =>
+      event?.ToolCallCompleted?.tool_call_id === launch ? [event.ToolCallCompleted] : [],
+    );
+  const roster = async () =>
+    ((await replayFrames(serve.baseUrl, sessionId)) as Frame[])
+      .flatMap(({ event }) =>
+        event?.SubagentUpdated?.subagent.session_id === child ? [event.SubagentUpdated.subagent] : [],
+      )
+      .at(-1);
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await openStructuredView(page, serve, sessionId, "Start the background investigation");
+  const card = page.getByTestId("structured-view-root").locator(`[data-tool-id="${launch}"]`);
+  const pane = page.locator('section[data-pane-dock="right"]').filter({ has: page.getByTestId("pane-tab-agents") });
+  const paneDetail = pane.getByTestId("subagent-detail");
+  const expandCard = async () => {
+    const toggle = card.locator("button[aria-controls]").first();
+    await expect(toggle).toBeVisible();
+    if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
+  };
+  const expectReport = async (text: string) => {
+    await expect(card.getByRole("status")).toHaveText(`${description} done`, { timeout: 15_000 });
+    await expandCard();
+    for (const detail of [card, paneDetail]) {
+      await expect(detail.getByRole("button", { name: "Copy report", exact: true })).toBeVisible();
+      await expect(detail).toContainText(text);
+    }
+  };
+  const openBackgroundDetail = async () => {
+    await openReviewPane(page, "agents");
+    await page.getByTestId("pane-tab-agents").click();
+    if ((await paneDetail.count()) === 0) {
+      await pane.getByRole("button", { name: new RegExp(description) }).click();
+    }
+  };
+  await expect(card).toContainText(firstReport, { timeout: 15_000 });
+  await openBackgroundDetail();
+  await expectReport(firstReport);
+  const [first] = await completions();
+  expect(first).toMatchObject({ content: firstReport, subagent_report_id: expect.any(String) });
+  expect(await roster()).toMatchObject({ state: "idle", report_id: first.subagent_report_id });
+
+  const box = idleComposer(page);
+  await expect(box).toBeEditable();
+  await box.fill("Resume the same child and finish its investigation");
+  await box.press("Enter");
+  // Hold the answer until both live surfaces have consumed the resumed state, not an arbitrary delay.
+  for (const detail of [card, paneDetail]) {
+    await expect(detail.getByRole("status")).toHaveText(`${description} running`, { timeout: 15_000 });
+  }
+  expect(await roster()).not.toHaveProperty("report_id");
+  releaseTurn(serve);
+  await expectReport(latestReport);
+  for (const detail of [card, paneDetail]) await expect(detail).not.toContainText(firstReport);
+  await expect
+    .poll(async () => (await completions()).map((entry) => entry.content))
+    .toEqual([firstReport, latestReport]);
+  const completed = await completions();
+  const latest = completed[1];
+  expect(latest).toMatchObject({ content: latestReport, subagent_report_id: expect.any(String) });
+  expect(latest.subagent_report_id).not.toBe(first.subagent_report_id);
+  expect(latest.completed_at).toEqual(expect.any(String));
+  expect(Number.isFinite(Date.parse(latest.completed_at))).toBe(true);
+  expect(await roster()).toMatchObject({ state: "idle", report_id: latest.subagent_report_id });
+
+  // A full document reload discards the live React/store state and rebuilds both surfaces from the daemon.
+  await page.reload();
+  await expect(card).toBeVisible({ timeout: 15_000 });
+  await openBackgroundDetail();
+  await expectReport(latestReport);
+  for (const detail of [card, paneDetail]) await expect(detail).not.toContainText(firstReport);
+  // Completion provenance and the latest finish time survive replay, without ordering reports by timestamps.
+  expect(await completions()).toEqual(completed);
+  expect(await roster()).toMatchObject({ state: "idle", report_id: latest.subagent_report_id });
+  const capture = test.info().outputPath("resumed-background-report.png");
+  await page.screenshot({ path: capture, fullPage: true, animations: "disabled" });
+  await test.info().attach("resumed-background-report", { path: capture, contentType: "image/png" });
 });
 
 test("request refusal preserves the real Native owner, retained diagnostic, and explicit retry", async ({

@@ -395,6 +395,51 @@ describe("subagents", () => {
     });
   });
 
+  it("replaces a background completion in place through the transcript and tool result", () => {
+    const complete: TranscriptRow = {
+      id: "done-task-1",
+      group_id: "tool-task-1",
+      kind: "tool_complete",
+      at: AT,
+      text: "first report",
+      tool_call_id: "task-1",
+      subagent_report_id: "first-completion",
+    };
+    let state = { ...emptyAcpState(), activity: [task(), transcriptRowToActivity(complete, "s")] };
+    const resumed: TranscriptRow = {
+      ...complete,
+      text: "second report",
+      at: "2026-05-12T00:04:00.123456Z",
+      subagent_report_id: "second-completion",
+    };
+    const patch = transcriptDeltaAction({ Patch: { id: complete.id, row: resumed } }, "s");
+    expect(patch).not.toBeNull();
+    state = reducer(state, patch!);
+    expect(state.activity.filter((r) => r.kind === "tool_complete")).toEqual([
+      expect.objectContaining({ text: "second report", subagentReportId: "second-completion", at: resumed.at }),
+    ]);
+    const [part] = toolParts(state.activity);
+    expect(part!.result).toMatchObject({
+      content: "second report",
+      endedAt: resumed.at,
+      subagentReportId: "second-completion",
+    });
+  });
+
+  it("carries completion identity through ordinary and grouped child results", () => {
+    const done = (id: string) =>
+      row(`done-${id}`, "tool_complete", "report", {
+        toolCallId: id,
+        subagentReportId: `completion-${id}`,
+      });
+    const [top] = toolParts([toolStart("t1"), done("t1")]);
+    expect(top!.result).toMatchObject({ subagentReportId: "completion-t1" });
+    const [group] = toolParts([toolStart("a"), toolStart("b"), toolStart("c"), done("b")]);
+    expect(payload(group!).children[1].result).toMatchObject({ subagentReportId: "completion-b" });
+    const [sub] = toolParts([task(), child("ch-1", "task-1"), done("ch-1")]);
+    expect(payload(sub!).children[0].result).toMatchObject({ subagentReportId: "completion-ch-1" });
+  });
+
   it("threads stopped onto top-level results and through subagent payloads", () => {
     const stopped = (id: string) => row(`stopped-${id}-9`, "tool_stopped", "", { toolCallId: id });
     const [top] = toolParts([toolStart("t1"), stopped("t1")]);

@@ -144,6 +144,106 @@ describe("fromInline resumed background child", () => {
     expect(record.error).toBe("boom");
   });
 
+  it("uses the second text-only completion and its finish time from a cold roster", () => {
+    const current: ActivityRow = {
+      ...first,
+      text: "second report",
+      at: "2026-01-01T00:04:00.123456Z",
+      subagentReportId: "current-completion",
+    };
+    const record = fromInline(
+      launch,
+      current,
+      [],
+      roster({
+        state: "idle",
+        stop_reason: "end_turn",
+        runs: 2,
+        report_id: "current-completion",
+      }),
+    );
+    expect(record.status).toBe("done");
+    expect(record.report).toBe("second report");
+    expect(record.endedAt).toBe(current.at);
+    expect(record.earlierReport).toBeUndefined();
+  });
+
+  it.each([undefined, "earlier-completion"])("does not accept an older result with marker %s", (subagentReportId) => {
+    const record = fromInline(
+      launch,
+      { ...first, subagentReportId },
+      [],
+      roster({
+        state: "idle",
+        stop_reason: "end_turn",
+        report_id: "current-completion",
+      }),
+    );
+    expect(record.report).toBe("");
+    expect(record.earlierReport).toBe("first report");
+    expect(record.endedAt).toBeUndefined();
+  });
+
+  it("keeps cancellation without a completion marker from restoring an earlier report", () => {
+    const record = fromInline(
+      launch,
+      { ...first, subagentReportId: "earlier-completion" },
+      [],
+      roster({
+        state: "idle",
+        stop_reason: "cancelled",
+        runs: 2,
+        report_id: null,
+      }),
+    );
+    expect(record.status).toBe("stopped");
+    expect(record.report).toBe("");
+    expect(record.earlierReport).toBe("first report");
+    expect(record.endedAt).toBeUndefined();
+  });
+
+  it("accepts a current resumed error and its finish time", () => {
+    const current: ActivityRow = {
+      ...first,
+      kind: "tool_error",
+      text: "resumed error",
+      at: "2026-01-01T00:04:00Z",
+      subagentReportId: "current-error",
+    };
+    const record = fromInline(
+      launch,
+      current,
+      [],
+      roster({
+        state: "idle",
+        stop_reason: "error",
+        error: "roster error",
+        runs: 2,
+        report_id: "current-error",
+      }),
+    );
+    expect(record.status).toBe("failed");
+    expect(record.error).toBe("resumed error");
+    expect(record.endedAt).toBe(current.at);
+    expect(record.earlierReport).toBeUndefined();
+  });
+
+  it.each(["running", "requires_action"] as const)("keeps even a matching older report stale while %s", (state) => {
+    const record = fromInline(
+      launch,
+      { ...first, subagentReportId: "earlier-completion" },
+      [],
+      roster({
+        state,
+        report_id: "earlier-completion",
+      }),
+    );
+    expect(record.status).toBe(state === "running" ? "running" : "waiting");
+    expect(record.report).toBe("");
+    expect(record.earlierReport).toBe("first report");
+    expect(record.endedAt).toBeUndefined();
+  });
+
   it("still follows a running roster when the launch call was stopped", () => {
     const stopped: ActivityRow = { id: "s", kind: "tool_stopped", text: "", at: "2026-01-01T00:01:00Z" };
     const record = fromInline(launch, stopped, [], roster());

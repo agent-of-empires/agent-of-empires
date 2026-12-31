@@ -5,6 +5,8 @@
 // Each session/prompt consumes one turn; afterwards prompts get a default one-chunk turn. Pseudo
 // updates: wait_for_release (waits for `<script>.release`), wait_ms, permission_request and
 // elicitation_request (real client requests; waitForResponse:false leaves them pending).
+// child_update forwards its `update` to its `sessionId`; other updates target the generated root.
+// A session_message's senderSessionId/recipientSessionId may use "$root" for that generated id.
 // `_meta.aoe` primitives go on an update's own `_meta`. `proxy: {handles}` makes initialize send a
 // proxy hello; list every primitive the script emits, as core reads those instead of the agent's own data.
 
@@ -363,7 +365,18 @@ async function emitSessionUpdates(sessionId, updates) {
       if (u.waitForResponse !== false) await response;
       continue;
     }
-    sendNotification("session/update", { sessionId, update: u });
+    let update = u.sessionUpdate === "child_update" ? u.update : u;
+    if (update.sessionUpdate === "session_message") {
+      update = {
+        ...update,
+        senderSessionId: update.senderSessionId === "$root" ? sessionId : update.senderSessionId,
+        recipientSessionId: update.recipientSessionId === "$root" ? sessionId : update.recipientSessionId,
+      };
+    }
+    sendNotification("session/update", {
+      sessionId: u.sessionUpdate === "child_update" ? u.sessionId : sessionId,
+      update,
+    });
     // A 1ms tick lost first chunks under CI contention.
     await new Promise((resolve) => setTimeout(resolve, 5));
   }

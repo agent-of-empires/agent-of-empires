@@ -510,6 +510,7 @@ mod tests {
             completed_at: at(200),
             async_subagent: false,
             output_redacted: false,
+            subagent_report_id: None,
         }
     }
 

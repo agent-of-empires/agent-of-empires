@@ -47,7 +47,7 @@ export interface SubagentRecord {
   /** Name of the newest call, which `tools` may not reach. */
   lastTool: string | null;
   report: string;
-  /** Set once a resumed child ran again: its first report ("" if it had none), kept apart because it is not the final one. */
+  /** A superseded report ("" if it had none), kept apart because it is not the current final one. */
   earlierReport?: string;
   /** Latest assistant note while running; not the final report. */
   latestNote: string | null;
@@ -154,11 +154,12 @@ function backgroundTool(t: BackgroundAgentTool, i: number, ended: boolean): Acti
 /** The later of two ISO times, ignoring a missing one. */
 const latest = (a?: string, b?: string) => (a && b ? (a > b ? a : b) : (a ?? b));
 
-/** A background child's launch result is stale once the child runs again: it is active now, or idle
- *  after a later run (the daemon's run count, or a child call past the result). */
+/** Active children have no final report. An idle child's completion identity selects its current
+ *  result; older servers fall back to the run count or a child call past the result. */
 function resultSuperseded(result: ActivityRow, children: ToolCardProps[], roster: RosterEntry): boolean {
   if (roster.state === "running" || roster.state === "requires_action") return true;
   if (roster.state !== "idle") return false;
+  if (roster.report_id != null) return result.subagentReportId !== roster.report_id;
   const end = result.at ? Date.parse(result.at) : NaN;
   return (roster.runs ?? 1) > 1 || children.some((c) => Date.parse(c.tool.started_at) > end);
 }
@@ -230,7 +231,7 @@ export function launchFromRows(
       else if (child) child.result = row;
     }
   }
-  return tool || children.size ? { tool, result, children: [...children.values()] } : undefined;
+  return tool || result || children.size ? { tool, result, children: [...children.values()] } : undefined;
 }
 
 /** A tailed background agent. Its tools carry no inline card. */
