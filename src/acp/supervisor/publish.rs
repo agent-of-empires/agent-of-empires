@@ -30,6 +30,8 @@ pub struct UserPrompt<'a> {
     pub origin: crate::daemon::PromptOrigin,
     pub origin_plugin: Option<String>,
     pub origin_session: Option<String>,
+    /// Who a prompt AoE sends itself acts for.
+    pub continued_sender: Option<crate::session::PendingTurnSender>,
     /// The execution a caller already cut the turn with; `None` looks it up.
     pub classified_as: Option<crate::acp::agent_profiles::Execution>,
 }
@@ -644,6 +646,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             origin,
             origin_plugin,
             origin_session,
+            continued_sender,
             classified_as,
         } = prompt;
         // Before any await or store, so an idle stop cannot claim the worker in between.
@@ -675,14 +678,11 @@ impl<S: BroadcastSink> Supervisor<S> {
             origin_session,
             origin,
         };
+        let mut data = AcpEventData::from_host(event);
+        data.metadata.continued_sender = continued_sender;
         let Some((seq, persisted)) = self
             .sink
-            .queue_prompt(
-                session_id,
-                Arc::clone(&self.next_seqs),
-                attachments,
-                AcpEventData::from_host(event),
-            )
+            .queue_prompt(session_id, Arc::clone(&self.next_seqs), attachments, data)
             .wait()
         else {
             return unrecorded;

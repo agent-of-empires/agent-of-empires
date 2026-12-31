@@ -15,66 +15,15 @@ pub struct InterruptedPrompt {
     pub sender: Option<crate::session::PendingTurnSender>,
 }
 
-/// The input a limit interrupted. A continuation is recorded as AoE's, so its sender is
-/// the one of the prompt it repeats, or unknown when that prompt is gone. AoE's text for an
-/// agent's own turn can equal an older prompt, so only the turn the limit stopped counts.
-fn interrupted_prompt(
+/// The recorded input at `seq` and who sent it: for a prompt AoE sent itself, who it acts for.
+fn recorded_prompt(
     conn: &Connection,
     session_id: &str,
     seq: u64,
 ) -> Result<ControlKnowledge<Option<InterruptedPrompt>>> {
-    let Some((mut prompt, mut continues)) = sent_prompt(control_event(conn, session_id, seq)?)?
-    else {
-        return Ok(ControlKnowledge::Indeterminate);
-    };
-    let mut before = i64::try_from(seq)?;
-    while continues {
-        let earlier: Option<i64> = conn
-            .query_row(
-                "SELECT seq FROM acp_events WHERE session_id=?1 AND seq<?2
-                 AND discriminant IN ('UserPromptSent','UserDiffCommentsPrompt')
-                 ORDER BY seq DESC LIMIT 1",
-                params![session_id, before],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(earlier) = earlier else { break };
-        // Restarting a parked worker stops it again without a new quota report.
-        let only_limited: bool = conn.query_row(
-            "SELECT COALESCE(MIN(reason IN ('rate_limited', ?4)), 0)
-                 AND COALESCE(MAX(quota) < MIN(stop), 1)
-             FROM (SELECT json_extract(event_json, '$.Stopped.reason') AS reason,
-                          IIF(discriminant='Stopped', seq, NULL) AS stop,
-                          IIF(discriminant='RateLimit', seq, NULL) AS quota
-                   FROM acp_events WHERE session_id=?1 AND seq>?2 AND seq<?3
-                     AND discriminant IN ('Stopped','RateLimit'))",
-            params![
-                session_id,
-                earlier,
-                before,
-                crate::acp::state::RATE_LIMIT_EXHAUSTED_RETRIES_REASON
-            ],
-            |row| row.get(0),
-        )?;
-        if !only_limited {
-            break;
-        }
-        before = earlier;
-        match sent_prompt(control_event(conn, session_id, u64::try_from(earlier)?)?)? {
-            Some((sent, again)) if sent.text == prompt.text => {
-                (prompt.sender, continues) = (sent.sender, again);
-            }
-            _ => break,
-        }
-    }
-    Ok(ControlKnowledge::Known(Some(prompt)))
-}
-
-/// A recorded input, and whether AoE sent it without naming a sender.
-fn sent_prompt(event: Option<Event>) -> Result<Option<(InterruptedPrompt, bool)>> {
     use crate::daemon::PromptOrigin;
     use crate::session::PendingTurnSender;
-    Ok(match event {
+    let (text, attachments, sender) = match control_event(conn, session_id, seq)? {
         Some(Event::UserPromptSent {
             text,
             attachments,
@@ -90,29 +39,39 @@ fn sent_prompt(event: Option<Event>) -> Result<Option<(InterruptedPrompt, bool)>
                 (None, None, PromptOrigin::Dashboard | PromptOrigin::Tui | PromptOrigin::Cli) => {
                     Some(PendingTurnSender::User)
                 }
+                (None, None, PromptOrigin::Aoe) => continued_sender(conn, session_id, seq)?,
                 _ => None,
             };
-            let continues = sender.is_none() && origin == PromptOrigin::Aoe;
-            let prompt = InterruptedPrompt {
-                text,
-                attachments,
-                sender,
-            };
-            Some((prompt, continues))
+            (text, attachments, sender)
         }
         Some(Event::UserDiffCommentsPrompt {
             assembled_markdown, ..
-        }) => Some((
-            InterruptedPrompt {
-                text: assembled_markdown,
-                attachments: Vec::new(),
-                sender: Some(PendingTurnSender::User),
-            },
-            false,
-        )),
-        None => None,
+        }) => (
+            assembled_markdown,
+            Vec::new(),
+            Some(PendingTurnSender::User),
+        ),
+        None => return Ok(ControlKnowledge::Indeterminate),
         _ => anyhow::bail!("interrupted prompt anchor does not identify an input"),
-    })
+    };
+    Ok(ControlKnowledge::Known(Some(InterruptedPrompt {
+        text,
+        attachments,
+        sender,
+    })))
+}
+
+fn continued_sender(
+    conn: &Connection,
+    session_id: &str,
+    seq: u64,
+) -> Result<Option<crate::session::PendingTurnSender>> {
+    let (scope, qualification): (i64, Option<String>) = conn.query_row(
+        "SELECT scope, qualification_json FROM acp_events WHERE session_id=?1 AND seq=?2",
+        params![session_id, i64::try_from(seq)?],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(EventMetadata::decode_private(scope, qualification.as_deref())?.continued_sender)
 }
 
 pub const LEGACY_REPLAY_SKIPPED_NOTICE: &str = "legacy-quota-replay-skipped";
@@ -314,10 +273,42 @@ impl EventStore {
     ) -> Result<ControlKnowledge<Option<InterruptedPrompt>>> {
         self.with_control_snapshot(session_id, |conn, cursor| {
             match cursor.projection.interrupted_prompt {
-                ControlKnowledge::Known(Some(seq)) => interrupted_prompt(conn, session_id, seq),
+                ControlKnowledge::Known(Some(seq)) => recorded_prompt(conn, session_id, seq),
                 ControlKnowledge::Known(None) => Ok(ControlKnowledge::Known(None)),
                 ControlKnowledge::Indeterminate => Ok(ControlKnowledge::Indeterminate),
             }
+        })
+    }
+
+    /// Who the turn that armed the session's latest monitor acts for: a person only when nobody
+    /// else sent a prompt into it, `None` when no prompt since the last stop accounts for it.
+    pub fn monitor_sender(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::session::PendingTurnSender>> {
+        self.with_control_snapshot(session_id, |conn, _| {
+            let mut prompts = conn.prepare(
+                "WITH armed AS (SELECT MAX(seq) AS seq FROM acp_events
+                                WHERE session_id=?1 AND discriminant='MonitorArmed')
+                 SELECT seq FROM acp_events
+                 WHERE session_id=?1 AND seq<(SELECT seq FROM armed)
+                   AND discriminant IN ('UserPromptSent', 'UserDiffCommentsPrompt')
+                   AND seq>COALESCE((SELECT MAX(seq) FROM acp_events
+                                     WHERE session_id=?1 AND discriminant='Stopped'
+                                       AND seq<(SELECT seq FROM armed)), -1)
+                 ORDER BY seq",
+            )?;
+            let mut sender = None;
+            for seq in prompts.query_map(params![session_id], |row| row.get::<_, i64>(0))? {
+                sender = match recorded_prompt(conn, session_id, u64::try_from(seq?)?)? {
+                    ControlKnowledge::Known(Some(prompt)) => prompt.sender,
+                    _ => None,
+                };
+                if sender != Some(crate::session::PendingTurnSender::User) {
+                    break;
+                }
+            }
+            Ok(sender)
         })
     }
 
@@ -406,7 +397,7 @@ impl EventStore {
                 return Ok(Known((None, false)));
             }
             let prompt = match prompt_seq {
-                Some(seq) => match interrupted_prompt(conn, session_id, seq)? {
+                Some(seq) => match recorded_prompt(conn, session_id, seq)? {
                     Known(prompt) => prompt,
                     Indeterminate => return Ok(Indeterminate),
                 },
@@ -889,56 +880,6 @@ mod tests {
                 store.rate_limit_interrupted_agent_turn("s").unwrap(),
                 Known(false)
             );
-        }
-    }
-
-    #[test]
-    fn a_twice_limited_prompt_keeps_its_first_sender() {
-        use crate::daemon::PromptOrigin::{Aoe, Dashboard, Plugin, Unknown};
-        use crate::session::PendingTurnSender;
-        let sent = |text: &str, from| Event::UserPromptSent {
-            merged_prompt_ids: Vec::new(),
-            prompt_id: None,
-            text: text.into(),
-            attachments: Vec::new(),
-            synthesized: from == Aoe,
-            origin_plugin: None,
-            origin_session: None,
-            origin: from,
-        };
-        let limited = || vec![rate_limit_event(60), stopped("rate_limited")];
-        let twice = || [limited(), vec![Event::ThinkingStarted], limited()].concat();
-        let restarted = || [limited(), vec![stopped("rate_limited")]].concat();
-        let own_turn = || [vec![stopped("prompt_complete")], limited()].concat();
-        let user = Some(PendingTurnSender::User);
-        for (first, ending, second, expected) in [
-            (("go", Dashboard), limited(), ("go", Aoe), user.clone()),
-            (("go", Dashboard), restarted(), ("go", Aoe), user),
-            // The limit stopped the agent's own turn, not the prompt's.
-            (("go", Dashboard), own_turn(), ("go", Aoe), None),
-            (("go", Dashboard), twice(), ("go", Aoe), None),
-            (
-                ("go", Plugin),
-                limited(),
-                ("go", Aoe),
-                Some(PendingTurnSender::Plugin),
-            ),
-            (("go", Unknown), limited(), ("go", Aoe), None),
-            (("other", Dashboard), limited(), ("go", Aoe), None),
-            (("go", Dashboard), limited(), ("go", Unknown), None),
-        ] {
-            let (_tmp, store) = open_store(0);
-            let case = format!("{first:?}, {ending:?}, {second:?}");
-            let events = [(first, ending), (second, limited()), (second, limited())]
-                .into_iter()
-                .flat_map(|((text, from), ending)| {
-                    [vec![sent(text, from), Event::ThinkingStarted], ending].concat()
-                });
-            record_projection(&store, "s", 1, events);
-            let Known(Some(got)) = store.rate_limited_turn_prompt("s").unwrap() else {
-                panic!("{case}: no interrupted prompt");
-            };
-            assert_eq!(got.sender, expected, "{case}");
         }
     }
 

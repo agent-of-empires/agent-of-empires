@@ -1004,6 +1004,7 @@ struct SendTurnContext<'a> {
     scheduled_prompt_id: Option<&'a str>,
     pending_initial_key: Option<&'a str>,
     reclassify_plugin_turn: bool,
+    continued_sender: Option<crate::session::PendingTurnSender>,
 }
 
 impl SessionService {
@@ -2251,6 +2252,7 @@ impl SessionService {
             scheduled_prompt_id,
             pending_initial_key,
             reclassify_plugin_turn,
+            continued_sender,
         } = context;
         let SendTurnRequest {
             resume_authority,
@@ -2761,6 +2763,7 @@ impl SessionService {
                     origin_plugin: caller.message_origin().map(str::to_string),
                     origin_session: origin_session
                         .or_else(|| caller.origin_session().map(str::to_string)),
+                    continued_sender,
                     classified_as: Some(execution),
                 },
             )
@@ -3464,6 +3467,7 @@ impl SessionService {
             synthesized,
             origin,
             origin_session,
+            sender,
             ..
         } = turn;
         // Reload the attachment blobs so a rate-limit resume continuation replays the
@@ -3524,6 +3528,7 @@ impl SessionService {
                 SendTurnContext {
                     pending_initial_key: Some(&turn_key),
                     reclassify_plugin_turn: true,
+                    continued_sender: sender,
                     ..Default::default()
                 },
             )
@@ -3605,12 +3610,7 @@ impl SessionService {
         true
     }
 
-    /// Queue `text` (with its `attachments` refs) as the session's next turn,
-    /// reusing the pending-initial-turn drain so the turn is delivered once the
-    /// (resumed) worker is live. No-op when a turn is already queued (never
-    /// clobber a create/plugin turn) or the session is gone. Persists so a
-    /// daemon restart mid-resume still re-delivers. Used to continue a
-    /// rate-limit-interrupted turn on resume (#3028).
+    #[cfg(test)]
     pub(crate) async fn set_pending_initial_turn(
         self: &Arc<Self>,
         id: &str,
@@ -3622,6 +3622,12 @@ impl SessionService {
             .await;
     }
 
+    /// Queue `text` (with its `attachments` refs) as the session's next turn,
+    /// reusing the pending-initial-turn drain so the turn is delivered once the
+    /// (resumed) worker is live. No-op when a turn is already queued (never
+    /// clobber a create/plugin turn) or the session is gone. Persists so a
+    /// daemon restart mid-resume still re-delivers. Used to continue a
+    /// rate-limit-interrupted turn on resume (#3028).
     pub(crate) async fn set_pending_initial_turn_with_sender(
         self: &Arc<Self>,
         id: &str,
@@ -12664,6 +12670,7 @@ ready_markers = ["ask anything"]
     #[tokio::test]
     #[serial_test::serial]
     async fn user_rate_limit_continuation_runs_on_plugin_session_without_unattended() {
+        use crate::acp::event_store::test_support::record_projection;
         use crate::acp::state::{Event, RateLimitInfo};
         use crate::daemon::PromptOrigin;
         let _home = crate::session::test_support::isolate_app_dir();
@@ -12685,8 +12692,8 @@ ready_markers = ["ask anything"]
                 .test_insert_native_worker_cmd_recording(&state.instances.read().await[0])
                 .await;
             let _live = save_agent_record(id, "claude", true);
-            let prompt = Event::UserPromptSent {
-                text: "keep going".into(),
+            let prompt = |text: &str, origin| Event::UserPromptSent {
+                text: text.into(),
                 attachments: vec![],
                 prompt_id: None,
                 merged_prompt_ids: vec![],
@@ -12695,59 +12702,68 @@ ready_markers = ["ask anything"]
                 origin_session: None,
                 origin,
             };
-            let rl = Event::RateLimit {
-                info: RateLimitInfo {
+            let limited = || {
+                let info = RateLimitInfo {
                     status: "limited".into(),
                     resets_at: Some(
                         crate::time::Timestamp::now() + crate::time::Duration::seconds(60),
                     ),
                     kind: "rate_limit".into(),
-                },
+                };
+                let reason = "rate_limited".into();
+                let initiator = None;
+                [
+                    Event::RateLimit { info },
+                    Event::Stopped { reason, initiator },
+                ]
             };
-            let stop = Event::Stopped {
-                reason: "rate_limited".into(),
-                initiator: None,
-            };
-            crate::acp::event_store::test_support::record_projection(
-                &state.acp_event_store,
-                id,
-                1,
-                [prompt, Event::ThinkingStarted, rl, stop],
-            );
-            let sub = state.session_service.prompt_submission(id).await;
-            let outcome =
+            let store = &state.acp_event_store;
+            let first = [prompt("keep going", origin), Event::ThinkingStarted];
+            record_projection(store, id, 1, first.into_iter().chain(limited()));
+            // The continuation is limited again, after a prompt someone steered into it.
+            let mut park_seq = 3;
+            for again in [false, true] {
+                if again && !expect_delivered {
+                    break;
+                }
+                if again {
+                    let seq = store.highest_seq(id).unwrap() + 1;
+                    let steered = prompt("also this", PromptOrigin::Dashboard);
+                    let events = [Event::ThinkingStarted, steered]
+                        .into_iter()
+                        .chain(limited());
+                    record_projection(store, id, seq, events);
+                    park_seq = seq + 2;
+                    cmds.lock().unwrap().clear();
+                }
+                state
+                    .acp_supervisor
+                    .hydrate_seqs([(id.to_owned(), store.highest_seq(id).unwrap())]);
+                let sub = state.session_service.prompt_submission(id).await;
                 crate::server::acp_reconciler::install_rate_limit_continuation(&state, id, &sub)
                     .await
+                    .map(drop)
                     .unwrap();
-            assert!(
-                matches!(
-                    outcome,
-                    crate::server::acp_reconciler::ContinuationOutcome::Installed
-                ),
-                "{id}"
-            );
-            let release = crate::server::acp_reconciler::QuotaDelivery::new(3);
-            state
-                .session_service
-                .drain_pending_initial_turn_with_submission(id, &sub, Some(&release))
-                .await;
-            state.acp_supervisor.test_flush_worker_commands(id).await;
-            let pending = state.instances.read().await[0].pending_initial_turn.clone();
-            assert_eq!(
-                pending.is_none(),
-                expect_delivered,
-                "{id}: pending={pending:?}"
-            );
-            assert_eq!(
-                pending.as_ref().and_then(|t| t.error_code.as_deref()),
-                (!expect_delivered).then_some(MODE_NOT_APPLIED),
-                "{id}"
-            );
-            assert_eq!(
-                cmds.lock().unwrap().contains(&"prompt"),
-                expect_delivered,
-                "{id}"
-            );
+                let pending = state.instances.read().await[0].pending_initial_turn.clone();
+                assert_eq!(pending.unwrap().text, "keep going", "{id}");
+                let release = crate::server::acp_reconciler::QuotaDelivery::new(park_seq);
+                state
+                    .session_service
+                    .drain_pending_initial_turn_with_submission(id, &sub, Some(&release))
+                    .await;
+                state.acp_supervisor.test_flush_worker_commands(id).await;
+                let pending = state.instances.read().await[0].pending_initial_turn.clone();
+                assert_eq!(
+                    pending.map(|turn| turn.error_code),
+                    (!expect_delivered).then_some(Some(MODE_NOT_APPLIED.into())),
+                    "{id}, again: {again}"
+                );
+                assert_eq!(
+                    cmds.lock().unwrap().contains(&"prompt"),
+                    expect_delivered,
+                    "{id}, again: {again}"
+                );
+            }
             crate::process::worker_registry::delete(id).ok();
         }
     }

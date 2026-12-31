@@ -4009,6 +4009,13 @@ exit 1
                 .await;
             deps.session_service.drain_queued_prompts_once(id).await;
             state.acp_supervisor.test_flush_worker_commands(id).await;
+            // Both were delivered, but only the message reached the agent as text.
+            let delivered = state.acp_event_store.replay_from(id, 0).unwrap();
+            assert!(
+                delivered.iter().any(|row| matches!(row.event.as_ref(),
+                    crate::acp::Event::UserPromptSent { text, .. } if text == "/wipe")),
+                "{id}"
+            );
             assert_eq!(
                 cmds.lock().unwrap().contains(&"prompt"),
                 sent_as_text,

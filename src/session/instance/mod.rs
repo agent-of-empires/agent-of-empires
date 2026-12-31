@@ -991,7 +991,7 @@ pub struct Instance {
     /// either the initial prompt from session create (#2897), or a
     /// rate-limit resume continuation replaying an interrupted prompt
     /// (#3028). Written in the same `Storage::update` that creates the row
-    /// (create case) or by `SessionService::set_pending_initial_turn`
+    /// (create case) or by `SessionService::set_pending_initial_turn_with_sender`
     /// (continuation case), so the write and its first turn are accepted
     /// atomically; the session service drains it once the ACP worker is live
     /// (create fast path, and the reconciler tick after a crash or restart)
