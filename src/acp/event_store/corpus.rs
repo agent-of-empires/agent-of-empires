@@ -71,6 +71,7 @@ variant_names!(
     PromptRejected,
     PromptHandoffFailed,
     AcpSessionAssigned,
+    AcpConnectionUnavailable,
     SessionContextReset,
     WakeupScheduled,
     MonitorArmed,

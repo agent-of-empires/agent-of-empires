@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import { fetchSpeech, sendSpeechFixes, type SpeechStatus, type SpeechText } from "../lib/api";
 import { dictate, fixesIn, NOTHING_DICTATED } from "../lib/speechFixes";
 import { microphoneInUse, NoSound, startRecorder, type Recorder } from "../lib/speechRecorder";
@@ -41,10 +41,10 @@ export function useDictation(
   const [phase, setPhase] = useState<keyof typeof STATUS>("idle");
   // The phase as of now, for callbacks that outlive the render they came from.
   const now = useRef<keyof typeof STATUS>("idle");
-  const enter = (next: keyof typeof STATUS) => {
+  const enter = useCallback((next: keyof typeof STATUS) => {
     now.current = next;
     setPhase(next);
-  };
+  }, []);
   /** `anew`: there is no sound to send again, so Try again records. */
   const [problem, setProblem] = useState<{ text: string; retry: boolean; anew?: boolean } | null>(null);
   // Unknown counts as set up, so the first tap records at once; the Daemon's refusal then opens the form.
@@ -109,7 +109,7 @@ export function useDictation(
     unheard.current = false;
   };
   /** Drops the recording, its final text and Try again: a cancelled recording cannot be finished. */
-  const drop = () => {
+  const drop = useCallback(() => {
     attempt.current = null;
     opening.current?.abort();
     recorder.current?.cancel();
@@ -117,14 +117,14 @@ export function useDictation(
     dictated.current = NOTHING_DICTATED;
     setProblem(null);
     enter("idle");
-  };
+  }, [enter]);
+  const lookAgain = useEffectEvent(() => void look());
   useEffect(() => {
     if (!enabled) return;
-    void look();
+    lookAgain();
     return drop;
-  }, [enabled]);
+  }, [enabled, drop]);
   // Speech may have been set up elsewhere meanwhile: in another tab, or in the phone app's own settings.
-  const lookAgain = useEffectEvent(() => void look());
   useEffect(() => {
     if (!enabled || configured) return;
     const again = () => lookAgain();
@@ -132,7 +132,7 @@ export function useDictation(
     return () => window.removeEventListener("focus", again);
   }, [enabled, configured]);
   // `scope` names the text being written into; another one drops the recording.
-  useEffect(() => drop, [scope]);
+  useEffect(() => drop, [scope, drop]);
 
   const anchor = () => {
     const { text, start, end } = box.read();

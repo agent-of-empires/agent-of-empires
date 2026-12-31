@@ -60,6 +60,7 @@ export const ACP_EVENT_TAGS: Record<AcpEventTag, true> = {
   PromptRejected: true,
   PromptHandoffFailed: true,
   AcpSessionAssigned: true,
+  AcpConnectionUnavailable: true,
   SessionContextReset: true,
   WakeupScheduled: true,
   MonitorArmed: true,

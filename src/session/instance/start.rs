@@ -1098,7 +1098,7 @@ impl Instance {
             }
             if let Some((_, transactions)) = prepared.sandbox_context_reset.as_ref() {
                 crate::migrations::v033_isolate_sandbox_content::acknowledge_context_reset(
-                    profile,
+                    storage.storage(),
                     &self.id,
                     crate::migrations::v033_isolate_sandbox_content::NativeContextView::Terminal,
                     self.lifecycle_generation,
@@ -1440,16 +1440,13 @@ impl Instance {
             let _ = published;
         }
 
-        self.launched_startup_turns = self
-            .launches_omp_argv()
-            .then(|| {
-                crate::session::capture::launched_startup_turns(
-                    &self.get_tool_command(),
-                    &self.extra_args,
-                    &self.declared_options(),
-                )
-            })
-            .flatten();
+        self.launched_startup_turns = self.startup_turns().and_then(|declared| {
+            crate::session::capture::launched_startup_turns(
+                &self.get_tool_command(),
+                &self.extra_args,
+                &declared,
+            )
+        });
         let desired = confirm_desired_conversation.then(|| self.published_launch_conversation());
         let outcome = self.persist_session_id_with_storage(storage, expected);
         if desired.is_some_and(|desired| {
@@ -3657,7 +3654,6 @@ preassign = true
         assert!(!command.contains(r#""--fork""#), "{command}");
         assert!(!command.contains(PARENT), "{command}");
     }
-
     #[cfg(unix)]
     use crate::session::instance::test_helpers::frozen_test_helper;
 
