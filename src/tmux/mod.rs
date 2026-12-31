@@ -13,6 +13,7 @@ pub mod status_rules;
 mod terminal_session;
 #[cfg(any(test, debug_assertions))]
 pub mod test_helpers;
+pub mod theme_background;
 pub mod tool_retirement;
 mod tool_session;
 pub mod utils;
@@ -248,17 +249,19 @@ fn tmux_client_cwd() -> Option<PathBuf> {
 /// `Command::new("tmux")` would fall back to the default socket and split state
 /// across two servers.
 pub fn tmux_command() -> Command {
+    match tmux_socket() {
+        Some(TmuxSocket::Path(path)) => tmux_client_command(Some(("-S", path.as_os_str()))),
+        Some(TmuxSocket::Name(name)) => tmux_client_command(Some(("-L", name.as_ref()))),
+        None => tmux_client_command(None),
+    }
+}
+
+fn tmux_client_command(socket: Option<(&str, &std::ffi::OsStr)>) -> Command {
     #[cfg(any(test, debug_assertions))]
     fork_probe::record();
     let mut cmd = Command::new("tmux");
-    match tmux_socket() {
-        Some(TmuxSocket::Path(path)) => {
-            cmd.arg("-S").arg(path);
-        }
-        Some(TmuxSocket::Name(name)) => {
-            cmd.arg("-L").arg(name);
-        }
-        None => {}
+    if let Some((flag, value)) = socket {
+        cmd.arg(flag).arg(value);
     }
     if let Some(cwd) = tmux_client_cwd() {
         cmd.current_dir(cwd);
@@ -331,6 +334,7 @@ pub fn native_socket_locator() -> Option<PathBuf> {
 pub(crate) fn tmux_query_command_for_socket(socket: &str) -> Command {
     let mut cmd = Command::new("tmux");
     cmd.args(["-S", socket, "-u"]);
+    cmd.env_remove(env::SERVE_TOKEN_ENV);
     cmd.env_remove("TMUX");
     cmd.env_remove("TMUX_PANE");
     cmd.env_remove("LC_ALL");
@@ -580,12 +584,65 @@ thread_local! {
     pub(crate) static TMUX_COMMAND_EXECUTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Sessions whose exact-target commands time out, one entry per live [`TmuxTimeoutGuard`].
+#[cfg(any(test, debug_assertions))]
+static TIMED_OUT_SESSIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Test-only: every deadline-bounded tmux command aimed at the exact session `=name` (or one of
+/// its windows or panes) times out until the guard drops, as when the server is too slow to
+/// answer. Keyed by name, so a parallel test's commands run normally.
+#[cfg(any(test, debug_assertions))]
+pub struct TmuxTimeoutGuard(String);
+
+#[cfg(any(test, debug_assertions))]
+impl TmuxTimeoutGuard {
+    pub fn arm(session_name: &str) -> Self {
+        TIMED_OUT_SESSIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(session_name.to_owned());
+        Self(session_name.to_owned())
+    }
+
+    fn times_out(cmd: &Command) -> bool {
+        let sessions = TIMED_OUT_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        cmd.get_args().any(|arg| {
+            let arg = arg.to_string_lossy();
+            arg.strip_prefix('=').is_some_and(|target| {
+                sessions.iter().any(|name| {
+                    target == name
+                        || target
+                            .strip_prefix(name.as_str())
+                            .is_some_and(|rest| rest.starts_with(':'))
+                })
+            })
+        })
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+impl Drop for TmuxTimeoutGuard {
+    fn drop(&mut self) {
+        let mut sessions = TIMED_OUT_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = sessions.iter().position(|name| *name == self.0) {
+            sessions.remove(at);
+        }
+    }
+}
+
 fn run_tmux_command_with_timeout_inner(
     cmd: &mut Command,
     timeout: Duration,
 ) -> std::io::Result<Output> {
     #[cfg(test)]
     TMUX_COMMAND_EXECUTIONS.with(|count| count.set(count.get() + 1));
+    #[cfg(any(test, debug_assertions))]
+    if TmuxTimeoutGuard::times_out(cmd) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "tmux command timed out (test)",
+        ));
+    }
     match crate::process::run_with_timeout(cmd, timeout)? {
         Some(output) => Ok(output),
         None => Err(std::io::Error::new(
@@ -779,22 +836,25 @@ pub(crate) fn scan_live_sessions() -> LiveScan {
 /// Whether any live pane belongs to `session_id`: the agent, paired and
 /// container terminals including `_t<N>` extras, and tool sub-sessions.
 /// Matches on the `_<id8>` tail alone so an unverifiable tool still counts.
-pub(crate) fn any_owned_live_pane<'a>(
+pub fn any_owned_live_pane<'a>(
     live: impl IntoIterator<Item = &'a str>,
     session_id: &str,
     pane_dead: impl Fn(&str) -> bool,
 ) -> bool {
-    let suffix = id_suffix(session_id);
-    live.into_iter().any(|name| {
-        name.starts_with(SESSION_PREFIX)
-            && name.rsplit_once(&suffix).is_some_and(|(_, tail)| {
+    live.into_iter()
+        .any(|name| is_owned_name(name, session_id) && !pane_dead(name))
+}
+
+fn is_owned_name(name: &str, session_id: &str) -> bool {
+    name.starts_with(SESSION_PREFIX)
+        && name
+            .rsplit_once(&id_suffix(session_id))
+            .is_some_and(|(_, tail)| {
                 tail.is_empty()
                     || tail.strip_prefix("_t").is_some_and(|index| {
                         !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
                     })
             })
-            && !pane_dead(name)
-    })
 }
 
 /// [`any_owned_live_pane`] restricted to the agent's own session, so a paired
@@ -1895,6 +1955,50 @@ pub fn attached_session_names() -> anyhow::Result<HashSet<String>> {
     }
 }
 
+/// Names of aoe tmux sessions in use: a client is attached, a live view holds the size, or a pane
+/// is open beside the agent's own, whatever runs in it. `Err` means "don't know", as in
+/// [`attached_session_names`].
+pub fn busy_session_names() -> anyhow::Result<HashSet<String>> {
+    let format =
+        "#{session_name}|#{session_attached}|#{@aoe_size_owner_hb}|#{@aoe_kind}|#{pane_dead}";
+    let mut command = tmux_query_command();
+    command.args(["list-panes", "-a", "-F", format]);
+    let output = run_tmux_command_with_timeout(&mut command)?;
+    if output.status.success() {
+        let panes = String::from_utf8_lossy(&output.stdout);
+        let now_ms = crate::time::Timestamp::now().as_millis();
+        return Ok(parse_busy_sessions(&panes, now_ms));
+    }
+    // A server without sessions has no current target.
+    let empty = tmux_no_server_running(&output.stderr)
+        || output.stderr.trim_ascii() == b"no current target";
+    anyhow::ensure!(empty, "tmux list-panes returned {}", output.status);
+    Ok(HashSet::new())
+}
+
+fn parse_busy_sessions(panes: &str, now_ms: i64) -> HashSet<String> {
+    let mut busy = HashSet::new();
+    let mut previous = "";
+    for pane in panes.lines() {
+        let fields: Vec<&str> = pane.split(FIELD_SEP).collect();
+        let [name, attached, heartbeat, marker, dead] = fields[..] else {
+            continue;
+        };
+        // tmux lists the agent's own pane first. A container terminal has the agent's marker too.
+        let agents_own = std::mem::replace(&mut previous, name) != name
+            && SessionKind::of(name, Some(marker)) == Some(SessionKind::Agent)
+            && !name.starts_with(CONTAINER_TERMINAL_PREFIX);
+        let shown = attached != "0"
+            || heartbeat
+                .parse::<i64>()
+                .is_ok_and(|at| now_ms - at <= SIZE_OWNER_TTL.as_millis() as i64);
+        if shown || !agents_own && dead != "1" {
+            busy.insert(name.to_owned());
+        }
+    }
+    busy
+}
+
 fn find_escaped_tail_sep(line: &str, from: usize) -> Option<usize> {
     let bytes = line.as_bytes();
     let separator = ESCAPED_TAIL_SEP.as_bytes();
@@ -2007,7 +2111,11 @@ fn parse_pane_metadata(output: &str) -> HashMap<String, PaneMetadata> {
         let Some((pane_start_command, pane_pid)) = rest.rsplit_once(FIELD_SEP) else {
             continue;
         };
-        let pane_pid = pane_pid.trim().parse().ok();
+        let pane_pid = pane_pid
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&pid| pid > 0 && i32::try_from(pid).is_ok());
         if !session_name.starts_with(SESSION_PREFIX) {
             continue;
         }
@@ -2192,7 +2300,8 @@ impl SessionCacheGuard {
         }
     }
 
-    /// Pin names with a fresh timestamp; the cache TTL still applies.
+    /// Pin names in a snapshot that never expires: the guard blocks refreshes, so past
+    /// `CACHE_TTL` a slow test would read its own live session as unreachable.
     pub fn force_present(&self, names: &[&str]) {
         if let Ok(mut cache) = SESSION_CACHE.write() {
             cache.data = Some(
@@ -2201,7 +2310,7 @@ impl SessionCacheGuard {
                     .map(|n| (n.to_string(), LiveSession::unmarked()))
                     .collect(),
             );
-            cache.time = Some(Instant::now());
+            cache.time = Some(Instant::now() + Duration::from_secs(3600));
             cache.outcome = SessionCacheRefresh::Populated;
         }
     }
@@ -6321,6 +6430,32 @@ exit 1
     }
 
     #[test]
+    fn a_session_is_busy_when_shown_or_with_a_terminal_beside_its_agent() {
+        let now_ms = 100_000;
+        let cases: [(&str, &str, &[&str], bool); 8] = [
+            ("agent alone", P, &["0||agent|0"], false),
+            ("attached", P, &["1||agent|0"], true),
+            ("live view", P, &["0|99000|agent|0"], true),
+            ("ended view", P, &["0|1000|agent|0"], false),
+            ("second pane", P, &["0||agent|0", "0||agent|0"], true),
+            ("side terminal", TERMINAL_PREFIX, &["0||term|0"], true),
+            ("dead pane", TERMINAL_PREFIX, &["0||term|1"], false),
+            (
+                "container terminal",
+                CONTAINER_TERMINAL_PREFIX,
+                &["0||agent|0"],
+                true,
+            ),
+        ];
+        for (what, prefix, panes, busy) in cases {
+            let name = format!("{prefix}proj_abc12345");
+            let output: String = panes.iter().map(|p| format!("{name}|{p}\n")).collect();
+            let found = parse_busy_sessions(&output, now_ms);
+            assert_eq!(found.contains(&name), busy, "{what}");
+        }
+    }
+
+    #[test]
     fn test_parse_pane_metadata_basic() {
         let output = format!("{P}my_proj_abc12345|$42|%42||0|0|0|190|52|claude|claude|4242\n");
         let map = parse_pane_metadata(&output);
@@ -6495,6 +6630,34 @@ exit 1
     }
 
     #[test]
+    fn test_parse_pane_metadata_drops_zero_and_out_of_range_pane_pid() {
+        let valid_max = i32::MAX as u32;
+        let overflow = valid_max + 1;
+        let output = format!(
+            "{P}empty_abc12345|$42|%42||0|0|0|190|52|claude|claude|0\n\
+             {P}overflow_def67890|$43|%43||0|0|0|190|52|claude|claude|{overflow}\n\
+             {P}max_ghi11111|$44|%44||0|0|0|190|52|claude|claude|{valid_max}\n"
+        );
+        let map = parse_pane_metadata(&output);
+
+        let empty = map.get(&format!("{P}empty_abc12345")).unwrap();
+        assert_eq!(empty.pane_pid, None);
+        assert_eq!(empty.session_id, "$42");
+        assert_eq!(empty.pane_id, "%42");
+        assert_eq!(empty.pane_current_command.as_deref(), Some("claude"));
+        assert_eq!(empty.window_size, Some((190, 52)));
+
+        assert_eq!(
+            map.get(&format!("{P}overflow_def67890")).unwrap().pane_pid,
+            None
+        );
+        assert_eq!(
+            map.get(&format!("{P}max_ghi11111")).unwrap().pane_pid,
+            Some(valid_max)
+        );
+    }
+
+    #[test]
     fn test_parse_pane_metadata_multiple_sessions() {
         let output = format!(
             "{P}proj_a_abc12345|$42|%42||0|0|0|190|52|claude|claude|4242\n{P}proj_b_def67890|$42|%42||0|0|0|190|52|opencode|opencode|4242\n{P}proj_c_ghi11111|$42|%42||0|0|1|190|52|bash|bash|4242\n"
@@ -6623,8 +6786,6 @@ exit 1
             .expect("tmux new-session");
         assert!(created.status.success());
 
-        // No fork between forcing the snapshot and reading it, so the TTL
-        // cannot expire out from under the assertions.
         guard.force_present(&[]);
         assert!(
             !session_exists_for_display(session.name()),

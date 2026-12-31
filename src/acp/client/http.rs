@@ -171,6 +171,16 @@ pub enum HttpError {
     PluginJobActive,
     #[error("plugin is already installed; run `aoe plugin update <id>` or `aoe plugin uninstall <id>` on the same Daemon endpoint")]
     PluginAlreadyInstalled,
+    #[error(
+        "The command did not run: its plugin is not running. Open Manage plugins to check it."
+    )]
+    PluginWorkerNotRunning,
+    #[error("The command did not run: its plugin no longer offers it.")]
+    PluginCommandNotFound,
+    #[error("The command did not run: the session no longer exists.")]
+    PluginCommandSessionNotFound,
+    #[error("The command did not run: plugins are not running on the daemon.")]
+    PluginHostNotRunning,
     #[error("subagent cannot be cancelled")]
     SubagentNotCancellable,
     #[error("the daemon does not support clearing selected queued prompts; upgrade or restart it")]
@@ -526,6 +536,7 @@ impl HttpClient {
                         frame.seq,
                         &frame.event,
                         recorded.get(&frame.seq).copied(),
+                        &frame.view_metadata(),
                     );
                 }
             })
@@ -910,6 +921,15 @@ impl HttpClient {
         serde_json::from_str(&text).map_err(|_| CodedError::Http(HttpError::Transport))
     }
 
+    pub async fn cancel_host_prompt(
+        &self,
+        session_id: &str,
+        host_prompt_intent: Option<uuid::Uuid>,
+    ) -> Result<String, HttpError> {
+        self.cancel_with_intent(session_id, None, host_prompt_intent)
+            .await
+    }
+
     /// `POST /api/sessions/{id}/acp/cancel`. With `if_turn_seq` the cancel
     /// applies only while that turn is live, else [`HttpError::StaleTarget`].
     /// Returns the daemon's disposition, `requested` when it names none.
@@ -917,6 +937,15 @@ impl HttpClient {
         &self,
         session_id: &str,
         if_turn_seq: Option<u64>,
+    ) -> Result<String, HttpError> {
+        self.cancel_with_intent(session_id, if_turn_seq, None).await
+    }
+
+    async fn cancel_with_intent(
+        &self,
+        session_id: &str,
+        if_turn_seq: Option<u64>,
+        host_prompt_intent: Option<uuid::Uuid>,
     ) -> Result<String, HttpError> {
         // A named cancel has its own route: a Daemon that predates it answers 404
         // instead of cancelling whatever turn is live.
@@ -932,7 +961,11 @@ impl HttpClient {
                 path_segment(session_id)?
             ),
         };
-        let res = self.execute(self.http.post(&url)).await?;
+        let mut request = self.http.post(&url);
+        if let Some(id) = host_prompt_intent {
+            request = request.json(&serde_json::json!({"host_prompt_intent": id}));
+        }
+        let res = self.execute(request).await?;
         if res.status() == StatusCode::CONFLICT
             && crate::daemon::ApiErrorCode::from_headers(res.status(), res.headers(), false)
                 == Some(crate::daemon::ApiErrorCode::StaleTarget)
@@ -1132,20 +1165,6 @@ impl HttpClient {
         Ok(())
     }
 
-    /// Wait for the one-shot and canonical title publication.
-    pub async fn smart_rename(&self, session_id: &str) -> Result<(), HttpError> {
-        let url = format!(
-            "{}/api/sessions/{}/smart-rename",
-            self.endpoint.base_url,
-            path_segment(session_id)?
-        );
-        let timeout =
-            crate::daemon::deadlines::RENAME_DEADLINE + std::time::Duration::from_secs(15);
-        let res = self.execute(self.http.post(&url).timeout(timeout)).await?;
-        check_status(res, session_id)?;
-        Ok(())
-    }
-
     /// `POST /api/sessions/{id}/acp/mode`: set the active session
     /// permission mode (an ACP `session/set_mode` round-trip). The new
     /// mode echoes back over the WebSocket as `CurrentModeChanged`;
@@ -1317,6 +1336,50 @@ impl HttpClient {
         self.daemon_client_with(false).await
     }
 
+    /// Pick the passphrase session up front when configured; the caller will not replay a request.
+    pub async fn single_attempt_daemon_client(
+        &self,
+    ) -> Result<crate::daemon::DaemonClient, HttpError> {
+        if !passphrase_session::can_login(&self.endpoint) {
+            return Ok(self.endpoint.daemon_client()?);
+        }
+        let endpoint = self.endpoint.clone();
+        let cache = self.passphrase_session.clone();
+        let cached = tokio::task::spawn_blocking(move || cache.get(&endpoint))
+            .await
+            .map_err(|_| HttpError::Transport)?;
+        let session = match cached {
+            Some(session) => session,
+            None => match passphrase_session::login(&self.endpoint, &self.passphrase_session).await
+            {
+                Ok(session) => session,
+                Err(HttpError::Server {
+                    status: StatusCode::NOT_FOUND,
+                    ..
+                }) if self.endpoint.has_token() => {
+                    return Ok(self.endpoint.daemon_client()?);
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        Ok(crate::daemon::DaemonClient::with_session_and_bearer(
+            &self.endpoint.base_url,
+            &session.cookie,
+            &session.binding_secret,
+            self.endpoint.bearer_token(),
+        )?)
+    }
+
+    /// A later invocation may log in again. Do not replay the refused request.
+    pub async fn forget_passphrase_session(&self) {
+        if passphrase_session::can_login(&self.endpoint) {
+            let endpoint = self.endpoint.clone();
+            let cache = self.passphrase_session.clone();
+            let cleanup = tokio::task::spawn_blocking(move || cache.invalidate(&endpoint));
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(100), cleanup).await;
+        }
+    }
+
     pub async fn runtime_mutation_client(
         &self,
     ) -> Result<
@@ -1370,6 +1433,41 @@ impl HttpClient {
                 )?)
             }
         }
+    }
+
+    /// `GET /api/sessions/{id}/surfaces`, retrying once after a fresh passphrase
+    /// login when a cached login session comes back 401 (same as `list_sessions`).
+    pub async fn session_surfaces(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::daemon::SessionSurfaces, HttpError> {
+        let may_retry = self.may_retry_with_login();
+        match self.session_surfaces_once(session_id, false).await {
+            Err(HttpError::Unauthorized) if may_retry => {
+                self.passphrase_session.invalidate(&self.endpoint);
+                self.session_surfaces_once(session_id, true).await
+            }
+            result => result,
+        }
+    }
+
+    async fn session_surfaces_once(
+        &self,
+        session_id: &str,
+        force_session: bool,
+    ) -> Result<crate::daemon::SessionSurfaces, HttpError> {
+        let client = self.daemon_client_with(force_session).await?;
+        client
+            .session_surfaces(session_id)
+            .await
+            .map_err(|error| match error {
+                crate::daemon::DaemonClientError::Status { status, .. }
+                    if status == StatusCode::UNAUTHORIZED =>
+                {
+                    HttpError::Unauthorized
+                }
+                error => HttpError::Daemon(error),
+            })
     }
 
     async fn list_sessions_once(
@@ -1447,6 +1545,13 @@ impl HttpClient {
         let response = check_status(response, "<about>")?;
         let about = crate::daemon::decode_json::<MessageTimesAbout>(response).await?;
         Ok(about.acp_show_message_times)
+    }
+
+    pub async fn acp_launches(&self) -> Result<crate::acp::version_probe::AcpLaunches, HttpError> {
+        let url = format!("{}/api/acp/launches", self.endpoint.base_url);
+        let response = self.execute(self.http.get(&url)).await?;
+        let response = check_status(response, "<acp-launches>")?;
+        Ok(crate::daemon::decode_json(response).await?)
     }
 
     /// The daemon's notice display policy, for the same reason as
@@ -1866,17 +1971,15 @@ async fn check_resolve_status(res: reqwest::Response, session_id: &str) -> Resul
     if res.status().is_success() {
         return Ok(());
     }
-    let status = res.status();
-    let headers = res.headers().clone();
-    let text = res.text().await.unwrap_or_default();
-    let code = crate::daemon::ApiErrorCode::from_headers(status, &headers, true);
-    let error = classify_code(status, code, Some(session_id), true);
-    // Keep the Daemon's message when it sent one, so a refused approval names why.
+    let error = status_error(&res, Some(session_id), true);
     match error {
-        HttpError::Server { status, body } => Err(HttpError::Server {
-            status,
-            body: brief_body(status, body, &text),
-        }),
+        HttpError::Server { status, body } => {
+            let text = bounded_text(res).await;
+            Err(HttpError::Server {
+                status,
+                body: sanitize_cause(&brief_body(status, body, &text)),
+            })
+        }
         other => Err(other),
     }
 }
@@ -1923,6 +2026,10 @@ fn classify_code(
         (_, Some(ApiErrorCode::PluginTreeHashMismatch)) => HttpError::PluginTreeHashMismatch,
         (_, Some(ApiErrorCode::PluginJobActive)) => HttpError::PluginJobActive,
         (_, Some(ApiErrorCode::PluginAlreadyInstalled)) => HttpError::PluginAlreadyInstalled,
+        (_, Some(ApiErrorCode::NoWorker)) => HttpError::PluginWorkerNotRunning,
+        (_, Some(ApiErrorCode::UnknownCommand)) => HttpError::PluginCommandNotFound,
+        (_, Some(ApiErrorCode::UnknownSession)) => HttpError::PluginCommandSessionNotFound,
+        (_, Some(ApiErrorCode::NoHost)) => HttpError::PluginHostNotRunning,
         (_, Some(ApiErrorCode::NoRevive)) => HttpError::RevivalRequired,
         (_, Some(ApiErrorCode::PendingTargetGone)) => HttpError::ApprovalGone,
         (_, Some(ApiErrorCode::SmartRenameSkipped)) => HttpError::SmartRenameSkipped,
@@ -2098,7 +2205,7 @@ mod tests {
             move || {
                 let page = calls.fetch_add(1, Ordering::SeqCst);
                 async move { axum::Json(serde_json::json!({
-                    "frames": [{"session_id": "fixture", "seq": page + 1, "event": {"AgentMessageChunk": {"text": "readable", "message_id": null}}}],
+                    "frames": [{"session_id": "fixture", "seq": page + 1, "scope": "history_only", "event": {"AgentMessageChunk": {"text": "readable", "message_id": null}}}],
                     "lost": false, "highest_seq": 2, "lowest_seq": 1,
                     "next_cursor": page + 1, "has_more": page == 0,
                     "history_identity": if page == 0 { "first-snapshot" } else { "different-snapshot" }
@@ -2123,6 +2230,47 @@ mod tests {
         );
         server.abort();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn plugin_command_refusals_explain_why_the_command_did_not_run() {
+        use crate::daemon::ApiErrorCode;
+        use axum::{routing::post, Router};
+
+        for (code, message) in [
+            (
+                ApiErrorCode::NoWorker,
+                "The command did not run: its plugin is not running. Open Manage plugins to check it.",
+            ),
+            (
+                ApiErrorCode::UnknownCommand,
+                "The command did not run: its plugin no longer offers it.",
+            ),
+            (
+                ApiErrorCode::UnknownSession,
+                "The command did not run: the session no longer exists.",
+            ),
+            (
+                ApiErrorCode::NoHost,
+                "The command did not run: plugins are not running on the daemon.",
+            ),
+        ] {
+            let app = Router::new().route(
+                "/api/plugins/commands/{fqid}/invoke",
+                post(move || async move { (code.status(), code.header()) }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let client = HttpClient::new(endpoint(&url, Some("fixture-token"))).unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let error = client
+                .invoke_plugin_command("plugin.acme.gate.status", "s1")
+                .await
+                .unwrap_err();
+            server.abort();
+            let _ = server.await;
+            assert_eq!(error.to_string(), message, "{code:?}");
+        }
     }
 
     #[tokio::test]

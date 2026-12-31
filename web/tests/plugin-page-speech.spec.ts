@@ -1,5 +1,6 @@
 // The microphone, the audio worklet and a sandboxed frame's own tap exist only in a browser.
 
+import type { Page } from "@playwright/test";
 import { test, expect } from "./helpers/mockedTest";
 import { mockSessionShellApis, mockStaticApis } from "./helpers/apiMocks";
 import { PLUGIN_PAGE_CSP } from "./helpers/pluginPageCsp";
@@ -54,6 +55,29 @@ function speak() {
   };
 }
 
+async function mockSpeechPage(page: Page, fixture = FIXTURE) {
+  await mockStaticApis(page);
+  await mockSessionShellApis(page);
+  await mockSessionsList(page, () => []);
+  await page.route("**/api/plugins/ui-state", (r) =>
+    r.fulfill({ json: { entries: [], notifications: [], pages: [PAGE] } }),
+  );
+  await page.route(`**${PAGE.url}/ticket`, (r) => r.fulfill({ status: 204 }));
+  await page.route(`**${PAGE.url}`, (r) =>
+    r.fulfill({
+      contentType: "text/html",
+      headers: { "content-security-policy": PLUGIN_PAGE_CSP },
+      body: fixture,
+    }),
+  );
+  const connection = { provider: "own", address: "http://localhost:8090", model: "asr", signed_in: false };
+  await page.route("**/api/speech", (r) =>
+    r.fulfill({
+      json: { connection: { ...connection, live_drafts: true }, local_server: null, cloud_providers: [] },
+    }),
+  );
+}
+
 for (const [name, device] of [
   ["a phone", iPhone13],
   ["a wide screen", DESKTOP],
@@ -65,26 +89,7 @@ for (const [name, device] of [
       page,
     }) => {
       await page.addInitScript(speak);
-      await mockStaticApis(page);
-      await mockSessionShellApis(page);
-      await mockSessionsList(page, () => []);
-      await page.route("**/api/plugins/ui-state", (r) =>
-        r.fulfill({ json: { entries: [], notifications: [], pages: [PAGE] } }),
-      );
-      await page.route(`**${PAGE.url}/ticket`, (r) => r.fulfill({ status: 204 }));
-      await page.route(`**${PAGE.url}`, (r) =>
-        r.fulfill({
-          contentType: "text/html",
-          headers: { "content-security-policy": PLUGIN_PAGE_CSP },
-          body: FIXTURE,
-        }),
-      );
-      const connection = { provider: "own", address: "http://localhost:8090", model: "asr", signed_in: false };
-      await page.route("**/api/speech", (r) =>
-        r.fulfill({
-          json: { connection: { ...connection, live_drafts: true }, local_server: null, cloud_providers: [] },
-        }),
-      );
+      await mockSpeechPage(page);
       let final = false;
       await page.route("**/api/speech/transcriptions", (r) =>
         r.fulfill({ json: { text: final ? "Run Clippy again." : "run clipy" } }),
@@ -126,3 +131,34 @@ for (const [name, device] of [
     });
   });
 }
+
+test.describe("a problem on a phone", () => {
+  test.use(iPhone13);
+
+  test("Close on a short strip takes a click just outside its drawn edge", async ({ page }) => {
+    await page.addInitScript(() => {
+      navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException("", "NotFoundError"));
+    });
+    await mockSpeechPage(page, FIXTURE.replace("#strip { height: 44px }", "#strip { height: 32px }"));
+    await page.goto("/plugins/acme.kit/desk");
+    const frame = page.frameLocator("[data-testid=plugin-page-frame]");
+    const row = page.getByTestId("plugin-page-dictation");
+    const strip = frame.locator("#strip");
+    // The row stands on the strip's bottom edge.
+    const offset = async () => {
+      const [a, b] = [(await row.boundingBox())!, (await strip.boundingBox())!];
+      return Math.max(Math.abs(a.x - b.x), Math.abs(a.y + a.height - b.y - b.height));
+    };
+    // Without the row's room above and beside Close, the row clips these two.
+    for (const side of ["above", "beside"]) {
+      await frame.getByRole("button", { name: "Speak" }).click();
+      await expect(row.getByRole("alert")).toHaveText("No microphone was found.");
+      await expect(row.getByRole("button")).toHaveCount(1);
+      await expect.poll(offset).toBeLessThan(1);
+      const box = (await row.getByRole("button", { name: "Close" }).boundingBox())!;
+      if (side === "above") await page.mouse.click(box.x + box.width / 2, box.y - 1);
+      else await page.mouse.click(box.x + box.width + 1, box.y + box.height / 2);
+      await expect(row, side).toBeHidden();
+    }
+  });
+});

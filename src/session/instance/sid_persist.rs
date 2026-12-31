@@ -140,7 +140,10 @@ impl Instance {
         }
         // Use stays durable only when no pane-scoped capture backend can observe a later `/new`.
         let mut committed = self.conversation_state();
-        let promote_one_shot = committed.promote_on_launch(self.launch_has_session_publisher());
+        let promote_one_shot = committed.promote_on_launch(
+            self.launch_has_session_publisher(),
+            self.plugin_captures_last_launch(),
+        );
 
         let instance_id = self.id.clone();
         let new_sid_for_closure = new_sid.clone();
@@ -165,7 +168,9 @@ impl Instance {
             ) {
                 return Ok(SidWrite::Skipped);
             }
-            if !expected.matches(&instances[index]) {
+            if instances[index].has_unresolved_acp_establishment()
+                || !expected.matches(&instances[index])
+            {
                 return Ok(SidWrite::Skipped);
             }
             if let Some(sid) = new_sid_for_closure.as_deref() {
@@ -394,7 +399,9 @@ impl Instance {
             else {
                 return Ok(None);
             };
-            if !expected.matches(&instances[index]) {
+            if instances[index].has_unresolved_acp_establishment()
+                || !expected.matches(&instances[index])
+            {
                 return Ok(None);
             }
             instances[index].set_agent_conversation(Some(sid), binding, pi_session_path);
@@ -441,6 +448,17 @@ pub fn persist_session_with_storage(
     observation: &crate::session::poller::SessionIdObservation,
     expected: &ConversationState,
 ) -> CaptureCommit {
+    persist_session_guarded(storage, instance_id, observation, expected, &|_| true)
+}
+
+/// [`persist_session_with_storage`], skipped unless `guard` accepts the live row.
+pub fn persist_session_guarded(
+    storage: &dyn crate::session::SessionStore,
+    instance_id: &str,
+    observation: &crate::session::poller::SessionIdObservation,
+    expected: &ConversationState,
+    guard: &dyn Fn(&Instance) -> bool,
+) -> CaptureCommit {
     let session_id = observation.sid.as_str();
     if !is_valid_session_id(session_id) {
         return CaptureCommit::unapplied(SidWrite::Failed);
@@ -457,7 +475,10 @@ pub fn persist_session_with_storage(
             return Ok(CaptureCommit::unapplied(SidWrite::Failed));
         };
         let instance = &instances[index];
-        if !expected.matches(instance) {
+        if instance.has_unresolved_acp_establishment()
+            || !expected.matches(instance)
+            || !guard(instance)
+        {
             return Ok(CaptureCommit::unapplied(SidWrite::Skipped));
         }
         let Some(completes_fork) = fork_capture_gate(&instance.resume_intent, expected, session_id)

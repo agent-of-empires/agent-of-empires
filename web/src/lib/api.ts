@@ -34,7 +34,12 @@ import type {
   SuggestionPresetEntry,
   SuggestionsSnapshot,
 } from "./types";
-import type { AcpAttachment, ConfigOptionDescriptor, PromptAttachmentInput } from "./acpTypes";
+import {
+  PROMPT_ORIGIN_HEADERS,
+  type AcpAttachment,
+  type ConfigOptionDescriptor,
+  type PromptAttachmentInput,
+} from "./acpTypes";
 import type { FreeTextOptions } from "./agentProfile";
 import type { LivePaneControl } from "./liveControl";
 import { homeShellClosed, homeShellPane, rememberHomeShell } from "./homeShells";
@@ -46,6 +51,11 @@ import { notifyTelemetryConsent } from "./telemetryConsentEvents";
 import { newRandomId } from "./randomId";
 
 type Payload = Record<string, unknown>;
+
+const asPayload = (value: unknown): Payload | null =>
+  value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Payload) : null;
+
+const readPayload = (res: Response): Promise<Payload | null> => res.json().then(asPayload, () => null);
 
 interface Reply {
   ok: boolean;
@@ -469,19 +479,13 @@ export async function ensureSession(id: string, signal?: AbortSignal): Promise<E
       method: "POST",
       signal,
     });
-    const body = await res.json().catch(() => ({}));
+    const body = await readPayload(res);
+    const message = stringField(body, "message");
     if (!res.ok) {
-      return {
-        ok: false,
-        error: typeof body.error === "string" ? body.error : undefined,
-        message: typeof body.message === "string" ? body.message : `Server error (${res.status})`,
-      };
+      return { ok: false, error: stringField(body, "error"), message: message ?? `Server error (${res.status})` };
     }
-    return {
-      ok: true,
-      status: body.status as "alive" | "restarted" | undefined,
-      message: typeof body.message === "string" ? body.message : undefined,
-    };
+    const status = body?.status;
+    return { ok: true, status: status === "alive" || status === "restarted" ? status : undefined, message };
   } catch (e) {
     if ((e as { name?: string }).name === "AbortError") {
       return { ok: false, error: "aborted" };
@@ -515,13 +519,13 @@ export async function ensureTerminal(
         signal,
       });
       if (res.ok) return { ok: true };
-      const body = await res.json().catch(() => ({}));
+      const body = await readPayload(res);
       if (signal?.aborted) return { ok: false, error: "aborted" };
-      launching = body.error === "lifecycle_busy" && body.operation === "launch";
+      launching = body?.error === "lifecycle_busy" && body.operation === "launch";
       result = {
         ok: false,
-        error: typeof body.error === "string" ? body.error : undefined,
-        message: typeof body.message === "string" ? body.message : `Server error (${res.status})`,
+        error: stringField(body, "error"),
+        message: stringField(body, "message") ?? `Server error (${res.status})`,
       };
     } catch (e) {
       if (signal?.aborted) return { ok: false, error: "aborted" };
@@ -548,15 +552,15 @@ export function ensureHomeTerminal(index: number): Promise<EnsureSessionResult> 
 async function startHomeTerminal(index: number): Promise<EnsureSessionResult> {
   try {
     const res = await fetch(`/api/home-terminal?index=${index}`, { method: "POST" });
-    const body = await res.json().catch(() => ({}));
+    const body = await readPayload(res);
     if (res.ok) {
-      rememberHomeShell(index, body.input_pane);
+      rememberHomeShell(index, body?.input_pane);
       return { ok: true };
     }
     return {
       ok: false,
-      error: typeof body.error === "string" ? body.error : undefined,
-      message: typeof body.message === "string" ? body.message : `Server error (${res.status})`,
+      error: stringField(body, "error"),
+      message: stringField(body, "message") ?? `Server error (${res.status})`,
     };
   } catch (e) {
     return { ok: false, message: e instanceof Error ? e.message : "Network error" };
@@ -762,9 +766,9 @@ export function fetchSystemHealth(): Promise<SystemHealth | null> {
 
 /** Settings as they apply: the served profile's overrides over the
  *  machine-wide values, or `profile`'s when named. */
-export function fetchSettings(profile?: string): Promise<SettingsResponse | null> {
+export function fetchSettings(profile?: string, signal?: AbortSignal): Promise<SettingsResponse | null> {
   const params = profile ? `?profile=${encodeURIComponent(profile)}` : "";
-  return fetchJson<SettingsResponse>(`/api/settings${params}`);
+  return fetchJson<SettingsResponse>(`/api/settings${params}`, signal && { signal });
 }
 
 /** The machine-wide layer alone, for editors that show or set the value a
@@ -819,8 +823,8 @@ export async function fetchCityHallBundle(): Promise<string> {
   if (!res.ok) {
     // The failure body is JSON (`{error, message}`); fall back to the status
     // when it is not, e.g. the 403 CityHall client mode returns.
-    const detail = await res.json().catch(() => null);
-    throw new Error(detail?.message ?? `Export failed (HTTP ${res.status})`);
+    const detail = await readPayload(res);
+    throw new Error(stringField(detail, "message") ?? `Export failed (HTTP ${res.status})`);
   }
   return res.text();
 }
@@ -837,8 +841,8 @@ export interface LogsSnapshot {
 export async function fetchLogs(lines: number, signal?: AbortSignal): Promise<LogsSnapshot> {
   const res = await fetch(`/api/system/logs?lines=${lines}`, { signal });
   if (!res.ok) {
-    const detail = await res.json().catch(() => null);
-    throw new Error(detail?.message ?? `Could not load logs (HTTP ${res.status})`);
+    const detail = await readPayload(res);
+    throw new Error(stringField(detail, "message") ?? `Could not load logs (HTTP ${res.status})`);
   }
   return (await res.json()) as LogsSnapshot;
 }
@@ -1103,6 +1107,12 @@ export interface PluginAgentKey {
   value: string;
 }
 
+export type PluginAgentYolo =
+  | { kind: "flag"; flag: string }
+  | { kind: "always" }
+  | { kind: "env"; key: string; value: string }
+  | { kind: "either_generation"; legacy_help_flag?: string; legacy: PluginAgentYolo; current: PluginAgentYolo };
+
 export interface PluginAgentLaunch {
   aliases?: string[];
   oneshot_flag?: string;
@@ -1120,7 +1130,13 @@ export interface PluginAgentLaunch {
     hook_disabling?: string[];
     hook_disabling_unless?: { option: string; contains: string }[];
   };
-  yolo?: { kind: "flag"; flag: string } | { kind: "always" } | { kind: "env"; key: string; value: string };
+  startup_turns?: {
+    value_options?: string[];
+    optional_value_options?: string[];
+    switches?: string[];
+  };
+  fork?: { args: string };
+  yolo?: PluginAgentYolo;
   container_env?: Record<string, string>;
   /** Environment the launch adds on the host and in a sandbox, templated over
    *  `cwd`, `home`, `instance_dir`, `instance_id` and `launch_id`. */
@@ -1164,6 +1180,7 @@ export interface PluginAgentProfile {
   use_agent_wording?: boolean | null;
   sign_in?: { command: string; api_key_env: string; sandbox_command?: string | null } | null;
   startup_error_hints?: { match: string; title: string; body: string; docs_url?: string | null }[];
+  startup_banner?: { gate?: string | null; lines: string[] } | null;
 }
 
 export interface PluginAcpDeclaration {
@@ -1179,10 +1196,12 @@ export interface PluginAcpDeclaration {
     binary?: { assets: Record<string, string>; digests: "sha256_asset" | "release_api" };
   };
   adapter_args?: string[];
+  structured_fork?: boolean;
   env?: { allowlist?: string[]; host_only?: string[]; defaults?: Record<string, string> };
   compat?: { expected_agent_name?: string; min_version?: string; capability_min_versions?: Record<string, string> };
   profile?: { modes?: { id: string; approval_class: string }[]; initial_mode?: string };
   failure_policy: "neutral_boot" | "refuse";
+  transcript_shared_with_cli?: boolean;
 }
 
 export interface PluginAgentPaneRule {
@@ -1492,6 +1511,10 @@ export interface PluginPage {
   capabilities: string[];
   /** The page takes the `?link=` value of its dashboard URL over the bridge. Absent on older daemons. */
   deep_link?: boolean;
+  /** The page's plugin answers the command palette's search. Absent on older daemons. */
+  search?: boolean;
+  /** The worker that answers it now, which another start names differently. Absent while none can. */
+  search_worker?: string;
   /** Where a wide screen lists the page. Absent on older daemons, which list every page in the header. */
   placement?: "header" | "sidebar";
   /** The page's `openSession` opens a split view with that session. Absent on older daemons. */
@@ -1502,6 +1525,30 @@ export interface PluginPage {
   hidden?: boolean;
   /** Changes when an update replaces the page's file. Absent on older daemons, or when the file can't be read. */
   revision?: string | null;
+}
+
+/** What a page's plugin found, best first; the Daemon has checked and cut it. */
+export interface PluginSearchResults {
+  /** How many the plugin has, which can be more than `results`. */
+  total: number;
+  results: {
+    title: string;
+    /** The page's `?link=` value. */
+    link: string;
+    detail?: string;
+    meta?: string;
+    status?: { text: string; tone?: PluginUiTone; icon?: string };
+    at?: string;
+  }[];
+}
+
+/** Null when the plugin gave no answer. */
+export function searchPluginPage(
+  pageUrl: string,
+  query: string,
+  signal?: AbortSignal,
+): Promise<PluginSearchResults | null> {
+  return fetchJson<PluginSearchResults>(`${pageUrl}/search?q=${encodeURIComponent(query)}`, { signal });
 }
 
 export interface PluginUiState {
@@ -1651,9 +1698,13 @@ export async function invokePluginCommand(fqid: string, sessionId: string): Prom
 /** Save settings; the server puts each field in the layer `fetchSettings`
  *  reads it from: `profile` (default: the served one) where it may override,
  *  machine-wide otherwise. */
-export function updateSettings(updates: Record<string, unknown>, profile?: string): Promise<SaveOutcome> {
+export function updateSettings(
+  updates: Record<string, unknown>,
+  profile?: string,
+  signal?: AbortSignal,
+): Promise<SaveOutcome> {
   const params = profile ? `?profile=${encodeURIComponent(profile)}` : "";
-  return announceOutcome(sendSave(`/api/settings${params}`, jsonInit("PATCH", updates)));
+  return announceOutcome(sendSave(`/api/settings${params}`, { ...jsonInit("PATCH", updates), signal }));
 }
 
 /** An Agent's default model for new Structured view Sessions in a profile, as the Daemon resolves it. */
@@ -2512,7 +2563,8 @@ export interface QueueAttachmentUpload {
   dataB64: string;
 }
 
-const stringList = (value: unknown) => (Array.isArray(value) ? value : []);
+const stringList = (value: unknown): string[] =>
+  Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 
 type QueueWriteOutcome = "accepted" | "refused" | "unconfirmed";
 
@@ -2570,7 +2622,7 @@ export async function enqueueServerPrompt(
         name: a.name,
       })),
     },
-    { "X-Aoe-Prompt-Origin": "dashboard" },
+    PROMPT_ORIGIN_HEADERS,
   );
   request.signal = signal;
   return queueWrite<ServerQueuedPrompt | { id: string; delivered?: true; cleared?: true; delivery_unknown?: true }>(
@@ -2957,10 +3009,11 @@ export async function listImportableSessions(agent: string, profile?: string): P
 
 /** Error bodies may be JSON `{message}` or plain text. */
 function parseApiErrorText(text: string, status: number): string {
+  const fallback = `Server error (${status})`;
   try {
-    return JSON.parse(text).message || `Server error (${status})`;
+    return stringField(asPayload(JSON.parse(text)), "message") || fallback;
   } catch {
-    return text || `Server error (${status})`;
+    return text || fallback;
   }
 }
 
@@ -2993,18 +3046,7 @@ export async function createProject(body: {
 export async function deleteProject(name: string, target: ProjectTarget): Promise<{ ok: boolean; error?: string }> {
   try {
     const res = await fetch(`/api/projects/${encodeURIComponent(name)}?${projectQuery(target)}`, { method: "DELETE" });
-    if (!res.ok) {
-      const text = await res.text();
-      try {
-        const data = JSON.parse(text);
-        return {
-          ok: false,
-          error: data.message || `Server error (${res.status})`,
-        };
-      } catch {
-        return { ok: false, error: text || `Server error (${res.status})` };
-      }
-    }
+    if (!res.ok) return { ok: false, error: parseApiErrorText(await res.text(), res.status) };
     return { ok: true };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
@@ -3027,18 +3069,7 @@ export async function updateProject(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
     });
-    if (!res.ok) {
-      const text = await res.text();
-      try {
-        const data = JSON.parse(text);
-        return {
-          ok: false,
-          error: data.message || `Server error (${res.status})`,
-        };
-      } catch {
-        return { ok: false, error: text || `Server error (${res.status})` };
-      }
-    }
+    if (!res.ok) return { ok: false, error: parseApiErrorText(await res.text(), res.status) };
     const project = (await res.json()) as ProjectInfo;
     return { ok: true, project };
   } catch (e) {
@@ -3190,7 +3221,13 @@ export async function decideAgentExtension(
 }
 
 // The Daemon's create stages; anything else from the wire is no stage.
-const CREATE_STAGES: readonly CreateStage[] = ["preparing", "starting_container", "running_hooks", "starting"];
+const CREATE_STAGES: readonly CreateStage[] = [
+  "preparing",
+  "pulling_image",
+  "starting_container",
+  "running_hooks",
+  "starting",
+];
 
 export async function createSession(body: CreateSessionRequest): Promise<{
   ok: boolean;
@@ -3207,7 +3244,7 @@ export async function createSession(body: CreateSessionRequest): Promise<{
   failure?: CreateFailure;
 }> {
   try {
-    const res = await fetch("/api/sessions", jsonInit("POST", body));
+    const res = await fetch("/api/sessions", jsonInit("POST", body, PROMPT_ORIGIN_HEADERS));
     if (res.status === 409 && res.headers.get("aoe-error-code") === "creation_trust_changed") {
       return {
         ok: false,
@@ -3216,37 +3253,38 @@ export async function createSession(body: CreateSessionRequest): Promise<{
       };
     }
     if (res.ok) {
-      const session = await res.json();
+      const session = (await res.json()) as SessionResponse;
       // The linked item now shows as started in every mounted suggestions view.
       if (body.suggestion) notifySuggestionsChanged();
       return { ok: true, session };
     }
     const text = await res.text();
-    let data: { error?: unknown; message?: string; [k: string]: unknown } | null = null;
+    let data: Payload | null = null;
     try {
-      data = JSON.parse(text);
+      data = asPayload(JSON.parse(text));
     } catch {
-      // Not AoE's JSON; classified below.
+      // A proxy can answer with plain text.
     }
-    // Only AoE's typed error body is a verdict. A reverse proxy's timeout or bad-gateway
-    // page says only that the upstream reply went missing, and the create may still finish.
-    if (typeof data?.error !== "string" && (res.status === 408 || res.status >= 500)) {
+    const code = stringField(data, "error");
+    // Only a typed error is a verdict; a proxy failure can leave create running.
+    if (code === undefined && (res.status === 408 || res.status >= 500)) {
       return { ok: false, error: `No answer from the server (${res.status})`, network: true };
     }
     if (!data) return { ok: false, error: `Server error (${res.status}): ${text.slice(0, 200)}` };
-    if (data.error === "create_outcome_unknown") {
-      return { ok: false, error: data.message || "Whether the session was created is unknown.", outcomeUnknown: true };
+    const message = stringField(data, "message");
+    if (code === "create_outcome_unknown") {
+      return { ok: false, error: message || "Whether the session was created is unknown.", outcomeUnknown: true };
     }
-    if (data.error !== "hooks_need_trust") {
-      const message = data.message || `Server error (${res.status})`;
-      if (typeof data.error !== "string") return { ok: false, error: message };
+    if (code !== "hooks_need_trust") {
+      const error = message || `Server error (${res.status})`;
+      if (code === undefined) return { ok: false, error };
       const stage = CREATE_STAGES.find((known) => known === data.stage) ?? null;
-      const reference = typeof data.reference === "string" ? data.reference : res.headers.get("x-request-id");
-      return { ok: false, error: message, failure: { code: data.error, message, stage, reference } };
+      const reference = stringField(data, "reference") ?? res.headers.get("x-request-id");
+      return { ok: false, error, failure: { code, message: error, stage, reference } };
     }
     return {
       ok: false,
-      error: data.message || "Repository hooks require trust",
+      error: message || "Repository hooks require trust",
       hooksNeedTrust: {
         onCreate: stringList(data.on_create),
         onLaunch: stringList(data.on_launch),
@@ -3424,6 +3462,8 @@ export interface NewDeviceCode {
   id: string;
   code: string;
   address: string;
+  /** What the QR code holds. */
+  link: string;
   /** Null from a Daemon built without the dashboard. */
   qr_svg: string | null;
   expires_in_secs: number;
@@ -3584,7 +3624,7 @@ export async function renameSession(id: string, title: string): Promise<SessionE
     const { outcome, ...session } = mutation.session as SessionResponse & { outcome?: Payload };
     const receipt = { session, cursor: mutation.cursor };
     if (!outcome) return { ok: false, message: "Session rename outcome is unavailable; its outcome may be unknown." };
-    const warnings = stringList(outcome.warnings).filter((warning): warning is string => typeof warning === "string");
+    const warnings = stringList(outcome.warnings);
     return warnings.length > 0 ? { ok: true, ...receipt, warnings } : { ok: true, ...receipt };
   } catch {
     return { ok: false };
@@ -3686,7 +3726,7 @@ export async function setWorktreeName(id: string, name: string, renameBranch: bo
     const { outcome, ...session } = mutation.session as SessionResponse & { outcome?: Payload };
     const receipt = { session, cursor: mutation.cursor };
     if (!outcome) return { ok: false, message: "Worktree edit outcome is unavailable; its outcome may be unknown." };
-    const warnings = stringList(outcome.warnings).filter((warning): warning is string => typeof warning === "string");
+    const warnings = stringList(outcome.warnings);
     return warnings.length > 0 ? { ok: true, ...receipt, warnings } : { ok: true, ...receipt };
   } catch {
     return { ok: false };
@@ -3949,6 +3989,13 @@ export async function setSessionArchive(
   }
 }
 
+/** Archives these unused Sessions. One used in the meantime is in neither list. */
+export const archiveUnusedSessions = (ids: string[]) =>
+  fetchJson<{ archived: string[]; failed: string[]; automatic: boolean }>(
+    "/api/sessions/archive-unused",
+    jsonInit("POST", { ids }),
+  );
+
 /** Move a session to the trash (#2489): stops the live session (ACP
  *  shutdown, which preserves the transcript, plus optional tmux teardown)
  *  and hides it from the normal list while keeping every durable artifact so
@@ -4062,12 +4109,8 @@ export async function startSession(id: string): Promise<StartSessionResult> {
   try {
     const res = await fetch(`/api/sessions/${id}/start`, { method: "POST" });
     if (res.ok) return { ok: true, session: (await res.json()) as SessionResponse };
-    const body = await res.json().catch(() => ({}));
-    return {
-      ok: false,
-      refused: isStartRefusal(typeof body.error === "string" ? body.error : undefined),
-      message: typeof body.message === "string" ? body.message : undefined,
-    };
+    const body = await readPayload(res);
+    return { ok: false, refused: isStartRefusal(stringField(body, "error")), message: stringField(body, "message") };
   } catch (e) {
     return { ok: false, refused: false, message: e instanceof Error ? e.message : "Network error" };
   }
@@ -4240,7 +4283,12 @@ export interface McpServerView {
   loginAction?: McpLoginAction;
   loginSupport?: "required" | "not_required" | "unknown";
   loginSupportReason?: string;
+  /** On a kept server: what the global mcp.json holds under this name. */
+  globalEntry?: McpGlobalEntry | null;
 }
+
+/** Keeping a server is refused unless the global entry is absent or `same`. */
+export type McpGlobalEntry = "same" | "differs" | "bundle";
 
 export type McpLoginAction = "log_in" | "log_in_again" | "check_login" | "none";
 
@@ -4250,6 +4298,9 @@ export interface McpConflictView {
   previous: string;
   current: string;
   fingerprint: string;
+  /** `global`, `profile:<name>` or `project-local` when that layer, not the native file, supplies this name. */
+  shadowedBy?: string | null;
+  globalEntry?: McpGlobalEntry | null;
 }
 
 export interface McpServersResponse {
@@ -4260,6 +4311,8 @@ export interface McpServersResponse {
   disabled: McpServerView[];
   conflicts: McpConflictView[];
   driftPaused: boolean;
+  /** The native config file the drift is about; keep, drop and resolve send it back. */
+  nativeStore: string;
 }
 
 export function fetchMcpServers(agent?: string, refresh: boolean | string = false): Promise<McpServersResponse | null> {
@@ -4272,30 +4325,49 @@ export function fetchMcpServers(agent?: string, refresh: boolean | string = fals
   return fetchJson<McpServersResponse>(`/api/mcp/servers${q}`);
 }
 
-export type McpResolveResult = "applied" | "stale" | "error";
+/** A refusal the Daemon explains in a sentence for the user. */
+export interface McpRefusal {
+  refused: string;
+}
 
-export async function resolveMcpConflict(
-  name: string,
-  agent: string,
-  winner: "aoe" | "native",
-  fingerprint: string,
-): Promise<McpResolveResult> {
-  const url = mcpPath(name, "resolve");
+/** `elevation`: the passphrase prompt is up and nothing was changed. */
+async function mcpRefusal(res: Response): Promise<McpRefusal | "elevation" | null> {
+  const code = res.headers.get("AoE-Error-Code");
+  if (code === "elevation_required") return "elevation";
+  if (code !== "mcp_server_exists" && code !== "mcp_choice_not_recorded") return null;
+  const body = (await res.json()) as { message: string };
+  return { refused: body.message };
+}
+
+export type McpResolveResult = "applied" | "stale" | "error" | "elevation" | McpRefusal;
+
+/** Resolve, keep and drop answer alike: a 409 without a code means the list is out of date. */
+async function mcpDriftAction(url: string, body: unknown): Promise<McpResolveResult> {
   try {
-    const res = await fetch(url, jsonInit("POST", { agent, winner, fingerprint }));
+    const res = await fetch(url, jsonInit("POST", body));
     if (res.ok) return "applied";
-    return res.status === 409 ? "stale" : "error";
+    return (await mcpRefusal(res)) ?? (res.status === 409 ? "stale" : "error");
   } catch {
     return "error";
   }
 }
 
-export async function keepMcpServer(name: string, agent: string): Promise<boolean> {
-  return fetchOk(mcpPath(name, "keep"), jsonInit("POST", { agent }));
+export function resolveMcpConflict(
+  name: string,
+  agent: string,
+  store: string,
+  winner: "aoe" | "native",
+  fingerprint: string,
+): Promise<McpResolveResult> {
+  return mcpDriftAction(mcpPath(name, "resolve"), { agent, store, winner, fingerprint });
 }
 
-export async function dropMcpServer(name: string, agent: string): Promise<boolean> {
-  return fetchOk(mcpPath(name, "drop"), jsonInit("POST", { agent }));
+export function keepMcpServer(name: string, agent: string, store: string): Promise<McpResolveResult> {
+  return mcpDriftAction(mcpPath(name, "keep"), { agent, store });
+}
+
+export function dropMcpServer(name: string, agent: string, store: string): Promise<McpResolveResult> {
+  return mcpDriftAction(mcpPath(name, "drop"), { agent, store });
 }
 
 /** `value` omitted keeps the stored secret on edit. */
@@ -5060,6 +5132,13 @@ export interface SpeechStatus {
   /** A Speech server that answered on the Daemon's own computer. */
   local_server: string | null;
   cloud_providers: SpeechCloudProvider[];
+  /** Correction suggestions. Unset without an own server, where none are made. */
+  suggestions?: {
+    on: boolean;
+    waiting: number;
+    /** Known words of more than one word, such as "pull request". */
+    phrases: string[];
+  } | null;
 }
 
 export type SpeechSignIn =
@@ -5120,6 +5199,14 @@ export interface SpeechWords {
   words: SpeechWord[];
   /** How many of them go to the Speech server as hints: the ones used last. */
   hinted: number;
+  /** Only in the answer to a save that changed something. */
+  saved?: SavedWord;
+}
+
+/** One save, to name it for Undo. `new` when it made the word. */
+export interface SavedWord {
+  id: string;
+  new: boolean;
 }
 
 async function askWords(init: RequestInit): Promise<({ ok: true } & SpeechWords) | SpeechRefusal> {
@@ -5131,18 +5218,31 @@ async function askWords(init: RequestInit): Promise<({ ok: true } & SpeechWords)
 
 let lastAsked: Promise<unknown> = Promise.resolve();
 /** One at a time: each answer is the whole list, so a late one would bring an old list back. */
-function askWordsInTurn(init: RequestInit, deadline = SETUP_REQUEST_TIMEOUT_MS) {
+function inTurn<T>(
+  ask: (init: RequestInit) => Promise<T>,
+  init: RequestInit,
+  deadline = SETUP_REQUEST_TIMEOUT_MS,
+): Promise<T> {
   // With a deadline, so that one without an answer cannot hold back the rest.
-  const asked = lastAsked.then(() => askWords({ ...init, signal: AbortSignal.timeout(deadline) }));
+  const asked = lastAsked.then(() => ask({ ...init, signal: AbortSignal.timeout(deadline) }));
   lastAsked = asked;
   return asked;
 }
+const askWordsInTurn = (init: RequestInit, deadline?: number) => inTurn(askWords, init, deadline);
 
 export const fetchSpeechWords = () => askWordsInTurn({});
 
+/** A change that depends on the list as it is once its turn comes. */
+type WordsChange = (words: SpeechWord[]) => RequestInit;
+
 /** Without an answer a change may still be saved, so `saved` looks for it in the list. */
-async function changeWords(init: RequestInit, saved: (words: SpeechWord[]) => boolean) {
-  const answer = await askWordsInTurn(init);
+async function changeWords(change: RequestInit | WordsChange, saved: (words: SpeechWord[]) => boolean) {
+  const answer = await (typeof change === "function"
+    ? inTurn(async (init) => {
+        const now = await askWords(init);
+        return now.ok ? askWords({ ...change(now.words), ...init }) : now;
+      }, {})
+    : askWordsInTurn(change));
   if (answer.ok || answer.code !== null) return answer;
   // Shorter, since the user has waited for one deadline already.
   const now = await askWordsInTurn({}, 5_000);
@@ -5150,26 +5250,88 @@ async function changeWords(init: RequestInit, saved: (words: SpeechWord[]) => bo
 }
 
 /** Letter by letter, as the Daemon does: a whole word would turn a final Σ into another letter. */
-const lower = (text: string) => Array.from(text, (letter) => letter.toLowerCase()).join("");
-const sameText = (a: string, b: string) => lower(a) === lower(b);
+export const lower = (text: string) => Array.from(text, (letter) => letter.toLowerCase()).join("");
+export const sameText = (a: string, b: string) => lower(a) === lower(b);
+/** The same for two fixes that the Daemon counts as one. */
+export const fixKey = ({ heard, wanted }: SpeechFix) => lower(`${heard}\n${wanted}`);
 
 /** Spaces as the Daemon keeps them. `\s` differs from it in U+0085 and U+FEFF. */
 export const cleanSpeechWord = (text: string) => text.replace(/\p{White_Space}+/gu, " ").replace(/^ | $/g, "");
 
-/** `replaces` is the word as it was before an edit. */
-export const saveSpeechWord = (entry: SpeechWord, replaces?: string) =>
-  changeWords(jsonInit("PUT", { ...entry, replaces }), (words) => {
+/** `replaces` is the word as it was before an edit, and `was` its texts: the Daemon keeps what others changed since. */
+export const saveSpeechWord = (entry: SpeechWord, replaces?: string, was: string[] = []) =>
+  changeWords(jsonInit("PUT", { ...entry, replaces, ...(replaces && { was }) }), (words) => {
     // The Daemon drops extra spaces, repeats and the word itself.
     const word = cleanSpeechWord(entry.word);
     const heard = entry.heard.map(cleanSpeechWord).filter((text) => text !== word);
     const kept = heard.filter((text, index) => heard.findIndex((other) => sameText(other, text)) === index);
     // The new name can also be another word of the list, and then the rename was not saved.
     if (replaces && !sameText(replaces, word) && words.some((known) => sameText(known.word, replaces))) return false;
-    return words.some((known) => known.word === word && known.heard.join("\n") === kept.join("\n"));
+    // After an edit, the texts another Client added stay beside these.
+    return words.some(
+      (known) =>
+        known.word === word &&
+        (replaces !== undefined || known.heard.length === kept.length) &&
+        kept.every((text) => known.heard.includes(text) || was.includes(text)) &&
+        !was.some((text) => !has(kept, text) && has(known.heard, text)),
+    );
   });
 
 export const deleteSpeechWord = (word: string) =>
   changeWords(jsonInit("DELETE", { word }), (words) => !words.some((known) => sameText(known.word, word)));
+
+/** What the server wrote, and what the user made of it. */
+export interface SpeechFix {
+  heard: string;
+  wanted: string;
+}
+
+const has = (texts: string[], text: string) => texts.some((other) => sameText(other, text));
+
+/** Adds the fix to its word, or as a new one. */
+export async function addSpeechFix({ heard, wanted }: SpeechFix) {
+  let sent = { word: wanted, heard: [heard] };
+  const result = await changeWords(
+    (words) => {
+      const before = words.find((known) => sameText(known.word, wanted));
+      // Only the capitals were fixed: the word in the list gets the user's.
+      if (before) sent = { word: sameText(heard, wanted) ? wanted : before.word, heard: [...before.heard, heard] };
+      return jsonInit("PUT", { ...sent, replaces: before?.word, was: before?.heard });
+    },
+    (words) => words.some((known) => sameText(known.word, wanted) && has(known.heard, heard)),
+  );
+  return { result, sent };
+}
+
+/** Takes back saves by their ids. */
+export async function undoSpeechWord(undo: string[]) {
+  const ask = (deadline?: number) => askWordsInTurn(jsonInit("DELETE", { undo }), deadline);
+  const answer = await ask();
+  // Without an answer it may be done already, and then the Daemon no longer knows the saves.
+  return answer.ok || answer.code !== null ? answer : ask(5_000);
+}
+
+export interface SpeechSuggestions {
+  on: boolean;
+  /** Made in at least two messages; `times` counts them. Most often first. */
+  waiting: (SpeechFix & { times: number })[];
+  dismissed: SpeechFix[];
+}
+
+async function askSuggestions(init: RequestInit): Promise<({ ok: true } & SpeechSuggestions) | SpeechRefusal> {
+  const reply = await askSpeech<SpeechSuggestions>("/api/speech/suggestions", init);
+  if (!reply.ok || (Array.isArray(reply.waiting) && Array.isArray(reply.dismissed))) return reply;
+  return { ok: false, code: "no_suggestions", message: "This Daemon does not suggest words." };
+}
+
+export const fetchSpeechSuggestions = () => inTurn(askSuggestions, {});
+
+export const changeSpeechSuggestions = (change: { on: boolean } | { dismiss: SpeechFix } | { bring_back: SpeechFix }) =>
+  inTurn(askSuggestions, jsonInit("PATCH", change));
+
+/** The fixes in one sent message. A failure only means that they do not count. */
+export const sendSpeechFixes = (fixes: SpeechFix[]) =>
+  askSpeech<object>("/api/speech/suggestions", jsonInit("POST", { fixes }));
 
 export type SpeechText = { ok: true; text: string } | SpeechRefusal;
 
@@ -5202,7 +5364,7 @@ export function transcribeSpeech(wav: Blob, hints: string[], provider: string): 
 async function askSpeech<T>(url: string, init: RequestInit): Promise<({ ok: true } & T) | SpeechRefusal> {
   try {
     const reply = await fetch(url, init);
-    const body = await reply.json().catch((error: Error) => {
+    const body: unknown = await reply.json().catch((error: Error) => {
       // By name, since Safari's error for a body that is not JSON is no `SyntaxError` object.
       if (error.name === "SyntaxError" || !reply.ok) return null;
       // The deadline passed or the connection broke while the body was read.

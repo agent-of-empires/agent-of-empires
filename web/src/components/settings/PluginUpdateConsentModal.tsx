@@ -90,13 +90,13 @@ export function PluginUpdateConsentModal({
       )}
 
       {consent?.runtime_change && (
-        <p className="mb-3 text-xs md:text-meta text-status-warning" data-testid="plugin-update-runtime-change">
+        <p className="mb-3 text-xs md:text-meta text-status-warning-text" data-testid="plugin-update-runtime-change">
           Runtime change: {consent.runtime_change}
         </p>
       )}
 
       {consent?.trust_downgrade && (
-        <p className="mb-3 text-xs md:text-meta text-status-warning" data-testid="plugin-update-trust-downgrade">
+        <p className="mb-3 text-xs md:text-meta text-status-warning-text" data-testid="plugin-update-trust-downgrade">
           This version is no longer a verified featured plugin (community trust).
         </p>
       )}

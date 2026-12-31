@@ -18,7 +18,7 @@ A left click in a running terminal gives that pane the keys: the agent, a tool, 
 
 Outside live mode, resting the pointer on a session's row shows its preview without selecting the session, marking it read, or starting or resizing its pane. A structured session shows a note instead of its transcript. Leaving the list or pressing a key brings the selected session back.
 
-The **Terminal** row above the sessions, also in the command palette, is the [home terminal](web/terminal.md#home-terminal): a shell on this computer that belongs to no session. `Enter` or a click starts it, or finds the one that runs, and goes live; `Tab` attaches it full screen. It is the shell the dashboard shows first under **This computer**. The row is missing while the Daemon is read-only or in CityHall mode.
+**Terminal** in the command palette is the [home terminal](web/terminal.md#home-terminal): a shell on this computer that belongs to no session. It starts the shell, or finds the one that runs, and goes live. Its row is the last one in the session list and leaves with the selection; **Terminal row** in Settings keeps it there. `Enter` or a click on the row goes live, `Tab` attaches it full screen. It is the shell the dashboard shows first under **This computer**. Both are missing while the Daemon is read-only or in CityHall mode.
 
 Control chords reach the agent: `Ctrl+C` interrupts it rather than quitting AoE, and the banner flashes a brief reminder on each press. To quit AoE, leave live mode first.
 

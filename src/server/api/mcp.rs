@@ -6,23 +6,26 @@
 //! and create, edit or delete AoE-owned global servers.
 //! All values are redacted; AoE never writes an agent-native config.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
-    Json,
+    Extension, Json,
 };
 use serde::Deserialize;
 
-use super::mutation_guard::ElevatedMutationGuard;
+use super::mutation_guard::{mutation_gate, ElevatedMutationGuard};
 use super::{api_error, api_error_with_code_header, AppState};
 use crate::daemon::{
     ApiErrorCode, McpPluginListStatus, McpPluginListing, McpToggleInherited, McpToggleLayer,
     McpToggleList, McpToggleQuery, McpToggleRow, McpToggleTarget, McpToggleWrite,
 };
 use crate::plugin::mcp_serve::PluginListStatus;
+use crate::server::auth::AuthenticatedBrowserSession;
+use crate::server::principal::{authorize, Capability, Principal};
 use crate::session::config::profile_config;
 use crate::session::mcp::mcp_model::{
     self, McpProvenance, ResolvedMcpServer, ToggleRow, ToggleRowKind, ToggleScope,
@@ -91,7 +94,11 @@ pub async fn get_mcp_servers(
             "agent": agent,
             "profile": known.then_some(served),
             "effective": view.effective.iter().map(|s| s.redacted()).collect::<Vec<_>>(),
-            "keptOnRemoval": view.kept_on_removal.iter().map(|s| s.redacted()).collect::<Vec<_>>(),
+            "keptOnRemoval": view.kept_on_removal.iter().map(|s| {
+                let mut row = serde_json::json!(s.redacted());
+                row["globalEntry"] = serde_json::json!(mcp_overrides::global_entry(&s.def));
+                row
+            }).collect::<Vec<_>>(),
             "disabled": view.disabled.iter().map(|s| s.redacted()).collect::<Vec<_>>(),
             "conflicts": view
                 .conflicts
@@ -103,9 +110,19 @@ pub async fn get_mcp_servers(
                     "current": c.current.redacted_summary(),
                     // Optimistic-concurrency token for the resolve endpoint.
                     "fingerprint": c.fingerprint(),
+                    // Whether keeping AoE's version can write the global mcp.json.
+                    "globalEntry": mcp_overrides::global_entry(&c.previous),
+                    // The layer above the native file that has this name, seen from the Daemon's cwd.
+                    "shadowedBy": view
+                        .effective
+                        .iter()
+                        .find(|s| s.def.name == c.current.name)
+                        .filter(|s| !matches!(s.provenance, McpProvenance::AgentNative { .. }))
+                        .map(|s| s.provenance.label()),
                 }))
                 .collect::<Vec<_>>(),
             "driftPaused": view.drift_paused,
+            "nativeStore": view.native_store,
         })))
     })
     .await;
@@ -134,6 +151,8 @@ pub async fn get_mcp_servers(
 #[derive(Debug, Deserialize)]
 pub struct ResolveConflictBody {
     agent: String,
+    /// The `nativeStore` the surface showed.
+    store: String,
     /// "aoe" keeps AoE's last-seen definition (promoted to global mcp.json);
     /// "native" accepts the native config's current definition.
     winner: String,
@@ -142,10 +161,29 @@ pub struct ResolveConflictBody {
     fingerprint: String,
 }
 
+/// The native file the served profile reads for `agent`, or `None` when `store`
+/// names another one. Every drift action refuses those. Nothing is parsed.
+fn served_store_path(profile: &str, agent: &str, store: &str) -> anyhow::Result<Option<PathBuf>> {
+    let profile_opt = (!profile.is_empty()).then_some(profile);
+    let session_env = mcp_model::session_env_for_discovery(profile_opt);
+    let path = mcp_model::served_native_path(agent, profile_opt, &session_env, None)?;
+    Ok((mcp_model::store_key(&path) == store).then_some(path))
+}
+
+fn stale() -> axum::response::Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({"status": "stale"})),
+    )
+        .into_response()
+}
+
 /// `POST /api/mcp/servers/{name}/resolve`: resolve a conflict (feature C).
 pub async fn resolve_mcp_conflict(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
+    session: Option<Extension<AuthenticatedBrowserSession>>,
+    principal: Option<Extension<Principal>>,
     body: Result<Json<ResolveConflictBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
@@ -174,29 +212,47 @@ pub async fn resolve_mcp_conflict(
         }
     };
 
+    // Keeping AoE's version writes the global mcp.json, so it needs what creating a server does.
+    if winner == ConflictWinner::Aoe {
+        let local_owner = authorize(principal.as_deref(), Capability::SkipElevation);
+        if let Err(resp) = mutation_gate(&state, session.as_deref(), local_owner).await {
+            return resp;
+        }
+    }
+
     let (agent, winner_label, server) = (body.agent.clone(), body.winner.clone(), name.clone());
+    let writing = state.acp_supervisor.mcp_write();
     let result = state
         .blocking_on_served_profile(move |profile| {
-            // Re-resolve the current conflicts and find the one for `name`; the
-            // fingerprint guard in resolve_conflict rejects a stale resolution.
-            let profile_opt = (!profile.is_empty()).then_some(profile);
-            let session_env = mcp_model::session_env_for_discovery(profile_opt);
-            let read = mcp_model::load_native_mcp_servers_checked_from_home(
-                &body.agent,
-                profile_opt,
-                &session_env,
-                None,
-                None,
-            )?;
-            let reconcile = mcp_state::reconcile_agent(&body.agent, &read)?;
-            let Some(conflict) = reconcile
-                .conflicts
-                .into_iter()
-                .find(|c| c.current.name == name)
-            else {
-                return Ok(mcp_state::ResolveStatus::Stale);
+            let result = (|| {
+                // Re-resolve the current conflicts and find the one for `name`; the
+                // fingerprint guard in resolve_conflict rejects a stale resolution.
+                let Some(path) = served_store_path(profile, &body.agent, &body.store)? else {
+                    return Ok(mcp_state::ResolveStatus::Stale);
+                };
+                let read = mcp_model::read_native_at(&body.agent, path, None)?;
+                // The path can change between the check above and this read.
+                if read.store != body.store {
+                    return Ok(mcp_state::ResolveStatus::Stale);
+                }
+                let reconcile = mcp_state::reconcile_agent(&body.agent, &read)?;
+                let Some(conflict) = reconcile
+                    .conflicts
+                    .into_iter()
+                    .find(|c| c.current.name == name)
+                else {
+                    return Ok(mcp_state::ResolveStatus::Stale);
+                };
+                mcp_state::resolve_conflict(&conflict, winner, &body.fingerprint)
+            })();
+            let stored = match &result {
+                Ok(status) => matches!(status, mcp_state::ResolveStatus::Applied),
+                Err(e) => promoted(e),
             };
-            mcp_state::resolve_conflict(&conflict, winner, &body.fingerprint)
+            if !stored {
+                writing.stored_nothing();
+            }
+            result
         })
         .await;
 
@@ -205,47 +261,74 @@ pub async fn resolve_mcp_conflict(
             tracing::info!(target: "http.api", name = %server, %agent, winner = %winner_label, "mcp server resolved");
             Json(serde_json::json!({"status": "applied"})).into_response()
         }
-        Ok(Ok(mcp_state::ResolveStatus::Stale)) => (
-            StatusCode::CONFLICT,
-            Json(serde_json::json!({"status": "stale"})),
-        )
-            .into_response(),
+        Ok(Ok(mcp_state::ResolveStatus::Stale)) => stale(),
         Ok(Err(e)) => refusal_or_internal(e),
         Err(_) => internal_error(),
     }
 }
 
+/// The global write landed although the request failed.
+fn promoted(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<mcp_state::ChoiceNotRecorded>()
+        .is_some()
+}
+
 #[derive(Debug, Deserialize)]
-pub struct AgentBody {
+pub struct KeptServerBody {
     agent: String,
+    /// The `nativeStore` the surface showed. Compared with the served one, never opened.
+    store: String,
 }
 
 /// `POST /api/mcp/servers/{name}/keep`: keep a removed server, promoting it
 /// into the global `mcp.json`.
 pub async fn keep_mcp_server(
     State(state): State<Arc<AppState>>,
+    _guard: ElevatedMutationGuard,
     Path(name): Path<String>,
-    body: Result<Json<AgentBody>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<KeptServerBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
-    if state.read_only {
-        return super::read_only_response();
-    }
-    // CityHall renders the MCP servers tab read-only (display only).
-    if let Some(resp) = super::cityhall_block(&state) {
-        return resp;
-    }
     let Ok(Json(body)) = body else {
         return bad_body();
     };
     let (agent, server) = (body.agent.clone(), name.clone());
-    let result =
-        tokio::task::spawn_blocking(move || mcp_state::keep_removed(&body.agent, &name)).await;
+    let writing = state.acp_supervisor.mcp_write();
+    let result = state
+        .blocking_on_served_profile(move |profile| {
+            let result = (|| {
+                let Some(path) = served_store_path(profile, &body.agent, &body.store)? else {
+                    return Ok(None);
+                };
+                // A list with this row can't be current while the native file is broken, and the
+                // path can change between the check above and this read.
+                let Ok(read) = mcp_model::read_native_at(&body.agent, path, None) else {
+                    return Ok(None);
+                };
+                // Keeping a server added back since the list was shown would promote the old
+                // definition over the new one.
+                if read.store != body.store || mcp_state::is_added_back(&read, &name) {
+                    return Ok(None);
+                }
+                mcp_state::keep_removed(&body.agent, &body.store, &name).map(Some)
+            })();
+            let stored = match &result {
+                Ok(kept) => *kept == Some(true),
+                Err(e) => promoted(e),
+            };
+            if !stored {
+                writing.stored_nothing();
+            }
+            result
+        })
+        .await;
     match result {
-        Ok(Ok(true)) => {
+        Ok(Ok(Some(true))) => {
             tracing::info!(target: "http.api", name = %server, %agent, "mcp server kept");
             Json(serde_json::json!({"status": "kept"})).into_response()
         }
-        Ok(Ok(false)) => (
+        Ok(Ok(None)) => stale(),
+        Ok(Ok(Some(false))) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"status": "not_found"})),
         )
@@ -260,7 +343,7 @@ pub async fn keep_mcp_server(
 pub async fn drop_mcp_server(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
-    body: Result<Json<AgentBody>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<KeptServerBody>, axum::extract::rejection::JsonRejection>,
 ) -> impl IntoResponse {
     if state.read_only {
         return super::read_only_response();
@@ -273,10 +356,24 @@ pub async fn drop_mcp_server(
         return bad_body();
     };
     let (agent, server) = (body.agent.clone(), name.clone());
-    let result =
-        tokio::task::spawn_blocking(move || mcp_state::forget_native(&body.agent, &name)).await;
+    let writing = state.acp_supervisor.mcp_write();
+    let result = state
+        .blocking_on_served_profile(move |profile| {
+            let result = (|| {
+                if served_store_path(profile, &body.agent, &body.store)?.is_none() {
+                    return Ok::<_, anyhow::Error>(None);
+                }
+                mcp_state::forget_native(&body.agent, &body.store, &name).map(Some)
+            })();
+            if !matches!(result, Ok(Some(()))) {
+                writing.stored_nothing();
+            }
+            result
+        })
+        .await;
     match result {
-        Ok(Ok(())) => {
+        Ok(Ok(None)) => stale(),
+        Ok(Ok(Some(()))) => {
             tracing::info!(target: "http.api", name = %server, %agent, "mcp server dropped");
             Json(serde_json::json!({"status": "dropped"})).into_response()
         }
@@ -324,18 +421,23 @@ fn redacted_global(server: ProjectMcpServer) -> serde_json::Value {
 }
 
 /// Runs a blocking global write, mapping a miss to read-only when another layer owns the name.
-async fn run_write<R: Send + 'static>(
+pub(crate) async fn run_write<R: Send + 'static>(
     state: &AppState,
     write: impl FnOnce() -> Result<R, McpWriteError> + Send + 'static,
 ) -> Result<R, McpWriteError> {
+    let writing = state.acp_supervisor.mcp_write();
     state
         .blocking_on_served_profile(move |profile| {
-            write().map_err(|e| {
+            let result = write().map_err(|e| {
                 let agent = resolve_agent(profile, None);
                 let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
                 let profile_opt = (!profile.is_empty()).then_some(profile);
                 mcp_overrides::classify_missing(e, &agent, profile_opt, &cwd)
-            })
+            });
+            if result.is_err() {
+                writing.stored_nothing();
+            }
+            result
         })
         .await
         .unwrap_or_else(|e| Err(McpWriteError::Io(e.into())))
@@ -421,10 +523,26 @@ fn bad_body() -> axum::response::Response {
         .into_response()
 }
 
-/// A bundle-owned name is refused with 403; any other failure is an opaque 500.
+/// A bundle-owned name is refused with 403 and a taken global name with 409; a
+/// half-applied promotion says so, and any other failure is an opaque 500.
 fn refusal_or_internal(error: anyhow::Error) -> axum::response::Response {
+    if let Some(mcp_state::ChoiceNotRecorded(name)) = error.downcast_ref() {
+        tracing::warn!(target: "http.api", error = ?error, "mcp choice not recorded");
+        return api_error_with_code_header(
+            ApiErrorCode::McpChoiceNotRecorded,
+            format!(
+                "\"{name}\" may already be a global server, but AoE could not record your choice. Try again."
+            ),
+        );
+    }
     match error.downcast::<McpWriteError>() {
         Ok(refused @ McpWriteError::ReadOnly(_)) => write_error(refused),
+        Ok(McpWriteError::Exists(name)) => api_error_with_code_header(
+            ApiErrorCode::McpServerExists,
+            format!(
+                "A global server named \"{name}\" already exists with different settings. Nothing was changed. Remove that global server first, then try again."
+            ),
+        ),
         _ => internal_error(),
     }
 }
@@ -505,7 +623,7 @@ async fn toggle_scope(
     if let Some(id) = query.session {
         let (
             profile,
-            tool,
+            session_agent,
             project_path,
             launch_cwd,
             repo_config,
@@ -521,7 +639,10 @@ async fn toggle_scope(
                 .ok_or_else(session_not_found)?;
             (
                 non_empty(inst.source_profile.clone()),
-                inst.tool.clone(),
+                inst.agent_name
+                    .clone()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| inst.tool.clone()),
                 (!inst.scratch).then(|| std::path::PathBuf::from(inst.project_registry_path())),
                 (!inst.scratch).then(|| std::path::PathBuf::from(&inst.project_path)),
                 (!inst.scratch).then(|| inst.repo_config_path().to_path_buf()),
@@ -531,7 +652,7 @@ async fn toggle_scope(
                 std::path::PathBuf::from(&inst.project_path),
             )
         };
-        let agent = query.agent.unwrap_or(tool);
+        let agent = query.agent.unwrap_or(session_agent);
         return tokio::task::spawn_blocking(move || ToggleScope {
             toggles: mcp_toggle::load_toggle_layers(
                 &session_toggles,
@@ -712,16 +833,22 @@ async fn write_profile_toggle(
     enabled: Option<bool>,
 ) -> axum::response::Response {
     let namespace = state.profile_namespace.clone().read_owned().await;
+    let writing = state.acp_supervisor.mcp_write();
     let result = tokio::task::spawn_blocking(move || {
         let _namespace = namespace;
-        require_listed_profile(&profile)?;
-        crate::session::update_profile_config(&profile, |config| {
-            set_profile_toggle(&mut config.overrides, key, enabled)
-        })
-        .map_err(|e| {
-            tracing::warn!(target: "http.api", %profile, error = %e, "profile MCP toggle write failed");
-            internal_error()
-        })
+        let result = require_listed_profile(&profile).and_then(|()| {
+            crate::session::update_profile_config(&profile, |config| {
+                set_profile_toggle(&mut config.overrides, key, enabled)
+            })
+            .map_err(|e| {
+                tracing::warn!(target: "http.api", %profile, error = %e, "profile MCP toggle write failed");
+                internal_error()
+            })
+        });
+        if result.is_err() {
+            writing.stored_nothing();
+        }
+        result
     })
     .await;
     match result {
@@ -731,9 +858,20 @@ async fn write_profile_toggle(
     }
 }
 
-async fn write_global_toggle(key: String, enabled: Option<bool>) -> axum::response::Response {
+async fn write_global_toggle(
+    state: &AppState,
+    key: String,
+    enabled: Option<bool>,
+) -> axum::response::Response {
+    let writing = state.acp_supervisor.mcp_write();
     let result = tokio::task::spawn_blocking(move || {
-        crate::session::update_config(|config| set_toggle(&mut config.mcp.toggles, key, enabled))
+        let result = crate::session::update_config(|config| {
+            set_toggle(&mut config.mcp.toggles, key, enabled)
+        });
+        if result.is_err() {
+            writing.stored_nothing();
+        }
+        result
     })
     .await;
     match result {
@@ -795,7 +933,7 @@ pub async fn put_mcp_toggle(
     }
     let logged_key = key.clone();
     let response = match target {
-        McpToggleTarget::Global => write_global_toggle(key, enabled).await,
+        McpToggleTarget::Global => write_global_toggle(&state, key, enabled).await,
         McpToggleTarget::Profile => {
             let Some(profile) = profile else {
                 return scope_required("profile");
@@ -846,7 +984,7 @@ mod tests {
         body: Value,
     }
 
-    async fn call(app: &axum::Router, method: Method, uri: &str, body: Value) -> Reply {
+    fn request(method: Method, uri: &str, body: Value) -> Request<Body> {
         let mut request = Request::builder()
             .method(method)
             .uri(uri)
@@ -859,7 +997,15 @@ mod tests {
                 uid: nix::unistd::geteuid().as_raw(),
             },
         ));
-        let response = app.clone().oneshot(request).await.unwrap();
+        request
+    }
+
+    async fn call(app: &axum::Router, method: Method, uri: &str, body: Value) -> Reply {
+        let response = app
+            .clone()
+            .oneshot(request(method, uri, body))
+            .await
+            .unwrap();
         let status = response.status();
         let code = response
             .headers()
@@ -948,12 +1094,151 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn resolve_refuses_a_conflict_shown_for_another_store() {
+        let f = fixture().await;
+        let [a, b] = ["a", "b"].map(|dir| f._guard.path().join(dir));
+        // Serve `dir` and give it the same conflict, so only the store differs.
+        let conflict = async |dir: &std::path::Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            let mut view = Value::Null;
+            for command in ["old", "new"] {
+                let native = json!({"mcpServers": {"fs": {"command": command}}});
+                std::fs::write(dir.join(".claude.json"), native.to_string()).unwrap();
+                let uri = "/api/mcp/servers?agent=claude";
+                view = call(&f.app, Method::GET, uri, Value::Null).await.body;
+            }
+            json!({"agent": "claude", "winner": "aoe", "store": view["nativeStore"],
+                "fingerprint": view["conflicts"][0]["fingerprint"]})
+        };
+        let _a = crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", a.clone())]);
+        let shown_a = conflict(&a).await;
+        let _b = crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", b.clone())]);
+        let shown_b = conflict(&b).await;
+        assert_eq!(shown_a["fingerprint"], shown_b["fingerprint"]);
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let stored = || {
+            ["mcp_state.json", "mcp.json"]
+                .map(|file| std::fs::read_to_string(app_dir.join(file)).unwrap_or_default())
+        };
+        let before = stored();
+
+        let uri = "/api/mcp/servers/fs/resolve";
+        let reply = call(&f.app, Method::POST, uri, shown_a).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+        assert_eq!(stored(), before);
+        let reply = call(&f.app, Method::POST, uri, shown_b).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+
+        // "aoe" promoted `fs` to global, which now supplies the name.
+        let native = json!({"mcpServers": {"fs": {"command": "newer"}}});
+        std::fs::write(b.join(".claude.json"), native.to_string()).unwrap();
+        let uri = "/api/mcp/servers?agent=claude";
+        let view = call(&f.app, Method::GET, uri, Value::Null).await.body;
+        assert_eq!(view["conflicts"][0]["shadowedBy"], "global", "{view}");
+        assert_eq!(view["conflicts"][0]["globalEntry"], "differs", "{view}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn keep_and_drop_refuse_a_store_that_is_not_served() {
+        let f = fixture().await;
+        let [a, b] = ["a", "b"].map(|dir| f._guard.path().join(dir));
+        let serve = |dir: &std::path::PathBuf| {
+            crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", dir.clone())])
+        };
+        std::fs::create_dir_all(&a).unwrap();
+        let _a = serve(&a);
+        let mut view = Value::Null;
+        for native in [r#"{"k":{"command":"c"},"d":{"command":"c"}}"#, "{}"] {
+            let native = format!(r#"{{"mcpServers":{native}}}"#);
+            std::fs::write(a.join(".claude.json"), native).unwrap();
+            let uri = "/api/mcp/servers?agent=claude";
+            view = call(&f.app, Method::GET, uri, Value::Null).await.body;
+        }
+        let body = json!({"agent": "claude", "store": view["nativeStore"]});
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let stored = || {
+            ["mcp_state.json", "mcp.json"]
+                .map(|file| std::fs::read_to_string(app_dir.join(file)).unwrap_or_default())
+        };
+        // Neither action applies to a store that is not served, broken or not.
+        std::fs::create_dir_all(&b).unwrap();
+        for dir in [&a, &b] {
+            std::fs::write(dir.join(".claude.json"), "{").unwrap();
+        }
+        let before = stored();
+        let uris = ["/api/mcp/servers/k/keep", "/api/mcp/servers/d/drop"];
+        {
+            let _b = serve(&b);
+            for uri in uris {
+                let reply = call(&f.app, Method::POST, uri, body.clone()).await;
+                assert_eq!(reply.status, StatusCode::CONFLICT, "{uri}: {}", reply.body);
+                assert_eq!(stored(), before, "{uri}");
+            }
+        }
+        // A broken native file can't say whether `k` was added back, so Keep refuses. Drop
+        // promotes nothing and still applies.
+        let reply = call(&f.app, Method::POST, uris[0], body.clone()).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+        assert_eq!(stored(), before);
+        let reply = call(&f.app, Method::POST, uris[1], body.clone()).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn keep_refuses_a_server_added_back_since_the_list_was_shown() {
+        let f = fixture().await;
+        let dir = f._guard.path().join("a");
+        std::fs::create_dir_all(&dir).unwrap();
+        let _serve =
+            crate::session::test_support::EnvGuard::set(&[("CLAUDE_CONFIG_DIR", dir.clone())]);
+        let mut view = Value::Null;
+        for native in [r#"{"fs":{"command":"old"}}"#, "{}"] {
+            let native = format!(r#"{{"mcpServers":{native}}}"#);
+            std::fs::write(dir.join(".claude.json"), native).unwrap();
+            let uri = "/api/mcp/servers?agent=claude";
+            view = call(&f.app, Method::GET, uri, Value::Null).await.body;
+        }
+        let body = json!({"agent": "claude", "store": view["nativeStore"]});
+        let app_dir = crate::session::get_app_dir().unwrap();
+        let stored = || {
+            ["mcp_state.json", "mcp.json"]
+                .map(|file| std::fs::read_to_string(app_dir.join(file)).unwrap_or_default())
+        };
+        let before = stored();
+
+        // Added back as a valid entry, then as a malformed one the read skips.
+        let uri = "/api/mcp/servers/fs/keep";
+        for entry in [r#"{"command":"new"}"#, "{}"] {
+            let native = format!(r#"{{"mcpServers":{{"fs":{entry}}}}}"#);
+            std::fs::write(dir.join(".claude.json"), native).unwrap();
+            let reply = call(&f.app, Method::POST, uri, body.clone()).await;
+            assert_eq!(
+                reply.status,
+                StatusCode::CONFLICT,
+                "{entry}: {}",
+                reply.body
+            );
+            assert_eq!(stored(), before, "{entry}");
+        }
+
+        // Removed again, the same Keep from the same list applies.
+        std::fs::write(dir.join(".claude.json"), r#"{"mcpServers":{}}"#).unwrap();
+        let reply = call(&f.app, Method::POST, uri, body).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn a_session_override_beats_the_global_default_for_that_session_only() {
         let f = fixture().await;
         let session = format!("?session={}", f.session);
+        f.state.acp_supervisor.take_mcp_changed();
 
         let reply = put(&f.app, "global", json!({"key": "docs", "enabled": false})).await;
         assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+        assert!(f.state.acp_supervisor.take_mcp_changed());
         assert_eq!(decision(&row(&f.app, "", "docs").await), (false, "global"));
         assert_eq!(
             decision(&row(&f.app, &session, "docs").await),
@@ -1241,5 +1526,38 @@ mod tests {
             .mcp
             .toggles
             .is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_write_whose_client_disconnects_still_signals() {
+        use crate::server::state::{ServedProfilePause, SERVED_PROFILE_PAUSE};
+
+        let f = fixture().await;
+        f.state.acp_supervisor.take_mcp_changed();
+        let stale =
+            json!({"agent": "claude", "store": "x", "winner": "aoe", "fingerprint": "gone"});
+        let rejected = call(&f.app, Method::POST, "/api/mcp/servers/x/resolve", stale).await;
+        assert_eq!(rejected.status, StatusCode::CONFLICT);
+        assert!(!f.state.acp_supervisor.take_mcp_changed());
+        let (stops_tx, mut stops) = tokio::sync::mpsc::unbounded_channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        *SERVED_PROFILE_PAUSE.lock().unwrap() = Some(ServedProfilePause {
+            profile: f.state.served_profile().to_string(),
+            stops: stops_tx,
+            resume: paused,
+        });
+        f.state.acp_supervisor.take_mcp_changed();
+        let body = json!({"name": "late", "transport": "stdio", "command": "l"});
+        let write = request(Method::POST, "/api/mcp/servers", body);
+        let client = tokio::spawn(f.app.clone().oneshot(write));
+        let started = tokio::time::timeout(std::time::Duration::from_secs(30), stops.recv());
+        started.await.expect("the write never started").unwrap();
+        client.abort();
+        assert!(client.await.unwrap_err().is_cancelled());
+        assert!(!f.state.acp_supervisor.take_mcp_changed());
+        drop(resume);
+        f.state.runtime.work.drain().await;
+        assert!(f.state.acp_supervisor.take_mcp_changed());
     }
 }

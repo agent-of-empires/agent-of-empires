@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { reloadDocument } from "../lib/sessionRoute";
 import { BUTTON_INLINE } from "../lib/surfaces";
 import { CloseButton, Dialog, Spinner } from "./Dialog";
 
@@ -39,7 +40,7 @@ export function DialogLoading({
       {failed ? (
         <div className="flex items-center justify-between gap-3 text-meta uppercase tracking-wide text-text-secondary">
           Couldn't load the {noun}.
-          <button type="button" onClick={() => window.location.reload()} className={BUTTON_INLINE}>
+          <button type="button" onClick={reloadDocument} className={BUTTON_INLINE}>
             Reload
           </button>
         </div>

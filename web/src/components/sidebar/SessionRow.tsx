@@ -114,13 +114,6 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
       );
     }
   };
-  // Focus can stay on the row or its ⋯ while the menu is open; Escape there closes it too.
-  const closeOnEscape = (e: KeyboardEvent) => {
-    if (e.key !== "Escape" || !menu) return false;
-    e.preventDefault();
-    closeMenu();
-    return true;
-  };
   // Shift+F10 or the Menu key on the row or its ⋯; handled on keydown so no contextmenu event follows.
   const openOnMenuKey = (e: KeyboardEvent<HTMLElement>) => {
     if (!sessionId || isDeleting || !(e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) return false;
@@ -130,7 +123,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
     return true;
   };
   const onRowKeyDown = (e: KeyboardEvent<HTMLAnchorElement>) => {
-    if (openOnMenuKey(e) || closeOnEscape(e)) return;
+    if (openOnMenuKey(e)) return;
     onSidebarArrowKey(e);
   };
   // The ⋯ sits beside the row link, not in it, so it takes the row's right-click too.
@@ -190,7 +183,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   const attention = model.needsAttention && !model.showUnreadGlyph;
   // Not gated on `attention`: an unread fresh-Idle Session shown first must not hide a Waiting one behind it.
   const waiting = model.hasWaiting;
-  // Only when the tint, weight and spoken hint carry it do the phone line and glyph leave it out.
+  // Only when the row says so in words does the glyph leave it out.
   const statusWaiting = waiting && attention && model.status === "Waiting";
   const labelTone = model.showUnreadGlyph
     ? "text-status-unread-text font-semibold"
@@ -213,11 +206,8 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   const errorLine = tooltip.detail;
   // A phone row reads in two lines, as Claude's app lists sessions: what is happening, then where.
   const phoneStatusLine = [
-    statusWaiting
-      ? null
-      : attention
-        ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1)
-        : model.status,
+    attention ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1) : model.status,
+    model.unusedDays != null ? `unused for ${model.unusedDays} days` : null,
     model.branchLabel,
   ]
     .filter(Boolean)
@@ -251,7 +241,6 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
           draggable={false}
           {...{ [NAV_ITEM]: "" }}
           onKeyDown={onRowKeyDown}
-          data-owns-escape={menu ? "open" : undefined}
           aria-keyshortcuts={sessionId ? "Shift+F10" : undefined}
           onFocus={(e) => {
             if (e.target === e.currentTarget && e.currentTarget.matches(":focus-visible")) setGlyphTip("focus");
@@ -350,7 +339,10 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
                 <span className="truncate" title={label}>
                   {label}
                 </span>
-                {waiting && <span className="sr-only">, waiting for you</span>}
+                {/* A phone's second line says it too, unless another of its Sessions is the one waiting. */}
+                {waiting && (
+                  <span className={`sr-only ${statusWaiting ? "max-md:hidden" : ""}`}>, waiting for you</span>
+                )}
                 {!compact && <RowTrailingBadges workspace={workspace} model={model} />}
                 {!compact && (
                   <GroupExpandToggle
@@ -380,7 +372,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
             aria-expanded={!!menu}
             data-owns-escape
             aria-keyshortcuts="Shift+F10"
-            onKeyDown={(e) => openOnMenuKey(e) || closeOnEscape(e)}
+            onKeyDown={openOnMenuKey}
             onContextMenu={onRowContextMenu}
             onClick={(e) => {
               const rect = e.currentTarget.getBoundingClientRect();

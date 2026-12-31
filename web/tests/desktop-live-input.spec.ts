@@ -3,6 +3,7 @@ import { test, expect } from "./helpers/mockedTest";
 import { openReviewPane } from "./helpers/panes";
 import { clickSidebarSession, openMobileSidebar } from "./helpers/sidebar";
 import { mockTerminalApis } from "./helpers/terminal-mocks";
+import { launch, mockWizardApis, openWizard, selectProject, sessionStub } from "./helpers/wizard";
 
 async function openSessionWhileStarting(page: Page, { narrow = false, fail = false, keyboard = false } = {}) {
   const started = Promise.withResolvers<void>();
@@ -197,6 +198,98 @@ test.describe("Desktop live terminal input", () => {
       .poll(() => handle.liveMessages.slice(beforePaste).map((m) => m.toString("utf8")))
       .toContainEqual(JSON.stringify({ type: "paste", text: "pasted text", submit: false }));
     expect(handle.liveMessages.slice(beforePaste).some((m) => m.toString("utf8") === "\x16")).toBe(false);
+  });
+
+  test("a retained terminal cannot write the clipboard behind unlisted create progress", async ({ page }) => {
+    await page.addInitScript(() => {
+      localStorage.setItem("aoe-web-settings", JSON.stringify({ persistentTerminals: true }));
+      let text = "";
+      Object.defineProperty(navigator, "clipboard", {
+        value: {
+          readText: async () => text,
+          writeText: async (value: string) => {
+            text = value;
+          },
+        },
+        configurable: true,
+      });
+    });
+    const handle = await mockTerminalApis(page);
+    const held = Promise.withResolvers<void>();
+    await page.route("**/api/sessions/create-progress/**", (r) =>
+      r.fulfill({ json: { stage: "running_hooks", hook: "npm install", session_id: "slow-session" } }),
+    );
+    await mockWizardApis(page, {
+      sessions: [sessionStub({ id: "pinch-test", title: "seed", status: "Running", view: "terminal" })],
+      onCreate: async (_body, route) => {
+        await held.promise;
+        await route.fulfill({ json: sessionStub({ id: "slow-session", title: "slow-one" }) });
+        return true;
+      },
+    });
+    await page.goto("/");
+    await clickSidebarSession(page, "seed");
+    await handle.waitForLiveReady();
+    const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
+    handle.pushLiveClipboard("active");
+    await expect.poll(clipboard).toBe("active");
+    await openWizard(page);
+    await selectProject(page, "/tmp/example");
+    await launch(page);
+    await expect(page.getByTestId("creating-session")).toBeVisible();
+    handle.pushLiveClipboard("hidden");
+    // A later frame on the same socket bounds the assertion; the retained view consumed both.
+    await handle.pushLiveFrame({ content: "output behind progress", rows: 24, history: 0 });
+    expect(await clipboard()).toBe("active");
+    await clickSidebarSession(page, "seed");
+    await expect(page.locator("[data-live-terminal]").first()).toBeVisible();
+    handle.pushLiveClipboard("active again");
+    await expect.poll(clipboard).toBe("active again");
+    held.resolve();
+  });
+
+  test("hiding a retained terminal cancels its pending clipboard gesture", async ({ page }) => {
+    await page.addInitScript(() => {
+      localStorage.setItem("aoe-web-settings", JSON.stringify({ persistentTerminals: true }));
+      Object.defineProperty(navigator, "clipboard", {
+        value: {
+          write: async ([item]: ClipboardItem[]) => {
+            document.documentElement.dataset.clipboardArm = "armed";
+            try {
+              await item!.getType("text/plain");
+              document.documentElement.dataset.clipboardArm = "resolved";
+            } catch {
+              document.documentElement.dataset.clipboardArm = "cancelled";
+            }
+          },
+        },
+        configurable: true,
+      });
+    });
+    const handle = await mockTerminalApis(page, { extraSessions: [{ id: "another", title: "another" }] });
+    await page.clock.install();
+    await page.goto("/");
+    await clickSidebarSession(page, "pinch-test");
+    await handle.waitForLiveReady();
+    await handle.pushLiveFrame({
+      content: "OpenCode selection\n",
+      rows: 24,
+      history: 0,
+      cursor: null,
+      altScreen: true,
+      mouse: true,
+      mouseSgr: true,
+    });
+    const scroller = page.locator("[data-live-terminal] > div").first();
+    await expect.poll(() => scroller.getAttribute("class")).toContain("overflow-hidden");
+    // Prevent the arm's one-second timeout from being mistaken for deactivation cleanup.
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1_000));
+    const box = (await scroller.boundingBox())!;
+    await page.mouse.click(box.x + 20, box.y + 20);
+    const html = page.locator("html");
+    await expect(html).toHaveAttribute("data-clipboard-arm", "armed");
+    await clickSidebarSession(page, "another");
+    await expect(html).toHaveAttribute("data-clipboard-arm", "cancelled");
   });
 
   test("an agent OSC 52 copy reaches the browser clipboard after mouse release", async ({ page }) => {

@@ -31,11 +31,13 @@ impl std::fmt::Display for HookStatus {
     }
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub enum DetectionMethod<'a> {
     Which(&'a str),
     RunWithArg(&'a str, &'a str),
 }
 
+#[cfg_attr(test, derive(Clone))]
 pub enum YoloMode<'a> {
     CliFlag(&'a str),
     EnvVar(&'a str, &'a str),
@@ -76,15 +78,28 @@ impl<'a> YoloMode<'a> {
         }
     }
 
-    /// Whether the agent runs in Yolo mode with no way to turn it off, whichever
-    /// generation is installed.
+    /// Whether an installed generation can run in Yolo mode with no way to
+    /// turn it off.
     pub fn always_on(&self) -> bool {
         match self {
             YoloMode::AlwaysYolo => true,
             YoloMode::EitherGeneration { legacy, current } => {
-                legacy.always_on() && current.always_on()
+                legacy.always_on() || current.always_on()
             }
             YoloMode::CliFlag(_) | YoloMode::EnvVar(..) => false,
+        }
+    }
+
+    /// Whether the installed generation always runs in Yolo mode. When the
+    /// generation is unknown, only two always-on arms prove it.
+    pub fn always_on_in(&self, generation: AgentGeneration) -> bool {
+        match self {
+            YoloMode::EitherGeneration { legacy, current } => match generation {
+                AgentGeneration::Legacy => legacy.always_on(),
+                AgentGeneration::Current => current.always_on(),
+                AgentGeneration::Unknown => legacy.always_on() && current.always_on(),
+            },
+            mode => mode.always_on(),
         }
     }
 }
@@ -199,14 +214,14 @@ pub struct SessionSupport<'a> {
     pub capture: Option<SessionCaptureSpec>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ForkStrategy {
-    ClaudeFork,
+pub enum ForkStrategy<'a> {
+    /// Root flags with a `{parent}` placeholder and, when AoE chooses the child
+    /// id, a `{child}` one. Without `{child}` the agent mints the child, so AoE
+    /// can fork only where it can capture that id.
+    Template(&'a str),
     CodexFork,
     PiFork,
-    Flag(&'static str),
-    /// A root flag whose value is the parent id, with no resume flag; the agent
-    /// mints the child, so AoE can fork only where it can capture that id.
-    ValueFlag(&'static str),
+    Flag(&'a str),
     /// The agent's store mints the child over its own API before the launch, so
     /// the session that follows is still the interactive one.
     ServeFork,
@@ -214,25 +229,29 @@ pub enum ForkStrategy {
     /// agent spanning the rename declares both and `resolve` picks the one the
     /// installed build accepts.
     EitherGeneration {
-        legacy: &'static ForkStrategy,
-        current: &'static ForkStrategy,
+        legacy: &'a ForkStrategy<'a>,
+        current: &'a ForkStrategy<'a>,
     },
     Unsupported,
 }
 
-impl ForkStrategy {
+impl<'a> ForkStrategy<'a> {
     /// Whether the launch itself produces the child id, which makes the id AoE
     /// pre-pinned for the fork a placeholder to drop. A root fork flag never
     /// carries that id, so the agent mints one of its own.
-    pub(crate) const fn mints_child(self) -> bool {
-        matches!(self, Self::CodexFork | Self::Flag(_) | Self::ValueFlag(_))
+    pub(crate) fn mints_child(self) -> bool {
+        match self {
+            Self::CodexFork | Self::Flag(_) => true,
+            Self::Template(args) => !args.contains("{child}"),
+            _ => false,
+        }
     }
 
     /// The mechanism the installed build understands. A strategy that spans two
     /// generations resolves to the matching arm; any other is itself. `None`
     /// means the generation is unknown, so the caller has to refuse rather than
     /// pick one for the user.
-    pub fn resolve(&self, generation: AgentGeneration) -> Option<&ForkStrategy> {
+    pub fn resolve(&self, generation: AgentGeneration) -> Option<&ForkStrategy<'a>> {
         match self {
             ForkStrategy::EitherGeneration { legacy, current } => match generation {
                 AgentGeneration::Legacy => Some(legacy),
@@ -361,6 +380,7 @@ pub enum HookFormat {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct AgentHookConfig<'a> {
     pub settings_rel_path: &'a str,
     pub config_dir_env_var: Option<&'a str>,
@@ -373,6 +393,7 @@ pub struct AgentHookConfig<'a> {
 
 /// An agent has at most one of `hook_config` or `sidecar_hooks`.
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct SidecarHooks {
     pub host_config_subpath: &'static str,
     pub sandbox_config_subpath: &'static str,
@@ -395,6 +416,7 @@ pub struct SidecarHooks {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct SelectedAgentHooks {
     pub flag: &'static str,
     pub resolve_config_file: fn(&std::path::Path, &str) -> std::path::PathBuf,
@@ -426,6 +448,16 @@ pub enum PaneDetection {
     HookOnly,
     /// `detect_status` reads no pane; a plugin report alone owns status.
     NativeOnly,
+}
+
+/// The option tables that separate an agent's bare positional startup turns
+/// from its options. Unknown long options fail open and consume a following
+/// non-flag word.
+#[derive(Clone, Copy, Debug)]
+pub struct StartupTurns<'a> {
+    pub value_options: &'a [&'a str],
+    pub optional_value_options: &'a [&'a str],
+    pub switches: &'a [&'a str],
 }
 
 /// The native argv a managed conversation may carry. Backend rules in
@@ -501,6 +533,7 @@ pub const GENERIC_MANAGED_ARGV: ManagedArgv<'static> = ManagedArgv {
     ..ManagedArgv::EMPTY
 };
 
+#[cfg_attr(test, derive(Clone))]
 pub struct AgentDef<'a> {
     pub name: &'a str,
     /// How copy names the agent; `name` is the tool id.
@@ -514,10 +547,12 @@ pub struct AgentDef<'a> {
     pub retired_binaries: &'a [&'a str],
     pub detection: DetectionMethod<'a>,
     pub yolo: Option<YoloMode<'a>>,
-    /// Set when this agent's `yolo` and `fork_strategy` each declare a legacy
-    /// and a current arm, so a launch resolves both against the installed
-    /// binary. Declaring it once keeps the two from disagreeing.
+    /// Set when the agent's `yolo` or `fork_strategy` spans a legacy and a
+    /// current arm, so a launch resolves against the installed binary.
     pub spans_agent_generations: bool,
+    /// The flag the legacy generation's `--help` lists and the current one does
+    /// not; `None` uses `--fork`.
+    pub legacy_help_flag: Option<&'a str>,
     pub instruction_flag: Option<&'a str>,
     /// One argv token placed before the prompt; never contains a `{}` placeholder.
     pub oneshot_flag: Option<&'a str>,
@@ -530,6 +565,8 @@ pub struct AgentDef<'a> {
     pub resume_command: Option<&'a str>,
     /// The native argv a managed conversation may carry; `None` means [`GENERIC_MANAGED_ARGV`].
     pub managed_argv: Option<ManagedArgv<'a>>,
+    /// The option tables that find startup turns; `None` means the agent has no startup turns.
+    pub startup_turns: Option<StartupTurns<'a>>,
     /// The capture backend whose argv rules managed validation applies; `None` means this
     /// agent's own. A takeover carries its bundled fallback's.
     pub argv_grammar: Option<SessionCaptureBackend>,
@@ -546,9 +583,11 @@ pub struct AgentDef<'a> {
     pub native_store: Option<&'a aoe_plugin_api::agent_integration::AgentStoreDeclaration>,
     pub sidecar_hooks: Option<SidecarHooks>,
     pub session_support: Option<SessionSupport<'a>>,
-    pub fork_strategy: ForkStrategy,
+    pub fork_strategy: ForkStrategy<'a>,
     /// The fork reads the parent's transcript on the host, so a sandboxed parent cannot fork.
     pub fork_host_only: bool,
+    /// The agent's ACP adapter supports `session/fork`.
+    pub structured_fork: bool,
     pub host_only: bool,
     /// A declaration whose session hook directory is bind-mounted into the container.
     pub mounts_hook_dir: bool,
@@ -734,6 +773,7 @@ pub(crate) const fn agent(
         detection: DetectionMethod::Which(binary),
         yolo: None,
         spans_agent_generations: false,
+        legacy_help_flag: None,
         instruction_flag: None,
         oneshot_flag: None,
         oneshot_flag_takes_prompt: false,
@@ -742,6 +782,7 @@ pub(crate) const fn agent(
         oneshot_cheap_model: None,
         resume_command: None,
         managed_argv: None,
+        startup_turns: None,
         argv_grammar: None,
         set_default_command: false,
         detect_status: status_detection::detect_hook_only_status,
@@ -755,6 +796,7 @@ pub(crate) const fn agent(
         session_support: None,
         fork_strategy: ForkStrategy::Unsupported,
         fork_host_only: false,
+        structured_fork: false,
         host_only: false,
         mounts_hook_dir: false,
         send_keys_enter_delay_ms: 0,
@@ -766,62 +808,6 @@ pub(crate) const fn agent(
 }
 
 static AGENTS: &[AgentDef<'static>] = &[
-    AgentDef {
-        oneshot_flag: Some("run"),
-        aliases: &["open-code"],
-        // 2.x dropped the inlined permission object and the root fork flag, and
-        // serves the fork endpoint under `/api` where 1.x used no prefix, so
-        // both generations are declared and the launch resolves against the one
-        // the installed build speaks.
-        yolo: Some(YoloMode::EitherGeneration {
-            legacy: &YoloMode::EnvVar("OPENCODE_PERMISSION", r#"{"*":"allow"}"#),
-            current: &YoloMode::CliFlag("--auto"),
-        }),
-        set_default_command: true,
-        detect_status: status_detection::detect_opencode_status,
-        pane_detection: PaneDetection::Manifest,
-        session_support: session_support(
-            ResumeStrategy::Flag("--session"),
-            SessionCaptureBackend::OpenCode,
-            SessionCaptureContext::Preassigned,
-            SessionCaptureContext::Unsupported,
-        ),
-        fork_strategy: ForkStrategy::EitherGeneration {
-            legacy: &ForkStrategy::Flag("--fork"),
-            current: &ForkStrategy::ServeFork,
-        },
-        spans_agent_generations: true,
-        ready_markers: &["ask anything"],
-        permission_response: Some(PermissionResponse {
-            allow: &[KeyToken::Named("Enter")],
-            allow_always: Some(&[
-                KeyToken::Named("Right"),
-                KeyToken::Named("Enter"),
-                KeyToken::Named("Enter"),
-            ]),
-            deny: &[
-                KeyToken::Named("Right"),
-                KeyToken::Named("Right"),
-                KeyToken::Named("Enter"),
-            ],
-        }),
-        managed_argv: Some(ManagedArgv {
-            value_options: &["--model", "-m", "--agent", "--prompt"],
-            switches: &[
-                "--auto",
-                "--yolo",
-                "--dangerously-skip-permissions",
-                "--verbose",
-            ],
-            ..ManagedArgv::EMPTY
-        }),
-        display_name: "OpenCode",
-        ..agent(
-            "opencode",
-            "opencode",
-            "curl -fsSL https://opencode.ai/install | bash",
-        )
-    },
     AgentDef {
         oneshot_flag: Some("-p"),
         aliases: &["mistral-vibe"],
@@ -1142,7 +1128,7 @@ static AGENTS: &[AgentDef<'static>] = &[
             SessionCaptureContext::Unsupported,
             SessionCaptureContext::ManagedExclusiveStore,
         ),
-        fork_strategy: ForkStrategy::ValueFlag("--fork"),
+        fork_strategy: ForkStrategy::Template("--fork {parent}"),
         managed_argv: Some(ManagedArgv {
             value_options: PRIME_VALUE_OPTIONS,
             switches: &[
@@ -1172,7 +1158,10 @@ static AGENTS: &[AgentDef<'static>] = &[
     #[cfg(debug_assertions)]
     AgentDef {
         host_only: true,
-        fork_strategy: ForkStrategy::ClaudeFork,
+        fork_strategy: ForkStrategy::Template(
+            "--resume {parent} --fork-session --session-id {child}",
+        ),
+        structured_fork: true,
         display_name: "Fake Agent",
         ..agent("fake-agent", "fake-agent", "test-only agent, nothing to install")
     },
@@ -1190,16 +1179,15 @@ impl AgentDef<'_> {
     }
 
     /// Whether a fork can run in this context. A host-only fork needs a host
-    /// parent, and a `ValueFlag` fork leaves the child id to the agent, so it
-    /// needs a capture context that can read it.
+    /// parent, and a template without `{child}` leaves the child id to the agent,
+    /// so it needs a capture context that can read it.
     pub fn can_fork_in(&self, sandboxed: bool) -> bool {
         if sandboxed && self.fork_host_only {
             return false;
         }
-        if !matches!(self.fork_strategy, ForkStrategy::ValueFlag(_)) {
-            return true;
-        }
-        self.captures_minted_child_in(sandboxed)
+        let agent_mints_child = matches!(self.fork_strategy, ForkStrategy::Template(_))
+            && self.fork_strategy.mints_child();
+        !agent_mints_child || self.captures_minted_child_in(sandboxed)
     }
 
     /// Whether a child id this agent mints after launch can be captured in
@@ -1248,7 +1236,7 @@ impl AgentDef<'_> {
     pub fn oneshot_model_flag(&self) -> Option<&str> {
         self.model_flag.or(match self.name {
             "copilot" | "prime-agent" | "vibe" => Some("--model"),
-            "codex" | "gemini" | "opencode" | "kimi" => Some("-m"),
+            "codex" | "gemini" | "kimi" | "opencode" => Some("-m"),
             _ => None,
         })
     }
@@ -1351,18 +1339,28 @@ pub fn agent_generation_for(agent: &AgentDef, command: &std::process::Command) -
     if !agent.spans_agent_generations {
         return AgentGeneration::Current;
     }
-    with_agent_help(command, false, agent_generation_from_help)
+    probe_agent_generation(command, agent.legacy_help_flag())
 }
 
-pub(crate) fn agent_generation_from_help(help: &str) -> AgentGeneration {
+/// Probe the installed binary's help under its explicit launch environment.
+pub fn probe_agent_generation(
+    command: &std::process::Command,
+    legacy_help_flag: &str,
+) -> AgentGeneration {
+    with_agent_help(command, false, |help| {
+        agent_generation_from_help(help, legacy_help_flag)
+    })
+}
+
+pub(crate) fn agent_generation_from_help(help: &str, legacy_help_flag: &str) -> AgentGeneration {
     // Late 1.x builds also advertise --auto; only --fork distinguishes them.
-    if help_advertises_flag(help, LEGACY_GENERATION_MARKER) {
+    if help_advertises_flag(help, legacy_help_flag) {
         return AgentGeneration::Legacy;
     }
     if help.trim().is_empty() {
         tracing::warn!(target: "session.create",
             "agent --help did not answer, so its generation cannot be established; \
-             launch features that depend on it are refused");
+             features that depend on it cannot be applied");
         return AgentGeneration::Unknown;
     }
     AgentGeneration::Current
@@ -1487,9 +1485,14 @@ const CODEX_VALUE_OPTIONS: &[&str] = &[
 const CODEX_VARIADIC_OPTIONS: &[&str] = &["-i", "--image"];
 
 /// A flag the older generation's help lists and the current one's does not.
-const LEGACY_GENERATION_MARKER: &str = "--fork";
+pub(crate) const LEGACY_GENERATION_MARKER: &str = "--fork";
 
 impl AgentDef<'_> {
+    /// The help marker that distinguishes this agent's generations.
+    pub(crate) fn legacy_help_flag(&self) -> &str {
+        self.legacy_help_flag.unwrap_or(LEGACY_GENERATION_MARKER)
+    }
+
     /// Probe the executable and environment AoE itself would launch.
     pub fn detected_generation(&self) -> AgentGeneration {
         if !self.spans_agent_generations {
@@ -1706,12 +1709,17 @@ fn pi_help_advertises(flag: &str) -> bool {
 
 /// Whether the opencode at `program` has `--standalone` (2.x), which runs one command on a
 /// private server instead of the shared background service. Asked from `cwd`, the launch
-/// directory, because a version-manager shim picks its install by directory.
+/// directory, because a version-manager shim picks its install by directory. `env` is the
+/// launch wrapper's environment, which the shim's own exec inherits.
 pub(crate) fn opencode_supports_standalone(
     program: &std::path::Path,
     cwd: &std::path::Path,
+    env: &[(String, String)],
 ) -> bool {
     let mut command = ambient_help_command(program);
+    for (key, value) in env {
+        command.env(key, value);
+    }
     command.current_dir(cwd);
     // Uncached on success, like the generation probe: a shim can change what it runs.
     with_agent_help(&command, false, |help| {
@@ -1737,6 +1745,10 @@ const HELP_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(
 /// Whether the e2e harness asked for the Fake Agent.
 #[cfg(debug_assertions)]
 pub(crate) fn fake_agent_enabled() -> bool {
+    // Unit tests that share a process toggle the variable, so they read it each time.
+    if cfg!(test) {
+        return std::env::var_os("AOE_E2E_FAKE_AGENT").is_some();
+    }
     static ENABLED: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("AOE_E2E_FAKE_AGENT").is_some());
     *ENABLED
@@ -1748,8 +1760,29 @@ fn builtin_agents() -> &'static [AgentDef<'static>] {
     if !fake_agent_enabled() {
         return &AGENTS[..AGENTS.len() - 1];
     }
+    #[cfg(all(test, debug_assertions))]
+    return &AGENTS_WITH_FAKE_STORE;
+    #[cfg(not(all(test, debug_assertions)))]
     AGENTS
 }
+
+/// Core's unit tests give the Fake Agent a store. The binaries e2e runs do not.
+#[cfg(all(test, debug_assertions))]
+static AGENTS_WITH_FAKE_STORE: std::sync::LazyLock<Vec<AgentDef<'static>>> =
+    std::sync::LazyLock::new(|| {
+        let mut agents = AGENTS.to_vec();
+        let fake = agents.last_mut().expect("the Fake Agent is last");
+        fake.native_store = Some(Box::leak(Box::new(
+            aoe_plugin_api::agent_integration::AgentStoreDeclaration {
+                config_dir_env: "FAKE_AGENT_HOME".into(),
+                default_dir: ".fake-agent".into(),
+                export_default: false,
+                pin_per_conversation: true,
+                transcript: Some("state/threads/{cwd}/{id}.log".into()),
+            },
+        )));
+        agents
+    });
 
 /// Every native definition in implicit selection order, including taken-over fallbacks.
 pub fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
@@ -1763,10 +1796,11 @@ pub fn native_agents() -> impl Iterator<Item = &'static AgentDef<'static>> {
     let (before_kimi, remaining) = builtins.split_at(kimi);
     claude
         .into_iter()
+        .chain(crate::plugin::bundled_agents::definition("opencode"))
         .chain(before_kimi)
         .chain(crate::plugin::bundled_agents::definition("antigravity"))
         .chain(remaining)
-        .chain(bundled.filter(|agent| agent.name != "antigravity"))
+        .chain(bundled.filter(|agent| agent.name != "antigravity" && agent.name != "opencode"))
 }
 
 /// Whether `agent` is a native definition, not one built from a plugin declaration.
@@ -1856,10 +1890,18 @@ pub fn terminal_tool_for_acp_agent(agent: &str) -> Option<&'static str> {
     native_definition(tool).map(|def| def.name)
 }
 
-/// Only claude qualifies: claude-agent-acp's session id is the id `claude --resume` reads.
+/// Whether `acp_agent`'s session id is the one `execution_agent`'s CLI resumes.
 /// `execution_agent` is the native identity the session runs as, not its tool name.
-pub fn acp_transcript_cli_resumable(execution_agent: &str, acp_agent: &str) -> bool {
-    execution_agent == "claude" && matches!(acp_agent, "claude" | "claude-code")
+pub fn acp_transcript_cli_resumable(
+    registry: &crate::acp::AgentRegistry,
+    execution_agent: &str,
+    acp_agent: &str,
+) -> bool {
+    registry.resolved(acp_agent).is_some_and(|agent| {
+        agent.transcript_shared_with_cli && agent.paired_tool.as_deref() == Some(execution_agent)
+    }) && crate::session::capture::store::transcript_layout(execution_agent).is_some()
+        // The worker records a store under this key; an alias with none has nothing to resume.
+        && crate::session::capture::store::transcript_layout(acp_agent).is_some()
 }
 
 fn configured_status_map<'a>(
@@ -2557,6 +2599,7 @@ mod tests {
 
     /// Debug builds contain the Fake Agent, but only the e2e harness may see it.
     #[test]
+    #[serial_test::serial]
     fn fake_agent_stays_hidden_without_the_e2e_harness() {
         // A developer's shell may export the harness variable.
         let harness = cfg!(debug_assertions) && std::env::var_os("AOE_E2E_FAKE_AGENT").is_some();
@@ -2629,11 +2672,30 @@ mod tests {
 
     #[test]
     fn acp_transcript_cli_resumable_only_for_claude_pairings() {
-        assert!(acp_transcript_cli_resumable("claude", "claude"));
-        assert!(acp_transcript_cli_resumable("claude", "claude-code"));
-        assert!(!acp_transcript_cli_resumable("claude", "codex"));
-        assert!(!acp_transcript_cli_resumable("claude", "aoe-agent"));
-        assert!(!acp_transcript_cli_resumable("codex", "codex"));
+        let plugins = crate::plugin::PluginRegistry::from_test_plugins(Vec::new());
+        let registry = crate::acp::agent_registry::AgentRegistry::with_snapshot(&plugins);
+        let resumable = |execution, acp| acp_transcript_cli_resumable(&registry, execution, acp);
+        assert!(resumable("claude", "claude"));
+        assert!(resumable("claude", "claude-code"));
+        assert!(!resumable("claude", "codex"));
+        assert!(!resumable("claude", "aoe-agent"));
+        assert!(!resumable("codex", "codex"));
+    }
+
+    #[test]
+    fn generation_marker_selects_the_legacy_arm() {
+        assert_eq!(
+            agent_generation_from_help("--legacy-auto", "--legacy-auto"),
+            AgentGeneration::Legacy
+        );
+        assert_eq!(
+            agent_generation_from_help("--auto", "--legacy-auto"),
+            AgentGeneration::Current
+        );
+        assert_eq!(
+            agent_generation_from_help("", "--legacy-auto"),
+            AgentGeneration::Unknown
+        );
     }
 
     #[test]
@@ -2646,12 +2708,15 @@ mod tests {
             assert!(is_always_yolo(name), "{name}");
         }
         assert!(!is_always_yolo("not-an-agent"));
-        // A mode spanning two generations is always on only when both are.
+        // A mode spanning two generations is always on when either arm is.
         static ON: YoloMode = YoloMode::AlwaysYolo;
         static FLAG: YoloMode = YoloMode::CliFlag("--yolo");
-        for (legacy, current, expected) in
-            [(&ON, &ON, true), (&ON, &FLAG, false), (&FLAG, &ON, false)]
-        {
+        for (legacy, current, expected) in [
+            (&ON, &ON, true),
+            (&ON, &FLAG, true),
+            (&FLAG, &ON, true),
+            (&FLAG, &FLAG, false),
+        ] {
             assert_eq!(
                 YoloMode::EitherGeneration { legacy, current }.always_on(),
                 expected
@@ -2784,11 +2849,11 @@ mod tests {
         }
         std::fs::write(v2.join(".v2"), "").unwrap();
         forget_agent_help_for_test();
-        assert!(opencode_supports_standalone(&shim, &v2));
-        assert!(!opencode_supports_standalone(&shim, &v1));
+        assert!(opencode_supports_standalone(&shim, &v2, &[]));
+        assert!(!opencode_supports_standalone(&shim, &v1, &[]));
         // The shim now dispatches to 2.x here: a cached answer must not outlive that.
         std::fs::write(v1.join(".v2"), "").unwrap();
-        assert!(opencode_supports_standalone(&shim, &v1));
+        assert!(opencode_supports_standalone(&shim, &v1, &[]));
         forget_agent_help_for_test();
     }
 

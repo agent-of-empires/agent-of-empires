@@ -46,7 +46,7 @@ export function PluginInstallConsentModal({ consent, busy, error, onApprove, onC
       <p className="mb-3 text-meta text-text-secondary">{consent.notice}</p>
 
       {consent.unverified && (
-        <p className="mb-3 text-xs md:text-meta text-status-warning" data-testid="plugin-install-unverified">
+        <p className="mb-3 text-xs md:text-meta text-status-warning-text" data-testid="plugin-install-unverified">
           This is unverified, un-audited code from an explicit ref or the default branch. Only a version marked featured
           matches a release pinned in this version of AoE, and a pin is not a code review. Install it only if you trust
           the source.
