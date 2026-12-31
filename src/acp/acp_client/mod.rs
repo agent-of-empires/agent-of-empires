@@ -1401,6 +1401,31 @@ impl AcpClient {
         answer_rx
     }
 
+    /// Parks a form on the worker and yields the validated response sent to the agent.
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) async fn test_park_elicitation(
+        &self,
+        elicitation: crate::acp::elicitations::Elicitation,
+    ) -> oneshot::Receiver<agent_client_protocol::v1::schema::CreateElicitationResponse> {
+        let (resolve_tx, resolve_rx) = oneshot::channel();
+        self.pending_responders.lock().await.insert(
+            elicitation.nonce.clone(),
+            pending::PendingResponder {
+                resolver: PendingResolver::Elicitation {
+                    elicitation: Box::new(elicitation),
+                    resolver: resolve_tx,
+                },
+            },
+        );
+        let (answer_tx, answer_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok(answer) = resolve_rx.await {
+                let _ = answer_tx.send(answer.response);
+            }
+        });
+        answer_rx
+    }
+
     pub async fn cancel_permission(&self, nonce: Nonce) -> Result<(), AcpError> {
         self.take_approval(&nonce)
             .await?

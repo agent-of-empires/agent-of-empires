@@ -138,14 +138,44 @@ async fn show_profile_value(profile: &str, status_map: Option<&str>, json: bool)
     };
     let effective_profile = session::resolve_existing_profile(profile)?;
     let config = session::config::profile_config::resolve_config(&effective_profile)?;
-    let map = crate::agents::effective_status_map(&config, agent)?;
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&map)?);
+        println!("{}", status_map_json(&config, agent)?);
     } else {
-        for (event, status) in map {
+        for (event, status) in crate::agents::effective_status_map(&config, agent)? {
             println!("{} = {}", event, status.as_str());
         }
     }
     Ok(())
+}
+
+fn status_map_json(config: &session::Config, agent: &str) -> Result<String> {
+    let map = crate::agents::effective_status_map(config, agent)?;
+    Ok(serde_json::to_string_pretty(&map)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::status_map_json;
+    use crate::agents::HookStatus;
+    use crate::session::Config;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn status_map_json_contract() {
+        let mut config = Config::default();
+        config.agents.entry("qwen".into()).or_default().status_map = BTreeMap::from([
+            ("Stop".into(), HookStatus::Error),
+            ("SessionPaused".into(), HookStatus::Waiting),
+        ]);
+        let value: serde_json::Value =
+            serde_json::from_str(&status_map_json(&config, "qwen").unwrap()).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "Notification": "waiting", "PostToolUse": "running", "PreToolUse": "running",
+                "SessionPaused": "waiting", "Stop": "error", "UserPromptSubmit": "running",
+            })
+        );
+    }
 }

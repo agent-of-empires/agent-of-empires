@@ -98,14 +98,38 @@ BASE="http://127.0.0.1:$PORT"
 
 echo "== GET /"
 curl -fsS --max-time 20 -H "Authorization: Bearer $TOKEN" "$BASE/" -o "$TMP/index.html"
-ASSET="$(python3 -I - "$TMP/index.html" <<'PY'
-import re, sys
-html = open(sys.argv[1], encoding="utf-8").read()
-m = re.search(r'(?:src|href)="(/assets/[^"]+\.(?:js|css))"', html)
-print(m.group(1) if m else "")
+echo "== GET /api/about"
+curl -fsS --max-time 20 -H "Authorization: Bearer $TOKEN" "$BASE/api/about" -o "$TMP/about.json"
+ASSET="$(python3 -I - "$TMP/index.html" "$TMP/about.json" <<'PY'
+import json, posixpath, sys
+from html.parser import HTMLParser
+from urllib.parse import urlsplit
+
+class ModuleEntries(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.sources = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        src = attrs.get("src") or ""
+        if tag == "script" and attrs.get("type") == "module" and src.startswith("/assets/") and urlsplit(src).path.endswith(".js"):
+            self.sources.append(src)
+
+entries = ModuleEntries()
+with open(sys.argv[1], encoding="utf-8") as index:
+    entries.feed(index.read())
+if len(entries.sources) != 1:
+    sys.exit(f"expected one JavaScript module entry in index.html, found {entries.sources}")
+asset = entries.sources[0]
+with open(sys.argv[2], encoding="utf-8") as about:
+    build_id = json.load(about).get("web_build_id")
+expected = posixpath.basename(urlsplit(asset).path)
+if not build_id or build_id != expected:
+    sys.exit(f"/api/about web_build_id {build_id!r} does not match module entry {expected!r}")
+print(asset)
 PY
-)"
-[ -n "$ASSET" ] || fail "no /assets/ reference in the served index.html"
+)" || fail "served dashboard build does not match /api/about"
 
 echo "== GET $ASSET"
 curl -fsS --max-time 20 -H "Authorization: Bearer $TOKEN" "$BASE$ASSET" -o /dev/null

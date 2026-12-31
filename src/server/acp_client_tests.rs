@@ -32,6 +32,405 @@ async fn serve(state: std::sync::Arc<AppState>) -> (HttpClient, tokio::task::Joi
     (HttpClient::new(endpoint(&base, None)).unwrap(), server)
 }
 
+struct RouterReply {
+    route: Option<axum::extract::MatchedPath>,
+    status: StatusCode,
+    body: axum::body::Bytes,
+}
+
+impl RouterReply {
+    fn assert_contract(self, status: Option<StatusCode>, marker: &str) {
+        let body = String::from_utf8_lossy(&self.body);
+        assert!(self.route.is_some(), "unmatched client route: {body}");
+        if let Some(status) = status {
+            assert_eq!(self.status, status, "route {:?}: {body}", self.route);
+            assert!(
+                !marker.is_empty(),
+                "a refusal must identify the domain error"
+            );
+            assert!(body.contains(marker), "route {:?}: {body}", self.route);
+        } else {
+            assert!(
+                self.status.is_success(),
+                "route {:?}: {} {body}",
+                self.route,
+                self.status
+            );
+        }
+    }
+}
+
+async fn serve_observed_client_router(
+    state: std::sync::Arc<AppState>,
+    token: &str,
+) -> (
+    HttpClient,
+    tokio::sync::mpsc::UnboundedReceiver<RouterReply>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    // Observe the production router without replacing handlers or bypassing middleware.
+    let app = test_support::build_router_for_test(state.clone()).layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let tx = tx.clone();
+            async move {
+                let route = request
+                    .extensions()
+                    .get::<axum::extract::MatchedPath>()
+                    .cloned();
+                let (parts, body) = next.run(request).await.into_parts();
+                let body = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                tx.send(RouterReply {
+                    route,
+                    status: parts.status,
+                    body: body.clone(),
+                })
+                .unwrap();
+                axum::response::Response::from_parts(parts, axum::body::Body::from(body))
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = HttpClient::new(endpoint(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        Some(token),
+    ))
+    .unwrap();
+    let shutdown = state.shutdown.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown.cancelled_owned())
+        .await
+        .unwrap();
+    });
+    (client, rx, server)
+}
+
+/// The broad table shares a real authenticated router and stored sessions. Refusals happen
+/// after extraction, not at an auth/read-only gate; matched routes distinguish domain 404s.
+#[tokio::test]
+#[serial_test::serial]
+async fn every_http_client_method_reaches_the_real_router() {
+    use crate::acp::elicitations::ElicitationResolution;
+    use crate::acp::protocol::{ApprovalDecisionWire, StopAcpWorkerBody};
+    use crate::daemon::{ApplyUpdateBody, InstallPreviewBody, StartInstallBody};
+    use reqwest::Method;
+    use serde_json::json;
+
+    let _registry = crate::plugin::ReloadRegistryOnDrop;
+    let _app = crate::session::test_support::isolate_app_dir();
+    let project = tempfile::tempdir().unwrap();
+    let _path = crate::session::test_support::EnvGuard::set(&[("PATH", project.path())]);
+    crate::session::update_config(|config| {
+        config.updates.update_check_mode = crate::session::config::UpdateCheckMode::Off;
+        config.sandbox.allow_image_pull = true;
+        config.session.smart_rename_agent = "contract-missing-agent".into();
+    })
+    .unwrap();
+    let mut terminal = crate::session::Instance::new("terminal", project.path().to_str().unwrap());
+    terminal.source_profile = "default".into();
+    let terminal_id = terminal.id.clone();
+    let mut structured =
+        crate::session::Instance::new("structured", project.path().to_str().unwrap());
+    structured.source_profile = "default".into();
+    structured.view = crate::session::View::Structured;
+    structured.status = crate::session::Status::Stopped;
+    let id = structured.id.clone();
+    const TOKEN: &str = "http-client-contract-token";
+    let state = test_support::build_test_app_state_with_policy(
+        vec![terminal, structured],
+        vec!["127.0.0.1".into()],
+        Vec::new(),
+        Some(TOKEN.into()),
+    );
+    test_support::seed_native_rows_for_test(&state).await;
+    let (client, mut replies, server) = serve_observed_client_router(state.clone(), TOKEN).await;
+    macro_rules! routed {
+        ($call:expr) => {{
+            let result = $call.await;
+            replies.try_recv().unwrap().assert_contract(None, "");
+            result.unwrap()
+        }};
+        ($call:expr, $status:ident, $marker:expr) => {{
+            let result = $call.await;
+            replies
+                .try_recv()
+                .unwrap()
+                .assert_contract(Some(StatusCode::$status), $marker);
+            result.err().expect("the request is refused")
+        }};
+    }
+
+    routed!(client.health_check());
+    assert!(routed!(client.list_sessions(None))
+        .sessions
+        .iter()
+        .any(|row| row.id == id));
+    assert_eq!(routed!(client.session_view_info(&id)).paths.id, id);
+    for daemon in [
+        client.daemon_client().await.unwrap(),
+        client.single_attempt_daemon_client().await.unwrap(),
+    ] {
+        routed!(daemon.list_sessions(None));
+    }
+    routed!(client.runtime_mutation_client());
+    client.forget_passphrase_session().await;
+    routed!(client.compaction_reminder());
+    routed!(client.show_message_times());
+    routed!(client.notice_policy());
+    routed!(client.acp_launches());
+    routed!(client.replay(&id, 0));
+    routed!(client.replay_page(&id, 0, 10));
+    routed!(client.replay_retained_page(&id, 0, 10, None));
+    routed!(client.replay_paged(&id, 0, 10));
+    routed!(client.replay_rows_before(&id, u64::MAX, 10));
+    routed!(client.replay_retained_paged(&id, 10));
+    routed!(client.replay_retained_snapshot_since(&id, 0, 10));
+    assert!(routed!(client.files(&id)).files.is_empty());
+    assert!(matches!(
+        routed!(
+            client.prompt(
+                &id,
+                "hello",
+                Some("contract-prompt"),
+                true,
+                crate::daemon::PromptOrigin::Tui
+            ),
+            CONFLICT,
+            "no_revive"
+        ),
+        HttpError::RevivalRequired
+    ));
+    routed!(
+        client.send_message(&terminal_id, "", true),
+        BAD_REQUEST,
+        "message_empty"
+    );
+    const NO_WORKER: &str = "session has no running structured view";
+    routed!(client.cancel(&id, None), NOT_FOUND, NO_WORKER);
+    assert!(matches!(
+        routed!(client.cancel(&id, Some(1)), CONFLICT, "stale_target"),
+        HttpError::StaleTarget { .. }
+    ));
+    for body in [StopAcpWorkerBody::stop(0), StopAcpWorkerBody::kill()] {
+        assert_eq!(routed!(client.stop_acp_worker(&id, body)), None);
+    }
+    routed!(client.restart_acp(&terminal_id), CONFLICT, "not_structured");
+    routed!(
+        client.cancel_subagent(&id, "child:with space"),
+        NOT_FOUND,
+        NO_WORKER
+    );
+    routed!(client.set_mode(&id, "plan"), NOT_FOUND, NO_WORKER);
+    routed!(
+        client.set_config_option(&id, "model", "contract-model"),
+        NOT_FOUND,
+        NO_WORKER
+    );
+    routed!(
+        client.switch_agent(
+            &id,
+            "contract-missing-agent",
+            Some("model"),
+            Some("handoff")
+        ),
+        BAD_REQUEST,
+        "unknown structured view agent"
+    );
+    routed!(
+        client.switch_provider(&terminal_id, "api"),
+        CONFLICT,
+        "not_structured"
+    );
+    routed!(
+        client.resolve_approval(&id, "nonce:with space", ApprovalDecisionWire::Deny, None),
+        NOT_FOUND,
+        NO_WORKER
+    );
+    routed!(
+        client.resolve_elicitation(&id, "nonce:with space", &ElicitationResolution::Decline),
+        NOT_FOUND,
+        NO_WORKER
+    );
+    routed!(client.smart_rename(&id), CONFLICT, "no_oneshot");
+    // Already in the requested view: no worker, shell or adapter is started.
+    routed!(client.acp_enable(&id));
+    routed!(client.acp_disable(&terminal_id));
+
+    for prompt in ["edit:with space", "keep"] {
+        state
+            .session_service
+            .enqueue_prompt(
+                &id,
+                prompt.into(),
+                "original".into(),
+                Vec::new(),
+                None,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(routed!(client.queue_list(&id)).len(), 2);
+    routed!(client.queue_edit(&id, "edit:with space", "edited"));
+    assert_eq!(routed!(client.queue_list(&id))[0].entry.text, "edited");
+    routed!(client.queue_clear(&id, &["edit:with space"]));
+    let remaining = routed!(client.queue_list(&id));
+    assert_eq!(
+        remaining
+            .iter()
+            .map(|row| row.entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ["keep"]
+    );
+
+    routed!(client.plugin_ui_state());
+    routed!(client.plugin_commands());
+    const PLUGIN: &str = "contract.missing";
+    assert!(matches!(
+        routed!(
+            client.invoke_plugin_command("plugin.contract.missing.command", &id),
+            NOT_FOUND,
+            "unknown_command"
+        ),
+        HttpError::PluginCommandNotFound
+    ));
+    routed!(
+        client.set_plugin_enabled(PLUGIN, false),
+        BAD_REQUEST,
+        "plugin_error"
+    );
+    routed!(
+        client.call_plugin_provider(PLUGIN, "example", &json!({"session_id": id})),
+        SERVICE_UNAVAILABLE,
+        "no_host"
+    );
+    routed!(client.restart_plugin_worker(PLUGIN));
+    routed!(
+        client.push_suggestion(&json!({"title": "Contract", "prompt": "Do not launch"})),
+        SERVICE_UNAVAILABLE,
+        "unavailable"
+    );
+    let source = "gh:missing-slash";
+    routed!(
+        client.preview_plugin_install(&InstallPreviewBody {
+            source: source.into(),
+            dev: false
+        }),
+        BAD_REQUEST,
+        "invalid_source"
+    );
+    routed!(
+        client.install_plugin(&StartInstallBody {
+            source: source.into(),
+            dev: false,
+            expected_fingerprint: "contract".into()
+        }),
+        BAD_REQUEST,
+        "invalid_source"
+    );
+    routed!(
+        client.preview_plugin_update(PLUGIN),
+        BAD_GATEWAY,
+        "preview_failed"
+    );
+    // Unknown plugins fail locally before fetching or executing anything. Drain each real job
+    // before submitting the next, rather than racing the registry's single-job admission.
+    let job = routed!(client.update_plugin(
+        PLUGIN,
+        &ApplyUpdateBody {
+            expected_fingerprint: None
+        }
+    ));
+    test_support::drain_runtime_work_for_test(&state).await;
+    assert!(matches!(
+        routed!(client.plugin_job(&job.job_id)).job.status,
+        crate::daemon::PluginJobStatus::Failed { .. }
+    ));
+    let job = routed!(client.uninstall_plugin(PLUGIN));
+    test_support::drain_runtime_work_for_test(&state).await;
+    assert!(matches!(
+        routed!(client.plugin_job(&job.job_id)).job.status,
+        crate::daemon::PluginJobStatus::Failed { .. }
+    ));
+    routed!(
+        client.plugin_job("missing:with space"),
+        NOT_FOUND,
+        "job_not_found"
+    );
+
+    routed!(client.sandbox_image_status(false, ""));
+    const IMAGE: &str = "contract/not-configured:latest";
+    routed!(
+        client.sandbox_image_pull(IMAGE),
+        BAD_REQUEST,
+        "unknown_image"
+    );
+    routed!(
+        client.sandbox_image_cancel(IMAGE, Some(1)),
+        BAD_REQUEST,
+        "unknown_image"
+    );
+    routed!(client.sandbox_image_dismiss(&format!("sha256:{}", "a".repeat(64))));
+    routed!(client.log_level(None));
+    // Valid extractor payload, invalid semantic value: never change the process-global filter.
+    let patch = json!({"level": "contract-invalid-level"});
+    routed!(client.log_level(Some(&patch)), BAD_REQUEST, "unknown level");
+    routed!(
+        client.mutate(Method::PATCH, "/api/log-level", Some(patch.clone())),
+        BAD_REQUEST,
+        "unknown level"
+    );
+    routed!(
+        client.mutate_with(Method::PATCH, "/api/log-level", |request| request
+            .json(&patch)),
+        BAD_REQUEST,
+        "unknown level"
+    );
+    routed!(
+        client.mutate_coded(Method::PATCH, "/api/log-level", Some(patch.clone())),
+        BAD_REQUEST,
+        "unknown level"
+    );
+    routed!(
+        client.mutate_coded_within(
+            Method::PATCH,
+            "/api/log-level",
+            Some(patch),
+            Duration::from_secs(10)
+        ),
+        BAD_REQUEST,
+        "unknown level"
+    );
+    assert!(
+        replies.try_recv().is_err(),
+        "each call consumed its own router response"
+    );
+    state.shutdown.cancel();
+    server.await.unwrap();
+
+    // This GET has no request payload. Refuse terminal access rather than consulting tmux;
+    // the matched-path observation still rejects its legacy None-on-404/SPA fallback.
+    let state = test_support::build_test_app_state_with_policy_configured(
+        Vec::new(),
+        vec!["127.0.0.1".into()],
+        Vec::new(),
+        Some(TOKEN.into()),
+        |state| state.read_only = true,
+    );
+    let (client, mut replies, server) = serve_observed_client_router(state.clone(), TOKEN).await;
+    assert!(client.home_terminal_page().await.unwrap().is_none());
+    replies
+        .try_recv()
+        .unwrap()
+        .assert_contract(Some(StatusCode::FORBIDDEN), "read_only");
+    state.shutdown.cancel();
+    server.await.unwrap();
+}
+
 #[tokio::test]
 async fn replay_streams_large_pages_and_individual_tool_rows() {
     use crate::acp::state::{Event, ToolOutputBlock};

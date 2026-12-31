@@ -259,6 +259,20 @@ impl<S: BroadcastSink> Supervisor<S> {
         client.test_park_approval(Nonce(nonce.to_string())).await
     }
 
+    /// Parks a form on the installed worker and yields its response to the agent.
+    pub async fn test_park_elicitation(
+        &self,
+        session_id: &str,
+        elicitation: crate::acp::elicitations::Elicitation,
+    ) -> tokio::sync::oneshot::Receiver<agent_client_protocol::v1::schema::CreateElicitationResponse>
+    {
+        let client = self
+            .client_for_session(session_id)
+            .await
+            .expect("test worker");
+        client.test_park_elicitation(elicitation).await
+    }
+
     /// A fake worker whose runner write fails for every named cancel.
     pub async fn test_insert_worker_cancel_write_fails(&self, session_id: &str) {
         let (client, _tx) =

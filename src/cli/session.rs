@@ -2129,6 +2129,21 @@ fn worktree_name_mutation_error(error: DaemonClientError) -> anyhow::Error {
     }
 }
 
+#[derive(Serialize)]
+struct CurrentInfo<'a> {
+    session: &'a str,
+    profile: &'a str,
+    id: &'a str,
+}
+
+fn current_info<'a>(inst: &'a Instance, profile: &'a str) -> CurrentInfo<'a> {
+    CurrentInfo {
+        session: &inst.title,
+        profile,
+        id: &inst.id,
+    }
+}
+
 async fn current_session(args: CurrentArgs) -> Result<()> {
     let current_session = std::env::var("TMUX_PANE")
         .ok()
@@ -2146,18 +2161,7 @@ async fn current_session(args: CurrentArgs) -> Result<()> {
                     .find(|i| crate::tmux::agent_session_belongs_to(&session_name, &i.id))
                 {
                     if args.json {
-                        #[derive(Serialize)]
-                        struct CurrentInfo {
-                            session: String,
-                            profile: String,
-                            id: String,
-                        }
-                        let info = CurrentInfo {
-                            session: inst.title.clone(),
-                            profile: profile_name.clone(),
-                            id: inst.id.clone(),
-                        };
-                        super::output::print_json(&info)?;
+                        super::output::print_json(&current_info(inst, profile_name))?;
                     } else if args.quiet {
                         println!("{}", inst.title);
                     } else {
@@ -2679,6 +2683,19 @@ mod daemon_route_tests {
     use super::{admit_terminal_attach, pick_trashed, row_from_snapshot};
     use crate::daemon::{SessionResponse, RUNTIME_PROTOCOL_VERSION};
     use axum::{routing::get, Json, Router};
+
+    #[test]
+    fn current_json_contract() {
+        let mut inst = crate::session::Instance::new("Review session", "/project");
+        inst.id = "session-123".into();
+        let value = serde_json::to_value(super::current_info(&inst, "work")).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "session": "Review session", "profile": "work", "id": "session-123",
+            })
+        );
+    }
 
     #[test]
     fn restore_resolves_only_trashed_rows() {

@@ -4013,6 +4013,147 @@ replies = true
     }
 }
 
+#[tokio::test]
+async fn worker_answers_to_unknown_nonces_return_typed_404s() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "worker-unknown-nonce";
+    let state = structured_state(id, false).await;
+    state.acp_supervisor.test_insert_worker(id).await;
+    for kind in ["approval", "elicitation"] {
+        let path = Path((id.to_string(), "unknown-worker-nonce".to_string()));
+        let response = if kind == "approval" {
+            resolve_approval(
+                State(state.clone()),
+                path,
+                Ok(Json(ResolveApprovalRequest {
+                    decision: ApprovalDecisionWire::Allow,
+                    option_id: None,
+                })),
+            )
+            .await
+            .into_response()
+        } else {
+            resolve_elicitation(
+                State(state.clone()),
+                path,
+                Ok(Json(ElicitationResolution::Cancel)),
+            )
+            .await
+            .into_response()
+        };
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{kind}");
+        assert_eq!(response.headers()["aoe-error-code"], "pending_target_gone");
+        assert_eq!(
+            body_text(response).await,
+            format!("no pending {kind} with nonce unknown-worker-nonce")
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_worker_approval_cancels_instead_of_selecting_a_rejection() {
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "worker-cancel-approval";
+    let state = structured_state(id, false).await;
+    state.acp_supervisor.test_insert_worker(id).await;
+    let answered = state
+        .acp_supervisor
+        .test_park_approval(id, "cancel-me")
+        .await;
+
+    let response = resolve_approval(
+        State(state.clone()),
+        Path((id.to_string(), "cancel-me".to_string())),
+        Ok(Json(ResolveApprovalRequest {
+            decision: ApprovalDecisionWire::Cancelled,
+            option_id: Some("reject-once".to_string()),
+        })),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), answered)
+            .await
+            .expect("the parked approval is released")
+            .expect("the worker receives the cancellation"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn an_invalid_worker_elicitation_answer_is_422_and_can_be_corrected() {
+    use crate::acp::elicitations::{parse_elicitation, AnswerValue, ElicitationRequest};
+
+    let _app_dir = crate::session::test_support::isolate_app_dir();
+    let id = "worker-invalid-elicitation";
+    let state = structured_state(id, false).await;
+    state.acp_supervisor.test_insert_worker(id).await;
+    let elicitation = parse_elicitation(
+        Nonce("question".into()),
+        &ElicitationRequest {
+            request: serde_json::from_value(serde_json::json!({
+                "mode": "form", "sessionId": id, "message": "Your name?",
+                "requestedSchema": {
+                    "type": "object", "required": ["name"],
+                    "properties": {"name": {"type": "string"}}
+                }
+            }))
+            .unwrap(),
+            field_order: vec!["name".into()],
+        },
+        crate::time::Timestamp::now(),
+    )
+    .unwrap();
+    let mut answered = state
+        .acp_supervisor
+        .test_park_elicitation(id, elicitation)
+        .await;
+    let path = || Path((id.to_string(), "question".to_string()));
+
+    for (answers, error) in [
+        (
+            Default::default(),
+            Some("required field \"name\" was not answered"),
+        ),
+        (
+            [("name".into(), AnswerValue::List(vec!["Ada".into()]))].into(),
+            Some("field \"name\" expected a string value"),
+        ),
+        (
+            [("name".into(), AnswerValue::Text("Ada".into()))].into(),
+            None,
+        ),
+    ] {
+        let response = resolve_elicitation(
+            State(state.clone()),
+            path(),
+            Ok(Json(ElicitationResolution::Accept { answers })),
+        )
+        .await
+        .into_response();
+        if let Some(error) = error {
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(body_text(response).await, error);
+            assert!(matches!(
+                answered.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+        } else {
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        }
+    }
+    let response = tokio::time::timeout(Duration::from_secs(5), answered)
+        .await
+        .expect("the corrected answer releases the parked question")
+        .expect("the worker receives the corrected answer");
+    assert_eq!(
+        serde_json::to_value(response).unwrap(),
+        serde_json::json!({"action": "accept", "content": {"name": "Ada"}})
+    );
+}
+
 /// A worker approval must not wait on the Session's instance lock: a same-Session
 /// adapter install holds it for up to 180 s while the native request's deadline is
 /// 15 s, so the worker route must answer while the lock is held.

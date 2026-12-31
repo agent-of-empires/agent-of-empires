@@ -1407,17 +1407,25 @@ async fn transcript_entries(
     })
 }
 
+fn status_json(
+    session: &str,
+    probe: &crate::acp::protocol::ReplayResponse,
+    endpoint: &crate::daemon::DaemonEndpoint,
+) -> serde_json::Value {
+    serde_json::json!({
+        "session_id": session,
+        "highest_seq": probe.highest_seq,
+        "lowest_seq": probe.lowest_seq,
+        "daemon_source": format!("{:?}", endpoint.source),
+    })
+}
+
 async fn status(session: &str, json: bool) -> Result<()> {
     let endpoint = require_daemon().await?;
     let client = HttpClient::new(endpoint.clone())?;
     let probe = client.replay(session, u64::MAX).await.map_err(map_http)?;
     if json {
-        let blob = serde_json::json!({
-            "session_id": session,
-            "highest_seq": probe.highest_seq,
-            "lowest_seq": probe.lowest_seq,
-            "daemon_source": format!("{:?}", endpoint.source),
-        });
+        let blob = status_json(session, &probe, &endpoint);
         println!("{}", serde_json::to_string_pretty(&blob)?);
         return Ok(());
     }
@@ -1622,6 +1630,29 @@ fn map_http(e: HttpError) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_json_contract() {
+        let endpoint = crate::daemon::DaemonEndpoint::new(
+            "http://127.0.0.1:8081".into(),
+            Some("not-in-output".into()),
+            crate::daemon::Source::Env,
+        );
+        for (highest, lowest) in [(0, None), (19, Some(7))] {
+            let probe = serde_json::from_value(serde_json::json!({
+                "frames": [], "lost": false, "highest_seq": highest, "lowest_seq": lowest,
+                "next_cursor": highest, "has_more": false,
+            }))
+            .unwrap();
+            assert_eq!(
+                status_json("session-123", &probe, &endpoint),
+                serde_json::json!({
+                    "session_id": "session-123", "highest_seq": highest,
+                    "lowest_seq": lowest, "daemon_source": "Env",
+                })
+            );
+        }
+    }
 
     /// A pruned log (first retained seq 5) served in two pages of two frames.
     #[tokio::test]
