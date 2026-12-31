@@ -118,7 +118,7 @@ test("enabling structured view reaps owned panes and preserves an unverified too
   // #1869: owned panes must not leave unreachable shells after the view switch.
   const title = "modeswitch";
   const { serve, sessionId } = await startAcpSession(spawnServe, { title, tool: "claude" });
-  let session = (await listSessions(serve.baseUrl)).find((s) => s.id === sessionId)!;
+  let session!: Record<string, unknown>;
   // Native readiness can precede publication of the session-list snapshot.
   await expect
     .poll(
