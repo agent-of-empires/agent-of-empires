@@ -1177,6 +1177,7 @@ mod retained_tests {
                             mime_type: "image/png".into(),
                             data: Some("BINARY-NOT-TEXT".into()),
                             uri: None,
+                            stored: None,
                         },
                     ]
                 } else {
@@ -1260,12 +1261,14 @@ mod retained_tests {
             mime_type: "image/png".into(),
             data: Some("BINARY-HIDDEN".into()),
             uri: None,
+            stored: None,
         };
         let resource = |text: Option<&str>| ToolOutputBlock::Resource {
             uri: "fixture-resource".into(),
             mime_type: None,
             text: text.map(str::to_owned),
             data: Some("BINARY-HIDDEN".into()),
+            stored: None,
         };
         let cases = [
             (vec![image.clone()], "", "BUFFER-TEXT"),
@@ -1286,6 +1289,7 @@ mod retained_tests {
                     ToolOutputBlock::Audio {
                         mime_type: "audio/wav".into(),
                         data: Some("BINARY-HIDDEN".into()),
+                        stored: None,
                     },
                     ToolOutputBlock::ResourceLink {
                         uri: "fixture-link".into(),

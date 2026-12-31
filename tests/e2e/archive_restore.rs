@@ -348,6 +348,7 @@ fn trash_retained_transcript_is_read_only() {
                 mime_type: "image/png".into(),
                 data: None,
                 uri: None,
+                stored: None,
             }],
             completed_at: agent_of_empires::time::Timestamp::now(),
             async_subagent: false,

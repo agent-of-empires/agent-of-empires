@@ -1024,8 +1024,8 @@ pub(super) async fn cityhall_gate(
 ///   redirect, so both hosts must be allowed. `data:` covers inline icons.
 ///   `raw.githubusercontent.com` serves plugin screenshots resolved by the
 ///   plugin detail endpoint (#2484).
-/// - `media-src 'self'`: browser sounds play through Web Audio from fetched
-///   bytes, so no media element loads a blob URL.
+/// - `media-src 'self' data:`: tool audio plays from a `data:` URL. Browser sounds
+///   play through Web Audio, so no media element loads a blob URL.
 /// - `font-src 'self'`: the dashboard's fonts are bundled under /fonts/.
 /// - `connect-src 'self' ws: wss:`: REST + PTY WebSocket to same origin.
 /// - `frame-src 'self' blob:`: plugin pages. WebKit and Firefox check a file that
@@ -1037,7 +1037,7 @@ pub(super) const CSP: &str = "default-src 'self'; \
     script-src 'self' 'wasm-unsafe-eval'; \
     style-src 'self' 'unsafe-inline'; \
     img-src 'self' data: blob: https://github.com https://avatars.githubusercontent.com https://raw.githubusercontent.com; \
-    media-src 'self'; \
+    media-src 'self' data:; \
     font-src 'self'; \
     connect-src 'self' ws: wss:; \
     frame-src 'self' blob:; \

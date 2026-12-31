@@ -199,6 +199,35 @@ impl AcpBroadcastFrame {
         }
     }
 
+    /// Without tool output blocks and raw agent update payloads, which can carry base64.
+    pub fn without_media(mut self) -> Self {
+        let bare = match &*self.event {
+            Event::ToolCallCompleted {
+                tool_call_id,
+                is_error,
+                content,
+                output: _,
+                completed_at,
+                async_subagent,
+                output_redacted,
+            } => Event::ToolCallCompleted {
+                tool_call_id: tool_call_id.clone(),
+                is_error: *is_error,
+                content: content.clone(),
+                output: Vec::new(),
+                completed_at: *completed_at,
+                async_subagent: *async_subagent,
+                output_redacted: *output_redacted,
+            },
+            Event::RawAgentUpdate { .. } => Event::RawAgentUpdate {
+                payload: serde_json::Value::Null,
+            },
+            _ => return self,
+        };
+        self.event = Arc::new(bare);
+        self
+    }
+
     pub fn from_qualified(
         session_id: String,
         seq: u64,
@@ -426,6 +455,9 @@ pub struct ReplayQuery {
     /// Set `handoffs=1` to get `PromptHandoffFailed` among the raw frames.
     #[serde(default)]
     pub handoffs: Option<u8>,
+    /// Set `media=0` to get raw frames without [`AcpBroadcastFrame::without_media`]'s fields.
+    #[serde(default)]
+    pub media: Option<u8>,
 }
 
 /// `GET /api/sessions/{id}/acp/replay` response.

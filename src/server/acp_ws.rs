@@ -72,6 +72,9 @@ pub struct AcpWsQuery {
     /// Set `handoffs=1` to get raw `PromptHandoffFailed` frames, also with `frames=0`.
     #[serde(default)]
     pub handoffs: Option<u8>,
+    /// Set `media=0` to get raw frames without [`AcpBroadcastFrame::without_media`]'s fields.
+    #[serde(default)]
+    pub media: Option<u8>,
     /// Set `preview=1` when the user only sees the session in passing, like the row under the
     /// TUI's cursor. That is no use of it until the client sends [`PreviewOpened`].
     #[serde(default)]
@@ -208,6 +211,7 @@ async fn serve_outgoing(
     let forward_frames = q.frames.unwrap_or(1) != 0;
     let bounded = q.bounded.unwrap_or(1) != 0;
     let handoffs = q.handoffs == Some(1);
+    let media = q.media != Some(0);
 
     // Subscribe BEFORE the replay snapshot so events published in the window between
     // snapshot and live-loop entry land in `rx`.
@@ -244,6 +248,7 @@ async fn serve_outgoing(
     drain.report_cursor = since != 0;
     drain.bounded = bounded;
     drain.handoffs = handoffs;
+    drain.media = media;
     let Some(replay_count) = drain_replay_into_socket(socket, drain, &mut folds, state).await
     else {
         let _ = socket
@@ -317,7 +322,12 @@ async fn serve_outgoing(
                         if frame.native_autonomous.is_none()
                             && frame.event.in_raw_stream(forward_frames, handoffs)
                         {
-                            let payload = match serde_json::to_string(&frame) {
+                            let payload = if media {
+                                serde_json::to_string(&frame)
+                            } else {
+                                serde_json::to_string(&frame.clone().without_media())
+                            };
+                            let payload = match payload {
                                 Ok(s) => s,
                                 Err(e) => {
                                     warn!(target: "acp.ws", "serialise frame: {e}");
@@ -480,6 +490,8 @@ struct ReplayDrain {
     bounded: bool,
     /// Whether the client asked for raw failed handoffs.
     handoffs: bool,
+    /// Whether raw frames carry media bytes.
+    media: bool,
     /// Seq of the rung the transcript was seeded from, or 0.
     rung_seq: u64,
     page_rows: usize,
@@ -532,6 +544,7 @@ impl ReplayDrain {
             fresh: since == 0,
             bounded: true,
             handoffs: false,
+            media: true,
             rung_seq: 0,
             page_rows: REPLAY_PAGE_ROWS,
             after: 0,
@@ -923,7 +936,7 @@ async fn drain_replay_into_socket(
             send_cursor_lost(socket, since, lowest, highest).await;
         }
         for stored in to_forward {
-            let frame = AcpBroadcastFrame::from_qualified(
+            let mut frame = AcpBroadcastFrame::from_qualified(
                 session_id.to_owned(),
                 stored.seq,
                 stored.event,
@@ -932,6 +945,9 @@ async fn drain_replay_into_socket(
                 None,
                 None,
             );
+            if !drain.media {
+                frame = frame.without_media();
+            }
             let payload = match serde_json::to_string(&frame) {
                 Ok(s) => s,
                 Err(e) => {

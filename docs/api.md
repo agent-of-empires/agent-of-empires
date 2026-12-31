@@ -515,6 +515,10 @@ Raw events leave out `PromptHandoffFailed` (a stored prompt whose handoff to the
 
 The option changes which events are sent, not the cursors. A failure keeps its own `seq`, so it is valid as `since`. Without the option, `seq` can skip values, and `next_cursor` and `highest_seq` still count the events left out: page by `next_cursor`, not by the last frame. Adding the option later sends only failures after `since`, or after `base_seq` when the socket starts there. The rows a reconnect brings start there too, so a client that still shows an earlier prompt labels it from the event, by `row_id` and `attempt`.
 
+Transcript rows, from `view=rows`, `transcript_snapshot` and `transcript_delta`, carry no image, audio or file bytes. A tool output block that had `data` has `stored: {seq, index, hash}` instead, and `GET /api/sessions/{id}/acp/media/{seq}/{index}/{hash}` returns those bytes, decoded, under the block's MIME type. Types a browser doesn't render inline, and types that can run script, are sent as attachments. It answers 404 when that event has no such block or the hash differs: switching a session to Terminal view deletes its log and restarts `seq`.
+
+Raw events keep the bytes unless the client adds `media=0` to `GET /api/sessions/{id}/acp/replay` or `/sessions/{id}/acp/ws`. Then raw frames, replayed and live, leave out `ToolCallCompleted.output` and send `RawAgentUpdate` with a null `payload`. Every event is still sent.
+
 ## Home terminal
 
 Shells on the Daemon's host that belong to no session: they start in the home folder, run outside any

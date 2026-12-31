@@ -11,8 +11,8 @@ use super::establishment::NativeOperationId;
 use super::event_sender::EventMetadata;
 use super::protocol::{AcpPromptObservation, AcpPromptWindowId};
 use super::state::{
-    notice_id, rate_limit_from_agent_text, DiffComment, DiffPreview, Event, PromptHandoffFailure,
-    ToolCall, ToolOutputBlock, ToolPresentation, ARGS_CUT_MARKER,
+    media_refs, notice_id, rate_limit_from_agent_text, DiffComment, DiffPreview, Event,
+    PromptHandoffFailure, ToolCall, ToolOutputBlock, ToolPresentation, ARGS_CUT_MARKER,
 };
 use crate::daemon::PromptAttachmentRef;
 
@@ -949,7 +949,7 @@ impl TranscriptModel {
                 self.turn_has_output = true;
                 let mut row = self.completion_row(seq, tool_call_id, *is_error, content);
                 row.at = *completed_at;
-                row.output = output.clone();
+                row.output = media_refs(seq, output);
                 row.async_subagent = *async_subagent;
                 row.output_redacted = *output_redacted;
                 if *output_redacted {

@@ -7,7 +7,9 @@ use crate::acp::event_store::ReplaySnapshot;
 use crate::acp::protocol::{
     ContextPrimerQuery, ContextPrimerResponse, FilesResponse, ReplayQuery, ReplayResponse,
 };
-use crate::server::api::sessions::cityhall_block_non_structured;
+use crate::server::api::sessions::{
+    cityhall_block_non_structured, raw_file_response, renders_inline,
+};
 use crate::server::api::{find_instance, instance_exists};
 
 use super::*;
@@ -586,6 +588,7 @@ pub async fn acp_replay(
         (Vec::new(), Some(model.rows().to_vec()), Default::default())
     } else {
         let handoffs = q.handoffs == Some(1);
+        let media = q.media != Some(0);
         page.events
             .retain(|stored| stored.event.in_raw_stream(true, handoffs));
         // Only the retained reader folds frames, so only it gets their times, and
@@ -602,7 +605,7 @@ pub async fn acp_replay(
             .events
             .into_iter()
             .map(|stored| {
-                crate::server::AcpBroadcastFrame::from_qualified(
+                let frame = crate::server::AcpBroadcastFrame::from_qualified(
                     id.clone(),
                     stored.seq,
                     stored.event,
@@ -610,7 +613,12 @@ pub async fn acp_replay(
                     None,
                     None,
                     None,
-                )
+                );
+                if media {
+                    frame
+                } else {
+                    frame.without_media()
+                }
             })
             .collect();
         (frames, None, times)
@@ -628,6 +636,62 @@ pub async fn acp_replay(
         history_identity,
     })
     .into_response()
+}
+
+/// Serve the bytes a transcript row's `stored` reference names, from the event holding them.
+pub async fn acp_media(
+    State(state): State<Arc<AppState>>,
+    Path((id, seq, index, hash)): Path<(String, u64, usize, String)>,
+) -> Response {
+    if let Some(resp) = cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
+    let store = Arc::clone(&state.acp_event_store);
+    let read =
+        tokio::task::spawn_blocking(move || stored_media(&store, &id, seq, index, &hash)).await;
+    match read.map_err(anyhow::Error::from).and_then(|read| read) {
+        Ok(Some((mime, bytes))) => raw_file_response(
+            &mime,
+            !renders_inline(&mime),
+            "private, max-age=31536000, immutable",
+            bytes,
+        ),
+        Ok(None) => (StatusCode::NOT_FOUND, "media not found").into_response(),
+        Err(error) => blocking_failed("media read failed", error),
+    }
+}
+
+/// Blocking.
+fn stored_media(
+    store: &crate::acp::event_store::EventStore,
+    session_id: &str,
+    seq: u64,
+    index: usize,
+    hash: &str,
+) -> anyhow::Result<Option<(mime_guess::Mime, Vec<u8>)>> {
+    use crate::acp::state::{media_hash, Event, ToolOutputBlock};
+    use base64::Engine;
+
+    let Some(since) = seq.checked_sub(1) else {
+        return Ok(None);
+    };
+    let events = store.replay_through(session_id, since, seq)?;
+    let Some(Event::ToolCallCompleted { output, .. }) = events.first().map(|s| &*s.event) else {
+        return Ok(None);
+    };
+    let Some((mime, data)) = output.get(index).and_then(ToolOutputBlock::media) else {
+        return Ok(None);
+    };
+    if media_hash(data) != hash {
+        return Ok(None);
+    }
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+        return Ok(None);
+    };
+    let mime = mime
+        .and_then(|mime| mime.parse().ok())
+        .unwrap_or(mime_guess::mime::APPLICATION_OCTET_STREAM);
+    Ok(Some((mime, bytes)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1071,6 +1135,7 @@ done
                 view: Some("rows".into()),
                 history_identity: None,
                 handoffs: None,
+                media: None,
             };
             let resp = acp_replay(State(state), Path(id), axum::extract::Query(q))
                 .await
@@ -1171,6 +1236,7 @@ done
             view: Some("rows".into()),
             history_identity: None,
             handoffs: None,
+            media: None,
         };
         let resp = acp_replay(
             State(Arc::clone(state)),
@@ -1391,6 +1457,7 @@ done
                 view: view.map(str::to_string),
                 history_identity: None,
                 handoffs: None,
+                media: None,
             };
             async move {
                 let resp = acp_replay(State(state), Path(id), axum::extract::Query(q))
@@ -1457,6 +1524,7 @@ done
                 view: None,
                 history_identity: None,
                 handoffs: None,
+                media: None,
             };
             let resp = acp_replay(
                 State(Arc::clone(&state)),
@@ -1494,6 +1562,7 @@ done
             view: None,
             history_identity: None,
             handoffs: None,
+            media: None,
         };
         let resp = acp_replay(
             State(Arc::clone(&state)),
@@ -1521,6 +1590,7 @@ done
                 view: Some("rows".into()),
                 history_identity: None,
                 handoffs: None,
+                media: None,
             };
             let resp = acp_replay(
                 State(Arc::clone(&state)),
@@ -1584,6 +1654,7 @@ done
             view: None,
             history_identity: None,
             handoffs: None,
+            media: None,
         };
         let resp = acp_replay(
             State(Arc::clone(&state)),

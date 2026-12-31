@@ -885,6 +885,10 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
             get(api::acp_attachment),
         )
         .route(
+            "/api/sessions/{id}/acp/media/{seq}/{index}/{hash}",
+            get(api::acp_media),
+        )
+        .route(
             "/api/sessions/{id}/acp/prompt/diff-comments",
             post(api::acp_prompt_diff_comments).layer(read_only.clone()),
         )

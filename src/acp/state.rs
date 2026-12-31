@@ -4,6 +4,7 @@ use crate::daemon::PromptAttachmentRef;
 use crate::session::Status;
 use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use thiserror::Error;
@@ -140,11 +141,15 @@ pub enum ToolOutputBlock {
         data: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         uri: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stored: Option<StoredMedia>,
     },
     Audio {
         mime_type: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stored: Option<StoredMedia>,
     },
     ResourceLink {
         uri: String,
@@ -160,7 +165,92 @@ pub enum ToolOutputBlock {
         text: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stored: Option<StoredMedia>,
     },
+}
+
+/// Where the log keeps the bytes a transcript row leaves out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredMedia {
+    pub seq: u64,
+    /// Position in the event's `output`.
+    pub index: usize,
+    /// [`media_hash`] of the base64. A cleared log restarts `seq`.
+    pub hash: String,
+}
+
+/// First 16 hex digits of the SHA-256 of a block's base64.
+pub fn media_hash(data: &str) -> String {
+    Sha256::digest(data)[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+impl ToolOutputBlock {
+    /// The MIME type and base64 of a block that carries bytes.
+    pub fn media(&self) -> Option<(Option<&str>, &str)> {
+        match self {
+            Self::Image {
+                mime_type, data, ..
+            }
+            | Self::Audio {
+                mime_type, data, ..
+            } => Some((Some(mime_type), data.as_deref()?)),
+            Self::Resource {
+                mime_type, data, ..
+            } => Some((mime_type.as_deref(), data.as_deref()?)),
+            Self::Text { .. } | Self::ResourceLink { .. } => None,
+        }
+    }
+
+    /// This block, naming its bytes in event `seq` instead of carrying them.
+    fn referenced(&self, seq: u64, index: usize) -> Self {
+        let Some((_, data)) = self.media() else {
+            return self.clone();
+        };
+        let stored = Some(StoredMedia {
+            seq,
+            index,
+            hash: media_hash(data),
+        });
+        match self {
+            Self::Image { mime_type, uri, .. } => Self::Image {
+                mime_type: mime_type.clone(),
+                data: None,
+                uri: uri.clone(),
+                stored,
+            },
+            Self::Audio { mime_type, .. } => Self::Audio {
+                mime_type: mime_type.clone(),
+                data: None,
+                stored,
+            },
+            Self::Resource {
+                uri,
+                mime_type,
+                text,
+                ..
+            } => Self::Resource {
+                uri: uri.clone(),
+                mime_type: mime_type.clone(),
+                text: text.clone(),
+                data: None,
+                stored,
+            },
+            Self::Text { .. } | Self::ResourceLink { .. } => self.clone(),
+        }
+    }
+}
+
+/// The `output` of event `seq` as transcript rows carry it.
+pub fn media_refs(seq: u64, output: &[ToolOutputBlock]) -> Vec<ToolOutputBlock> {
+    output
+        .iter()
+        .enumerate()
+        .map(|(index, block)| block.referenced(seq, index))
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3895,6 +3985,7 @@ pub mod test_support {
             mime_type: mime_type.into(),
             data: Some(data.into()),
             uri: None,
+            stored: None,
         }
     }
 
