@@ -525,12 +525,13 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
             1,
         ),
         (
-            "structured",
+            "terminal",
             "surface_unavailable",
             "Structured view only",
             false,
             1,
         ),
+        ("structured", "ok", "Restarted session", true, 1),
     ] {
         let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
         let requests = captured.clone();
