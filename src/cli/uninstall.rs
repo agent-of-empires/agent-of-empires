@@ -299,8 +299,13 @@ fn remove_tmux_config_block(path: &Path, content: &str) -> Result<Option<String>
     };
 
     let backup_path = format!("{}.bak.aoe-uninstall", path.display());
-    fs::write(&backup_path, content)
-        .with_context(|| format!("Could not back up {}", path.display()))?;
+    if let Err(error) = fs::write(&backup_path, content) {
+        anyhow::bail!(
+            "The tmux configuration was left unchanged. To finish manually, copy `~/.tmux.conf` \
+             to a writable backup location, then remove the Agent of Empires configuration block.\n\
+             Backup details: {backup_path}: {error}"
+        );
+    }
 
     let mut new_content = format!(
         "{}{}",
@@ -331,10 +336,12 @@ mod tests {
 
         let error = remove_tmux_config_block(&path, original).unwrap_err();
 
-        assert_eq!(
-            error.downcast_ref::<io::Error>().unwrap().kind(),
-            io::ErrorKind::IsADirectory
-        );
+        let message = error.to_string();
+        let (guidance, detail) = message.split_once("\nBackup details: ").unwrap();
+        assert!(guidance.contains("left unchanged"));
+        assert!(guidance.contains("writable backup location"));
+        assert!(guidance.contains("remove the Agent of Empires configuration block"));
+        assert!(detail.contains(".tmux.conf.bak.aoe-uninstall"));
         assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
     }
 }

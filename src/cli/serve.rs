@@ -3607,11 +3607,21 @@ async fn stop_daemon_locked(
     let _lifetime = lifetime_after_exit(transaction, next).await?.context(
         "Daemon exited, but another process holds the serve lifetime lease; preserving serve state",
     )?;
-    clear_serve_state(pid)?;
+    clear_stopped_daemon_state(pid)?;
     if announce {
         println!("Stopped aoe serve daemon (PID {})", pid);
     }
     Ok(())
+}
+
+fn clear_stopped_daemon_state(pid: i32) -> Result<()> {
+    clear_serve_state(pid).map(|_| ()).map_err(|error| {
+        tracing::warn!(target: "serve.shutdown", error = %format_args!("{error:#}"), "could not clear stopped daemon state");
+        anyhow::anyhow!(
+            "The daemon stopped, but some state files remain. Run `aoe logs` for details. \
+             Fix access to the blocked path, then run `aoe serve --stop` again."
+        )
+    })
 }
 
 /// Print the running daemon's PID, mode, URLs, and log path. Exits
@@ -5490,14 +5500,17 @@ mod tests {
             std::fs::remove_file(&blocked).unwrap();
             std::fs::create_dir(&blocked).unwrap();
 
-            assert!(clear_serve_state(4242).is_err());
+            let error = clear_stopped_daemon_state(4242).unwrap_err().to_string();
+            assert!(error.starts_with("The daemon stopped"));
+            assert!(error.contains("`aoe serve --stop`"));
+            assert!(!error.contains(&blocked.display().to_string()));
             assert_eq!(
                 std::fs::read_to_string(dir.join("serve.pid")).unwrap(),
                 "4242"
             );
 
             std::fs::remove_dir(&blocked).unwrap();
-            assert!(clear_serve_state(4242).unwrap());
+            assert!(stale_cleanup_notice(4242, true).unwrap().is_some());
             assert!(!dir.join("serve.pid").exists());
         }
 
