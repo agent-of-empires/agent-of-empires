@@ -8,10 +8,9 @@ pub mod server;
 pub mod tui;
 
 pub use aoe_core::{
-    acp, agents, build_info, containers, daemon, events, file_watch, git, github, hooks,
-    json_probe, logging, mcp_oauth, migrations, plugin, process, runtime_work, session, sound,
-    status_hooks, task_util, telemetry, terminal, test_mode, test_require, theme, time, tips, tmux,
-    update, util, yaml,
+    acp, agents, build_info, containers, daemon, events, file_watch, git, github, hooks, logging,
+    mcp_oauth, migrations, plugin, process, runtime_work, session, sound, status_hooks, task_util,
+    telemetry, terminal, test_mode, test_require, theme, time, tips, tmux, update, util, yaml,
 };
 #[cfg(debug_assertions)]
 pub use aoe_core::{test_diag, test_env_lock};

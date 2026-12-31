@@ -232,7 +232,34 @@ const WARNINGS: Record<string, (page: Page) => Promise<Locator[]>> = {
   },
 };
 
-for (const [what, open] of Object.entries(WARNINGS)) {
+// Texts whose fixed colour only reads in dark themes, so a light one needs its own.
+const LIGHT_TEXTS: Record<string, (page: Page) => Promise<Locator[]>> = {
+  "the notices above the message box and the context use": async (page) => {
+    const session = await mockAcpSession(page, {
+      initialEvents: [
+        { PromptRejected: { text: "add the rain", reason: "agent_busy" } },
+        { ModeSwitchFailed: { mode_id: "plan", reason: "mode not offered" } },
+        { ConfigOptionSwitchFailed: { config_id: "model", value: "large", reason: "model refused" } },
+        usageUpdated({ used: 80, size: 100, cost: null }),
+      ],
+    });
+    await openStructuredSession(page, session);
+    return [
+      page.getByText("Rejected (1)"),
+      page.getByText("add the rain"),
+      page.getByText("prompt was not sent"),
+      page.getByRole("button", { name: "Retry rejected prompt" }),
+      page.getByText('Could not switch to mode "plan"'),
+      page.getByText("mode not offered"),
+      page.getByText("could not switch to large"),
+      page.getByText("model refused"),
+      page.getByRole("button", { name: "Dismiss notice" }),
+      page.getByTestId("composer-usage"),
+    ];
+  },
+};
+
+for (const [what, open] of Object.entries({ ...WARNINGS, ...LIGHT_TEXTS })) {
   test(`Latte: ${what} can be read`, async ({ page }) => {
     const name = "catppuccin-latte";
     const { appearance, cssVars } = THEMES[name];
@@ -243,7 +270,7 @@ for (const [what, open] of Object.entries(WARNINGS)) {
     // Sample settled hover colors, not the resting colors at the start of a transition.
     await page.addStyleTag({ content: "* { transition: none !important; }" });
     for (const text of texts) {
-      await expect(text).toHaveCSS("color", rgb(cssVars["--color-status-warning-text"]));
+      if (what in WARNINGS) await expect(text).toHaveCSS("color", rgb(cssVars["--color-status-warning-text"]));
       expect((await ink(text)).contrast).toBeGreaterThanOrEqual(4.5);
       // The pointer goes where the text is: a card's click layer may cover a pill, which `hover()` would wait out.
       const box = (await text.boundingBox())!;

@@ -313,7 +313,7 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
         "--color-text-on-status-error".into(),
         hex(readable_on(theme.error)),
     );
-    let backdrops = group_header_backdrops(bg, deeper, elevated_2);
+    let backdrops = group_header_backdrops(deeper, elevated_2);
     for (role, hue, row_fills, count_tint) in [
         ("error", theme.error, 0, Some(10)),
         ("warning", theme.waiting, 0, None),
@@ -540,26 +540,19 @@ fn status_text_surfaces(hue: Color, bg: Color, elevated_1: Color, deeper: Color)
     ]
 }
 
-/// What a group header's count pill sits on (`SidebarGroupHeader.tsx`): the sidebar, which `chrome-canvas` lightens
-/// toward the page at its top, at rest and under the header's hover fill.
-fn group_header_backdrops(bg: Color, deeper: Color, elevated_2: Color) -> [Color; 4] {
-    let top = mix(bg, deeper, 0.45);
-    [
-        deeper,
-        top,
-        composite(elevated_2, deeper, 0.5),
-        composite(elevated_2, top, 0.5),
-    ]
+/// What a group header's count pill sits on (`SidebarGroupHeader.tsx`): the sidebar, at rest and under the header's
+/// hover fill.
+fn group_header_backdrops(deeper: Color, elevated_2: Color) -> [Color; 2] {
+    [deeper, composite(elevated_2, deeper, 0.5)]
 }
 
-/// What the top bar's error count sits on (`ErrorBar.tsx`): the canvas's top on a wide screen, each also under the
+/// What the top bar's error count sits on (`ErrorBar.tsx`): the canvas on a wide screen, each also under the
 /// count's hover fill, and on a phone its own surface-800 (`float-control`), which a tap replaces or keeps.
 fn top_bar_surfaces(bg: Color, deeper: Color, border: Color, elevated_2: Color) -> [Color; 5] {
-    let top = mix(bg, deeper, 0.45);
     [
-        top,
+        deeper,
         bg,
-        composite(border, top, 0.5),
+        composite(border, deeper, 0.5),
         composite(border, bg, 0.5),
         elevated_2,
     ]
@@ -644,7 +637,7 @@ fn toward(color: Color, pole: Color) -> [Color; 51] {
 /// A group header's count (`SidebarGroupHeader.tsx`): its fill, `hue` at `percent` over the header's backdrops, and
 /// its text, from `first_readable`, since a mid-grey theme's sidebar can want the pole its page does not. Where no step
 /// reads, the count is the hue opaque.
-fn count_pill(hue: Color, text: Color, percent: u8, backdrops: [Color; 4]) -> (String, Color) {
+fn count_pill(hue: Color, text: Color, percent: u8, backdrops: [Color; 2]) -> (String, Color) {
     // The fill's alpha as a byte, so the model composites what the browser paints.
     let byte = (f32::from(percent) * 2.55).round() as u8;
     let pills = backdrops.map(|b| composite(hue, b, f32::from(byte) / 255.0));
@@ -1083,7 +1076,7 @@ mod tests {
                 );
             }
             let text = var(&format!("--color-status-{role}-count-text"));
-            for backdrop in group_header_backdrops(page, sidebar, hover) {
+            for backdrop in group_header_backdrops(sidebar, hover) {
                 let ratio = contrast_ratio(text, composite(color_from_hex(fill), backdrop, alpha));
                 assert!(
                     ratio >= TEXT_CONTRAST_RATIO,
@@ -1096,12 +1089,11 @@ mod tests {
 
     #[test]
     fn user_themes_group_counts_stay_readable() {
-        // Dark user themes whose counts fell short: the error count by 0.1 hovered near the top of the sidebar; at 2:1
-        // at rest on mid grey, where the sidebar wants the pole the page does not; on a lighter grey with a white
-        // error, where no text reads on the tint and the count turns opaque; the toggle's white unread count at
-        // 4.17:1 on a grey page with a darker sidebar; and a waiting ☰ at 4.23:1 on its own fill.
+        // Dark user themes whose counts fell short: the error count at 2:1 at rest on mid grey, where the sidebar wants
+        // the pole the page does not; on a lighter grey with a white error, where no text reads on the tint and the
+        // count turns opaque; the toggle's white unread count at 4.17:1 on a grey page with a darker sidebar; and a
+        // waiting ☰ at 4.23:1 on its own fill.
         for (palette, tinted) in [
-            ("#101010/#c34141/", Some(true)),
             ("#808080/#000000/", Some(true)),
             ("#8a8a8a/#ffffff/", Some(false)),
             ("#7c7c7c/#000000/#ffffff", None),

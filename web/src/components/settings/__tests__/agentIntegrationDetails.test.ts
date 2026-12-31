@@ -213,6 +213,25 @@ describe("agentIntegrationDetails", () => {
       "sandbox reports: /tmp/aoe-hooks/<session id>",
       "native replies: yes",
     ]);
+    expect(
+      agentIntegrationDetails(
+        {
+          tool: "agent",
+          launch: {
+            yolo: {
+              kind: "either_generation",
+              legacy: { kind: "env", key: "OPENCODE_PERMISSION", value: '{"*":"allow"}' },
+              current: { kind: "flag", flag: "--auto" },
+            },
+          },
+        },
+        "/tmp/aoe-hooks",
+      ),
+    ).toEqual([
+      'launch flags: yolo OPENCODE_PERMISSION={"*":"allow"} (old) / --auto (new)',
+      "sandbox reports: /tmp/aoe-hooks/<session id>",
+      "native replies: no",
+    ]);
   });
   it("discloses the ACP declaration with host-only keys marked and text escaped", () => {
     expect(
