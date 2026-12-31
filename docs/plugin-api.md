@@ -1236,6 +1236,10 @@ the served profile, as the HTTP routes do: a mismatch is refused with
 | `suggestions.mapping.delete` | `suggestions.write` | `{ provider_id, mapping_key }` | `{ ok, deleted }` |
 | `suggestions.start` | `suggestions.write` (+ `session.unattended` for a YOLO start, + `session.prompt` when the start sends a non-empty initial prompt, preset or draft) | `{ provider_id, id, project?: { path } }` | `{ session_id, title }`; creates the Session as `POST /api/suggestions/start` does |
 
+The `provider_move` key of `suggestions.prefs.set` requires `api_version >= 76`.
+Older workers may still use all other preference keys, including `provider_order`.
+This worker version gate does not apply to `PATCH /api/suggestions/prefs`.
+
 Values, defaults and validation match the [Suggestions API](#suggestions-api)
 routes. The host owns creation, profile checks and the hooks trust gate: a
 plugin cannot pre-approve repository hooks or confirm trust. Only the user

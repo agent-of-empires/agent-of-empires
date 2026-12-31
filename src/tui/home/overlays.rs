@@ -24,7 +24,7 @@ impl HomeView {
         };
         let changed = view.tick_status();
         if view.take_suggestions_change() {
-            self.suggestions_feed.reload();
+            self.suggestions_feed.invalidate();
         }
         changed
     }

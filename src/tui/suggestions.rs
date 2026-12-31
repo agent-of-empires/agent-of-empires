@@ -2049,10 +2049,11 @@ pub(super) struct SuggestionsFeed {
     pub(super) blocked_prompts: std::collections::HashMap<String, (String, Option<String>)>,
     /// The next hooks review follows a `trust_changed` answer.
     hooks_changed: bool,
-    /// The in-flight request came from the user (prepare or dismiss), so its
-    /// failure is worth showing.
+    /// The in-flight request came from the user, so its failure is worth showing.
     in_flight_user: bool,
     busy: bool,
+    /// A config or settings change needs a read newer than any read already in flight.
+    invalidated: bool,
     /// User requests that arrived while another request was in flight.
     queued: std::collections::VecDeque<Req>,
     /// The dismiss or restore request in flight, to clear only its own pending entry on failure.
@@ -2097,6 +2098,7 @@ impl SuggestionsFeed {
             hooks_changed: false,
             in_flight_user: false,
             busy: false,
+            invalidated: false,
             queued: std::collections::VecDeque::new(),
             in_flight_dismiss: None,
             dismissing: Vec::new(),
@@ -2112,7 +2114,10 @@ impl SuggestionsFeed {
         self.busy = true;
         self.in_flight_user = user;
         match &req {
-            Req::Load => self.load_attempt_at = Some(std::time::Instant::now()),
+            Req::Load => {
+                self.invalidated = false;
+                self.load_attempt_at = Some(std::time::Instant::now());
+            }
             Req::ShowOnHome { shown, .. } => self.home_in_flight = Some(*shown),
             Req::Prepare {
                 provider_id, id, ..
@@ -2398,9 +2403,14 @@ impl SuggestionsFeed {
         Some((plain(&provider.name), url))
     }
 
-    /// Reloads when the snapshot is stale and nothing is in flight, sooner
-    /// while a provider refreshes. Never while `connected` is false, and a
-    /// failed load waits the same interval.
+    /// Schedules a silent load for the next connected, idle tick.
+    pub(super) fn invalidate(&mut self) {
+        self.invalidated = true;
+    }
+
+    /// Reloads when connected and idle: immediately after invalidation, or
+    /// periodically (sooner while a provider refreshes). A failed load waits
+    /// for the next interval unless invalidated again.
     pub(super) fn tick(&mut self, connected: bool) {
         let refreshing = self
             .snapshot
@@ -2413,7 +2423,10 @@ impl SuggestionsFeed {
             FEED_RELOAD
         };
         let due = |at: Option<std::time::Instant>| at.is_none_or(|at| at.elapsed() >= every);
-        if connected && !self.busy && due(self.loaded_at) && due(self.load_attempt_at) {
+        if connected
+            && !self.busy
+            && (self.invalidated || (due(self.loaded_at) && due(self.load_attempt_at)))
+        {
             self.send(Req::Load, false);
         }
     }
@@ -2849,10 +2862,12 @@ impl SuggestionsFeed {
             Ok(res) => res,
             Err(TryRecvError::Disconnected) if self.busy => {
                 self.busy = false;
+                if std::mem::take(&mut self.in_flight_user) || !self.queued.is_empty() {
+                    out.error = Some("The suggestions worker stopped".into());
+                }
                 self.queued.clear();
                 self.batch = None;
                 self.home_in_flight = None;
-                out.error = Some("The suggestions worker stopped".into());
                 return out;
             }
             Err(_) => return out,
@@ -3704,11 +3719,37 @@ mod tests {
     }
 
     #[test]
-    fn failed_request_keeps_the_last_snapshot() {
+    fn invalidation_waits_for_connection_and_an_in_flight_read() {
         let worker = Worker::seeded_for_test("t", Res::Snapshot(Err("daemon down".into())));
         let mut rig = view_with(vec![item("a", None, false)], worker);
-        rig.store.reload();
-        assert!(poll_until_settled(&mut rig));
+        rig.store.loaded_at = Some(Instant::now());
+        rig.store.invalidate();
+        rig.store.tick(false);
+        assert!(!rig.store.busy, "no load while disconnected");
+        rig.store.tick(true);
+        assert!(rig.store.busy, "invalidation bypasses the poll interval");
+        rig.store.invalidate();
+        rig.store.tick(true);
+        assert!(rig.store.poll().error.is_none());
+
+        rig.store.worker = Worker::seeded_for_test("t", Res::Snapshot(Err("daemon down".into())));
+        rig.store.tick(true);
+        assert!(
+            rig.store.busy,
+            "a read begun before invalidation is not enough"
+        );
+        assert!(rig.store.poll().error.is_none());
+        assert_eq!(ids(&rig), ["a"]);
+    }
+
+    #[test]
+    fn explicit_reload_surfaces_the_failure_and_keeps_the_last_snapshot() {
+        let worker = Worker::seeded_for_test("t", Res::Snapshot(Err("daemon down".into())));
+        let mut rig = view_with(vec![item("a", None, false)], worker);
+        press(&mut rig, KeyCode::Char('r'), false);
+        let mut polled = rig.store.poll();
+        assert_eq!(polled.error.as_deref(), Some("daemon down"));
+        rig.view.apply(&mut rig.store, &mut polled);
         assert_eq!(rig.view.error.as_deref(), Some("daemon down"));
         assert_eq!(ids(&rig), ["a"]);
     }

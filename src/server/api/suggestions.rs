@@ -1836,6 +1836,9 @@ fn rpc_internal(error: impl std::fmt::Display) -> DispatchError {
     DispatchError::internal(error.to_string())
 }
 
+/// `suggestions.prefs.set` accepts `provider_move` starting at this manifest API version.
+const PROVIDER_MOVE_API_VERSION: u32 = 76;
+
 pub(super) async fn dispatch_from_worker(
     state: &Arc<AppState>,
     ctx: &PluginRpcContext,
@@ -2017,6 +2020,13 @@ pub(super) async fn dispatch_from_worker(
         }
         "suggestions.prefs.set" => {
             write_guard(state)?;
+            if params.get("provider_move").is_some()
+                && crate::plugin::host_api::plugin_api_version(ctx) < PROVIDER_MOVE_API_VERSION
+            {
+                return Err(DispatchError::invalid_params(format!(
+                    "provider_move requires api_version >= {PROVIDER_MOVE_API_VERSION}"
+                )));
+            }
             let patch: suggestions::PrefsPatch = parse_params(params)?;
             response_value(
                 patch_suggestion_prefs(

@@ -21,9 +21,6 @@ pub enum SettingsAction {
 
 impl SettingsView {
     pub fn handle_key(&mut self, key: KeyEvent) -> SettingsAction {
-        if self.guard_suggestion_write() {
-            return SettingsAction::Continue;
-        }
         self.success_message = None;
         self.success_message_expires_at = None;
         // A stationary cursor must not keep highlighting a row the keyboard
@@ -38,7 +35,10 @@ impl SettingsView {
         {
             return self.suggestions_action();
         }
-        if let Some(ref mut dialog) = self.custom_instruction_dialog {
+        if self.guard_suggestion_write() {
+            return SettingsAction::Continue;
+        }
+        if let Some(dialog) = &mut self.custom_instruction_dialog {
             let result = dialog.handle_key(key);
             self.finish_custom_instruction(result);
             return SettingsAction::Continue;
@@ -751,7 +751,13 @@ impl SettingsView {
     /// either way). Overlays own the click; inline text editing ignores it so
     /// a stray click cannot drop a half-typed value.
     pub fn handle_click(&mut self, col: u16, row: u16) -> Option<SettingsAction> {
-        if self.guard_suggestion_write() {
+        if self.suggestions.write_pending() {
+            if self.current_category() == SettingsCategory::SUGGESTIONS
+                && self.suggestions.handle_click(col, row)
+            {
+                return Some(self.suggestions_action());
+            }
+            self.guard_suggestion_write();
             return Some(SettingsAction::Continue);
         }
         if let Some(dialog) = self.custom_instruction_dialog.as_mut() {

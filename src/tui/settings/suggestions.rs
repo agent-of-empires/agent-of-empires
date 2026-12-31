@@ -242,10 +242,12 @@ pub(super) struct SuggestionsSettings {
     reload: bool,
     last_completed: Instant,
     writing: bool,
+    queued: Option<Request>,
     mutated: bool,
     data: Option<Snapshot>,
     error: Option<String>,
     notice: Option<String>,
+    success: Option<(String, Instant)>,
     /// Why the last change was not sent.
     refusal: Option<String>,
     /// A saved change not read back yet, so no shown value is safe to flip.
@@ -269,10 +271,12 @@ impl SuggestionsSettings {
             reload: true,
             last_completed: Instant::now(),
             writing: false,
+            queued: None,
             mutated: false,
             data: None,
             error: None,
             notice: None,
+            success: None,
             refusal: None,
             stale: false,
             selected: Item::Homepage,
@@ -291,6 +295,8 @@ impl SuggestionsSettings {
             self.data = None;
             self.error = None;
             self.notice = None;
+            self.success = None;
+            self.queued = None;
             self.refusal = None;
             self.stale = false;
             self.selected = Item::Homepage;
@@ -311,9 +317,15 @@ impl SuggestionsSettings {
                 changed = true;
                 self.mutated |= response.saved;
                 if response.profile == self.profile {
-                    self.refusal = None;
                     if self.writing {
-                        self.notice = response.notice;
+                        self.refusal = None;
+                        if response.saved {
+                            self.success = response
+                                .notice
+                                .map(|text| (text, Instant::now() + super::SUCCESS_MESSAGE_TTL));
+                        } else {
+                            self.notice = response.notice;
+                        }
                     }
                     match response.result {
                         Some(Ok(snapshot)) => {
@@ -338,7 +350,8 @@ impl SuggestionsSettings {
             }
             Err(TryRecvError::Disconnected) if self.busy => {
                 let error = Some("Suggestion settings stopped. Reopen Settings.".into());
-                if self.writing {
+                if self.write_pending() {
+                    self.queued = None;
                     self.notice = error;
                 } else {
                     self.error = error;
@@ -351,9 +364,27 @@ impl SuggestionsSettings {
             }
             _ => {}
         }
-        if (self.reload || self.last_completed.elapsed() >= RELOAD_EVERY) && !self.busy {
-            self.reload = false;
-            self.send(None);
+        if !self.busy {
+            if let Some(request) = self.queued.take() {
+                // A read may replace the Daemon that owned the selected values.
+                if request.daemon.as_deref() == self.daemon() {
+                    self.send(request);
+                } else {
+                    self.notice = Some("The Daemon changed. Nothing was saved. Try again.".into());
+                }
+                changed = true;
+            } else if self.reload || self.last_completed.elapsed() >= RELOAD_EVERY {
+                self.reload = false;
+                self.send(self.request(None));
+                changed = true;
+            }
+        }
+        if self
+            .success
+            .as_ref()
+            .is_some_and(|(_, until)| Instant::now() >= *until)
+        {
+            self.success = None;
             changed = true;
         }
         changed
@@ -365,22 +396,30 @@ impl SuggestionsSettings {
 
     /// A change remains pending until its outcome has been handled by the pane.
     pub(super) fn write_pending(&self) -> bool {
-        self.writing
+        self.writing || self.queued.is_some()
     }
 
-    fn send(&mut self, change: Option<Change>) {
-        self.busy = true;
-        self.writing = change.is_some();
-        self.worker.request(Request {
+    fn daemon(&self) -> Option<&str> {
+        self.data.as_ref().and_then(|data| data.daemon.as_deref())
+    }
+
+    fn request(&self, change: Option<Change>) -> Request {
+        Request {
             profile: self.profile.clone(),
-            daemon: self.data.as_ref().and_then(|d| d.daemon.clone()),
+            daemon: self.daemon().map(str::to_owned),
             change,
-        });
+        }
     }
 
-    /// Keep a mutation's owner and outcome reachable if the last provider disappears.
+    fn send(&mut self, request: Request) {
+        self.busy = true;
+        self.writing = request.change.is_some();
+        self.worker.request(request);
+    }
+
+    /// Keep pending writes and failures reachable if the last provider disappears.
     pub(super) fn available(&self) -> bool {
-        if self.writing || self.notice.is_some() {
+        if self.write_pending() || self.notice.is_some() || self.stale {
             return true;
         }
         match &self.data {
@@ -533,7 +572,7 @@ impl SuggestionsSettings {
     }
 
     fn change(&mut self, mut change: Change) {
-        if self.busy {
+        if self.write_pending() {
             self.refusal =
                 Some("A request is still running. Wait for it to finish, then try again.".into());
             return;
@@ -544,12 +583,18 @@ impl SuggestionsSettings {
             return;
         }
         self.notice = None;
+        self.success = None;
         self.refusal = None;
         self.error = None;
         if let Change::Prefs(body) | Change::Source(body) = &mut change {
             body["expected_profile"] = self.profile.clone().into();
         }
-        self.send(Some(change));
+        let request = self.request(Some(change));
+        if self.busy {
+            self.queued = Some(request);
+        } else {
+            self.send(request);
+        }
     }
 
     fn reorder(&mut self, up: bool) {
@@ -643,6 +688,7 @@ impl SuggestionsSettings {
             KeyCode::Char(' ') => self.activate(true),
             KeyCode::Char('r') => {
                 self.notice = None;
+                self.success = None;
                 self.refusal = None;
                 self.error = None;
                 self.reload();
@@ -730,8 +776,11 @@ impl SuggestionsSettings {
     }
 
     pub(super) fn hint(&self) -> &'static str {
-        if self.busy {
-            return "Updating… wait before changing another setting";
+        if self.queued.is_some() {
+            return "Change queued · wait to save · ↑/↓ move";
+        }
+        if self.writing {
+            return "Saving… wait before changing another setting · ↑/↓ move";
         }
         if self.data.is_none() {
             return "r reload · Esc back";
@@ -792,22 +841,24 @@ impl SuggestionsSettings {
         frame.render_widget(block, area);
         self.hits.clear();
 
-        let mut messages = [
-            self.notice.as_deref(),
-            self.error.as_deref(),
-            self.refusal.as_deref(),
-        ]
-        .into_iter()
-        .flatten();
-        let header = match messages.next() {
-            Some(first) => messages.fold(first.to_owned(), |mut text, message| {
-                text.push('\n');
-                text.push_str(message);
-                text
-            }),
-            None if self.data.is_none() => "Loading suggestion settings…".into(),
-            None => "Changes save at once, for this Profile.".into(),
+        let success = self.success.as_ref().map(|(text, _)| text.as_str());
+        let pending = self.write_pending().then(|| self.hint());
+        let fallback = if self.data.is_none() {
+            "Loading suggestion settings…"
+        } else {
+            "Changes save at once, for this Profile."
         };
+        let messages = [
+            (success, theme.running),
+            (self.notice.as_deref(), theme.error),
+            (self.error.as_deref(), theme.error),
+            (self.refusal.as_deref(), theme.error),
+            (pending, theme.dimmed),
+        ];
+        let fallback = messages
+            .iter()
+            .all(|(text, _)| text.is_none())
+            .then_some(fallback);
         let height = |text: &str| {
             text.lines()
                 .map(|line| {
@@ -823,24 +874,22 @@ impl SuggestionsSettings {
             );
         };
         let dimmed = Style::default().fg(theme.dimmed);
-        let header_rows = height(&header).min(inner.height);
-        let header_style =
-            if self.notice.is_some() || self.error.is_some() || self.refusal.is_some() {
-                Style::default().fg(theme.error)
-            } else {
-                dimmed
-            };
-        draw(
-            frame,
-            &header,
-            header_style,
-            Rect {
-                height: header_rows,
-                ..inner
-            },
-        );
-
-        let top = inner.y.saturating_add(header_rows + 1).min(inner.bottom());
+        let mut top = inner.y;
+        for (text, color) in messages.into_iter().chain([(fallback, theme.dimmed)]) {
+            let Some(text) = text else { continue };
+            let rows = height(text).min(inner.bottom().saturating_sub(top));
+            if rows == 0 {
+                break;
+            }
+            draw(
+                frame,
+                text,
+                Style::default().fg(color),
+                Rect::new(inner.x, top, inner.width, rows),
+            );
+            top += rows;
+        }
+        let top = top.saturating_add(1).min(inner.bottom());
         let items = self.items();
         let first_provider = items.iter().position(|i| matches!(i, Item::Provider(_)));
         let rows: Vec<u16> = items
@@ -1195,6 +1244,49 @@ mod tests {
     }
 
     #[test]
+    fn a_change_during_a_read_keeps_its_target_and_daemon() {
+        for daemon in ["http://first", "http://changed"] {
+            let (mut pane, _) = pane();
+            let (requests, release) = gate(&mut pane);
+            pane.reload();
+            pane.tick();
+            assert!(requests
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .1
+                .is_none());
+            pane.activate(true);
+            assert!(pane.write_pending());
+            assert!(pane.hint().contains("queued"));
+            pane.move_row(false);
+            let mut snapshot = pane.data.clone().unwrap();
+            snapshot.daemon = Some(daemon.into());
+            release
+                .send(Response {
+                    profile: pane.profile.clone(),
+                    saved: false,
+                    result: Some(Ok(snapshot)),
+                    notice: None,
+                })
+                .unwrap();
+            complete(&mut pane);
+            assert_eq!(pane.selected, Item::Sidebar);
+            if daemon == "http://first" {
+                assert_eq!(
+                    sent(&requests),
+                    Change::Prefs(json!({
+                        "homepage": false, "expected_profile": "work"
+                    }))
+                );
+            } else {
+                assert!(!pane.write_pending());
+                assert!(requests.try_recv().is_err());
+                assert!(rendered(&mut pane, 80, 14).contains("The Daemon changed"));
+            }
+        }
+    }
+
+    #[test]
     fn completed_writes_replace_busy_refusals_with_their_own_notice_or_clear_it() {
         for notice in [
             None,
@@ -1345,6 +1437,8 @@ mod tests {
         view.select_category(SettingsCategory::SUGGESTIONS);
         view.focus = SettingsFocus::Fields;
         let profile = view.profile.clone();
+        view.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(view.suggestions.selected, Item::Sidebar);
         for code in [KeyCode::Char('q'), KeyCode::Char('}'), KeyCode::Char(']')] {
             assert!(matches!(
                 view.handle_key(KeyEvent::new(code, KeyModifiers::NONE)),
@@ -1378,6 +1472,22 @@ mod tests {
             view.error_message.is_none(),
             "the transient outer wait is cleared"
         );
+        view.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(
+            sent(&requests),
+            Change::Prefs(json!({
+                "sidebar": true, "expected_profile": view.profile,
+            }))
+        );
+        release
+            .send(Response {
+                profile: view.profile.clone(),
+                saved: false,
+                result: None,
+                notice: Some("Refused".into()),
+            })
+            .unwrap();
+        complete(&mut view.suggestions);
         assert!(matches!(
             view.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
             SettingsAction::Close
@@ -1589,9 +1699,21 @@ mod tests {
         release.send(response).unwrap();
         complete(&mut pane);
         assert!(pane.take_mutated());
-        let frame = rendered(&mut pane, 80, 14);
-        assert!(frame.contains("plugin was notified to run the fix"));
-        assert!(frame.contains("Could not reload settings."));
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        terminal
+            .draw(|frame| pane.render(frame, frame.area(), &theme, true))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert!(buffer.content.chunks(80).any(|line| {
+            let text: String = line.iter().map(|cell| cell.symbol()).collect();
+            text.contains("plugin was notified to run the fix")
+                && line.iter().any(|cell| cell.fg == theme.running)
+        }));
+        assert!(rendered(&mut pane, 80, 14).contains("Could not reload settings."));
+        pane.success.as_mut().unwrap().1 = Instant::now();
+        assert!(pane.tick());
+        assert!(!rendered(&mut pane, 80, 14).contains("plugin was notified"));
     }
 
     #[test]

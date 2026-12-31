@@ -1252,7 +1252,7 @@ impl SettingsView {
 
     /// What the input the Suggestions page just handled asks of the screen.
     fn suggestions_action(&mut self) -> SettingsAction {
-        if !self.suggestions.take_dismissed() {
+        if !self.suggestions.take_dismissed() || self.guard_suggestion_write() {
             return SettingsAction::Continue;
         }
         if self.has_changes {

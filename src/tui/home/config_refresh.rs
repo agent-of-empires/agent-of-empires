@@ -21,7 +21,6 @@ impl HomeView {
     /// preserves previous in-memory state on parse failure rather than
     /// silently applying defaults.
     pub(in crate::tui) fn refresh_from_config(&mut self, origin: ConfigRefreshOrigin) {
-        self.suggestions_feed.reload();
         let profile = self.config_profile();
         let config = resolve_config_or_warn(&profile);
         self.apply_config_to_state(config, origin);
@@ -77,6 +76,7 @@ impl HomeView {
         config: crate::session::Config,
         origin: ConfigRefreshOrigin,
     ) {
+        self.suggestions_feed.invalidate();
         self.default_terminal_mode = match config.sandbox.default_terminal_mode {
             DefaultTerminalMode::Host => TerminalMode::Host,
             DefaultTerminalMode::Container => TerminalMode::Container,

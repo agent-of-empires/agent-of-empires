@@ -1882,6 +1882,104 @@ async fn call_rpc(
 
 #[tokio::test]
 #[serial_test::serial]
+async fn worker_rpc_provider_move_requires_api_76_without_changing_legacy_prefs() {
+    use crate::plugin::suggestions_rpc::{CAP_SUGGESTIONS_READ, CAP_SUGGESTIONS_WRITE};
+
+    let f = fixture();
+    let mut ctx = worker_ctx(&[CAP_SUGGESTIONS_READ, CAP_SUGGESTIONS_WRITE]);
+    ctx.plugin_id = PROVIDER.into();
+    let path = crate::plugin::plugins_dir()
+        .unwrap()
+        .join(PROVIDER)
+        .join("aoe-plugin.toml");
+    let manifest = std::fs::read_to_string(&path).unwrap();
+    let snapshot = call_rpc(&f.state, &ctx, "suggestions.get", json!({}))
+        .await
+        .unwrap();
+    let mut order = snapshot["prefs"]["provider_order"]
+        .as_array()
+        .unwrap()
+        .clone();
+    order.reverse();
+    let mut moved = order.clone();
+    moved.swap(0, 1);
+
+    for api_version in [75, 76] {
+        let manifest =
+            manifest.replace("api_version = 23", &format!("api_version = {api_version}"));
+        std::fs::write(&path, &manifest).unwrap();
+        crate::session::update_config(|config| {
+            config
+                .plugins
+                .get_mut(PROVIDER)
+                .unwrap()
+                .grant
+                .as_mut()
+                .unwrap()
+                .manifest_hash = aoe_plugin_api::PluginManifest::hash_bytes(manifest.as_bytes());
+        })
+        .unwrap();
+        crate::plugin::reload_registry();
+        let legacy = json!({
+            "expected_profile": "default",
+            "homepage": false,
+            "sidebar": true,
+            "refresh_minutes": 30,
+            "show_source_ref": false,
+            "provider_order": order,
+            "provider_enabled": { (PROVIDER): true },
+        });
+        call_rpc(&f.state, &ctx, "suggestions.prefs.set", legacy)
+            .await
+            .unwrap();
+        let before = call_rpc(&f.state, &ctx, "suggestions.get", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(before["prefs"]["homepage"], false);
+        assert_eq!(before["prefs"]["sidebar"], true);
+        assert_eq!(before["prefs"]["refresh_minutes"], 30);
+        assert_eq!(before["prefs"]["show_source_ref"], false);
+        assert_eq!(before["prefs"]["provider_order"], json!(order));
+        assert_eq!(
+            before["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|provider| provider["id"] == PROVIDER)
+                .unwrap()["enabled"],
+            true
+        );
+        let patch = json!({
+            "homepage": true,
+            "provider_move": { "id": order[0], "neighbor": order[1], "after": true },
+        });
+        let result = call_rpc(&f.state, &ctx, "suggestions.prefs.set", patch.clone()).await;
+        let after = call_rpc(&f.state, &ctx, "suggestions.get", json!({}))
+            .await
+            .unwrap();
+        if api_version == 75 {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, crate::plugin::protocol::codes::INVALID_PARAMS);
+            assert_eq!(error.message, "provider_move requires api_version >= 76");
+            assert_eq!(after["prefs"], before["prefs"]);
+            assert_eq!(after["providers"], before["providers"]);
+
+            let (status, _, body) = f.call(Method::PATCH, "/api/suggestions/prefs", patch).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let after_http = call_rpc(&f.state, &ctx, "suggestions.get", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(after_http["prefs"]["provider_order"], json!(moved));
+        } else {
+            assert_eq!(result.unwrap()["ok"], true);
+            assert_eq!(after["prefs"]["homepage"], true);
+            assert_eq!(after["prefs"]["provider_order"], json!(moved));
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn worker_rpc_round_trips_suggestion_data_and_actions() {
     use crate::plugin::suggestions_rpc::{CAP_SUGGESTIONS_READ, CAP_SUGGESTIONS_WRITE};
     let f = fixture();
