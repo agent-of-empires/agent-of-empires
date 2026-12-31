@@ -310,6 +310,15 @@ pub(crate) fn retention_cutoff(
     topic: &str,
     max_events: usize,
 ) -> Option<i64> {
+    try_retention_cutoff(conn, schema, topic, max_events).unwrap_or(None)
+}
+
+pub(crate) fn try_retention_cutoff(
+    conn: &Connection,
+    schema: &Schema,
+    topic: &str,
+    max_events: usize,
+) -> rusqlite::Result<Option<i64>> {
     let events = schema.events_table();
     conn.query_row(
         &format!(
@@ -322,7 +331,6 @@ pub(crate) fn retention_cutoff(
         |row| row.get(0),
     )
     .optional()
-    .unwrap_or(None)
 }
 
 /// Returns how many events were pruned.
@@ -337,18 +345,11 @@ pub fn prune_retention(
         return 0;
     }
     // Compute the cutoff once so the events and attachments deletes agree.
-    let events = schema.events_table();
-    let attachments = schema.attachments_table();
     let Some(cutoff) = retention_cutoff(conn, schema, topic, max_events) else {
         return 0;
     };
-    let (clauses, patterns) = not_like_clauses(pinned_prefixes);
-    // Deleting blobs whose events survive would leave replay pointing at missing data.
-    let prune_sql = format!("DELETE FROM {events} WHERE session_id = ? AND seq <= ? {clauses}");
-    let mut prune_params: Vec<Value> = vec![Value::Text(topic.to_owned()), Value::Integer(cutoff)];
-    prune_params.extend(patterns.into_iter().map(Value::Text));
-    let pruned = match conn.execute(&prune_sql, params_from_iter(prune_params)) {
-        Ok(0) => return 0,
+    match prune_through(conn, schema, topic, 0, cutoff, pinned_prefixes) {
+        Ok(0) => 0,
         Ok(pruned) => {
             debug!(
                 target: "events",
@@ -357,26 +358,61 @@ pub fn prune_retention(
                 cap = max_events,
                 "pruned oldest events past retention cap"
             );
+            if let Err(e) = prune_attachments_through(conn, schema, topic, 0, cutoff) {
+                warn!(target: "events", "prune attachments {topic}: {e}");
+            }
             pruned
         }
         Err(e) => {
             warn!(target: "events", "prune {topic}: {e}");
-            return 0;
+            0
         }
-    };
-    // Tie the delete to event existence so a pinned event keeps its blobs.
-    if let Err(e) = conn.execute(
+    }
+}
+
+/// Deletes the unpinned events above `after` and at or below `cutoff`. Returns how many.
+pub(crate) fn prune_through(
+    conn: &Connection,
+    schema: &Schema,
+    topic: &str,
+    after: i64,
+    cutoff: i64,
+    pinned_prefixes: &[&str],
+) -> rusqlite::Result<usize> {
+    let events = schema.events_table();
+    let (clauses, patterns) = not_like_clauses(pinned_prefixes);
+    let prune_sql =
+        format!("DELETE FROM {events} WHERE session_id = ? AND seq > ? AND seq <= ? {clauses}");
+    let mut prune_params: Vec<Value> = vec![
+        Value::Text(topic.to_owned()),
+        Value::Integer(after),
+        Value::Integer(cutoff),
+    ];
+    prune_params.extend(patterns.into_iter().map(Value::Text));
+    conn.execute(&prune_sql, params_from_iter(prune_params))
+}
+
+/// Deletes the attachments above `after` and at or below `cutoff` whose event is gone.
+pub(crate) fn prune_attachments_through(
+    conn: &Connection,
+    schema: &Schema,
+    topic: &str,
+    after: i64,
+    cutoff: i64,
+) -> rusqlite::Result<usize> {
+    let events = schema.events_table();
+    let attachments = schema.attachments_table();
+    conn.execute(
         &format!(
             "DELETE FROM {attachments}
              WHERE session_id = ?1
-               AND seq <= ?2
-               AND seq NOT IN (SELECT seq FROM {events} WHERE session_id = ?1)"
+               AND seq > ?2 AND seq <= ?3
+               AND NOT EXISTS (
+                   SELECT 1 FROM {events} AS event
+                   WHERE event.session_id = ?1 AND event.seq = {attachments}.seq)"
         ),
-        params![topic, cutoff],
-    ) {
-        warn!(target: "events", "prune attachments {topic}: {e}");
-    }
-    pruned
+        params![topic, after, cutoff],
+    )
 }
 
 /// Whether no unpinned row at or below `seq` survives. Retention deletes every
@@ -590,26 +626,19 @@ pub fn replay_floor(
 /// Walks the distinct topics with one index seek each, so the cost follows the
 /// number of topics rather than the number of events.
 pub fn all_topic_seqs(conn: &Connection, schema: &Schema) -> Vec<(String, u64)> {
-    let sql = all_topic_seqs_sql(schema);
-    let mut stmt = match conn.prepare(&sql) {
-        Ok(s) => s,
-        Err(e) => {
-            warn!(target: "events", "prepare all_topic_seqs: {e}");
-            return Vec::new();
-        }
-    };
-    let rows = match stmt.query_map([], |row| {
-        let id: String = row.get(0)?;
-        let max: i64 = row.get(1)?;
-        Ok((id, max as u64))
-    }) {
-        Ok(r) => r,
-        Err(e) => {
-            warn!(target: "events", "query all_topic_seqs: {e}");
-            return Vec::new();
-        }
-    };
-    rows.filter_map(|r| r.ok()).collect()
+    try_all_topic_seqs(conn, schema).unwrap_or_else(|e| {
+        warn!(target: "events", "all_topic_seqs: {e}");
+        Vec::new()
+    })
+}
+
+pub(crate) fn try_all_topic_seqs(
+    conn: &Connection,
+    schema: &Schema,
+) -> rusqlite::Result<Vec<(String, u64)>> {
+    let mut stmt = conn.prepare(&all_topic_seqs_sql(schema))?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as u64)))?;
+    rows.collect()
 }
 
 fn all_topic_seqs_sql(schema: &Schema) -> String {
@@ -1093,6 +1122,19 @@ mod tests {
             load_attachment(&conn, &schema, "t", "pruned-att").is_none(),
             "blob owned by a pruned event must be dropped"
         );
+    }
+
+    #[test]
+    fn retention_counts_deleted_events_when_the_attachment_cleanup_fails() {
+        let schema = Schema::new("demo").unwrap();
+        let conn = mem(&schema);
+        for seq in 1..=3u64 {
+            insert_event(&conn, &schema, "t", seq, "{\"Chunk\":{}}", seq as i64).unwrap();
+        }
+        conn.execute_batch(&format!("DROP TABLE {}", schema.attachments_table()))
+            .unwrap();
+        assert_eq!(prune_retention(&conn, &schema, "t", 2, &[]), 1);
+        assert_eq!(lowest_seq(&conn, &schema, "t"), Some(2));
     }
 
     #[test]

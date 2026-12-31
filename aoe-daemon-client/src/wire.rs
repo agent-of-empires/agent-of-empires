@@ -545,6 +545,37 @@ pub struct WorktreeCleanupPlanBody {
     pub prepare_apply: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PruneHistoryBody {
+    pub before_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneHistoryPlan {
+    pub events: u64,
+    pub sessions: u64,
+    pub store_bytes: u64,
+    pub unused_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PruneHistoryResult {
+    Shrunk,
+    NotShrunk,
+    DeleteFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneHistoryOutcome {
+    pub events: u64,
+    pub sessions: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub result: PruneHistoryResult,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct CleanupCheckout {
     pub path: String,
@@ -2989,6 +3020,42 @@ pub struct SessionsEnvelope {
     /// Some stored Sessions may be missing, because a read failed. A missing row is then not a deleted one.
     #[serde(default)]
     pub incomplete: bool,
+}
+
+/// `GET /api/sessions/{id}/surfaces`: what a Session's runtime can serve each Client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSurfaces {
+    pub runtime: SurfaceRuntime,
+    /// Absent on a worker runtime, whose agent is a piped adapter with no terminal.
+    pub terminal: Option<TerminalSurface>,
+    pub structured: StructuredSurface,
+}
+
+/// Which process owns the agent: a tmux pane or a detached ACP worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceRuntime {
+    Pane,
+    Worker,
+}
+
+/// What the terminal surface carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalSurface {
+    pub keys: bool,
+    pub live_send: String,
+    pub attachment: String,
+}
+
+/// What the structured surface carries. Each capability is `worker` or `plugin` where the
+/// Daemon carries it, `control` for a worker's approvals, and `none` where nothing does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredSurface {
+    pub transcript: String,
+    pub prompt: String,
+    pub plan: String,
+    pub approvals: String,
+    pub keys: bool,
 }
 
 /// The companion extension one active plugin offers a tool, as the Daemon answers it.

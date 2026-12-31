@@ -41,7 +41,8 @@ pub struct Config {
     pub skills: SkillsConfig,
     #[serde(default)]
     pub speech: SpeechConfig,
-
+    #[serde(default)]
+    pub voice: VoiceConfig,
     #[serde(default)]
     pub worktree: WorktreeConfig,
 
@@ -3464,6 +3465,21 @@ impl Default for SpeechConfig {
             suggest_words: true,
         }
     }
+}
+
+/// Realtime duplex voice sessions: the feature switch (off by default).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, SettingsSection)]
+#[setting_section(name = "voice", category = "Voice")]
+pub struct VoiceConfig {
+    /// Enable the realtime voice sessions feature (calls are not available yet).
+    #[serde(default)]
+    #[setting(
+        label = "Enable voice sessions",
+        widget = "toggle",
+        global_only,
+        summary = "Realtime voice sessions. Calls are not available yet. Off by default."
+    )]
+    pub enabled: bool,
 }
 
 /// Anonymous, opt-in usage telemetry. Off by default; mirrors the privacy

@@ -4,7 +4,7 @@ use super::FieldDescriptor;
 use crate::session::config::{
     AcpConfig, AuthConfig, DiffConfig, LoggingConfig, McpConfig, SandboxConfig, ServeConfig,
     SessionConfig, SkillsConfig, SpeechConfig, SystemdSettings, TelemetryConfig, ThemeConfig,
-    TmuxConfig, UpdatesConfig, WebConfig, WorktreeConfig,
+    TmuxConfig, UpdatesConfig, VoiceConfig, WebConfig, WorktreeConfig,
 };
 use crate::sound::SoundConfig;
 use crate::status_hooks::StatusHookConfig;
@@ -40,6 +40,7 @@ fn build_schema() -> Vec<FieldDescriptor> {
     out.extend(DiffConfig::settings_descriptors());
     out.extend(SkillsConfig::settings_descriptors());
     out.extend(SpeechConfig::settings_descriptors());
+    out.extend(VoiceConfig::settings_descriptors());
     out.extend(LoggingConfig::settings_descriptors());
     out
 }

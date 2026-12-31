@@ -35,6 +35,7 @@ pub mod operation_effect;
 pub mod option_catalog;
 pub mod permissions;
 pub mod protocol;
+pub mod prune;
 pub mod quickstart;
 pub mod resolved_agent;
 pub mod runner_lifecycle;
