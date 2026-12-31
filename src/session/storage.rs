@@ -1666,6 +1666,8 @@ pub(super) fn retry_deferred_lifecycle_release(
 pub trait SessionStore: Send + Sync {
     fn storage(&self) -> &Storage;
     fn load(&self) -> Result<Vec<Instance>>;
+    /// Returns `None` when the profile store is locked by a writer.
+    fn try_load(&self) -> Result<Option<Vec<Instance>>>;
     fn check_available(&self) -> Result<()>;
     fn configuration(&self, profile: Option<&str>) -> Result<super::config::Config>;
     fn sandbox_configuration(
@@ -1914,6 +1916,10 @@ impl SessionStore for Storage {
 
     fn load(&self) -> Result<Vec<Instance>> {
         Storage::load(self)
+    }
+
+    fn try_load(&self) -> Result<Option<Vec<Instance>>> {
+        self.try_read_profile(|_| self.load_instances_readonly())
     }
 
     fn check_available(&self) -> Result<()> {
@@ -2953,6 +2959,13 @@ impl Storage {
     }
 
     pub fn try_load_complete_with_groups(&self) -> Result<Option<(Vec<Instance>, Vec<Group>)>> {
+        self.try_read_profile(|files| self.read_complete_bundle(files, None))
+    }
+
+    fn try_read_profile<T>(
+        &self,
+        read: impl FnOnce(&ProfileFiles) -> Result<T>,
+    ) -> Result<Option<T>> {
         let files = self
             .files
             .as_deref()
@@ -2966,7 +2979,7 @@ impl Storage {
             Err(error) => return Err(error.into()),
         }
         let _flock = StorageFlock { file };
-        self.read_complete_bundle(files, None).map(Some)
+        read(files).map(Some)
     }
 
     pub fn load_complete_with_groups_cached(

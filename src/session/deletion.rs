@@ -3773,6 +3773,10 @@ mod tests {
             self.storage.load()
         }
 
+        fn try_load(&self) -> Result<Option<Vec<Instance>>> {
+            self.storage.try_load()
+        }
+
         fn check_available(&self) -> Result<()> {
             self.storage.check_available()
         }

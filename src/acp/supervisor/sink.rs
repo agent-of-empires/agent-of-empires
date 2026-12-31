@@ -253,6 +253,25 @@ where
     completion.await
 }
 
+/// A multi-event write cannot fall back inline: another publisher could overtake it.
+pub(super) async fn write_ordered_worker<S, T>(
+    sink: &S,
+    attempt: impl FnOnce() -> T + Send + 'static,
+) -> Option<T>
+where
+    S: BroadcastSink,
+    T: Send + 'static,
+{
+    let (done, completion) = tokio::sync::oneshot::channel();
+    let publication = WorkerPublication::new(move || {
+        let _ = done.send(attempt());
+    });
+    if sink.publish_from_worker(publication).await.is_some() {
+        return None;
+    }
+    completion.await.ok()
+}
+
 #[cfg(any(test, debug_assertions))]
 #[derive(PartialEq, Eq)]
 pub(super) struct TestSdkSubmission {
@@ -506,6 +525,14 @@ impl super::Supervisor<ChannelSink> {
         // Register with this drain before handing the barrier to the writer.
         tokio::try_join!(biased; pending, flush)?;
         Ok(())
+    }
+
+    pub fn session_publication_pending(&self, id: &str) -> bool {
+        super::try_lock_recover(&self.lifecycle).is_none_or(|lifecycle| {
+            lifecycle
+                .current_lease(id)
+                .is_some_and(|lease| lease.retirement().publication_pending())
+        })
     }
 
     /// Wait until every earlier writer job has completed. This does not wait

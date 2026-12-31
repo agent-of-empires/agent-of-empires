@@ -1421,6 +1421,20 @@ impl SessionService {
         })
     }
 
+    /// A maintenance pass must distinguish contention from a worker that did not refuse.
+    pub(crate) async fn native_unblocked_for_maintenance(&self, id: &str) -> bool {
+        let (historical, seq) = match self.acp_control_cache.native_metadata(id) {
+            Some(metadata) => metadata,
+            None => match self.fold_control_state_raw(id).await {
+                Ok(reduced) => (reduced.native_availability, reduced.native_control_seq),
+                Err(_) => return false,
+            },
+        };
+        self.try_native_control_projection(id, historical, seq)
+            .await
+            .is_some_and(|projection| projection.unavailable.is_none())
+    }
+
     async fn touch_and_wake_on_prompt_inner(
         &self,
         id: &str,
@@ -4708,6 +4722,27 @@ impl SessionService {
         self.project_control_state(id, reduced).await
     }
 
+    pub(crate) async fn try_fold_maintenance_control_state(
+        &self,
+        id: &str,
+    ) -> Option<crate::acp::state::AcpState> {
+        let mut reduced = self.fold_control_state_raw(id).await.ok()?;
+        let projection = self
+            .try_native_control_projection(
+                id,
+                reduced.native_availability,
+                reduced.native_control_seq,
+            )
+            .await?;
+        reduced.apply_native_availability(projection);
+        self.acp_control_cache
+            .try_original_decisions(id, reduced.last_seq)
+            .await
+            .ok()?
+            .apply(&mut reduced);
+        Some(reduced)
+    }
+
     /// Like the control fold, but queue display never waits indefinitely for Native custody.
     /// The caller shares one settling deadline across all rows in a publication.
     pub(crate) async fn fold_queue_control_state(
@@ -4806,6 +4841,19 @@ impl SessionService {
             .await?
             .apply(&mut reduced);
         Ok(reduced)
+    }
+
+    async fn try_native_control_projection(
+        &self,
+        id: &str,
+        historical: Option<(u64, crate::acp::state::NativeEventSubject)>,
+        control_seq: u64,
+    ) -> Option<crate::acp::state::NativeAvailabilityProjection> {
+        let observation = self
+            .native_control_observation(id, historical, control_seq)
+            .await;
+        (observation.wait.is_none() && observation.projection.context().is_some())
+            .then_some(observation.projection)
     }
 
     pub(crate) async fn native_control_projection(
@@ -5972,18 +6020,36 @@ impl SessionService {
 
     /// `None` when the hold cannot be confirmed or ruled out.
     pub(crate) async fn waits_on_missing_container(&self, id: &str) -> Option<bool> {
+        self.probe_missing_container(id, true).await
+    }
+
+    pub(crate) async fn try_waits_on_missing_container(&self, id: &str) -> Option<bool> {
+        self.probe_missing_container(id, false).await
+    }
+
+    async fn probe_missing_container(&self, id: &str, wait: bool) -> Option<bool> {
         let Some(container) = self.prompt_container(id).await else {
             return Some(false);
         };
-        let logged = crate::server::acp_reconciler::query_flushed(
-            &self.acp_supervisor,
-            &self.acp_event_store,
-            id,
-            "missing container",
-            |store, id| store.logged_missing_container(id),
-        )
-        .await
-        .flatten();
+        let logged = if wait {
+            crate::server::acp_reconciler::query_flushed(
+                &self.acp_supervisor,
+                &self.acp_event_store,
+                id,
+                "missing container",
+                |store, id| store.logged_missing_container(id),
+            )
+            .await
+            .flatten()
+        } else {
+            crate::server::acp_reconciler::try_query_flushed(
+                self.native_state().ok()?.as_ref(),
+                id,
+                "missing container",
+                |store, id| store.logged_missing_container(id),
+            )
+            .await?
+        };
         if logged == Some(false) {
             return Some(false);
         }

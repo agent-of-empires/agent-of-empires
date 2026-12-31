@@ -896,7 +896,11 @@ async fn reap_rate_limit_resumes_at(
         let id = row.id.clone();
         let has_queued_prompts = !row.queued_prompts.is_empty();
         if state.session_service.sandbox_login.is_held(&id)
-            || state.session_service.waits_on_missing_container(&id).await != Some(false)
+            || state
+                .session_service
+                .try_waits_on_missing_container(&id)
+                .await
+                != Some(false)
             || crate::process::worker_registry::stop_requested(&id)
         {
             continue;
@@ -904,14 +908,12 @@ async fn reap_rate_limit_resumes_at(
         let skip = |reason: &str| {
             tracing::trace!(target: "acp.supervisor", session = %id, "rate-limit auto-resume: skipped, {reason}");
         };
-        if !matches!(
-            state
-                .session_service
-                .prompt_native_unavailability(&id)
-                .await,
-            Ok(None)
-        ) {
-            skip("native ownership is unavailable");
+        if !state
+            .session_service
+            .native_unblocked_for_maintenance(&id)
+            .await
+        {
+            skip("native ownership is unavailable or unconfirmed");
             continue;
         }
         let workerless = !state.acp_supervisor.is_running(&id).await;

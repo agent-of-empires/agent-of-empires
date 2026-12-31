@@ -1542,14 +1542,20 @@ pub struct RetryClaim {
     pub attempts: u32,
 }
 
+#[derive(Default)]
+struct SessionEpochs {
+    slot: u64,
+    runner: u64,
+}
+
 pub struct LifecycleTable {
     entries: HashMap<String, Entry>,
     /// Also the generation stamped on the next spawned runner, so it must
     /// stay unique across daemon restarts; the supervisor seeds it from
     /// the wall clock.
     next_epoch: u64,
-    /// Highest generation ever admitted or observed per session.
-    last_generation: HashMap<String, u64>,
+    /// Keep the slot epoch even after detach. It is not the physical runner's generation.
+    epochs: HashMap<String, SessionEpochs>,
     /// Stops asked of resumes that were abandoned before they installed,
     /// consumed by the next `admit` so the reconciler cannot spawn over
     /// the user's stop.
@@ -1561,7 +1567,7 @@ impl LifecycleTable {
         Self {
             entries: HashMap::new(),
             next_epoch: seed_epoch.max(1),
-            last_generation: HashMap::new(),
+            epochs: HashMap::new(),
             stale_cancels: HashMap::new(),
         }
     }
@@ -1570,8 +1576,10 @@ impl LifecycleTable {
     fn mint(&mut self, session_id: &str, stamped: bool) -> u64 {
         let epoch = self.next_epoch;
         self.next_epoch += 1;
+        let epochs = self.epochs.entry(session_id.to_owned()).or_default();
+        epochs.slot = epoch;
         if stamped {
-            self.note_generation(session_id, epoch);
+            epochs.runner = epochs.runner.max(epoch);
         }
         epoch
     }
@@ -1643,11 +1651,8 @@ impl LifecycleTable {
     /// Record a generation observed on disk so marker authority tracks
     /// runners this daemon did not spawn.
     pub fn note_generation(&mut self, session_id: &str, generation: u64) {
-        let slot = self
-            .last_generation
-            .entry(session_id.to_string())
-            .or_default();
-        *slot = (*slot).max(generation);
+        let epochs = self.epochs.entry(session_id.to_owned()).or_default();
+        epochs.runner = epochs.runner.max(generation);
     }
 
     pub fn forget_stale_cancel(&mut self, session_id: &str) {
@@ -1658,13 +1663,19 @@ impl LifecycleTable {
         if self.entries.contains_key(session_id) {
             return false;
         }
-        self.last_generation.remove(session_id);
+        self.epochs.remove(session_id);
         self.stale_cancels.remove(session_id);
         true
     }
 
     pub fn last_generation(&self, session_id: &str) -> u64 {
-        self.last_generation.get(session_id).copied().unwrap_or(0)
+        self.epochs
+            .get(session_id)
+            .map_or(0, |epochs| epochs.runner)
+    }
+
+    pub(crate) fn slot_epoch(&self, session_id: &str) -> u64 {
+        self.epochs.get(session_id).map_or(0, |epochs| epochs.slot)
     }
 
     /// Reserve the session for a spawn or attach.
@@ -3036,6 +3047,63 @@ mod tests {
         control.kill_group(escapee.id);
         wait_until("the KILL to land", || !control.is_alive(escapee.id));
         assert!(!escapee.child_up());
+    }
+
+    /// The #7978 stall: `terminate_group` used to wait on a stalled `ps` start, miss its
+    /// capture budget and leave the `setsid` child alive. Re-exec with a `ps` on `PATH` that
+    /// records its start and blocks past the budget; the child must still be captured and
+    /// die with the stop, and `ps` must not run.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn terminate_group_captures_the_setsid_child_while_ps_stalls() {
+        const CHILD: &str = "_AOE_TERMINATE_GROUP_PS_STALL";
+        if std::env::var_os(CHILD).is_none() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("ps-started");
+            let shim = dir.path().join("ps");
+            std::fs::write(
+                &shim,
+                format!("#!/bin/sh\n: > '{}'\n/bin/sleep 5\n", marker.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = format!(
+                "{}:{}",
+                dir.path().display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let module = module_path!().split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("{module}::terminate_group_captures_the_setsid_child_while_ps_stalls"),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("AOE_TEST_PS_MARKER", &marker)
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let marker = std::path::PathBuf::from(std::env::var_os("AOE_TEST_PS_MARKER").unwrap());
+        let mut escapee = Escapee::spawn(r#"$SIG{TERM}="IGNORE";"#);
+        let control = SystemProcessControl::default();
+        control.terminate_group(escapee.id);
+        wait_until("runner exit", || {
+            escapee.runner.try_wait().unwrap().is_some()
+        });
+        assert!(escapee.child_up());
+        control.kill_group(escapee.id);
+        wait_until("the stopped child to exit", || !escapee.child_up());
+        assert!(!marker.exists(), "terminate_group started ps");
     }
 
     /// A runner whose agent child starts a `setsid` child, then the agent dies as when an

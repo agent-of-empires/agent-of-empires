@@ -781,6 +781,22 @@ impl SessionStore for NativeSessionStore {
         }
     }
 
+    fn try_load(&self) -> Result<Option<Vec<Instance>>> {
+        self.check_source()?;
+        match self.storage.try_load_complete_with_groups() {
+            Ok(Some((rows, _))) => {
+                self.validate_launch_identity(&rows)?;
+                Ok(Some(rows))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => {
+                let publication = self.state.publication.blocking_write();
+                mark_profile_failure(&self.state, self.storage.profile(), &error, &publication);
+                Err(error.context(NativeStoreUnavailable))
+            }
+        }
+    }
+
     fn check_available(&self) -> Result<()> {
         if self.launch_identity.is_some() {
             self.load().map(|_| ())
