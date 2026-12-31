@@ -539,9 +539,39 @@ pub(crate) fn frozen_environment_value(
 #[cfg(any(test, debug_assertions))]
 pub mod test_support {
     thread_local! { static EXECUTABLE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) }; }
-    #[cfg(test)]
+
+    pub fn prepare_prime(runtime: &super::prime::PrimeRuntime) -> anyhow::Result<()> {
+        runtime.prepare()
+    }
+
+    pub struct RunnerProcessGuard(super::RunnerProcessGuard);
+
+    impl RunnerProcessGuard {
+        pub fn capture(
+            pid: u32,
+            fingerprint: Option<super::ProcessBirthFingerprint>,
+        ) -> anyhow::Result<Self> {
+            super::RunnerProcessGuard::capture(pid, fingerprint).map(Self)
+        }
+
+        pub fn executing(&self) -> anyhow::Result<bool> {
+            self.0.executing()
+        }
+
+        pub fn kill(&self) -> anyhow::Result<()> {
+            self.0.signal(libc::SIGKILL)
+        }
+
+        pub fn suspend(&self) -> anyhow::Result<()> {
+            self.0.signal(libc::SIGSTOP)
+        }
+
+        pub fn resume(&self) -> anyhow::Result<()> {
+            self.0.signal(libc::SIGCONT)
+        }
+    }
+
     pub(crate) struct NativeLaunchExecutable;
-    #[cfg(test)]
     impl NativeLaunchExecutable {
         pub(crate) fn install(path: std::path::PathBuf) -> Self {
             EXECUTABLE.with(|slot| {
@@ -551,7 +581,6 @@ pub mod test_support {
             Self
         }
     }
-    #[cfg(test)]
     impl Drop for NativeLaunchExecutable {
         fn drop(&mut self) {
             EXECUTABLE.with(|slot| {
@@ -559,7 +588,6 @@ pub mod test_support {
             });
         }
     }
-    #[cfg(test)]
     pub(super) fn executable() -> Option<std::path::PathBuf> {
         EXECUTABLE.with(|slot| slot.borrow().clone())
     }
@@ -653,7 +681,7 @@ pub mod test_support {
 }
 
 pub fn executable_for_native_launch() -> std::io::Result<std::path::PathBuf> {
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     if let Some(executable) = test_support::executable() {
         return Ok(executable);
     }
@@ -2800,6 +2828,12 @@ impl RunnerProcessGuard {
         }
         Ok(())
     }
+}
+
+/// Observe an owned child without reaping it or releasing its process group ID.
+#[cfg(unix)]
+pub(crate) fn child_exited_unreaped(pid: u32) -> std::io::Result<bool> {
+    unix::child_exited_unreaped(pid)
 }
 
 /// False once `pid` has exited, including while it waits unreaped as a zombie, which

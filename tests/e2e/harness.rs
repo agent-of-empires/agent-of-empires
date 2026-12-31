@@ -694,21 +694,25 @@ last_seen_version = "{}"
     /// chain may drop env) and Node's real path (the isolated HOME cannot run
     /// version-manager shims). Also raises the runner-socket timeout for contended CI.
     pub fn install_acp_shim(&mut self, fake_acp_script: &Path) {
-        self.install_acp_shim_inner(fake_acp_script, None);
+        self.install_acp_shim_inner(fake_acp_script, "fake-agent-acp", None);
     }
 
-    /// Install the shared fake ACP agent and record the environment every
-    /// adapter invocation starts with, one file per pid under `capture_dir`.
-    /// The capture happens inside the adapter shim, after daemon-side env
-    /// filtering and the detached-runner handoff, so it proves what reaches a
-    /// real structured worker rather than inspecting a half-built `Command`.
-    /// Per-pid files (not one shared path) keep any additional shim
-    /// invocation from overwriting the worker's capture.
-    pub fn install_acp_shim_capturing_env(&mut self, fake_acp_script: &Path, capture_dir: &Path) {
-        self.install_acp_shim_inner(fake_acp_script, Some(capture_dir));
+    /// Capture the named adapter's environment after the runner handoff, one file per invocation.
+    pub fn install_acp_shim_capturing_env(
+        &mut self,
+        fake_acp_script: &Path,
+        adapter: &str,
+        capture_dir: &Path,
+    ) {
+        self.install_acp_shim_inner(fake_acp_script, adapter, Some(capture_dir));
     }
 
-    fn install_acp_shim_inner(&mut self, fake_acp_script: &Path, capture_dir: Option<&Path>) {
+    fn install_acp_shim_inner(
+        &mut self,
+        fake_acp_script: &Path,
+        adapter: &str,
+        capture_dir: Option<&Path>,
+    ) {
         let bin = self.home_dir.path().join("acp-bin");
         std::fs::create_dir_all(&bin).expect("create acp-bin dir");
         let fake_agent =
@@ -734,7 +738,7 @@ last_seen_version = "{}"
             node.display(),
             fake_agent.display(),
         );
-        for name in ["fake-agent", "fake-agent-acp"] {
+        for name in ["fake-agent", adapter] {
             let path = bin.join(name);
             std::fs::write(&path, &script).expect("write acp shim");
             #[cfg(unix)]
