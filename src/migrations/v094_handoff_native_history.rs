@@ -1,7 +1,7 @@
 //! Freeze the failed-resume history decision before terminal handoff replay.
 
 use anyhow::{Context, Result};
-use serde::{de, Deserialize, Deserializer, Serialize};
+use serde::{de, Deserialize, Deserializer};
 use serde_json::{map::Entry, Map, Value};
 use std::fmt;
 use std::io::Read;
@@ -33,10 +33,12 @@ fn migrate_sessions(path: &Path) -> Result<()> {
     };
     let mut raw = Vec::new();
     snapshot.read_to_end(&mut raw)?;
-    let mut rows: Vec<UniqueJson> = read_component(&raw, path)?;
+    let Some(mut rows) = read_sessions(&raw, path, "v094")? else {
+        return Ok(());
+    };
     let mut changed = 0;
     let mut handoffs = false;
-    for (index, UniqueJson(row)) in rows.iter_mut().enumerate() {
+    for (index, row) in rows.iter_mut().enumerate() {
         if let Some(recorded) = record_preservation(row).with_context(|| {
             format!(
                 "invalid terminal handoff at session row {index} in {}",
@@ -110,6 +112,35 @@ fn migrate_purge_snapshots(app: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Defer unreadable session lists, but never let a rewrite normalize ambiguous keys.
+pub(super) fn read_sessions(
+    bytes: &[u8],
+    path: &Path,
+    migration: &str,
+) -> Result<Option<Vec<Value>>> {
+    match serde_json::from_slice::<UniqueJson>(bytes) {
+        Ok(UniqueJson(Value::Array(rows))) => Ok(Some(rows)),
+        Ok(_) => {
+            tracing::warn!(target: "migrations", migration, path = %path.display(), "Preserved invalid session component; repair it and run aoe migrate");
+            Ok(None)
+        }
+        Err(error) => {
+            // Runtime's recovery reader decodes Vec<Value> and accepts duplicate keys.
+            // Check the whole document: a duplicate before a syntax error is still unreadable.
+            if serde_json::from_slice::<Vec<Value>>(bytes).is_ok() {
+                return Err(error).with_context(|| {
+                    format!(
+                        "could not migrate terminal handoffs in {}; repair it and run aoe migrate",
+                        path.display()
+                    )
+                });
+            }
+            tracing::warn!(target: "migrations", migration, path = %path.display(), %error, "Preserved unreadable session component; repair it and run aoe migrate");
+            Ok(None)
+        }
+    }
+}
+
 fn read_component<T: serde::de::DeserializeOwned>(bytes: &[u8], path: &Path) -> Result<T> {
     // Skipping a component could let runtime persist an unmigrated handoff with the new default.
     serde_json::from_slice(bytes).with_context(|| {
@@ -121,8 +152,6 @@ fn read_component<T: serde::de::DeserializeOwned>(bytes: &[u8], path: &Path) -> 
 }
 
 // A whole-component rewrite must not turn duplicate fields into unambiguous authority.
-#[derive(Serialize)]
-#[serde(transparent)]
 struct UniqueJson(Value);
 
 impl<'de> Deserialize<'de> for UniqueJson {
@@ -350,30 +379,79 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn duplicate_unknown_key_blocks_migration_until_healthy_handoff_can_be_preserved() -> Result<()>
     {
-        let root = tempfile::tempdir()?;
-        let path = root.path().join("sessions.json");
+        let home = tempfile::tempdir()?;
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let storage = crate::session::Storage::new_unwatched("pending")?;
+        let path = storage.sessions_path();
+        super::super::set_version(93)?;
         let mut healthy = old_row()?;
         healthy["acp_session_id"] = json!("failed");
         let handoff = serde_json::to_string(&healthy)?;
         let plain = serde_json::to_string(&Instance::new("plain", "/tmp/repo"))?;
         let bytes = format!(r#"[{handoff},{{"extra":1,"extra":2,{}]"#, &plain[1..]);
-        fs::write(&path, &bytes)?;
+        fs::write(path, &bytes)?;
 
-        assert!(run_in(root.path()).is_err());
-        assert_eq!(fs::read(&path)?, bytes.as_bytes());
-        assert!(crate::session::migration_backups(&path)?.is_empty());
+        let error = crate::migrations::run_migrations().unwrap_err();
+        assert!(format!("{error:#}").contains("duplicate object key \"extra\""));
+        assert_eq!(super::super::get_current_version(), 93);
+        assert_eq!(fs::read(path)?, bytes.as_bytes());
+        assert!(crate::session::migration_backups(path)?.is_empty());
 
-        fs::write(&path, format!(r#"[{handoff},{{"extra":2,{}]"#, &plain[1..]))?;
-        run_in(root.path())?;
+        fs::write(path, format!(r#"[{handoff},{{"extra":2,{}]"#, &plain[1..]))?;
+        crate::migrations::run_migrations()?;
 
-        let migrated: Vec<Value> = serde_json::from_slice(&fs::read(&path)?)?;
+        let migrated: Vec<Value> = serde_json::from_slice(&fs::read(path)?)?;
         assert_eq!(
             migrated[0]["terminal_handoff"]["preserve_native_history"],
             json!(true)
         );
         assert_eq!(migrated[1]["extra"], json!(2));
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn repaired_profile_requires_explicit_handoff_recovery_before_replay() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let app = crate::session::get_app_dir()?;
+        let storage = crate::session::Storage::new_unwatched("repaired")?;
+        let path = storage.sessions_path();
+        let unreadable = br#"[{"extra":1,"extra":2},"#;
+        fs::write(path, unreadable)?;
+        super::super::set_version(93)?;
+
+        crate::migrations::run_migrations()?;
+
+        assert_eq!(
+            super::super::get_current_version(),
+            super::super::CURRENT_VERSION
+        );
+        assert_eq!(fs::read(path)?, unreadable);
+        assert!(crate::session::migration_backups(path)?.is_empty());
+        let mut row = old_row()?;
+        row["acp_session_id"] = json!("failed");
+        let repaired = serde_json::to_vec(&[row])?;
+        fs::write(path, &repaired)?;
+
+        let error = storage.load().unwrap_err();
+        assert!(format!("{error:#}").contains("terminal handoff needs migration"));
+        assert!(storage.load_instances_readonly().is_err());
+        assert!(storage.load_instances_complete().is_err());
+        assert!(storage
+            .update(|_, _| -> Result<()> { panic!("unmigrated handoff exposed to update") })
+            .is_err());
+        assert_eq!(fs::read(path)?, repaired);
+
+        crate::session::purge_owners::initialize(&app)?;
+        crate::migrations::run_migrations_announced(None)?;
+
+        let loaded = storage.load_instances_complete()?;
+        let handoff = loaded[0].terminal_handoff.as_deref().expect("kept handoff");
+        assert!(handoff.preserve_native_history);
         Ok(())
     }
 

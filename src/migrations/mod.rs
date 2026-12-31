@@ -710,10 +710,11 @@ fn run_explicit_recovery(
         }
     };
     crate::daemon::serve_lock::with_inactive_serve_state(transaction, Some(serve), |_| {
-        recovery::reconcile_repaired_components()?;
-        // Not in the helper: registered v046 calls it, and an upgrade must reach v060 in order.
+        // Check for ambiguous keys before other recovery steps can rewrite the session files.
+        // Keep this out of the helper: registered v046 must reach v060 in order.
         v060_terminal_handoff_outcome::run()?;
         v094_handoff_native_history::run()?;
+        recovery::reconcile_repaired_components()?;
         v069_shared_custom_order::recover()?;
         v070_favorite_to_pin::recover()?;
         v081_cursor_agent_command::recover()
