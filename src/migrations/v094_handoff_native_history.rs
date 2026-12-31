@@ -130,7 +130,7 @@ pub(super) fn read_sessions(
             if serde_json::from_slice::<Vec<Value>>(bytes).is_ok() {
                 return Err(error).with_context(|| {
                     format!(
-                        "could not migrate terminal handoffs in {}; repair it and run aoe migrate",
+                        "could not migrate session list in {}; repair it and run aoe migrate",
                         path.display()
                     )
                 });
