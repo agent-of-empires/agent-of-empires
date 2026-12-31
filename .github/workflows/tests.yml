@@ -564,6 +564,8 @@ jobs:
       - uses: $/.github/actions/debug-rerun
       # The runner empties this directory after the job. Keep socket paths short
       # on hosted Macs too; the system temp root exceeds the Unix socket limit.
+      # A self-hosted runner's folder above it holds a `.env`, below which aoe
+      # refuses a managed Gemini session on the host.
       - name: Use own temp dir
         run: |
           mkdir -p "$RUNNER_TEMP/t"

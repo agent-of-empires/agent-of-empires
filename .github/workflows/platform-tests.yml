@@ -22,9 +22,31 @@ env:
   CARGO_BUILD_JOBS: default
 
 jobs:
+  # A release can rebuild a tag older than these tests and what they run.
+  applies:
+    name: Platform tests apply
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/workflows
+      - id: check
+        run: |
+          if [ -f .github/workflows/platform-tests.yml ]; then
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          else
+            echo '::notice::This ref predates the platform tests; skipping them'
+          fi
+
   arm64-tests:
     name: Tests (linux arm64)
-    if: github.repository == 'agent-of-empires/agent-of-empires'
+    needs: applies
+    if: needs.applies.outputs.run == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
@@ -67,7 +89,8 @@ jobs:
 
   tmux-versions:
     name: Tests (tmux ${{ matrix.tmux }})
-    if: github.repository == 'agent-of-empires/agent-of-empires'
+    needs: applies
+    if: needs.applies.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -140,7 +163,8 @@ jobs:
 
   webkit:
     name: WebKit (iPhone 13 smoke)
-    if: github.repository == 'agent-of-empires/agent-of-empires'
+    needs: applies
+    if: needs.applies.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -148,53 +172,33 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
-      - name: Check for WebKit smoke
-        id: smoke
-        run: |
-          if [ -f web/playwright.platform.config.ts ]; then
-            echo 'available=true' >> "$GITHUB_OUTPUT"
-          else
-            if [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]; then
-              echo '::error::web/playwright.platform.config.ts is missing from this commit'
-              exit 1
-            fi
-            echo '::notice::This ref predates the WebKit smoke config; skipping this browser leg'
-          fi
       - uses: $/.github/actions/fetch-tool
-        if: steps.smoke.outputs.available == 'true'
         with:
           tool: node
       - uses: actions/setup-node@v7.2.0
-        if: steps.smoke.outputs.available == 'true'
         timeout-minutes: 8
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: web/package-lock.json
       - uses: $/.github/actions/rust-toolchain
-        if: steps.smoke.outputs.available == 'true'
       - name: Install tmux
-        if: steps.smoke.outputs.available == 'true'
         run: sudo apt-get update && sudo apt-get install -y tmux
       - name: Install web dependencies
-        if: steps.smoke.outputs.available == 'true'
         working-directory: web
         run: npm ci
       - name: Build aoe with web dashboard
-        if: steps.smoke.outputs.available == 'true'
         run: cargo build --features web
       - name: Install WebKit
-        if: steps.smoke.outputs.available == 'true'
         working-directory: web
         run: npx playwright install --with-deps webkit
       - name: Run WebKit phone smoke
-        if: steps.smoke.outputs.available == 'true'
         working-directory: web
         env:
           AOE_E2E_BINARY: ${{ github.workspace }}/target/debug/aoe
         run: npx playwright test --config=playwright.platform.config.ts
       - uses: actions/upload-artifact@v7.0.2
-        if: ${{ !cancelled() && steps.smoke.outputs.available == 'true' }}
+        if: ${{ !cancelled() }}
         continue-on-error: true
         with:
           name: playwright-platform-report

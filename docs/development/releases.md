@@ -91,7 +91,9 @@ Semver, from conventional commits since the last `v*` tag: `feat` is minor, anyt
 
 Both `nightly.yml` and `release.yml` call `platform-tests.yml` on the commit being packaged, beside the binary builds. Linux arm64 lib, bin and seccomp staging tests, tmux 3.4 and 3.8 tests, and a WebKit iPhone 13 smoke (load, Session list, composer and live terminal input) must pass before a release is created or nightly binaries and images are published. Tmux 3.3a is below the supported floor and only reports. Nightly runs these tests even with `NIGHTLY_ENABLED` off or no new commit to publish; dispatch `nightly.yml` on a branch to try them without publishing. `platform-tests.yml` can also be dispatched directly, with an optional commit ref.
 
-The macOS job in `tests.yml` additionally runs the lifecycle e2e smoke and ACP integration tests on pushes, merge groups and manual dispatch, not on pull requests. The release's existing green-CI gate requires that macOS job on the packaged commit. Rebuilding an old tag without the WebKit smoke config skips only that new browser leg with a notice.
+A ref that predates `platform-tests.yml` skips these tests with a notice, so an old tag can still be rebuilt.
+
+The macOS job in `tests.yml` additionally runs the lifecycle e2e smoke and ACP integration tests outside pull requests. A merge group that reuses its pull request's macOS pass skips the whole job, so those steps then first run on the push to `main`. The release's green-CI gate requires the job on the packaged commit either way.
 
 A nightly's release body carries the same grouped changelog bullets a stable release gets, which is what the in-app What's New dialog shows when a nightly update is applied. `.github/scripts/nightly-notes.py` renders them from the `[changelog]` rules in `release-plz.toml` (which commits are listed and in which group) between the previous `nightly-*` tag and the built commit, or the last stable tag for the first nightly. Its bullet shape copies that section's `body` template, so a template change is a change to both. Author handles are omitted, since they would need one API call per commit.
 
