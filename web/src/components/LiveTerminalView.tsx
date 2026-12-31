@@ -45,6 +45,7 @@ import { reportError } from "../lib/toastBus";
 import { armClipboardWrite, writeClipboard } from "../lib/clipboard";
 import type { ArmedClipboardWrite } from "../lib/clipboard";
 import type { ShellOwner } from "../lib/pairedShells";
+import type { SessionResponse } from "../lib/types";
 import {
   FOCUS_TERMINAL_EVENT,
   consumePendingTerminalFocus,
@@ -60,16 +61,16 @@ import { SEND_TERMINAL_KEYS_EVENT, type SendTerminalKeysDetail } from "../lib/te
 import { LiveControlStrip } from "./LiveControlStrip";
 import { PromptBlockedNote } from "./PromptBlockedNote";
 
-interface Props {
+type Props = {
   readOnly: boolean;
-  session: ShellOwner;
   active?: boolean;
-  /** Which tmux surface this view renders. */
-  surface?: LivePaneControl["surface"];
   /** Paired-terminal instance index for the tabbed terminal groups (#2437).
    *  Ignored for the agent surface; 0 is the primary paired shell. */
   terminalIndex?: number;
-}
+} & (
+  | { surface?: "agent"; session: SessionResponse }
+  | { surface: Exclude<LivePaneControl["surface"], "agent">; session: ShellOwner }
+);
 
 const UPLOAD_REFUSALS: Record<PasteImageError["reason"], string> = {
   too_large: "images over 5 MiB are refused.",
@@ -95,8 +96,32 @@ const SURFACES = {
   home: { wsPath: "/api/home-terminal/live-ws", focusTarget: "paired" as const, dataTerm: "paired" },
 };
 
+function restartGeneration(
+  session: SessionResponse,
+  previous: SessionResponse,
+  pending: number | null,
+  attached?: string,
+) {
+  const { status, lifecycle_generation: generation, lifecycle_reservation: reservation } = session;
+  if (reservation && reservation.op !== "launch" && reservation.op !== "capture") return null;
+  if (status === "Starting") {
+    if (reservation?.op === "launch") return generation;
+    return pending ?? previous.lifecycle_generation + 1;
+  }
+  if (session.agent_launch_at) {
+    if (session.agent_launch_at === attached) return null;
+    const advanced = generation > previous.lifecycle_generation || previous.lifecycle_reservation?.op === "launch";
+    if (advanced && session.agent_launch_at !== previous.agent_launch_at) return generation;
+  }
+  if (status === "Error") return pending ?? generation + 1;
+  if (reservation?.op === "capture" && pending !== null && pending > previous.lifecycle_generation) return null;
+  return pending;
+}
+
 /** Touch-device agent terminal: chrome around the capture-snapshot live pane (MobileLiveTerminal). */
-export function LiveTerminalView({ session, readOnly, active = true, surface = "agent", terminalIndex = 0 }: Props) {
+export function LiveTerminalView(props: Props) {
+  const { session, readOnly, active = true, surface = "agent", terminalIndex = 0 } = props;
+  const agent = props.surface === undefined || props.surface === "agent" ? props.session : null;
   const base = SURFACES[surface];
   const { focusTarget, dataTerm } = base;
   // Two docks can each show a paired terminal, so paired focus intents name the one they mean.
@@ -121,8 +146,13 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   const errored = surface === "agent" && session.status === "Error";
   // One deleted from the panel keeps it, without Restart.
   const [wasErrored, setWasErrored] = useState(errored);
-  if (errored !== wasErrored && (errored || session.status !== "Deleting")) setWasErrored(errored);
   const errorHeld = errored || (wasErrored && session.status === "Deleting");
+  const waitForLaunch =
+    wasErrored &&
+    (readOnly || ensureState === "ready") &&
+    (session.status === "Starting" || !!agent?.lifecycle_reservation);
+  if (wasErrored !== errorHeld && !waitForLaunch) setWasErrored(errorHeld);
+  const terminalHeld = errorHeld || waitForLaunch;
   const clipboardArmRef = useRef<ArmedClipboardWrite | null>(null);
   const receiveAgentClipboard = useCallback(
     (text: string) => {
@@ -191,7 +221,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   );
   // Read-only live routes observe existing panes; their backend fences forbid creation, claims and resizing.
   const live = useLiveTerminal(
-    !errorHeld && (readOnly || ensureState === "ready") ? session.id : null,
+    readOnly || ensureState === "ready" ? session.id : null,
     readOnly,
     wsPath,
     receiveAgentClipboard,
@@ -201,6 +231,13 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
       else if (reason === "not_owner") holdNotice("Not sent. Take control to type.");
       else holdNotice("Not sent: terminal not connected.");
     },
+    agent
+      ? {
+          errorHeld: terminalHeld,
+          starting: agent.status === "Starting",
+          launchAt: agent.agent_launch_at,
+        }
+      : undefined,
   );
   // The viewport hook supplies the iOS-regular-Safari bottom inset and the occlusion-based keyboardOpen used to
   // gate the pane's sizing latch (occlusion is what shrinks the container, whichever element is focused).
@@ -456,15 +493,18 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     setEnsureError(null);
   }
   const lastEnsuredSessionIdRef = useRef<string | null>(null);
+  const { captureSocket } = live;
   const captureWriteAdmission = useCallback(() => {
     const policy = policyRef.current;
+    const sameSocket = captureSocket();
     return () =>
       policyRef.current === policy &&
+      sameSocket() &&
       !policy.readOnly &&
       policy.sessionId === session.id &&
       policy.surface === surface &&
       policy.terminalIndex === terminalIndex;
-  }, [session.id, surface, terminalIndex]);
+  }, [session.id, surface, terminalIndex, captureSocket]);
 
   const uploadPastedImage = useCallback(
     async (file: File, canWrite: () => boolean) => {
@@ -563,9 +603,9 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
   // Drain a pending focus latch once the pane is mounted and shown.
   useEffect(() => {
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (readOnly || errorHeld || !active || ensureState !== "ready") return;
+    if (readOnly || terminalHeld || !active || ensureState !== "ready") return;
     if (consumePendingTerminalFocus(focusTarget, focusIndex, focusSession)) focusSelf();
-  }, [ensureState, readOnly, errorHeld, active, focusSelf, focusTarget, focusIndex, focusSession]);
+  }, [ensureState, readOnly, terminalHeld, active, focusSelf, focusTarget, focusIndex, focusSession]);
 
   // A focus request (Cmd+`, a sidebar select) for this terminal focuses it. A kept hidden view leaves the latch for its activation.
   useEffect(() => {
@@ -582,28 +622,35 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
     return () => window.removeEventListener(FOCUS_TERMINAL_EVENT, onFocusEvent);
   }, [active, focusSelf, focusTarget, focusIndex, focusSession]);
 
-  // Stop then Start leaves a dead pane's closed socket behind. Latch the Start edge until the 4001 close
-  // arrives (either order), consume it once so a crash-looping agent cannot retrigger it, and drop it
-  // once a healthy replacement socket connects, so a later exit is not auto-restarted. The old socket may still be
-  // open when Start lands, so only a false to true edge clears it.
-  const prevStatusRef = useRef({ id: session.id, status: session.status });
+  const { paneDead, connected, agentLaunchAt, launchAtDial } = live.state;
+  const prevStatusRef = useRef({ agent, connected });
   const startedRef = useRef(false);
-  const wasConnectedRef = useRef(false);
-  const sessionActive = isSessionActive(session.status);
-  const { paneDead, connected } = live.state;
+  const restartAtRef = useRef<number | null>(agent?.status === "Starting" ? agent.lifecycle_generation : null);
   useEffect(() => {
-    const prev = prevStatusRef.current;
-    prevStatusRef.current = { id: session.id, status: session.status };
-    if (readOnly || prev.id !== session.id) startedRef.current = false;
-    else if (prev.status === "Stopped" && sessionActive) startedRef.current = true;
-    if (connected && !wasConnectedRef.current) startedRef.current = false;
-    wasConnectedRef.current = connected;
+    const { agent: previous, connected: wasConnected } = prevStatusRef.current;
+    prevStatusRef.current = { agent, connected };
+    const reset = !agent || previous?.id !== agent.id || agent.status === "Stopped";
+    const opened = connected && !wasConnected;
+    if (reset || readOnly || opened) startedRef.current = false;
+    else if (previous.status === "Stopped" && isSessionActive(agent.status)) startedRef.current = true;
+    restartAtRef.current = reset
+      ? null
+      : restartGeneration(agent, previous, restartAtRef.current, agentLaunchAt ?? launchAtDial);
+    const restarted =
+      agent &&
+      restartAtRef.current !== null &&
+      agent.lifecycle_generation >= restartAtRef.current &&
+      !agent.lifecycle_reservation &&
+      (agent.status === "Running" || agent.status === "Waiting" || agent.status === "Idle");
     // eslint-disable-next-line react-you-might-not-need-an-effect/no-event-handler
-    if (surface === "agent" && paneDead && startedRef.current) {
+    if (paneDead && (startedRef.current || restarted)) {
+      const ensure = startedRef.current;
       startedRef.current = false;
-      void retryEnsure();
+      restartAtRef.current = null;
+      if (ensure) void retryEnsure();
+      else manualReconnect();
     }
-  }, [session.id, session.status, sessionActive, paneDead, connected, surface, retryEnsure, readOnly]);
+  }, [agent, paneDead, connected, retryEnsure, manualReconnect, readOnly, agentLaunchAt, launchAtDial]);
 
   // Focus MUST be first in the handler so iOS keeps the user-gesture chain and actually shows the keyboard.
   const openKeyboard = useCallback(() => {
@@ -621,7 +668,7 @@ export function LiveTerminalView({ session, readOnly, active = true, surface = "
 
   if (errorHeld) return <SessionErrorPanel session={session} readOnly={readOnly} />;
 
-  if (!readOnly && ensureState === "pending") {
+  if (waitForLaunch || (!readOnly && ensureState === "pending")) {
     return (
       <div className="flex-1 flex items-center justify-center gap-2 bg-surface-950 text-text-dim">
         <Spinner />

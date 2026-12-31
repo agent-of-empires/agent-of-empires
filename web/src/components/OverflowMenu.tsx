@@ -3,6 +3,7 @@ import { type LucideIcon } from "lucide-react";
 import { DropdownMenu, MenuItem, MenuSeparator } from "./ContextMenu";
 import { StrokeIcon } from "./icons";
 import { useFitInList } from "./sidebar/useFitInList";
+import { menuBus } from "../lib/menuBus";
 
 export interface OverflowItem {
   label: string;
@@ -96,6 +97,7 @@ export function OverflowMenu({ items, phoneFloating = false, openOn, label = "Mo
 
   useEffect(() => {
     if (!open) return;
+    const close = () => setOpen(false);
     // A pointer, not a mouse, event: iOS fires no mousedown for a tap on something that isn't clickable.
     const onDocClick = (e: PointerEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
@@ -105,9 +107,12 @@ export function OverflowMenu({ items, phoneFloating = false, openOn, label = "Mo
     };
     document.addEventListener("pointerdown", onDocClick);
     document.addEventListener("keydown", onKeydown);
+    // A context menu opened from the keyboard replaces this one, as in useOutsideDismiss.
+    menuBus.addEventListener("close", close);
     return () => {
       document.removeEventListener("pointerdown", onDocClick);
       document.removeEventListener("keydown", onKeydown);
+      menuBus.removeEventListener("close", close);
     };
   }, [open]);
 
