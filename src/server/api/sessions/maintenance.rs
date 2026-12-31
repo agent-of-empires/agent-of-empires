@@ -296,4 +296,26 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_prune_date_in_the_future_is_refused() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        Storage::new_unwatched("default").unwrap();
+        let state =
+            State(crate::server::test_support::build_native_test_app_state(Vec::new()).await);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(RUNTIME_EPOCH_HEADER, "test".parse().unwrap());
+        let before_ms = jiff::Timestamp::now().as_millisecond() + 60_000;
+        let response = crate::server::api::apply_acp_prune(
+            state,
+            headers,
+            Some(Extension(Principal::LocalPeer {
+                uid: nix::unistd::geteuid().as_raw(),
+            })),
+            Json(crate::daemon::PruneHistoryBody { before_ms }),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
 }

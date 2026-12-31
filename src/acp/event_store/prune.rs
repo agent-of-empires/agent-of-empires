@@ -1,6 +1,7 @@
 //! Deleting old history on request, and the space the store takes on disk.
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -13,6 +14,14 @@ use crate::events;
 
 /// A prune never deletes a session's newest events, this many of them.
 const KEPT_EVENTS: usize = 1000;
+
+/// The control fold reads only the unbroken end of the log. It needs the last turn to know
+/// whether the session is working or parked, and the one before to know how that began.
+const KEPT_TURNS: usize = 2;
+
+/// Seqs deleted per transaction, so other sessions can write in between.
+const BATCH: i64 = 5_000;
+const BATCH_PAUSE: Duration = Duration::from_millis(1);
 
 /// What a prune would delete.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -32,18 +41,17 @@ pub fn store_bytes(db_path: &Path) -> u64 {
         .sum()
 }
 
-/// Where the newest admitted turn begins. Without it the control fold can't tell whether the
-/// session is still working.
-fn last_turn_start(
+/// Where the last [`KEPT_TURNS`] turns begin, or `None` when AoE never ran one.
+fn kept_turns_start(
     conn: &Connection,
     schema: &events::Schema,
     session_id: &str,
 ) -> rusqlite::Result<Option<i64>> {
-    let newest = |kinds: &str, qualified: &str, below: i64| {
+    let newest = |kind: &str, qualified: &str, below: i64| {
         conn.query_row(
             &format!(
                 "SELECT seq FROM {events}
-                 WHERE session_id = ?1 AND seq < ?2 AND discriminant IN ({kinds})
+                 WHERE session_id = ?1 AND seq < ?2 AND discriminant = '{kind}'
                    AND (scope = 0 OR json_extract(qualification_json, '{qualified}') IS NOT NULL)
                  ORDER BY seq DESC LIMIT 1",
                 events = schema.events_table()
@@ -53,16 +61,24 @@ fn last_turn_start(
         )
         .optional()
     };
-    let Some(admitted) = newest("'ThinkingStarted'", "$.operation", i64::MAX)? else {
-        return Ok(None);
-    };
-    let prompts = "'UserPromptSent', 'UserDiffCommentsPrompt'";
-    let prompt = newest(prompts, "$.host_action", admitted)?;
-    Ok(Some(prompt.unwrap_or(admitted)))
+    let mut start = None;
+    for _ in 0..KEPT_TURNS {
+        let below = start.unwrap_or(i64::MAX);
+        let Some(admitted) = newest("ThinkingStarted", "$.operation", below)? else {
+            break;
+        };
+        let prompt = newest("UserPromptSent", "$.host_action", admitted)?.max(newest(
+            "UserDiffCommentsPrompt",
+            "$.host_action",
+            admitted,
+        )?);
+        start = Some(prompt.unwrap_or(admitted));
+    }
+    Ok(start)
 }
 
 /// The last seq a prune may delete: below the first event at or after `before_ms`, outside
-/// the newest [`KEPT_EVENTS`], and before the last turn.
+/// the newest [`KEPT_EVENTS`], and before the last turns. `None` when nothing may go.
 fn prune_cutoff(
     conn: &Connection,
     schema: &events::Schema,
@@ -72,10 +88,10 @@ fn prune_cutoff(
     let Some(floor) = events::try_retention_cutoff(conn, schema, session_id, KEPT_EVENTS)? else {
         return Ok(None);
     };
-    let floor = match last_turn_start(conn, schema, session_id)? {
-        Some(start) => floor.min(start - 1),
-        None => floor,
+    let Some(turns) = kept_turns_start(conn, schema, session_id)? else {
+        return Ok(None);
     };
+    let floor = floor.min(turns - 1);
     // `NOT IN` stays on indexes and skips recent history, and stamps need not rise with `seq`.
     let first_recent: Option<i64> = conn
         .query_row(
@@ -96,6 +112,7 @@ fn prune_cutoff(
 impl EventStore {
     /// Approximate: leaves out the ended approvals and background work a prune also deletes.
     pub fn prune_plan(&self, before_ms: i64) -> Result<PrunePlan> {
+        let sessions = self.stored_sessions()?;
         let conn = self.reader();
         let pinned = serde_json::to_string(RETENTION_PINNED_EVENT_DISCRIMINANTS)?;
         // Another index would read `discriminant` from the row, past `event_json`.
@@ -106,7 +123,7 @@ impl EventStore {
             events = self.schema.events_table()
         ))?;
         let mut plan = PrunePlan::default();
-        for (session_id, _) in events::try_all_topic_seqs(&conn, &self.schema)? {
+        for session_id in sessions {
             let Some(cutoff) = prune_cutoff(&conn, &self.schema, &session_id, before_ms)? else {
                 continue;
             };
@@ -128,37 +145,71 @@ impl EventStore {
             .collect())
     }
 
-    /// Returns how many events were deleted.
-    pub fn prune_before(&self, session_id: &str, before_ms: i64) -> Result<usize> {
+    /// Adds each committed delete to `deleted`, so a failure still tells what is gone.
+    pub fn prune_before(&self, session_id: &str, before_ms: i64, deleted: &mut u64) -> Result<()> {
+        let (mut after, cutoff) = {
+            let conn = self.reader();
+            let Some(cutoff) = prune_cutoff(&conn, &self.schema, session_id, before_ms)? else {
+                return Ok(());
+            };
+            let first: i64 = conn.query_row(
+                &format!(
+                    "SELECT MIN(seq) FROM {} WHERE session_id = ?1",
+                    self.schema.events_table()
+                ),
+                [session_id],
+                |row| row.get(0),
+            )?;
+            (first - 1, cutoff)
+        };
+        while after < cutoff {
+            let through = cutoff.min(after + BATCH);
+            *deleted += self.prune_batch(session_id, |tx| {
+                Ok(events::prune_through(
+                    tx,
+                    &self.schema,
+                    session_id,
+                    after,
+                    through,
+                    RETENTION_PINNED_EVENT_DISCRIMINANTS,
+                )?)
+            })?;
+            after = through;
+        }
+        *deleted += self.prune_batch(session_id, |tx| {
+            Ok(prune_completed_pairs(tx, &self.schema, session_id, cutoff)?
+                + prune_superseded_turn_starts(tx, &self.schema, session_id, cutoff)?)
+        })?;
+        Ok(())
+    }
+
+    fn prune_batch(
+        &self,
+        session_id: &str,
+        delete: impl FnOnce(&Connection) -> Result<usize>,
+    ) -> Result<u64> {
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(cutoff) = prune_cutoff(&tx, &self.schema, session_id, before_ms)? else {
-            return Ok(0);
-        };
-        let deleted = events::prune_through(
-            &tx,
-            &self.schema,
-            session_id,
-            cutoff,
-            RETENTION_PINNED_EVENT_DISCRIMINANTS,
-        )? + prune_completed_pairs(&tx, &self.schema, session_id, cutoff)?
-            + prune_superseded_turn_starts(&tx, &self.schema, session_id, cutoff)?;
+        let deleted = delete(&tx)?;
         if deleted == 0 {
             return Ok(0);
         }
         transcript_checkpoint::delete(&tx, session_id)?;
         transcript_grouping::clear_session(&tx, session_id)?;
         tx.commit()?;
+        drop(conn);
         self.bump_revision();
-        Ok(deleted)
+        std::thread::sleep(BATCH_PAUSE);
+        Ok(deleted as u64)
     }
 
     /// Returns false when the file could not be shrunk.
     pub fn shrink(&self) -> Result<bool> {
         let conn = self.conn();
-        conn.execute_batch("VACUUM")
-            .context("vacuum the event store")?;
+        let vacuumed = conn.execute_batch("VACUUM");
+        // A failed VACUUM leaves its copy in the write-ahead log.
         let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        vacuumed.context("vacuum the event store")?;
         Ok(busy == 0)
     }
 
@@ -180,25 +231,17 @@ impl EventStore {
 
 #[cfg(test)]
 mod tests {
-    use std::ops::RangeInclusive;
-
     use super::super::test_support::*;
     use super::*;
-    use crate::acp::event_store::ControlKnowledge;
     use crate::acp::state::Event;
 
     const BEFORE: i64 = 5_000;
     const OLD: i64 = BEFORE - 1;
 
-    fn stamp(store: &EventStore, session: &str, rows: RangeInclusive<u64>, at: i64) {
-        store
-            .hold_writer()
-            .execute(
-                "UPDATE acp_events SET created_at = ?1
-                 WHERE session_id = ?2 AND seq BETWEEN ?3 AND ?4",
-                rusqlite::params![at, session, *rows.start() as i64, *rows.end() as i64],
-            )
-            .unwrap();
+    fn prune(store: &EventStore, session: &str) -> u64 {
+        let mut deleted = 0;
+        store.prune_before(session, BEFORE, &mut deleted).unwrap();
+        deleted
     }
 
     #[test]
@@ -218,7 +261,9 @@ mod tests {
         let store = EventStore::temporary_for_test(0).unwrap();
         for (session, runs, _) in cases {
             let rows: u64 = runs.iter().map(|(rows, _)| rows).sum();
-            store.test_record_all(session, &vec![agent_chunk("x"); rows as usize]);
+            let mut log = vec![agent_chunk("x"); rows as usize - 1];
+            log.push(Event::ThinkingStarted);
+            store.test_record_all(session, &log);
             let mut first = 1;
             for &(rows, at) in runs {
                 stamp(&store, session, first..=first + rows - 1, at);
@@ -228,7 +273,7 @@ mod tests {
         let plan = store.prune_plan(BEFORE).unwrap();
         for (session, runs, deleted) in cases {
             let rows: u64 = runs.iter().map(|(rows, _)| rows).sum();
-            let count = store.prune_before(session, BEFORE).unwrap() as u64;
+            let count = prune(&store, session);
             let kept = seqs(&store.replay_from(session, 0).unwrap());
             let expected: Vec<u64> = (deleted + 1..=rows).collect();
             assert_eq!(kept, expected, "{session}");
@@ -280,11 +325,12 @@ mod tests {
             },
             agent_chunk("old"),
         ];
-        log.extend(vec![agent_chunk("x"); 1_000]);
+        log.extend(vec![agent_chunk("x"); 999]);
+        log.push(Event::ThinkingStarted);
         let store = EventStore::temporary_for_test(0).unwrap();
         store.test_record_all("s-1", &log);
         stamp(&store, "s-1", 1..=1_010, OLD);
-        store.prune_before("s-1", BEFORE).unwrap();
+        prune(&store, "s-1");
         let kept = seqs(&store.replay_from("s-1", 0).unwrap());
         let outside_the_floor: Vec<u64> = kept.iter().copied().filter(|seq| *seq <= 10).collect();
         assert_eq!(outside_the_floor, [1, 2, 6, 7, 8, 9]);
@@ -292,43 +338,54 @@ mod tests {
     }
 
     #[test]
-    fn a_long_last_turn_is_kept_from_its_prompt() {
-        let turn = |tail: Vec<Event>| {
-            let mut log = vec![user_prompt("earlier"), stopped("prompt_complete")];
-            log.extend([user_prompt("go"), Event::ThinkingStarted]);
-            log.extend(vec![agent_chunk("x"); 1_100]);
-            log.extend(tail);
-            log
-        };
+    fn a_prune_never_makes_a_known_session_state_unknown() {
         let limited = || Event::RateLimit {
             info: crate::acp::state::RateLimitInfo::undated(),
         };
-        for (case, tail) in [
-            ("open", vec![]),
-            ("steered", vec![user_prompt("steer")]),
-            ("ended", vec![stopped("prompt_complete")]),
-            ("limited", vec![limited(), stopped("rate_limited")]),
+        let turn = |tail: Vec<Event>| {
+            let start = vec![user_prompt("go"), Event::ThinkingStarted];
+            [start, tail].concat()
+        };
+        let ended = || turn(vec![stopped("prompt_complete")]);
+        let long = |tail: Vec<Event>| {
+            let work = vec![agent_chunk("x"); 1_100];
+            [ended(), ended(), turn([work, tail].concat())].concat()
+        };
+        let imported = vec![agent_chunk("x"); 1_500];
+        type Record = fn(&EventStore, &str, u64, Vec<Event>);
+        let live: Record = record_projection;
+        let history: Record = record_from;
+        for (case, record, log, rows) in [
+            ("open", live, long(vec![]), 3),
+            ("steered", live, long(vec![user_prompt("steer")]), 3),
+            ("ended", live, long(vec![stopped("prompt_complete")]), 3),
+            (
+                "limited",
+                live,
+                long(vec![limited(), stopped("rate_limited")]),
+                3,
+            ),
+            ("cut-short", live, long(vec![limited()]), 3),
+            ("imported", history, imported, 0),
         ] {
             let store = EventStore::temporary_for_test(0).unwrap();
-            let log = turn(tail);
-            let rows = log.len() as u64;
-            record_projection(&store, case, 1, log);
-            stamp(&store, case, 1..=rows, OLD);
+            let last = log.len() as u64;
+            record(&store, case, 1, log);
+            stamp(&store, case, 1..=last, OLD);
             let state = || {
                 store.control_cache().forget(case);
-                let park = store.rate_limit_park(case).unwrap();
-                let parked = matches!(park, ControlKnowledge::Known(Some(_)));
                 format!(
-                    "{:?} {:?} {park:?} {:?}",
+                    "{:?} {:?} {:?} {:?}",
                     store.has_open_turn(case).unwrap(),
                     store.has_unsuccessful_main_outcome(case).unwrap(),
-                    parked.then(|| store.rate_limited_turn_prompt(case).unwrap()),
+                    store.rate_limit_park(case).unwrap(),
+                    store.rate_limited_turn_prompt(case).unwrap(),
                 )
             };
             let before = state();
-            let deleted = store.prune_before(case, BEFORE).unwrap();
+            let deleted = prune(&store, case);
             assert_eq!(state(), before, "{case}");
-            assert_eq!(deleted, 2, "{case}");
+            assert_eq!(deleted, rows, "{case}");
         }
     }
 }

@@ -3,25 +3,10 @@
 use tracing::{info, warn};
 
 use super::event_store::EventStore;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PruneResult {
-    Shrunk,
-    NotShrunk,
-    DeleteFailed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PruneOutcome {
-    pub events: u64,
-    pub sessions: u64,
-    pub bytes_before: u64,
-    pub bytes_after: u64,
-    pub result: PruneResult,
-}
+use crate::daemon::{PruneHistoryOutcome, PruneHistoryResult};
 
 /// Blocking.
-pub fn run(store: &EventStore, before_ms: i64) -> PruneOutcome {
+pub fn run(store: &EventStore, before_ms: i64) -> PruneHistoryOutcome {
     let bytes_before = store.size_bytes();
     let (mut events, mut sessions) = (0, 0);
     let result = 'prune: {
@@ -29,33 +14,31 @@ pub fn run(store: &EventStore, before_ms: i64) -> PruneOutcome {
             Ok(stored) => stored,
             Err(e) => {
                 warn!(target: "acp.event_store", "list sessions to prune: {e:#}");
-                break 'prune PruneResult::DeleteFailed;
+                break 'prune PruneHistoryResult::DeleteFailed;
             }
         };
         for session_id in stored {
-            match store.control_cache().prune(store, &session_id, before_ms) {
-                Ok(0) => {}
-                Ok(deleted) => {
-                    events += deleted as u64;
-                    sessions += 1;
-                }
-                Err(e) => {
-                    warn!(target: "acp.event_store", session = %session_id, "prune history: {e:#}");
-                    break 'prune PruneResult::DeleteFailed;
-                }
+            let mut deleted = 0;
+            let pruned = store
+                .control_cache()
+                .prune(store, &session_id, before_ms, &mut deleted);
+            events += deleted;
+            sessions += u64::from(deleted > 0);
+            if let Err(e) = pruned {
+                warn!(target: "acp.event_store", session = %session_id, "prune history: {e:#}");
+                break 'prune PruneHistoryResult::DeleteFailed;
             }
-            std::thread::yield_now();
         }
         match store.shrink() {
-            Ok(true) => PruneResult::Shrunk,
-            Ok(false) => PruneResult::NotShrunk,
+            Ok(true) => PruneHistoryResult::Shrunk,
+            Ok(false) => PruneHistoryResult::NotShrunk,
             Err(e) => {
                 warn!(target: "acp.event_store", "shrink after prune: {e:#}");
-                PruneResult::NotShrunk
+                PruneHistoryResult::NotShrunk
             }
         }
     };
-    let outcome = PruneOutcome {
+    let outcome = PruneHistoryOutcome {
         events,
         sessions,
         bytes_before,
@@ -72,7 +55,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::acp::event_sender::EventMetadata;
+    use crate::acp::event_store::test_support::{open_store, record_projection};
     use crate::acp::state::test_support::{chunk, prompt, stopped};
     use crate::acp::state::Event;
     use crate::acp::transcript::TranscriptModel;
@@ -93,12 +76,11 @@ mod tests {
         for seq in 1..=rows {
             let event = match seq % 7 {
                 1 => prompt("go"),
+                2 => Event::ThinkingStarted,
                 0 => stopped("end_turn"),
                 _ => chunk("x"),
             };
-            store
-                .record(session, seq, &event, &EventMetadata::history())
-                .unwrap();
+            record_projection(store, session, seq, [event]);
         }
     }
 
@@ -151,11 +133,11 @@ mod tests {
 
     /// 500 deletable rows of 8 kB each, all in the main file.
     fn bulky_store() -> (tempfile::TempDir, PathBuf, EventStore) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("acp_events.db");
-        let store = EventStore::open(&path, 0, Default::default()).unwrap();
+        let (dir, store) = open_store(0);
+        let path = dir.path().join("acp.db");
         let mut log = vec![chunk(&"x".repeat(8_000)); 500];
-        log.extend(vec![chunk("x"); 1_000]);
+        log.extend(vec![chunk("x"); 999]);
+        log.push(Event::ThinkingStarted);
         store.test_record_all("s-1", &log);
         stamp_all_old(&store);
         store
@@ -170,7 +152,7 @@ mod tests {
     }
 
     fn disk_bytes(path: &Path) -> u64 {
-        let wal = path.with_file_name("acp_events.db-wal");
+        let wal = path.with_file_name("acp.db-wal");
         main_bytes(path) + wal.metadata().map_or(0, |wal| wal.len())
     }
 
@@ -179,12 +161,12 @@ mod tests {
         let (_dir, path, store) = bulky_store();
         let (main, total) = (main_bytes(&path), disk_bytes(&path));
         let outcome = run(&store, BEFORE);
-        let expected = PruneOutcome {
+        let expected = PruneHistoryOutcome {
             events: 500,
             sessions: 1,
             bytes_before: total,
             bytes_after: disk_bytes(&path),
-            result: PruneResult::Shrunk,
+            result: PruneHistoryResult::Shrunk,
         };
         assert_eq!(outcome, expected);
         assert!(main_bytes(&path) + 3_000_000 < main);
@@ -207,7 +189,7 @@ mod tests {
         let held = run(&store, BEFORE);
         assert_eq!(
             (held.result, held.events, held.sessions),
-            (PruneResult::NotShrunk, 500, 1)
+            (PruneHistoryResult::NotShrunk, 500, 1)
         );
         assert_eq!(store.lowest_seq("s-1"), Some(501));
 
@@ -215,7 +197,7 @@ mod tests {
         let again = run(&store, BEFORE);
         assert_eq!(
             (again.result, again.events, again.sessions),
-            (PruneResult::Shrunk, 0, 0)
+            (PruneHistoryResult::Shrunk, 0, 0)
         );
         assert!(again.bytes_after < again.bytes_before);
         assert!(main_bytes(&path) + 3_000_000 < main);
@@ -224,19 +206,24 @@ mod tests {
     #[test]
     fn a_failed_delete_stops_the_prune_and_reports_what_is_gone() {
         let store = EventStore::temporary_for_test(0).unwrap();
+        let tail = |rows: usize| {
+            let mut log = vec![chunk("x"); rows - 1];
+            log.push(Event::ThinkingStarted);
+            log
+        };
         let mut first = vec![chunk(&"x".repeat(8_000)); 100];
-        first.extend(vec![chunk("x"); 1_000]);
+        first.extend(tail(1_000));
         store.test_record_all("a", &first);
         let turn = |ordinal| Event::TurnStarted {
             generation: 1,
             ordinal,
         };
         let mut second = vec![turn(1), turn(2)];
-        second.extend(vec![chunk("x"); 1_100]);
+        second.extend(tail(1_100));
         store.test_record_all("b", &second);
-        store.test_record_all("c", &vec![chunk("x"); 1_100]);
+        store.test_record_all("c", &tail(1_100));
         stamp_all_old(&store);
-        // Fails the turn-start cleanup, after the session's other rows are deleted.
+        // Fails the turn-start cleanup, after the session's other rows were committed.
         store
             .hold_writer()
             .execute_batch(
@@ -249,9 +236,9 @@ mod tests {
         let outcome = run(&store, BEFORE);
         assert_eq!(
             (outcome.result, outcome.events, outcome.sessions),
-            (PruneResult::DeleteFailed, 100, 1)
+            (PruneHistoryResult::DeleteFailed, 200, 2)
         );
-        for (session, lowest, rows) in [("a", 101, 1_000), ("b", 1, 1_102), ("c", 1, 1_100)] {
+        for (session, lowest, rows) in [("a", 101, 1_000), ("b", 1, 1_002), ("c", 1, 1_100)] {
             let kept = store.replay_from(session, 0).unwrap();
             assert_eq!((kept[0].seq, kept.len()), (lowest, rows), "{session}");
         }

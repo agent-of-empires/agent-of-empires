@@ -1110,7 +1110,8 @@ fn acp_prune_asks_first_and_deletes_only_with_yes() {
         message_id: None,
     };
     let mut log = vec![event(10_000); 200];
-    log.extend(vec![event(1_500); 1_000]);
+    log.extend(vec![event(1_500); 999]);
+    log.push(Event::ThinkingStarted);
     // No Session row, so the Daemon adds nothing to this log.
     EventStore::open(&db, 0, Default::default())
         .unwrap()

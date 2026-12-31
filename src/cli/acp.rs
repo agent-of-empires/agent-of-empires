@@ -58,8 +58,9 @@ pub enum AcpCommands {
         #[arg(long)]
         require_hello: bool,
     },
-    /// Delete structured view history recorded before a date, then shrink the file.
-    /// Each session keeps its last turn and at least its last 1,000 events.
+    /// Delete structured view history recorded before a date in every profile, then
+    /// shrink the file.
+    /// Each session keeps its last two turns and at least its last 1,000 events.
     Prune {
         /// Delete events recorded before local midnight starting this date (YYYY-MM-DD).
         /// It goes by when AoE recorded an event, so an imported conversation counts
@@ -417,21 +418,21 @@ fn prune_question(plan: &PruneHistoryPlan, before: &str) -> Option<(String, &'st
     let size = format_bytes(plan.store_bytes);
     if plan.events > 0 {
         let warning = format!(
-            "This deletes about {} in {}, recorded before {before}.\n\
-             Each session keeps its last turn and at least its last 1,000 events.\n\
+            "This deletes about {} in {}, recorded before {before}, across every profile.\n\
+             Each session keeps its last two turns and at least its last 1,000 events.\n\
              The history file is {size} now. This can't be undone.\n\
-             The structured view pauses in every session while the file shrinks.",
+             AoE may pause for every session while the file shrinks.",
             counted(plan.events, "event"),
             counted(plan.sessions, "session"),
         );
         return Some((warning, "Delete this history?"));
     }
-    if plan.unused_bytes < (plan.store_bytes / 10).max(WORTH_SHRINKING) {
+    if plan.unused_bytes < WORTH_SHRINKING {
         return None;
     }
     let warning = format!(
         "There is no history to delete before {before}, but the history file can shrink by about {}.\n\
-         It is {size} now. The structured view pauses in every session while it shrinks.",
+         It is {size} now. AoE may pause for every session while it shrinks.",
         format_bytes(plan.unused_bytes),
     );
     Some((warning, "Shrink the file?"))
@@ -441,7 +442,10 @@ fn report_prune(outcome: &PruneHistoryOutcome) -> Result<()> {
     let events = counted(outcome.events, "event");
     let deleted = match outcome.events {
         0 => String::new(),
-        _ => format!("Deleted {events}. "),
+        _ => format!(
+            "Deleted {events} from {}. ",
+            counted(outcome.sessions, "session")
+        ),
     };
     match outcome.result {
         PruneHistoryResult::Shrunk => {
@@ -472,7 +476,7 @@ fn prune_plan_error(error: DaemonClientError) -> anyhow::Error {
             "AoE could not check how much history can be deleted. Nothing was deleted. Check the Daemon's log, then run the command again."
         )
     } else {
-        anyhow::anyhow!("{}", super::terminal_text(&error.to_string()))
+        super::maintenance_preview_error(error)
     }
 }
 
@@ -1822,6 +1826,38 @@ mod tests {
                     assert!(error.contains(says), "{date}: {error}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_prune_offers_to_shrink_only_when_worth_it_and_fails_unless_it_shrank() {
+        let plan = |events, unused_bytes| PruneHistoryPlan {
+            events,
+            sessions: events,
+            store_bytes: 100 * WORTH_SHRINKING,
+            unused_bytes,
+        };
+        for (plan, question) in [
+            (plan(1, 0), Some("Delete this history?")),
+            (plan(0, WORTH_SHRINKING), Some("Shrink the file?")),
+            (plan(0, WORTH_SHRINKING - 1), None),
+        ] {
+            let asked = prune_question(&plan, "2026-01-31").map(|(_, question)| question);
+            assert_eq!(asked, question);
+        }
+        for (result, ok) in [
+            (PruneHistoryResult::Shrunk, true),
+            (PruneHistoryResult::NotShrunk, false),
+            (PruneHistoryResult::DeleteFailed, false),
+        ] {
+            let outcome = PruneHistoryOutcome {
+                events: 1,
+                sessions: 1,
+                bytes_before: 2,
+                bytes_after: 1,
+                result,
+            };
+            assert_eq!(report_prune(&outcome).is_ok(), ok, "{result:?}");
         }
     }
 

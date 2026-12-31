@@ -7,8 +7,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
 
-use crate::acp::prune::PruneResult;
-use crate::daemon::{PruneHistoryBody, PruneHistoryOutcome, PruneHistoryPlan, PruneHistoryResult};
+use crate::daemon::{PruneHistoryBody, PruneHistoryPlan};
 use crate::server::api::sessions::local_caller;
 use crate::server::api::{api_error, cityhall_block, read_only_block};
 use crate::server::principal::Principal;
@@ -66,19 +65,7 @@ pub async fn apply_acp_prune(
     let pruned =
         tokio::task::spawn_blocking(move || crate::acp::prune::run(&store, body.before_ms)).await;
     match pruned {
-        Ok(outcome) => state
-            .runtime
-            .committed_outcome_response(Json(PruneHistoryOutcome {
-                events: outcome.events,
-                sessions: outcome.sessions,
-                bytes_before: outcome.bytes_before,
-                bytes_after: outcome.bytes_after,
-                result: match outcome.result {
-                    PruneResult::Shrunk => PruneHistoryResult::Shrunk,
-                    PruneResult::NotShrunk => PruneHistoryResult::NotShrunk,
-                    PruneResult::DeleteFailed => PruneHistoryResult::DeleteFailed,
-                },
-            })),
+        Ok(outcome) => state.runtime.committed_outcome_response(Json(outcome)),
         Err(error) => {
             tracing::warn!(target: "acp.event_store", "history prune did not finish: {error}");
             api_error(

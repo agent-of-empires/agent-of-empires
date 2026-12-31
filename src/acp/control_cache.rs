@@ -708,10 +708,11 @@ impl ControlStateCache {
         store: &EventStore,
         session_id: &str,
         before_ms: i64,
-    ) -> anyhow::Result<usize> {
+        deleted: &mut u64,
+    ) -> anyhow::Result<()> {
         let slot = self.slot(session_id);
         let _flight = lock(&slot.rung_flight);
-        store.prune_before(session_id, before_ms)
+        store.prune_before(session_id, before_ms, deleted)
     }
 
     /// An append failure is not durable history. Retain only its original,

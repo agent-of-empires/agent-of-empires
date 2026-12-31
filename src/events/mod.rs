@@ -348,7 +348,7 @@ pub fn prune_retention(
     let Some(cutoff) = retention_cutoff(conn, schema, topic, max_events) else {
         return 0;
     };
-    match prune_through(conn, schema, topic, cutoff, pinned_prefixes) {
+    match prune_through(conn, schema, topic, 0, cutoff, pinned_prefixes) {
         Ok(0) => 0,
         Ok(pruned) => {
             debug!(
@@ -367,12 +367,13 @@ pub fn prune_retention(
     }
 }
 
-/// Deletes the unpinned events at or below `cutoff` and the attachments of deleted
-/// events. Returns how many events were deleted.
+/// Deletes the unpinned events above `after` and at or below `cutoff`, and the attachments
+/// of deleted events. Returns how many events were deleted.
 pub(crate) fn prune_through(
     conn: &Connection,
     schema: &Schema,
     topic: &str,
+    after: i64,
     cutoff: i64,
     pinned_prefixes: &[&str],
 ) -> rusqlite::Result<usize> {
@@ -380,8 +381,13 @@ pub(crate) fn prune_through(
     let attachments = schema.attachments_table();
     let (clauses, patterns) = not_like_clauses(pinned_prefixes);
     // Deleting blobs whose events survive would leave replay pointing at missing data.
-    let prune_sql = format!("DELETE FROM {events} WHERE session_id = ? AND seq <= ? {clauses}");
-    let mut prune_params: Vec<Value> = vec![Value::Text(topic.to_owned()), Value::Integer(cutoff)];
+    let prune_sql =
+        format!("DELETE FROM {events} WHERE session_id = ? AND seq > ? AND seq <= ? {clauses}");
+    let mut prune_params: Vec<Value> = vec![
+        Value::Text(topic.to_owned()),
+        Value::Integer(after),
+        Value::Integer(cutoff),
+    ];
     prune_params.extend(patterns.into_iter().map(Value::Text));
     let pruned = conn.execute(&prune_sql, params_from_iter(prune_params))?;
     if pruned == 0 {
@@ -392,10 +398,12 @@ pub(crate) fn prune_through(
         &format!(
             "DELETE FROM {attachments}
              WHERE session_id = ?1
-               AND seq <= ?2
-               AND seq NOT IN (SELECT seq FROM {events} WHERE session_id = ?1)"
+               AND seq > ?2 AND seq <= ?3
+               AND NOT EXISTS (
+                   SELECT 1 FROM {events} AS event
+                   WHERE event.session_id = ?1 AND event.seq = {attachments}.seq)"
         ),
-        params![topic, cutoff],
+        params![topic, after, cutoff],
     )?;
     Ok(pruned)
 }
