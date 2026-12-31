@@ -517,7 +517,7 @@ async fn set_archived(
     daemon
         .mutate_session(&row.id, &mutation, &info.epoch)
         .await
-        .map_err(refusal)?;
+        .map_err(|error| refusal(error, &row.id))?;
     println!("{verb}: {}", super::terminal_text(&row.title));
     Ok(())
 }
@@ -528,7 +528,7 @@ async fn set_hidden(profile: &str, identifier: &str, hidden: bool) -> Result<()>
     daemon
         .mutate_session(&row.id, &mutation, &info.epoch)
         .await
-        .map_err(refusal)?;
+        .map_err(|error| refusal(error, &row.id))?;
     let verb = if hidden { "Hidden" } else { "Unhidden" };
     println!("{verb}: {}", super::terminal_text(&row.title));
     Ok(())
@@ -540,7 +540,7 @@ async fn restore_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let receipt = daemon
         .restore_session(&row.id, &info.epoch)
         .await
-        .map_err(restore_refusal)?;
+        .map_err(|error| restore_refusal(error, &row.id))?;
     println!("Restored: {}", super::terminal_text(&row.title));
     if let RestoreOutcome::Restored {
         warning: Some(warning),
@@ -665,7 +665,7 @@ async fn snooze_session(profile: &str, args: SnoozeArgs) -> Result<()> {
     daemon
         .mutate_session(&row.id, &mutation, &info.epoch)
         .await
-        .map_err(refusal)?;
+        .map_err(|error| refusal(error, &row.id))?;
     let title = super::terminal_text(&row.title);
     match args.minutes {
         Some(minutes) => println!("Snoozed for {minutes}m: {title}"),
@@ -684,13 +684,13 @@ async fn unsnooze_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     daemon
         .mutate_session(&row.id, &mutation, &info.epoch)
         .await
-        .map_err(refusal)?;
+        .map_err(|error| refusal(error, &row.id))?;
     println!("Woke: {}", super::terminal_text(&row.title));
     Ok(())
 }
 
 /// Maps the Daemon refusals these commands can hit that carry no readable wording.
-fn refusal(error: DaemonClientError) -> anyhow::Error {
+fn refusal(error: DaemonClientError, identifier: &str) -> anyhow::Error {
     match error {
         DaemonClientError::Status {
             code: Some(ApiErrorCode::SessionTrashed),
@@ -699,10 +699,14 @@ fn refusal(error: DaemonClientError) -> anyhow::Error {
         DaemonClientError::Status {
             code: Some(ApiErrorCode::SurfaceUnavailable),
             ..
-        } => anyhow::anyhow!(
-            "This Session runs in Structured view only and has no terminal. Open it in the Web \
-             dashboard, or run `aoe acp attach -- <id>`. Nothing changed."
-        ),
+        } => {
+            let id = super::terminal_text(identifier);
+            anyhow::anyhow!(
+                "This Session runs in Structured view only and has no terminal. Open it in the \
+                 Web dashboard, or run `aoe acp attach -- {}`. Nothing changed.",
+                shell_words::quote(&id),
+            )
+        }
         DaemonClientError::Status {
             code: Some(ApiErrorCode::SessionArchived),
             ..
@@ -720,7 +724,7 @@ fn refusal(error: DaemonClientError) -> anyhow::Error {
 }
 
 /// Names the worktree reason the Daemon's refusal body carries, when it is readable.
-fn restore_refusal(error: DaemonClientError) -> anyhow::Error {
+fn restore_refusal(error: DaemonClientError, identifier: &str) -> anyhow::Error {
     if let DaemonClientError::Status {
         code: Some(ApiErrorCode::WorktreeRestoreFailed),
         body,
@@ -734,7 +738,7 @@ fn restore_refusal(error: DaemonClientError) -> anyhow::Error {
             return anyhow::anyhow!("{}", super::terminal_text(&message));
         }
     }
-    refusal(error)
+    refusal(error, identifier)
 }
 
 async fn start_session(profile: &str, args: SessionIdArgs) -> Result<()> {
@@ -827,7 +831,7 @@ fn start_refusal(error: DaemonClientError, id: &str) -> anyhow::Error {
         DaemonClientError::Status {
             code: Some(ApiErrorCode::StartFailed | ApiErrorCode::BeforeStartHookFailed),
             ..
-        } => refusal(error),
+        } => refusal(error, id),
         DaemonClientError::Status { status, .. }
             if status.is_server_error()
                 || status.is_redirection()
@@ -842,7 +846,7 @@ fn start_refusal(error: DaemonClientError, id: &str) -> anyhow::Error {
         | DaemonClientError::AuthenticatedDecode
         | DaemonClientError::Decode(_)
         | DaemonClientError::ResponseTooLarge { .. } => unknown_start_outcome(error, id),
-        error => refusal(error),
+        error => refusal(error, id),
     }
 }
 
@@ -1341,10 +1345,9 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
                 | DaemonClientError::Status {
                     status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN,
                     ..
-                } => refusal(error),
-                _ => {
-                    refusal(error).context(format!("Restart batch outcome unconfirmed. {INSPECT}"))
-                }
+                } => refusal(error, profile),
+                _ => refusal(error, profile)
+                    .context(format!("Restart batch outcome unconfirmed. {INSPECT}")),
             }
         })?
         .outcome;
@@ -1475,7 +1478,7 @@ async fn restart_current_session(profile: &str, identifier: &str) -> Result<()> 
             if terminal {
                 restart_terminal_refusal(error, &row.id)
             } else {
-                refusal(error)
+                refusal(error, &row.id)
             }
         })?;
     let title = super::terminal_text(&row.title);
@@ -1509,11 +1512,11 @@ fn restart_terminal_refusal(error: DaemonClientError, id: &str) -> anyhow::Error
         DaemonClientError::Status {
             code: Some(ApiErrorCode::StartFailed | ApiErrorCode::BeforeStartHookFailed),
             ..
-        } => refusal(error),
+        } => refusal(error, id),
         DaemonClientError::Committed { code, .. }
             if code != ApiErrorCode::LaunchIndeterminate =>
         {
-            refusal(error)
+            refusal(error, id)
         }
         DaemonClientError::Status { status, code, .. }
             if code != Some(ApiErrorCode::LaunchIndeterminate)
@@ -1523,9 +1526,9 @@ fn restart_terminal_refusal(error: DaemonClientError, id: &str) -> anyhow::Error
                 && status != StatusCode::REQUEST_TIMEOUT
                 && !(status == StatusCode::CONFLICT && code.is_none()) =>
         {
-            refusal(error)
+            refusal(error, id)
         }
-        error => refusal(error).context(format!(
+        error => refusal(error, id).context(format!(
             "Restart outcome unconfirmed for session '{}'; inspect it with `aoe session show` against the same Daemon and profile before retrying",
             super::terminal_text(id),
         )),
@@ -1547,7 +1550,10 @@ async fn attach_session(profile: &str, args: SessionIdArgs) -> Result<()> {
     let daemon = crate::acp::client::HttpClient::new(endpoint)?
         .daemon_client()
         .await?;
-    let info = daemon.runtime_info().await.map_err(refusal)?;
+    let info = daemon
+        .runtime_info()
+        .await
+        .map_err(|error| refusal(error, &args.identifier))?;
     anyhow::ensure!(
         info.protocol_version == RUNTIME_PROTOCOL_VERSION && info.cli_terminal_attach,
         "The running Daemon does not support Terminal attach. Run `aoe serve --restart`, \
@@ -1617,7 +1623,7 @@ fn attach_refusal(error: DaemonClientError, identifier: &str) -> anyhow::Error {
         truncated,
     } = error
     else {
-        return refusal(error);
+        return refusal(error, identifier);
     };
     let message = match (code, status) {
         (Some(ApiErrorCode::SessionNotFound) | None, StatusCode::NOT_FOUND) => {

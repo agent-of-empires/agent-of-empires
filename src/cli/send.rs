@@ -110,6 +110,11 @@ fn refusal(error: HttpError, identifier: &str) -> anyhow::Error {
         "agent_bypass_not_accepted" => anyhow::anyhow!(TerminalPromptBlocker::BypassNotAccepted),
         "session_archived" => anyhow::anyhow!(StartBlocked::Archived),
         "session_trashed" => anyhow::anyhow!(StartBlocked::Trashed),
+        "surface_unavailable" => anyhow::anyhow!(
+            "{identifier} runs in Structured view only and has no terminal. Open it in the Web \
+             dashboard, or run `aoe acp attach -- {}`. Nothing was sent.",
+            shell_words::quote(identifier)
+        ),
         _ => error.into(),
     }
 }
@@ -141,6 +146,9 @@ mod tests {
                     }
                     "untrusted" => {
                         api_error_with_code_header(ApiErrorCode::AgentFolderNotTrusted, "trust?")
+                    }
+                    "structured" => {
+                        api_error_with_code_header(ApiErrorCode::SurfaceUnavailable, "no terminal")
                     }
                     _ => api_error_with_code_header(ApiErrorCode::StartFailed, "boom"),
                 }
@@ -177,6 +185,11 @@ mod tests {
             ),
             ("archived", "session is archived; unarchive it first"),
             ("trashed", "session is in trash; restore it first"),
+            (
+                "structured",
+                "structured runs in Structured view only and has no terminal. Open it in the Web \
+                 dashboard, or run `aoe acp attach -- structured`. Nothing was sent.",
+            ),
         ] {
             let error = client.send_message(id, "hi", true).await.unwrap_err();
             assert_eq!(refusal(error, id).to_string(), expected);

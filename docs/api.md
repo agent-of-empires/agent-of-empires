@@ -1717,7 +1717,7 @@ Before delivery, the HTTP endpoint removes bracketed-paste delimiters and remain
 | --- | --- | --- |
 | `200` | `{"sent": true}` | Keys delivered to the tmux pane |
 | `400` | `{"error": "message_empty"}` | `message` is empty or whitespace-only |
-| `400` | `{"error": "acp_mode_unsupported"}` | Session is structured-view/ACP mode and has no tmux pane |
+| `400` | `{"error": "surface_unavailable", "message": "..."}` | Session is structured-view/ACP mode and has no tmux pane |
 | `403` | `{"error": "read_only"}` | Server is in read-only mode |
 | `404` | `{"error": "not_found"}` | No session with that id |
 | `409` | `{"error": "session_not_running"}` | Session exists but the tmux pane is gone |
@@ -2413,7 +2413,7 @@ an aoe session as a controlled subagent. A typical loop:
 3. Capture the trailing region of `content` as the agent's reply.
 
 This loop works for terminal-view sessions only. A structured-view
-session answers `send` with `400 acp_mode_unsupported`; drive it with
+session answers `send` with `400 surface_unavailable`; drive it with
 `POST /api/sessions/{id}/acp/prompt`.
 
 For long-running prompts in a terminal-view session, prefer polling status via

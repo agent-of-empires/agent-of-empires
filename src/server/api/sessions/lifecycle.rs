@@ -5990,7 +5990,10 @@ async fn prepare_agent_session_inner(
         instance.clone()
     };
     if preparation == AgentPreparation::Ensure && instance.is_structured() {
-        return StatusCode::BAD_REQUEST.into_response();
+        return crate::server::api::api_error_with_code_header(
+            ApiErrorCode::SurfaceUnavailable,
+            "This Session runs in Structured view only and has no terminal.",
+        );
     }
     if let RestartOrigin::Failover {
         park_seq: expected_seq,
