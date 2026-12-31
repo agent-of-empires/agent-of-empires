@@ -1210,6 +1210,7 @@ mod tests {
         let mut late = SizeRotatingWriter::new(path.clone(), policy).unwrap();
         late.file.write_all(&[b'x'; 64]).unwrap();
         let _winner = SizeRotatingWriter::new(path.clone(), policy).unwrap();
+        assert!(path_with_suffix(&path, ".1").exists());
         late.try_rotate().unwrap();
         late.file.write_all(b"after\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
