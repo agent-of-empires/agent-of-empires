@@ -807,7 +807,7 @@ impl McpServer {
             .await
             .iter()
             .find(|i| i.id == id)
-            .map(|i| i.view)
+            .map(|i| i.runtime)
     }
 
     /// A create's prompt for the Structured session an omitted view opened: submitted now that
@@ -1569,7 +1569,7 @@ mod tests {
         ] {
             let mut instance = Instance::new(case, "/tmp/aoe-mcp-draft-code");
             instance.source_profile = "default".into();
-            instance.view = View::Terminal;
+            instance.runtime = View::Terminal;
             instance.status = Status::Idle;
             crate::server::test_support::seed_instances_on_disk_for_test(
                 &instance.source_profile,
@@ -1674,7 +1674,7 @@ blocked_markers = ["reached the concurrent session limit"]
             }]);
         let mut instance = Instance::new("mcp-blocked", "/tmp/aoe-mcp-blocked");
         instance.source_profile = "default".into();
-        instance.view = View::Terminal;
+        instance.runtime = View::Terminal;
         instance.status = Status::Idle;
         instance.tool = "blocked-helper".into();
         instance.command = "blocked-helper".into();

@@ -1142,7 +1142,7 @@ mod tests {
         crate::tmux::tool_retirement::initialize(&app)?;
         let store = crate::session::Storage::new_unwatched("default")?;
         let mut row = crate::session::Instance::new("old", "/tmp/repo");
-        row.view = crate::session::View::Terminal;
+        row.runtime = crate::session::View::Terminal;
         row.terminal_scopes = None;
         store.update(|rows, _| {
             rows.push(row.clone());
@@ -1176,7 +1176,7 @@ mod tests {
             crate::tmux::tool_retirement::initialize(&app)?;
             let store = crate::session::Storage::new_unwatched("default")?;
             let mut row = crate::session::Instance::new("old", "/tmp/repo");
-            row.view = crate::session::View::Terminal;
+            row.runtime = crate::session::View::Terminal;
             row.terminal_scopes = None;
             // Already marked, so the newest migration leaves the row's bytes alone.
             row.default_instructions_sent = true;

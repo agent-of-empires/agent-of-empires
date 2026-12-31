@@ -4151,7 +4151,7 @@ mod tests {
         for title in ["first", "second"] {
             let cwd = std::env::temp_dir().join(title);
             let mut inst = Instance::new(title, &cwd.to_string_lossy());
-            inst.view = View::Structured;
+            inst.runtime = View::Structured;
             inst.source_profile = "test".into();
             rows.push(inst);
         }

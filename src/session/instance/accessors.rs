@@ -154,7 +154,7 @@ impl Instance {
             idempotency_key: None,
             base_branch_override: None,
             diff_base_generation: 0,
-            view: View::Terminal,
+            runtime: View::Terminal,
             agent_name: None,
             agent_model: None,
             agent_provider: None,
@@ -1322,7 +1322,7 @@ impl Instance {
     /// damaged by pre-fix writers are healed on reload by the server's
     /// structured row repair path.
     pub fn is_structured(&self) -> bool {
-        self.view == View::Structured
+        self.runtime == View::Structured
     }
 
     /// Require an asserted or worker-proven native store before planning a terminal handoff.
@@ -1745,7 +1745,7 @@ mod tests {
         let mut inst = Instance::new("Test Project", "/home/user/project");
         inst.group_path = "work/clients".to_string();
         inst.command = "claude --resume xyz".to_string();
-        inst.view = View::Structured;
+        inst.runtime = View::Structured;
         inst.agent_name = Some("codex".to_string());
         inst.agent_model = Some("gpt-5".to_string());
         inst.acp_session_id = Some("acp-uuid-1234".to_string());
@@ -1788,7 +1788,7 @@ mod tests {
                 &inst.command
             )
         );
-        assert_eq!(back.view, View::Structured);
+        assert_eq!(back.runtime, View::Structured);
         assert_eq!(back.agent_name.as_deref(), Some("codex"));
         assert_eq!(back.agent_model.as_deref(), Some("gpt-5"));
         assert_eq!(back.acp_session_id.as_deref(), Some("acp-uuid-1234"));
@@ -1801,7 +1801,7 @@ mod tests {
         assert_eq!(back.acp_load_session_capable, None);
 
         let mut structured = Instance::new("Test", "/tmp/test");
-        structured.view = View::Structured;
+        structured.runtime = View::Structured;
         assert!(!serde_json::to_string(&structured)
             .unwrap()
             .contains("acp_session_id"));
@@ -1917,7 +1917,7 @@ mod tests {
             "#!/bin/sh\nexit 0\n",
         );
         let mut inst = Instance::new("claude-dormant", "/tmp");
-        inst.view = View::Structured;
+        inst.runtime = View::Structured;
         inst.acp_session_id = Some("sid-abc".to_string());
         let worker = inst.resolve_native_execution(None).unwrap().binding;
         let agents = crate::acp::AgentRegistry::with_defaults();

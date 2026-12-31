@@ -1199,7 +1199,7 @@ mod tests {
     ) -> Instance {
         let mut row = Instance::new("workerless restart", &project.to_string_lossy());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.agent_name = Some("claude".into());
         row.status = status;
         row
@@ -1838,7 +1838,7 @@ mod tests {
         ] {
             let mut inst = Instance::new(name, "/tmp/aoe-queue-background");
             inst.id = name.into();
-            inst.view = View::Structured;
+            inst.runtime = View::Structured;
             inst.agent_name = Some("claude".into());
             // The display stays busy after the foreground turn ends, or lags behind its start (#3618).
             inst.status = if name == "late-status" {
@@ -2390,7 +2390,7 @@ mod tests {
         let prompt_id = queued.id.clone();
         let mut row = Instance::new("queue", "/tmp/aoe-queue-handoff-shutdown");
         row.id = id.into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.status = Status::Idle;
         if scheduled {
             row.scheduled_prompts.push(crate::session::ScheduledPrompt {
@@ -2464,7 +2464,7 @@ mod tests {
 
         let mut inst = Instance::new("queue", "/tmp/aoe-drain-wake");
         inst.id = "sess-dw".to_string();
-        inst.view = View::Structured;
+        inst.runtime = View::Structured;
         inst.status = Status::Idle;
         inst.mark_idle_dormant();
         inst.queued_prompts.push(test_fixtures::queued_prompt());

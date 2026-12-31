@@ -15,7 +15,7 @@ pub(super) fn structured_instance(id: &str, project_path: &str) -> Instance {
     let mut inst = Instance::new(id, project_path);
     inst.id = id.to_string();
     inst.source_profile = "default".into();
-    inst.view = View::Structured;
+    inst.runtime = View::Structured;
     inst.agent_name = Some("aoe-no-such-agent-1027".to_string());
     inst
 }

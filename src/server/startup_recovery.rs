@@ -693,7 +693,7 @@ mod tests {
         ] {
             let mut row = Instance::new("structured recovery", project.path().to_str().unwrap());
             row.source_profile = "test".into();
-            row.view = View::Structured;
+            row.runtime = View::Structured;
             row.status = status;
             row.agent_session_id = Some(uuid::Uuid::new_v4().to_string());
             test_support::seed_instances_on_disk_for_test("test", vec![row.clone()]);
@@ -760,7 +760,7 @@ mod tests {
                 for published in [false, true] {
                     let mut candidate = Instance::new("shelved recovery", "/tmp/recovery");
                     candidate.source_profile = "test".into();
-                    candidate.view = if structured {
+                    candidate.runtime = if structured {
                         View::Structured
                     } else {
                         View::Terminal

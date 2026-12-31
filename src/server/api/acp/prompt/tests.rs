@@ -14,7 +14,7 @@ fn structured_instance(id: &str, idle: bool) -> crate::session::Instance {
     let mut inst = crate::session::Instance::new(id, &format!("/tmp/aoe-{id}"));
     inst.id = id.to_string();
     inst.source_profile = "default".into();
-    inst.view = crate::session::View::Structured;
+    inst.runtime = crate::session::View::Structured;
     if idle {
         inst.status = crate::session::Status::Idle;
     }
@@ -3786,7 +3786,7 @@ async fn resolve_approval_pane_unverifiable_returns_503_with_code() {
     let id = "pane-unverifiable-http".to_string();
     let mut inst = crate::session::Instance::new(&id, "/tmp");
     inst.id = id.clone();
-    inst.view = crate::session::View::Terminal;
+    inst.runtime = crate::session::View::Terminal;
     inst.tool = "claude".to_string();
     inst.status = crate::session::Status::Running;
     let state = crate::server::test_support::build_test_app_state(vec![inst]);
@@ -3902,7 +3902,7 @@ replies = true
         let mut inst = crate::session::Instance::new("pane-approval-http", "/tmp");
         let id = inst.id.clone();
         let title = inst.title.clone();
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
         inst.tool = PANE_APPROVAL_TOOL.to_string();
         inst.status = crate::session::Status::Running;
 

@@ -422,7 +422,7 @@ mod tests {
         let _tmp = isolate_app_dir();
         let project = tempfile::tempdir().unwrap();
         let mut inst = crate::session::Instance::new("t", project.path().to_str().unwrap());
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
         inst.source_profile = "default".to_string();
         inst.agent_name = Some("claude".to_string());

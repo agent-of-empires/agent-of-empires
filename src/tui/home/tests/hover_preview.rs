@@ -205,7 +205,7 @@ fn a_row_without_a_pane_says_so_and_offers_no_key() {
     let cases: [(&str, fn(&mut Instance)); 3] = [
         ("Stopped", |inst| inst.status = Status::Stopped),
         ("Structured view", |inst| {
-            inst.view = crate::session::View::Structured
+            inst.runtime = crate::session::View::Structured
         }),
         ("Trash", |inst| {
             inst.trashed_at = Some(crate::time::Timestamp::now())

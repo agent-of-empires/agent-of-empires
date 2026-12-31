@@ -6612,7 +6612,7 @@ mod durable_stop_tests {
             let cause = &fixture.cause;
             let mut row = fixture.row.clone();
             if target == "restart" {
-                row.view = crate::session::View::Structured;
+                row.runtime = crate::session::View::Structured;
                 row.status = Status::Running;
             }
             crate::server::test_support::seed_instances_on_disk_for_test(
@@ -6749,7 +6749,7 @@ mod durable_stop_tests {
         let project = tempfile::tempdir().unwrap();
         let mut row = Instance::new("stale restart", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.status = Status::Running;
         row.tool = "claude".into();
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
@@ -6814,7 +6814,7 @@ mod durable_stop_tests {
                 crate::session::test_support::fake_sandbox_pin(runtime.path(), "c1", 0, "");
             let mut row = Instance::new("sandboxed stop", project.path().to_str().unwrap());
             row.source_profile = "default".into();
-            row.view = crate::session::View::Structured;
+            row.runtime = crate::session::View::Structured;
             row.status = Status::Running;
             row.tool = "claude".into();
             row.sandbox_info = Some(crate::session::SandboxInfo {
@@ -6895,7 +6895,7 @@ mod durable_stop_tests {
             crate::session::test_support::fake_sandbox_pin(runtime.path(), "c1", 0, "");
         let mut row = Instance::new("unproven retirement", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.status = Status::Running;
         row.tool = "claude".into();
         row.sandbox_info = Some(crate::session::SandboxInfo {
@@ -6944,7 +6944,7 @@ mod durable_stop_tests {
         let project = tempfile::tempdir().unwrap();
         let mut row = Instance::new("stale stop", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.status = Status::Running;
         row.tool = "claude".into();
         row.pending_initial_turn = pending_initial_turn;
@@ -7336,7 +7336,7 @@ mod durable_stop_tests {
             let project = tempfile::tempdir().unwrap();
             let mut row = Instance::new("stop commit boundary", project.path().to_str().unwrap());
             row.source_profile = "default".into();
-            row.view = crate::session::View::Structured;
+            row.runtime = crate::session::View::Structured;
             row.status = Status::Running;
             if !adoption_failure {
                 row.lifecycle_generation = u64::MAX;
@@ -7436,7 +7436,7 @@ mod durable_stop_tests {
             let project = tempfile::tempdir().unwrap();
             let mut row = Instance::new(reason, project.path().to_str().unwrap());
             row.source_profile = "default".into();
-            row.view = crate::session::View::Structured;
+            row.runtime = crate::session::View::Structured;
             row.status = Status::Running;
             crate::server::test_support::seed_instances_on_disk_for_test(
                 "default",

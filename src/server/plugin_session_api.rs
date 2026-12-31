@@ -2375,7 +2375,7 @@ mod tests {
     ) {
         let mut foreign = Instance::new("foreign", "/tmp/aoe-msg-project");
         foreign.id = id.to_string();
-        foreign.view = crate::session::View::Structured;
+        foreign.runtime = crate::session::View::Structured;
         foreign.agent_name = Some("claude".to_string());
         let (deps, state, dir) = test_deps(vec![foreign]);
         seed_native_rows(&state).await;
@@ -2454,7 +2454,7 @@ mod tests {
                 let mut inst = Instance::new("shelved", "/tmp/aoe-msg-project");
                 inst.id = format!("{want}-{structured}");
                 if structured {
-                    inst.view = crate::session::View::Structured;
+                    inst.runtime = crate::session::View::Structured;
                     inst.agent_name = Some("aoe-no-such-agent-msg".to_string());
                 }
                 shelve(&mut inst);
@@ -2765,7 +2765,7 @@ mod tests {
         let home = crate::session::test_support::isolate_app_dir();
         let mut parked = Instance::new("parked", "/tmp/aoe-msg-project");
         parked.id = "sess-msg-pending".to_string();
-        parked.view = crate::session::View::Structured;
+        parked.runtime = crate::session::View::Structured;
         parked.agent_name = Some("aoe-no-such-agent-msg".to_string());
         let seeded = crate::session::PendingInitialTurn {
             text: "queued before the park".to_string(),
@@ -2998,7 +2998,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("plugin-3649", "/tmp/aoe-3649-plugin");
         inst.id = "sess-3649".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
         inst.created_by_plugin = Some("cron".to_string());
         let (deps, state, _dir) = test_deps(vec![inst]);
@@ -3060,7 +3060,7 @@ mod tests {
 
         let mut foreign = Instance::new("other-owned", "/tmp/aoe-3685-plugin");
         foreign.id = "sess-3685".to_string();
-        foreign.view = crate::session::View::Structured;
+        foreign.runtime = crate::session::View::Structured;
         foreign.agent_name = Some("claude".to_string());
         foreign.created_by_plugin = Some("other-plugin".to_string());
         let (deps, state, _dir) = test_deps(vec![foreign]);
@@ -3176,7 +3176,7 @@ mod tests {
         for (label, park) in parks {
             let mut parked = Instance::new("parked-owned", "/tmp/aoe-3686-plugin");
             parked.id = "sess-3686".to_string();
-            parked.view = crate::session::View::Structured;
+            parked.runtime = crate::session::View::Structured;
             parked.agent_name = Some("aoe-no-such-agent-3686".to_string());
             parked.created_by_plugin = Some("cron".to_string());
             park(&mut parked);
@@ -3239,7 +3239,7 @@ mod tests {
 
             let mut resting = Instance::new("parked-owned", "/tmp/aoe-4120-plugin");
             resting.id = "sess-resting".to_string();
-            resting.view = crate::session::View::Structured;
+            resting.runtime = crate::session::View::Structured;
             resting.agent_name = Some("aoe-no-such-agent-4120".to_string());
             resting.created_by_plugin = Some("cron".to_string());
             park(&mut resting);
@@ -3286,7 +3286,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let mut resting = Instance::new("parked-owned", "/tmp/aoe-4120-plugin");
         resting.id = "sess-resting".to_string();
-        resting.view = crate::session::View::Structured;
+        resting.runtime = crate::session::View::Structured;
         resting.agent_name = Some("aoe-no-such-agent-4120".to_string());
         resting.created_by_plugin = Some("cron".to_string());
         resting.status = Status::Idle;
@@ -3386,7 +3386,7 @@ mod tests {
             let id = format!("sess-hook-msg-{n}");
             let mut row = Instance::new("login", project.to_str().unwrap());
             row.id = id.clone();
-            row.view = crate::session::View::Structured;
+            row.runtime = crate::session::View::Structured;
             crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
             let (deps, _state, _dir) = test_deps_native(vec![row]).await;
 
@@ -3422,7 +3422,7 @@ mod tests {
         let id = "sess-hook-msg-fails".to_string();
         let mut row = Instance::new("login", project.to_str().unwrap());
         row.id = id.clone();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
         let (deps, _state, _dir) = test_deps_native(vec![row]).await;
         let err = dispatch(
@@ -3458,7 +3458,7 @@ mod tests {
         let id = "sess-login-msg";
         let mut row = Instance::new("login", "/tmp/aoe-login-msg");
         row.id = id.to_string();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         let shared = crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
         let (deps, state, _dir) = test_deps_native(vec![row]).await;
         let service = &deps.session_service;
@@ -3542,7 +3542,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let mut row = Instance::new("login", "/tmp/aoe-login-unsaved");
         row.id = "sess-unsaved".to_string();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         let (deps, state, _dir) = test_deps(vec![row]);
         let profile = state.instances.read().await[0].source_profile.clone();
         crate::server::test_support::seed_instances_on_disk_for_test(
@@ -3667,7 +3667,7 @@ mod tests {
             let id = format!("sess-login-pending-{n}");
             let mut row = Instance::new("login", "/tmp/aoe-login-pending");
             row.id = id.clone();
-            row.view = crate::session::View::Structured;
+            row.runtime = crate::session::View::Structured;
             row.created_by_plugin = Some("cron".to_string());
             row.pending_initial_turn = Some(crate::session::PendingInitialTurn {
                 text: "run the nightly task".to_string(),
@@ -3741,7 +3741,7 @@ mod tests {
             .map(|n| {
                 let mut row = Instance::new("login", "/tmp/aoe-login-cap");
                 row.id = format!("sess-login-cap-{n}");
-                row.view = crate::session::View::Structured;
+                row.runtime = crate::session::View::Structured;
                 row.created_by_plugin = Some("cron".to_string());
                 row.mark_idle_dormant();
                 crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
@@ -3793,7 +3793,7 @@ mod tests {
     fn structured(id: &str) -> Instance {
         let mut inst = Instance::new("structured", "/tmp/aoe-last-turn-project");
         inst.id = id.to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.agent_name = Some("claude".to_string());
         inst
     }

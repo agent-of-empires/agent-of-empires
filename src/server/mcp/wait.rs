@@ -326,7 +326,7 @@ impl McpServer {
             .await
             .iter()
             .find(|i| i.id == id)
-            .map(|i| (i.shown_status(), i.view))
+            .map(|i| (i.shown_status(), i.runtime))
     }
 
     /// The next status change for `id`. Other sessions' changes are skipped here, so they cost

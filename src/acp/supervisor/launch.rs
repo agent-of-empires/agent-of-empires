@@ -3551,7 +3551,7 @@ time.sleep(60)
         let mut row = crate::session::Instance::new(id, "/tmp");
         row.id = id.into();
         row.tool = tool.into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.sandbox_info = Some(sandbox_info());
         row.sandbox_store_generation =
             crate::session::config::container_config::CURRENT_SANDBOX_STORE_GENERATION;
@@ -4017,7 +4017,7 @@ time.sleep(60)
         let id = "required-live";
         let mut row = crate::session::Instance::new(id, "/tmp");
         row.id = id.into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         crate::session::Storage::new_unwatched("default")
             .unwrap()
             .update(|rows, _| {
@@ -4067,7 +4067,7 @@ time.sleep(60)
         );
         let mut inst = crate::session::Instance::new("s-archived", "/tmp");
         inst.id = "s-archived".into();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         let storage = crate::session::Storage::new_unwatched(&inst.source_profile).unwrap();
         storage
             .update(|rows, _| {
@@ -6364,7 +6364,7 @@ time.sleep(60)
             row.id = session_id.into();
             row.source_profile = "default".into();
             row.tool = "claude".into();
-            row.view = crate::session::View::Structured;
+            row.runtime = crate::session::View::Structured;
             row.agent_session_id = Some("acp-sid".into());
             row.acp_session_id = Some("acp-sid".into());
             let binding = crate::session::ConversationBinding {

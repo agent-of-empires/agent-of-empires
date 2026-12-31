@@ -540,7 +540,7 @@ mod tests {
         let session = |id: &str| {
             let mut inst = Instance::new(id, "/tmp/aoe-scoped-clear");
             inst.id = id.into();
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst
         };
         let state = crate::server::test_support::build_test_app_state_with_policy(
@@ -756,7 +756,7 @@ mod tests {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("queue-enq", "/tmp/aoe-3621-enqueue");
         inst.id = "sess-3621-enq".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
         let id = inst.id.clone();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
@@ -806,7 +806,7 @@ mod tests {
     async fn a_failed_queue_edit_leaves_the_stored_and_visible_text_intact() {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut row = Instance::new("queue-edit-write", "/tmp/aoe-queue-edit-write");
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         let id = row.id.clone();
         let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
         let service = &state.session_service;
@@ -855,7 +855,7 @@ mod tests {
         use axum::body::to_bytes;
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("queue-keep", "/tmp/aoe-queue-keep");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         let id = inst.id.clone();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
         crate::server::test_support::seed_native_rows_for_test(&state).await;
@@ -955,7 +955,7 @@ mod tests {
     async fn single_removal_cancels_a_late_replay_with_or_without_a_stored_row() {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("queue-remove", "/tmp/aoe-queue-remove");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         let id = inst.id.clone();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
         crate::server::test_support::seed_native_rows_for_test(&state).await;
@@ -1008,7 +1008,7 @@ mod tests {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("queue-redeliver", "/tmp/aoe-5730-redeliver");
         inst.id = "sess-5730".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
         let id = inst.id.clone();
         let state = crate::server::test_support::build_test_app_state(vec![inst]);

@@ -1616,7 +1616,7 @@ mod tests {
                 match i {
                     0..100 => row.archive(),
                     100..200 => {}
-                    _ => row.view = crate::session::View::Structured,
+                    _ => row.runtime = crate::session::View::Structured,
                 }
                 row
             })

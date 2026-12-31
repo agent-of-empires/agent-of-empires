@@ -855,7 +855,7 @@ mod tests {
         let mut row = Instance::new("moved", "/tmp/aoe-account-moved");
         row.id = "sess-account-moved".to_string();
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.tool = "claude-a".into();
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         let target = ResumeTarget::from_instance(&row);
@@ -888,12 +888,12 @@ mod tests {
         let mut moved = Instance::new("renamed", "/tmp/aoe-2260-after-rename");
         moved.id = "sess-moved".to_string();
         moved.source_profile = "default".into();
-        moved.view = crate::session::View::Structured;
+        moved.runtime = crate::session::View::Structured;
         moved.acp_effort = Some("high".to_string());
         let mut unpinned = Instance::new("unpinned", "/tmp/aoe-effort-respawn");
         unpinned.id = "sess-unpinned".to_string();
         unpinned.source_profile = "default".into();
-        unpinned.view = crate::session::View::Structured;
+        unpinned.runtime = crate::session::View::Structured;
         crate::server::test_support::seed_instances_on_disk_for_test(
             "default",
             vec![moved.clone(), unpinned.clone()],
@@ -963,7 +963,7 @@ mod tests {
         ] {
             let mut inst = Instance::new(case, "/tmp/aoe-prior-conversation");
             inst.source_profile = "default".into();
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.acp_session_id = stored.map(Into::into);
             inst.agent_session_id = terminal.map(Into::into);
             crate::server::test_support::seed_instances_on_disk_for_test(
@@ -993,7 +993,7 @@ mod tests {
         );
         ws.id = "sess-ws-resume".to_string();
         ws.source_profile = "default".into();
-        ws.view = crate::session::View::Structured;
+        ws.runtime = crate::session::View::Structured;
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![ws.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![ws.clone()]);
 
@@ -1028,7 +1028,7 @@ mod tests {
         let sid = "11111111-1111-4111-8111-111111111111";
         let mut instance = Instance::new("legacy", project.path().to_str().unwrap());
         instance.id = "s-legacy-routing".into();
-        instance.view = crate::session::View::Structured;
+        instance.runtime = crate::session::View::Structured;
         instance.source_profile = profile.into();
         instance.agent_session_id = Some(sid.into());
         instance.agent_session_binding = Some(crate::session::ConversationBinding {

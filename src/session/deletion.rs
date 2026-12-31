@@ -3186,7 +3186,7 @@ mod tests {
             instance.source_profile = profile.into();
             instance.scratch = true;
             if structured {
-                instance.view = crate::session::View::Structured;
+                instance.runtime = crate::session::View::Structured;
             }
             let old = crate::session::scratch::provision_scratch_dir(&instance.id).unwrap();
             let moved = old.with_file_name(format!("{}-moved", instance.id));
@@ -3334,7 +3334,7 @@ mod tests {
             let storage = Storage::new_unwatched("purge-runner").unwrap();
             let mut instance = create_test_instance();
             instance.source_profile = "purge-runner".into();
-            instance.view = crate::session::View::Structured;
+            instance.runtime = crate::session::View::Structured;
             instance.scratch = true;
             let scratch = crate::session::scratch::provision_scratch_dir(&instance.id).unwrap();
             instance.project_path = scratch.to_string_lossy().into_owned();

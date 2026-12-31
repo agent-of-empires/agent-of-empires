@@ -464,7 +464,7 @@ mod tests {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = crate::session::Instance::new("acp-4116", "/tmp/aoe-4116-acp");
         inst.source_profile = "default".into();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
         let id = inst.id.clone();
         for (stored_row, want_status, want_code) in [
@@ -514,7 +514,7 @@ mod tests {
         let mut instance =
             crate::session::Instance::new("namespace-launch", project.path().to_str().unwrap());
         instance.source_profile = "default".into();
-        instance.view = crate::session::View::Structured;
+        instance.runtime = crate::session::View::Structured;
         let id = instance.id.clone();
         support::seed_instances_on_disk_for_test("default", vec![instance.clone()]);
         let (launcher, launches) = support::counting_failing_launcher();
@@ -606,7 +606,7 @@ mod tests {
         inst.id = id.into();
         inst.acp_mode_id = acp_mode_id.map(str::to_owned);
         inst.source_profile = "default".into();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = crate::session::Status::Error;
         support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
         let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
@@ -643,7 +643,7 @@ mod tests {
             let mut inst = crate::session::Instance::new(&id, project.path().to_str().unwrap());
             inst.id = id.clone();
             inst.source_profile = "default".into();
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.status = crate::session::Status::Error;
             let shared =
                 crate::session::test_support::sandbox_needing_login(home.path(), &mut inst);
@@ -1406,7 +1406,7 @@ mod tests {
                 crate::session::Instance::new("acp-4116-hook", barrier.path().to_str().unwrap());
             inst.id = format!("sess-4116-hook-{endpoint}");
             inst.source_profile = "default".into();
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.status = crate::session::Status::Idle;
             let id = inst.id.clone();
             let profile = inst.source_profile.clone();
@@ -1489,7 +1489,7 @@ mod tests {
                 crate::session::Instance::new("acp-3650", project.path().to_str().unwrap());
             inst.id = format!("sess-3650-acp-{which}");
             inst.source_profile = "default".into();
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.status = crate::session::Status::Idle;
             inst.acp_load_session_capable = Some(true);
             inst.command = "sleep 60".into();
@@ -1609,7 +1609,7 @@ mod tests {
             inst.agent_name = Some("claude-agent-acp".into());
             inst.resume_binding = Some(inst.asserted_resume_binding(sid, None).unwrap());
             inst.resume_intent = crate::session::ResumeIntent::Use(sid.into());
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.acp_session_id = Some(sid.into());
             let id = inst.id.clone();
             let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
@@ -1627,10 +1627,10 @@ mod tests {
             assert_eq!(response.status(), StatusCode::CONFLICT);
             let rows = storage.load().unwrap();
             let row = rows.iter().find(|row| row.id == id).unwrap();
-            assert_eq!(row.view, crate::session::View::Structured);
+            assert_eq!(row.runtime, crate::session::View::Structured);
             assert_eq!(row.acp_session_id.as_deref(), changed);
             assert_eq!(
-                state.instances.read().await[0].view,
+                state.instances.read().await[0].runtime,
                 crate::session::View::Structured
             );
         }

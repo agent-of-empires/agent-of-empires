@@ -660,7 +660,7 @@ mod tests {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("scheduled-stale", "/tmp/aoe-scheduled-stale");
         inst.id = "sess-scheduled-stale".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
         inst.source_profile = "default".into();
         crate::session::Storage::new_unwatched(&inst.source_profile)
