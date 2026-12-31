@@ -210,7 +210,7 @@ pub struct PluginManagerDialog {
     loading: Option<&'static str>,
     /// Update statuses from the last check, driving the per-row marker.
     updates: HashMap<String, UpdateStatus>,
-    /// Successful unsaved verdicts remain newer than the shared cache on later failures.
+    /// Successful verdicts not yet confirmed by the shared cache.
     unsaved_updates: HashSet<String>,
     check_errors: Vec<String>,
     /// Source and installation identity of each row when the list was loaded.
@@ -1363,18 +1363,15 @@ impl PluginManagerDialog {
         let errors = error_ids.len();
         drop(error_ids);
         let mut unsaved_known = HashMap::new();
-        if !saved {
-            for status in &statuses {
-                if status.error.is_some()
-                    && self.unsaved_updates.contains(&status.id)
-                    && self.matches_installation(status)
-                {
-                    if let Some(known) = self.updates.remove(&status.id).filter(|known| {
-                        known.source == status.source
-                            && known.installation_id == status.installation_id
-                    }) {
-                        unsaved_known.insert(status.id.clone(), known);
-                    }
+        for status in &statuses {
+            if status.error.is_some()
+                && self.unsaved_updates.contains(&status.id)
+                && self.matches_installation(status)
+            {
+                if let Some(known) = self.updates.remove(&status.id).filter(|known| {
+                    known.source == status.source && known.installation_id == status.installation_id
+                }) {
+                    unsaved_known.insert(status.id.clone(), known);
                 }
             }
         }
@@ -1411,36 +1408,63 @@ impl PluginManagerDialog {
                     && self.matches_installation(status)
                     && !self.updates.contains_key(&status.id)
             });
+        // Only successful checks date verdict evidence. A failed check may have
+        // been saved without replacing an older shared verdict.
+        let prefer_unsaved = |known: &UpdateStatus, shared: &UpdateStatus| match (
+            known.checked_at,
+            shared.checked_at,
+        ) {
+            (Some(known), Some(shared)) => known > shared,
+            _ => !saved,
+        };
         for (id, known) in unsaved_known {
-            self.unsaved_updates.insert(id.clone());
-            self.updates.insert(id, known);
+            if !shared_available
+                || self
+                    .updates
+                    .get(&id)
+                    .map_or(!saved, |shared| prefer_unsaved(&known, shared))
+            {
+                self.unsaved_updates.insert(id.clone());
+                self.updates.insert(id, known);
+            }
         }
-        // A saved result may have lost to a newer shared verdict or its removal.
         if !saved {
-            for mut status in statuses {
-                if status.installation_id.is_none() {
-                    continue;
-                }
-                if !self.matches_installation(&status) {
+            // A completed check enumerates installed targets. Omission retires
+            // even a stale shared badge; an explicit failure is still a target.
+            let returned: HashSet<_> = statuses.iter().map(|status| status.id.as_str()).collect();
+            self.updates.retain(|id, _| returned.contains(id.as_str()));
+            self.unsaved_updates
+                .retain(|id| self.updates.contains_key(id));
+        }
+        for mut status in statuses {
+            if status.installation_id.is_none() {
+                continue;
+            }
+            if !self.matches_installation(&status) {
+                if !saved {
                     self.updates.remove(&status.id);
                     self.unsaved_updates.remove(&status.id);
-                    continue;
                 }
-                if status.error.is_some() {
-                    if let Some(known) = self.updates.remove(&status.id).filter(|known| {
-                        known.source == status.source
-                            && known.installation_id == status.installation_id
-                    }) {
-                        status = UpdateStatus {
-                            error: status.error,
-                            ..known
-                        };
-                    } else {
-                        self.unsaved_updates.remove(&status.id);
-                    }
-                } else {
-                    self.unsaved_updates.insert(status.id.clone());
+                continue;
+            }
+            if status.error.is_some() {
+                if let Some(known) = self.updates.get_mut(&status.id).filter(|known| {
+                    known.source == status.source && known.installation_id == status.installation_id
+                }) {
+                    known.error = status.error;
+                } else if !saved {
+                    self.unsaved_updates.remove(&status.id);
+                    status.checked_at = None;
+                    self.updates.insert(status.id.clone(), status);
                 }
+            } else if !saved
+                && (!shared_available
+                    || self
+                        .updates
+                        .get(&status.id)
+                        .is_none_or(|shared| prefer_unsaved(&status, shared)))
+            {
+                self.unsaved_updates.insert(status.id.clone());
                 self.updates.insert(status.id.clone(), status);
             }
         }
@@ -2987,16 +3011,20 @@ mod cached_updates_tests {
     #[test]
     fn a_failed_check_keeps_only_the_same_installations_known_badge() {
         let _home = isolate_app_dir();
-        for (installation, keep) in [("installation-a", true), ("installation-b", false)] {
+        for (installation, source, keep) in [
+            ("installation-a", "gh:acme/demo", true),
+            ("installation-b", "gh:acme/demo", false),
+            ("installation-a", "gh:acme/other", false),
+        ] {
             let mut dialog = PluginManagerDialog::new();
-            dialog.installations.insert(
-                "acme.demo".into(),
-                ("gh:acme/demo".into(), installation.into()),
-            );
+            dialog
+                .installations
+                .insert("acme.demo".into(), (source.into(), installation.into()));
             dialog.updates.insert("acme.demo".into(), known_update());
             let (tx, rx) = oneshot::channel();
             dialog.pending = Some(Pending::Updates(rx));
             let failed = UpdateStatus {
+                source: source.into(),
                 installation_id: Some(installation.into()),
                 available: None,
                 needs_update: false,
@@ -3169,43 +3197,167 @@ mod cached_updates_tests {
     #[test]
     fn successful_unsaved_verdict_survives_failed_checks_with_stale_shared_results() {
         let _home = isolate_app_dir();
-        for needs_update in [false, true] {
+        let at = crate::time::Timestamp::parse_rfc3339("2026-12-30T12:00:00Z").unwrap();
+        // Equal instants with different offsets must compare as timestamps.
+        let equal = crate::time::Timestamp::parse_rfc3339("2026-12-30T13:00:00+01:00").unwrap();
+        for saved in [false, true] {
+            for needs_update in [false, true] {
+                for (known_at, shared_at, keep_unsaved) in [
+                    (Some(at), Some(at - crate::time::Duration::seconds(1)), true),
+                    (Some(at), Some(equal), false),
+                    (
+                        Some(at),
+                        Some(at + crate::time::Duration::seconds(1)),
+                        false,
+                    ),
+                    (None, None, !saved),
+                    (Some(at), None, !saved),
+                    (None, Some(at), !saved),
+                ] {
+                    let mut dialog = PluginManagerDialog::new();
+                    dialog.installations.insert(
+                        "acme.demo".into(),
+                        ("gh:acme/demo".into(), "installation-a".into()),
+                    );
+                    dialog.finish_update_check(CheckedUpdates {
+                        statuses: vec![UpdateStatus {
+                            checked_at: known_at,
+                            needs_update,
+                            available: needs_update.then(|| "1.1.0".into()),
+                            ..known_update()
+                        }],
+                        saved: false,
+                        shared: Some(Ok(vec![UpdateStatus {
+                            checked_at: Some(at - crate::time::Duration::hours(1)),
+                            needs_update: !needs_update,
+                            available: (!needs_update).then(|| "1.1.0".into()),
+                            ..known_update()
+                        }])),
+                    });
+                    assert_eq!(dialog.updates["acme.demo"].needs_update, needs_update);
+                    let shared = UpdateStatus {
+                        checked_at: shared_at,
+                        needs_update: !needs_update,
+                        available: (!needs_update).then(|| "1.1.0".into()),
+                        ..known_update()
+                    };
+                    for _ in 0..2 {
+                        dialog.finish_update_check(CheckedUpdates {
+                            statuses: vec![UpdateStatus {
+                                checked_at: Some(at + crate::time::Duration::hours(1)),
+                                available: None,
+                                needs_update: false,
+                                error: Some("offline".into()),
+                                ..known_update()
+                            }],
+                            saved,
+                            shared: Some(Ok(vec![shared.clone()])),
+                        });
+                        let retained = &dialog.updates["acme.demo"];
+                        assert_eq!(
+                            retained.needs_update,
+                            if keep_unsaved {
+                                needs_update
+                            } else {
+                                !needs_update
+                            }
+                        );
+                        assert_eq!(retained.error.as_deref(), Some("offline"));
+                        assert_eq!(
+                            retained.checked_at,
+                            if keep_unsaved { known_at } else { shared_at }
+                        );
+                        assert_eq!(dialog.unsaved_updates.contains("acme.demo"), keep_unsaved);
+                        assert_eq!(dialog.check_errors.len(), 1);
+                        assert!(dialog.check_errors[0].contains("Update check failed"));
+                        assert!(dialog.info.as_deref().unwrap().contains("1 check error(s)"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn completed_unsaved_check_retires_omitted_badges_but_keeps_explicit_failed_evidence() {
+        let _home = isolate_app_dir();
+        let at = crate::time::Timestamp::parse_rfc3339("2026-12-30T12:00:00Z").unwrap();
+        for stale_shared in [false, true] {
             let mut dialog = PluginManagerDialog::new();
-            dialog.installations.insert(
-                "acme.demo".into(),
-                ("gh:acme/demo".into(), "installation-a".into()),
-            );
-            let stale = UpdateStatus {
-                needs_update: !needs_update,
-                available: (!needs_update).then(|| "1.1.0".into()),
-                ..known_update()
-            };
+            dialog.initial_update_cache = InitialUpdateCache::Done;
+            let statuses: Vec<_> = ["acme.demo", "acme.failed"]
+                .into_iter()
+                .map(|id| {
+                    let mut row = unbound_row(id);
+                    row.installation_id = Some("installation-a".into());
+                    dialog.rows.push(row);
+                    dialog
+                        .installations
+                        .insert(id.into(), ("gh:acme/demo".into(), "installation-a".into()));
+                    UpdateStatus {
+                        id: id.into(),
+                        checked_at: Some(at),
+                        ..known_update()
+                    }
+                })
+                .collect();
             dialog.finish_update_check(CheckedUpdates {
+                statuses: statuses.clone(),
+                saved: false,
+                shared: None,
+            });
+            let (tx, rx) = oneshot::channel();
+            dialog.pending = Some(Pending::Updates(rx));
+            tx.send(Ok(CheckedUpdates {
+                // The first plugin was uninstalled externally. The second was
+                // checked but failed, so it still has known update evidence.
                 statuses: vec![UpdateStatus {
-                    needs_update,
-                    available: needs_update.then(|| "1.1.0".into()),
+                    id: "acme.failed".into(),
+                    checked_at: Some(at + crate::time::Duration::hours(1)),
+                    available: None,
+                    needs_update: false,
+                    error: Some("offline".into()),
                     ..known_update()
                 }],
                 saved: false,
-                shared: Some(Ok(vec![stale.clone()])),
-            });
-            assert_eq!(dialog.updates["acme.demo"].needs_update, needs_update);
-            for _ in 0..2 {
-                dialog.finish_update_check(CheckedUpdates {
-                    statuses: vec![UpdateStatus {
-                        available: None,
-                        needs_update: false,
-                        error: Some("offline".into()),
-                        ..known_update()
-                    }],
-                    saved: false,
-                    shared: Some(Ok(vec![stale.clone()])),
-                });
-                assert_eq!(dialog.updates["acme.demo"].needs_update, needs_update);
-                assert_eq!(
-                    dialog.updates["acme.demo"].error.as_deref(),
-                    Some("offline")
-                );
+                shared: stale_shared.then(|| {
+                    Ok(statuses
+                        .into_iter()
+                        .map(|status| UpdateStatus {
+                            checked_at: Some(at - crate::time::Duration::hours(1)),
+                            ..status
+                        })
+                        .collect())
+                }),
+            }))
+            .unwrap();
+
+            assert!(dialog.tick());
+
+            assert!(!dialog.updates.contains_key("acme.demo"));
+            assert!(!dialog.unsaved_updates.contains("acme.demo"));
+            let retained = &dialog.updates["acme.failed"];
+            assert!(retained.needs_update);
+            assert_eq!(retained.checked_at, Some(at));
+            assert_eq!(retained.error.as_deref(), Some("offline"));
+            assert!(dialog.unsaved_updates.contains("acme.failed"));
+            assert_eq!(dialog.check_errors.len(), 1);
+            assert_eq!(
+                dialog.info.as_deref(),
+                Some("1 update(s) available, 1 check error(s).")
+            );
+            let buffer = draw(100, 20, |f, theme| dialog.render(f, f.area(), theme));
+            find(&buffer, "1 update(s) available, 1 check error(s).");
+            find(&buffer, "Update check failed");
+            for (id, badge) in [("acme.demo", false), ("acme.failed", true)] {
+                let rendered = (0..buffer.area.height)
+                    .map(|y| {
+                        (0..buffer.area.width)
+                            .map(|x| buffer[(x, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .find(|line| line.contains(&format!("{id} v1.0.0")))
+                    .expect("installed row remains visible until refresh");
+                assert_eq!(rendered.contains("update!"), badge);
             }
         }
     }
