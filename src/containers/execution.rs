@@ -53,6 +53,8 @@ const RUNTIME_ROUTING_KEYS: &[&str] = &[
     "SSH_AUTH_SOCK",
 ];
 
+const CONTAINER_PROXY_ENV: &str = "CONTAINER_PROXY";
+
 /// Also read by a runtime client, but kept out of the routing snapshot: that one is persisted
 /// and reaches containers, where a host proxy would redirect the agent's own traffic.
 const RUNTIME_CLIENT_ONLY_KEYS: &[&str] = &[
@@ -63,7 +65,7 @@ const RUNTIME_CLIENT_ONLY_KEYS: &[&str] = &[
     "STORAGE_OPTS",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
-    "CONTAINER_PROXY",
+    CONTAINER_PROXY_ENV,
     "HTTP_PROXY",
     "http_proxy",
     "HTTPS_PROXY",
@@ -73,6 +75,15 @@ const RUNTIME_CLIENT_ONLY_KEYS: &[&str] = &[
     "ALL_PROXY",
     "all_proxy",
 ];
+
+/// Whether the runtime client reads `key` itself, so no container value may sit under it in
+/// the client's environment.
+pub(crate) fn is_runtime_client_key(key: &str) -> bool {
+    super::container_interface::is_runtime_proxy_key(key)
+        || key.eq_ignore_ascii_case(CONTAINER_PROXY_ENV)
+        || RUNTIME_ROUTING_KEYS.contains(&key)
+        || RUNTIME_CLIENT_ONLY_KEYS.contains(&key)
+}
 
 /// The Daemon's variables a runtime client needs to reach the engine `create` used, for a
 /// child whose environment was cleared.

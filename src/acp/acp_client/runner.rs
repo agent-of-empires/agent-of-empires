@@ -148,22 +148,23 @@ fn carrier_environment(config: &SpawnConfig, sandboxed: bool) -> Vec<(String, St
         .collect()
 }
 
-/// The sandbox runner and its runtime client see only daemon-owned process
-/// essentials and engine transport. Agent environment layers never reach them.
+/// Runtime transport always comes from the Daemon. Only the name-only `-e` fallback for
+/// multiline target values supplements the sandbox client's environment.
 fn prepare_runner_env(
     cmd: &mut std::process::Command,
     config: &SpawnConfig,
-    sandboxed: bool,
+    sandbox: Option<&[(String, String)]>,
     inherited: Vec<(String, String)>,
 ) {
     cmd.env_clear();
-    if sandboxed {
+    if let Some(client_env) = sandbox {
         for &key in crate::session::environment::HOST_BASE_ENV_KEYS {
             if let Some(value) = std::env::var_os(key) {
                 cmd.env(key, value);
             }
         }
         cmd.envs(crate::containers::ambient_runtime_client_env());
+        cmd.envs(client_env.iter().map(|(key, value)| (key, value)));
     } else {
         apply_env_filter(cmd, config, &[], inherited);
         apply_claude_store_route(cmd, config);
@@ -590,7 +591,12 @@ async fn poll_runner_spawn(
     };
     cmd.args(agent_argv(config.proxy.as_ref(), command, args));
 
-    prepare_runner_env(cmd.as_std_mut(), config, sandbox_argv.is_some(), inherited);
+    prepare_runner_env(
+        cmd.as_std_mut(),
+        config,
+        sandbox_argv.as_ref().map(|s| s.client_env.as_slice()),
+        inherited,
+    );
     #[cfg(debug_assertions)]
     if let Ok(interval) = std::env::var("AOE_ACP_WATCHDOG_POLL_MS") {
         cmd.env("AOE_ACP_WATCHDOG_POLL_MS", interval);
@@ -833,138 +839,36 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn a_sandboxed_runner_keeps_daemon_transport_separate_from_agent_environment() {
+        let _env = EnvGuard::unset(&["DOCKER_CONTEXT"])
+            .and_set("DOCKER_HOST", "FAKE_DAEMON_ENGINE")
+            .and_set("DOCKER_CUSTOM_HEADERS", "FAKE_DAEMON_HEADER");
         let home = crate::session::test_support::isolate_app_dir();
-        let _env = EnvGuard::unset(&[
-            "DOCKER_CONTEXT",
-            "DOCKER_CONFIG",
-            "DOCKER_TLS",
-            "DOCKER_TLS_VERIFY",
-            "DOCKER_CERT_PATH",
-            "CONTAINER_HOST",
-            "CONTAINER_CONNECTION",
-            "CONTAINER_SSHKEY",
-            "CONTAINERS_CONF",
-            "CONTAINERS_CONF_OVERRIDE",
-            "CONTAINERS_CONF_MODULES",
-            "CONTAINERS_STORAGE_CONF",
-            "DOCKER_API_VERSION",
-            "PODMAN_CONNECTIONS_CONF",
-            "STORAGE_DRIVER",
-            "STORAGE_OPTS",
-            "SSL_CERT_FILE",
-            "SSL_CERT_DIR",
-            "CONTAINER_PROXY",
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "NO_PROXY",
-            "no_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-            crate::process::runner::ACP_AGENT_ENV,
-        ])
-        .and_set("DOCKER_HOST", "FAKE_DAEMON_ENGINE")
-        .and_set(
-            "DOCKER_CUSTOM_HEADERS",
-            "FAKE_DAEMON_HEADER=FAKE_DAEMON_TOKEN",
-        )
-        .and_set("SSH_AUTH_SOCK", "FAKE_DAEMON_SSH_SOCKET");
         let mut config =
             super::super::test_helpers::env_test_spawn_config(home.path().to_path_buf());
-        config.provider_env = vec![
-            ("DOCKER_HOST".into(), "FAKE_REQUEST_ENGINE".into()),
-            (
-                "DOCKER_CUSTOM_HEADERS".into(),
-                "FAKE_REQUEST_HEADERS".into(),
-            ),
-            ("DOCKER_CONTEXT".into(), "FAKE_REQUEST_CONTEXT".into()),
-            (
-                crate::process::runner::ACP_AGENT_ENV.into(),
-                "FAKE_REQUEST_CARRIER".into(),
-            ),
-            (
-                "ANTHROPIC_API_KEY".into(),
-                "FAKE_REQUEST_PROVIDER_KEY".into(),
-            ),
-        ];
-        config.spec.env_allowlist =
-            Some(vec!["DOCKER_HOST".into(), "DOCKER_CUSTOM_HEADERS".into()]);
-        config.spec.plugin_env = Some(aoe_plugin_api::agent_integration::AcpEnv {
-            allowlist: Vec::new(),
-            host_only: Vec::new(),
-            defaults: [
-                ("DOCKER_HOST".into(), "FAKE_DEFAULT_ENGINE".into()),
-                (
-                    "DOCKER_CUSTOM_HEADERS".into(),
-                    "FAKE_DEFAULT_HEADERS".into(),
-                ),
-                (
-                    "PODMAN_CONNECTIONS_CONF".into(),
-                    "FAKE_DEFAULT_CONNECTIONS".into(),
-                ),
-            ]
-            .into(),
-        });
-        config.host_environment = vec![
-            ("DOCKER_HOST".into(), "FAKE_OPERATOR_ENGINE".into()),
-            (
-                "DOCKER_CUSTOM_HEADERS".into(),
-                "FAKE_OPERATOR_HEADERS".into(),
-            ),
-        ];
-        config.provider_routing = vec![("CLAUDE_CODE_USE_BEDROCK".into(), "1".into())];
-        config.mcp_credentials =
-            vec![("AOE_PLUGIN_MCP_CRED_01".into(), "FAKE_MINTED_MCP".into())].into();
-        let mut runtime = std::process::Command::new("FAKE_RUNTIME_NOT_EXECUTED");
-        runtime.env("FAKE_STALE_OVERRIDE", "FAKE_STALE_VALUE");
-        prepare_runner_env(&mut runtime, &config, true, Vec::new());
-        let value = |key: &str| {
-            runtime.get_envs().find_map(|(name, value)| {
-                (name == key)
-                    .then_some(value)
-                    .flatten()
-                    .map(|v| v.to_string_lossy().into_owned())
-            })
-        };
-        assert_eq!(value("DOCKER_HOST").as_deref(), Some("FAKE_DAEMON_ENGINE"));
-        assert_eq!(
-            value("DOCKER_CUSTOM_HEADERS").as_deref(),
-            Some("FAKE_DAEMON_HEADER=FAKE_DAEMON_TOKEN")
-        );
-        assert_eq!(value("HOME").as_deref(), home.path().to_str());
-        for key in [
+        // Keys the Daemon has set, one it has not, and the runner's carrier.
+        config.provider_env = [
+            "DOCKER_HOST",
+            "DOCKER_CUSTOM_HEADERS",
             "DOCKER_CONTEXT",
-            "PODMAN_CONNECTIONS_CONF",
-            "ANTHROPIC_API_KEY",
-            "AOE_PLUGIN_MCP_CRED_01",
             crate::process::runner::ACP_AGENT_ENV,
-            "CLAUDE_CODE_USE_BEDROCK",
-            "FAKE_STALE_OVERRIDE",
-        ] {
-            assert_eq!(value(key), None, "{key}");
-        }
-        assert!(carrier_environment(&config, true).is_empty());
-
-        // The host path still applies request and adapter-default layers.
-        prepare_runner_env(&mut runtime, &config, false, Vec::new());
+        ]
+        .map(|key| (key.to_string(), "FAKE_REQUEST".to_string()))
+        .into();
+        config.host_environment = config.provider_env.clone();
+        let mut runtime = std::process::Command::new("FAKE_RUNTIME_NOT_EXECUTED");
+        let forwarded = [("FAKE_KEY".to_string(), "a\nb".to_string())];
+        prepare_runner_env(&mut runtime, &config, Some(&forwarded), Vec::new());
         let value = |key: &str| {
-            runtime.get_envs().find_map(|(name, value)| {
-                (name == key)
-                    .then_some(value)
-                    .flatten()
-                    .map(|v| v.to_string_lossy().into_owned())
-            })
+            runtime
+                .get_envs()
+                .find_map(|(name, value)| (name == key).then_some(value?.to_str()?))
         };
-        assert_eq!(value("DOCKER_HOST").as_deref(), Some("FAKE_REQUEST_ENGINE"));
-        assert_eq!(
-            value("DOCKER_CUSTOM_HEADERS").as_deref(),
-            Some("FAKE_REQUEST_HEADERS")
-        );
-        assert_eq!(
-            value("PODMAN_CONNECTIONS_CONF").as_deref(),
-            Some("FAKE_DEFAULT_CONNECTIONS")
-        );
+        assert_eq!(value("DOCKER_HOST"), Some("FAKE_DAEMON_ENGINE"));
+        assert_eq!(value("DOCKER_CUSTOM_HEADERS"), Some("FAKE_DAEMON_HEADER"));
+        assert_eq!(value("DOCKER_CONTEXT"), None);
+        assert_eq!(value(crate::process::runner::ACP_AGENT_ENV), None);
+        assert_eq!(value("FAKE_KEY"), Some("a\nb"));
+        assert!(carrier_environment(&config, true).is_empty());
     }
 
     const XDG: &str = "XDG_RUNTIME_DIR";

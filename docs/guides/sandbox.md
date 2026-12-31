@@ -146,7 +146,7 @@ or confirmed absent. A failed container removal retains them for retry.
 
 ## Environment Variables
 
-Each `environment` entry is a bare `KEY` (pass the host value through) or `KEY=VALUE`. A value starting with `$` reads a host variable (`$$` escapes a literal `$`), so secrets can live in your shell profile rather than in `config.toml`; an unset variable is skipped. Keys must match `[A-Za-z_][A-Za-z0-9_]*`; anything else is dropped with a warning. A `KEY=VALUE` literal reaches only the container, through an env-file, so it cannot contain a newline. In structured view, all container environment values use this protected env-file, including inherited provider credentials. A value containing a newline, carriage return or NUL refuses the launch with the variable's name, never its value.
+Each `environment` entry is a bare `KEY` (pass the host value through) or `KEY=VALUE`. A value starting with `$` reads a host variable (`$$` escapes a literal `$`), so secrets can live in your shell profile rather than in `config.toml`; an unset variable is skipped. Keys must match `[A-Za-z_][A-Za-z0-9_]*`; anything else is dropped with a warning. A `KEY=VALUE` literal reaches only the container, through an env-file, so it cannot contain a newline. In structured view, inherited values and provider credentials go through this env-file too. A value with a line break is passed as `-e KEY` instead, unless it is a `KEY=VALUE` literal. The launch is refused, naming the variable and never its value, for a literal with a line break, for any value with a NUL, and for a multiline value under a name the runtime client or AoE reads itself, such as `DOCKER_HOST`, `CONTAINER_HOST`, `HTTP_PROXY`, `PATH` or `LD_*`.
 
 ```toml
 [sandbox]

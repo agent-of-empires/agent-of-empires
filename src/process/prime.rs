@@ -41,6 +41,9 @@ exec "$@""#;
 
 const PRIME_GUEST_CONTROL: &str = include_str!("../../assets/prime-control.py");
 
+pub(crate) const AGENT_DIR_ENV: &str = "PRIME_AGENT_CODING_AGENT_DIR";
+pub(crate) const RUNTIME_TEMP_DIR_ENV: &str = "TMPDIR";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrimeContainer {
     pub(crate) transport: crate::containers::RuntimeExecutionSnapshot,
@@ -215,9 +218,12 @@ impl PrimeRuntime {
                     .arg(&self.directory)
                     .arg(&container.id)
                     .arg("env")
-                    .arg(format!("TMPDIR={}", self.directory.display()));
+                    .arg(format!(
+                        "{RUNTIME_TEMP_DIR_ENV}={}",
+                        self.directory.display()
+                    ));
                 if cleanup {
-                    cmd.arg(format!("PRIME_AGENT_CODING_AGENT_DIR={}", root.display()))
+                    cmd.arg(format!("{AGENT_DIR_ENV}={}", root.display()))
                         .arg(format!("HOME={}", self.directory.display()));
                 }
                 cmd.arg(&self.program);
@@ -225,10 +231,9 @@ impl PrimeRuntime {
             }
             None => {
                 let mut cmd = Command::new(&self.program);
-                cmd.env("TMPDIR", &self.directory);
+                cmd.env(RUNTIME_TEMP_DIR_ENV, &self.directory);
                 if cleanup {
-                    cmd.env("PRIME_AGENT_CODING_AGENT_DIR", root)
-                        .env("HOME", &self.directory);
+                    cmd.env(AGENT_DIR_ENV, root).env("HOME", &self.directory);
                 }
                 cmd.current_dir(&self.directory);
                 cmd
@@ -606,7 +611,7 @@ impl PrimeRuntime {
         &self,
         known: &[crate::process::PrimeProcessIdentity],
     ) -> Result<Vec<crate::process::PrimeProcessIdentity>> {
-        let marker = format!("TMPDIR={}", self.directory.display());
+        let marker = format!("{RUNTIME_TEMP_DIR_ENV}={}", self.directory.display());
         if let Some(container) = &self.container {
             let script = r#"marker=$1
 socket=$2
@@ -1121,8 +1126,10 @@ pub async fn run(args: PrimeRunnerArgs) -> Result<()> {
                 .context("Prime frontend has no pinned container")?;
             let mut cmd = tokio::process::Command::from(container.transport.command(&[]));
             cmd.args(&args.command[1..=index]);
-            cmd.arg("env")
-                .arg(format!("TMPDIR={}", runtime.directory.display()));
+            cmd.arg("env").arg(format!(
+                "{RUNTIME_TEMP_DIR_ENV}={}",
+                runtime.directory.display()
+            ));
             cmd.args(["bash", "-c", RECORDED_LAUNCH, "sh"])
                 .arg(runtime.launch_identity_path(true))
                 .arg(&runtime.program)
@@ -1139,7 +1146,7 @@ pub async fn run(args: PrimeRunnerArgs) -> Result<()> {
             cmd
         };
         daemon
-            .env("TMPDIR", &runtime.directory)
+            .env(RUNTIME_TEMP_DIR_ENV, &runtime.directory)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1210,7 +1217,7 @@ pub async fn run(args: PrimeRunnerArgs) -> Result<()> {
                     index..index,
                     [
                         "--env".into(),
-                        format!("TMPDIR={}", runtime.directory.display()),
+                        format!("{RUNTIME_TEMP_DIR_ENV}={}", runtime.directory.display()),
                     ],
                 );
             }
@@ -1234,7 +1241,7 @@ pub async fn run(args: PrimeRunnerArgs) -> Result<()> {
             } else {
                 &argv[1..]
             })
-            .env("TMPDIR", &runtime.directory)
+            .env(RUNTIME_TEMP_DIR_ENV, &runtime.directory)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())

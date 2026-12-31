@@ -97,7 +97,11 @@ impl EnvEntry {
 
 /// Read by the runtime CLI's own HTTP transport, so a container's value on the
 /// client's environment would redirect its connection to a TCP engine.
-const RUNTIME_PROXY_KEYS: &[&str] = &["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"];
+pub(super) fn is_runtime_proxy_key(key: &str) -> bool {
+    ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"]
+        .iter()
+        .any(|proxy| key.eq_ignore_ascii_case(proxy))
+}
 
 pub struct RuntimeEnvArgs {
     pub argv: Vec<String>,
@@ -120,10 +124,7 @@ pub fn docker_env_args(entries: &[EnvEntry]) -> RuntimeEnvArgs {
         if !seen.insert(key) {
             continue;
         }
-        let is_proxy = RUNTIME_PROXY_KEYS
-            .iter()
-            .any(|proxy| key.eq_ignore_ascii_case(proxy));
-        if matches!(entry, EnvEntry::Inherit { .. }) && !is_proxy {
+        if matches!(entry, EnvEntry::Inherit { .. }) && !is_runtime_proxy_key(key) {
             argv.push("-e".to_string());
             argv.push(key.to_string());
             inherit.push((key.to_string(), entry.value().to_string()));
