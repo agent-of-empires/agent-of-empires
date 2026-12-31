@@ -1069,8 +1069,7 @@ impl ConversationCarry {
             .agent_session_binding
             .as_ref()
             .filter(|binding| {
-                !instance.is_structured()
-                    && binding.provenance == ConversationProvenance::Preallocated
+                binding.provenance == ConversationProvenance::Preallocated
                     && binding.execution.is_some()
                     && instance.agent_session_id.as_deref() == Some(binding.session_id.as_str())
                     && !mandatory(&binding.session_id)
@@ -1078,10 +1077,15 @@ impl ConversationCarry {
             .map(|binding| binding.session_id.clone());
         let fork_parent = instance.unwritten_fork_parent(); // drops a spent parent
         let unwritten_fork = fork_parent.is_some();
+        if unwritten_fork {
+            planned
+                .session_ids
+                .retain(|sid| instance.agent_session_id.as_ref() != Some(sid));
+        }
         let incoming = destination.as_ref().and_then(|d| d.stores.first());
         // Nothing moves toward a destination that was not attested.
         let (owned, moved) = match incoming {
-            Some(target) => planned.move_reserved(instance, target, terminal_id.as_deref())?,
+            Some(target) => planned.move_reserved(instance, target)?,
             None => (None, false),
         };
         let Some(destination) = destination.filter(|_| !self.reserved_only) else {
@@ -1153,7 +1157,6 @@ impl ConversationCarry {
         &self,
         instance: &mut Instance,
         target: &Path,
-        terminal_id: Option<&str>,
     ) -> Result<(Option<String>, bool)> {
         let decides = instance
             .agent_session_binding
@@ -1176,7 +1179,11 @@ impl ConversationCarry {
                 recorded.source_root.clone_from(&execution.stores[0]);
                 recorded.session_ids = vec![sid.clone()];
                 if self.required {
-                    let copied = recorded.execute_allowing_unwritten(terminal_id);
+                    let copied = (|| {
+                        let confirmed = recorded.execute()?;
+                        anyhow::ensure!(confirmed.contains(sid), "{sid} was not copied");
+                        Ok::<_, anyhow::Error>(())
+                    })();
                     if let Err(error) = copied {
                         tracing::warn!(
                             target: "session.store",
