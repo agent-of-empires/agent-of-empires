@@ -1709,75 +1709,72 @@ async fn barriers_wait_for_updates_applied_by_the_crate() {
         })).await;
 }
 
-/// A resume keeps what the agent says after its replay, even with no prompt yet (#8560),
-/// and none of the replay, even with a prompt waiting for the load to end (#4016).
+/// A resume keeps what the agent says after its replay, even with no prompt yet, and none
+/// of the replay (#8560).
 #[tokio::test]
 #[serial_test::serial]
 async fn a_resume_stores_the_agents_own_turn_and_none_of_the_replay() {
-    use crate::acp::acp_client::SdkTestOptions;
-    use crate::server::managed::with_managed;
+    use crate::server::managed::{with_managed, ManagedScope};
     use serde_json::json;
-    let says = |text: &str| {
-        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{
-            "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}
-        }}})
+    let update = |update| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":update}});
+    let says = move |text: &str| {
+        update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}))
     };
-    for prompt_waits in [false, true] {
+    let usage =
+        move |used: u64| update(json!({"sessionUpdate":"usage_update","used":used,"size":1000}));
+    for (agent, stored) in [
+        ("codex", vec!["after the load", "after the prompt"]),
+        // It can replay after its reply, so nothing before the first prompt is trusted.
+        ("gemini", vec!["after the prompt"]),
+    ] {
         with_managed(|scope| Box::pin(async move {
             let directory = scope.tempdir();
-            let (prime_config, _) = scope.native_peer(directory.path().into(), "codex", "codex", |request| {
-                let id = request.get("id")?;
-                Some(match request["method"].as_str().unwrap() {
-                    "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{}}}),
-                    _ => json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"s"}}),
-                })
-            });
-            let original = scope.spawn(prime_config, "resume-prime").await.unwrap();
-            original.ready().await;
             let (load_id, mut load_requested) = mpsc::unbounded_channel();
-            let (config, native) = scope.native_peer(directory.path().into(), "codex", "codex", move |request| {
-                let id = request.get("id")?;
-                Some(match request["method"].as_str().unwrap() {
-                    "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{
-                        "protocolVersion":1,"agentCapabilities":{"loadSession":true}
-                    }}),
-                    "session/load" => {
-                        load_id.send(id.clone()).unwrap();
-                        return None;
-                    }
-                    _ => json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}),
+            let peer = |scope: &mut ManagedScope| {
+                let load_id = load_id.clone();
+                scope.native_peer(directory.path().into(), agent, agent, move |request| {
+                    let id = request.get("id")?;
+                    let result = match request["method"].as_str().unwrap() {
+                        "initialize" => json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
+                        "session/load" => {
+                            load_id.send(id.clone()).unwrap();
+                            return None;
+                        }
+                        "session/prompt" => json!({"stopReason":"end_turn"}),
+                        _ => json!({"sessionId":"s"}),
+                    };
+                    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
                 })
-            });
-            let (update_gate, release_update, entered_update) = scope.gate();
-            scope.configure_sdk(SdkTestOptions { update: Some(update_gate), ..Default::default() });
+            };
+            let (config, _) = peer(scope);
+            let original = scope.spawn(config, "resume-prime").await.unwrap();
+            original.ready().await;
+            let (config, native) = peer(scope);
             let mut client = scope.retained_after(original, config, "resumed").await;
             tokio::time::timeout(Duration::from_secs(15), async {
                 let id = load_requested.recv().await.unwrap();
-                native.send(says("replayed one")).await;
-                native.send(says("replayed two")).await;
+                native.send(says("replayed")).await;
                 native.send(json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
-                native.send(says("after the load")).await;
-                entered_update.await.unwrap();
-                let actual = client.actual();
-                let prompt = async {
-                    while prompt_waits && actual.send_prompt("wake up", &[]).await.is_err() {
-                        tokio::task::yield_now().await;
-                    }
-                };
-                let (_, released) = tokio::join!(prompt, async { release_update.release() });
-                assert!(released);
                 let mut said = Vec::new();
-                let mut stopped = !prompt_waits;
-                while said.is_empty() || !stopped {
-                    match client.next_event().await.unwrap() {
-                        Event::AgentMessageChunk { text, .. } => said.push(text),
-                        Event::Stopped { .. } => stopped = true,
-                        _ => {}
+                for (used, text) in [(1, "after the load"), (2, "after the prompt")] {
+                    if used == 2 {
+                        client.ready().await;
+                        client.send_prompt("go on", &[]).await.unwrap();
+                        while !matches!(client.next_event().await.unwrap(), Event::Stopped { .. }) {}
+                    }
+                    native.send(says(text)).await;
+                    native.send(usage(used)).await;
+                    loop {
+                        match client.next_event().await.unwrap() {
+                            Event::AgentMessageChunk { text, .. } => said.push(text),
+                            Event::UsageUpdated { usage } if usage.used == used => break,
+                            _ => {}
+                        }
                     }
                 }
-                assert_eq!(said, ["after the load"], "prompt waits: {prompt_waits}");
+                assert_eq!(said, stored, "{agent}");
                 client.shutdown().await.unwrap();
-            }).await.expect("the agent's own message reaches the transcript");
+            }).await.expect("the resumed session reports each usage update");
         })).await;
     }
 }

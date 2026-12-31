@@ -297,32 +297,25 @@ impl Shared {
         if !self.suppress_history_replay.swap(false, Ordering::Relaxed) {
             return;
         }
-        let mut restored = std::mem::take(
-            &mut *self
-                .logged_subagents
-                .lock()
-                .expect("logged subagents mutex poisoned"),
-        );
-        restored.extend(
-            self.replayed_children
-                .lock()
-                .expect("replayed children mutex poisoned")
-                .iter()
-                .cloned(),
-        );
-        *self
-            .restored_subagents
+        self.logged_subagents
             .lock()
-            .expect("restored subagents mutex poisoned") = restored;
+            .expect("logged subagents mutex poisoned")
+            .extend(
+                self.replayed_children
+                    .lock()
+                    .expect("replayed children mutex poisoned")
+                    .iter()
+                    .cloned(),
+            );
     }
 
     /// The adapter sends a restored child's old state again after the load.
     /// Only a child that works again may replace its restored row.
     fn keeps_restored_row(&self, child: &SessionId, state: &MaybeUndefined<StateUpdate>) -> bool {
         let mut restored = self
-            .restored_subagents
+            .logged_subagents
             .lock()
-            .expect("restored subagents mutex poisoned");
+            .expect("logged subagents mutex poisoned");
         if !matches!(
             state,
             MaybeUndefined::Value(StateUpdate::Running(_) | StateUpdate::RequiresAction(_))
@@ -352,9 +345,8 @@ impl Shared {
         }
     }
 
-    /// Publish each replayed child once, in order, and count it as logged. A
-    /// child that is still working died with the old adapter, so it is never
-    /// running or cancellable.
+    /// Publish each replayed child once, in order. A child that is still working
+    /// died with the old adapter, so it is never running or cancellable.
     pub(super) async fn publish_replayed_subagents(&self) {
         let replayed = std::mem::take(
             &mut *self

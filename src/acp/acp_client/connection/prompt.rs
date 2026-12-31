@@ -402,6 +402,7 @@ impl Session {
                 }
                 shared.reset_message_dedup();
                 shared.seed_user_replay.store(false, Ordering::Relaxed);
+                shared.end_history_replay();
                 shared
                     .prompt_sent_since_attach
                     .store(true, Ordering::Relaxed);

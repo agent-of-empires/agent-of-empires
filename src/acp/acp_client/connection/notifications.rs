@@ -112,7 +112,8 @@ pub(super) struct Shared {
     pub(super) ingress: Arc<SessionIngress>,
     pub(super) session_label: String,
     pub(super) profile: &'static AgentProfile,
-    /// Set while a `session/load` replays history the event store already holds.
+    /// Set while a `session/load` replays history the event store already holds;
+    /// until the first prompt for a profile that `replays_after_load`.
     pub(super) suppress_history_replay: AtomicBool,
     /// Set from an import's `session/load` until the first prompt, when
     /// replayed user messages are the only record of them (#2276). Any other
@@ -170,10 +171,9 @@ pub(super) struct Shared {
     /// Children the load replayed, in order, merged into `subagents` and
     /// published once when the load replies.
     pub(super) replayed_children: std::sync::Mutex<Vec<String>>,
-    /// Children the log holds; a replay leaves them as logged.
+    /// Children of the adapter a load replaced; each keeps its logged row until
+    /// it works again. Empty on a reattach, whose children are still live.
     pub(super) logged_subagents: std::sync::Mutex<std::collections::HashSet<String>>,
-    /// Children a load brought back that have not worked since.
-    pub(super) restored_subagents: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Background children whose card waits for their final answer; see
     /// `subagents.rs`.
     pub(super) background_reports: std::sync::Mutex<HashMap<String, BackgroundReport>>,
@@ -269,7 +269,6 @@ impl Shared {
             subagents: Default::default(),
             replayed_children: Default::default(),
             logged_subagents: Default::default(),
-            restored_subagents: Default::default(),
             background_reports: Default::default(),
             subagent_activity_at: AtomicI64::new(0),
             subagent_seen: Default::default(),
@@ -854,7 +853,10 @@ impl Shared {
             }
             PendingIngress::NativeLost => self.publish_connection_unavailable().await,
             PendingIngress::Replayed(marker) => {
-                self.end_history_replay();
+                self.aoe.set_loading_history(false);
+                if !self.profile.replays_after_load {
+                    self.end_history_replay();
+                }
                 if let Some(control) = &self.control {
                     control.mark_session_replayed(marker);
                 }
