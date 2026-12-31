@@ -2169,16 +2169,13 @@ fn diff_admission_fixture() -> (TestEnv, String, tempfile::TempDir) {
         None,
     );
     diff.land_scan(std::time::Duration::from_secs(10));
-    assert!(env
-        .view
-        .diff_view
-        .insert(diff)
-        .get_current_diff()
-        .unwrap()
-        .hunks
-        .iter()
-        .flat_map(|hunk| &hunk.lines)
-        .any(|line| line.old_line_num.is_some() && line.content.trim() == "changed"));
+    assert!(
+        env.view.diff_view.insert(diff).diff_cache[std::path::Path::new("draft.txt")]
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .any(|line| line.old_line_num.is_some() && line.content.trim() == "changed")
+    );
     (env, id, temporary)
 }
 
