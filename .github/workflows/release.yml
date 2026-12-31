@@ -305,9 +305,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    env:
-      # Old tags may pin stable; keep this check on the workflow's reviewed compiler.
-      RUSTUP_TOOLCHAIN: '1.101.0'
     steps:
       - name: Check ClawHub token configuration
         id: clawhub-token
@@ -325,15 +322,36 @@ jobs:
           ref: ${{ env.RELEASE_REF }}
           persist-credentials: false
 
-      # Resolve the action from the workflow commit, not an old release tag
-      # that may predate it. Lock its dependencies for this workflow too.
-      - uses: $/.github/actions/rust-toolchain
+      # The reader is from the workflow commit; the channel is from the tag.
+      - name: Check out release toolchain reader
         if: steps.clawhub-token.outputs.configured == 'true'
+        uses: actions/checkout@v7.0.1
         with:
-          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          ref: ${{ github.workflow_sha }}
+          path: .workflow-tools
+          sparse-checkout: /.github/scripts/read-release-toolchain.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Read release toolchain
+        if: steps.clawhub-token.outputs.configured == 'true'
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel="$(python3 -I .workflow-tools/.github/scripts/read-release-toolchain.py rust-toolchain.toml)"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        if: steps.clawhub-token.outputs.configured == 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
 
       - name: Check skill before publishing
         if: steps.clawhub-token.outputs.configured == 'true'
+        env:
+          RUSTUP_TOOLCHAIN: ${{ steps.toolchain.outputs.channel }}
         run: cargo xtask check-skill
 
       - uses: oven-sh/setup-bun@v2.2.0

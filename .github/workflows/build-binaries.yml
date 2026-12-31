@@ -138,6 +138,27 @@ jobs:
           curl -fsSL https://rpm.nodesource.com/setup_22.x | bash -
           dnf install -y nodejs
 
+      # Both callers load this reusable workflow from their own commit. Use
+      # that workflow SHA for the reader, even when inputs.ref is an old tag.
+      - name: Check out release toolchain reader
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .workflow-tools
+          sparse-checkout: /.github/scripts/read-release-toolchain.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Read release toolchain
+        id: toolchain
+        shell: bash
+        env:
+          PYTHON: ${{ matrix.container != '' && '/opt/python/cp312-cp312/bin/python3' || runner.environment == 'self-hosted' && '/opt/homebrew/bin/python3' || 'python3' }}
+        run: |
+          set -euo pipefail
+          channel="$("$PYTHON" -I .workflow-tools/.github/scripts/read-release-toolchain.py rust-toolchain.toml)"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
       - name: Setup Node.js (macOS)
         if: matrix.container == ''
         uses: actions/setup-node@v7.2.0
@@ -168,26 +189,6 @@ jobs:
       - name: Build web frontend
         working-directory: web
         run: npm run build
-
-      - name: Read release toolchain
-        id: toolchain
-        shell: bash
-        env:
-          PYTHON: ${{ matrix.container != '' && '/opt/python/cp312-cp312/bin/python3' || runner.environment == 'self-hosted' && '/opt/homebrew/bin/python3' || 'python3' }}
-        run: |
-          set -euo pipefail
-          channel="$("$PYTHON" - <<'PY'
-          import re
-          import tomllib
-          with open("rust-toolchain.toml", "rb") as f:
-              channel = tomllib.load(f)["toolchain"]["channel"]
-          # Historical tags predate the local helper and numeric pin.
-          if not isinstance(channel, str) or not re.fullmatch(r"stable|[0-9]+\.[0-9]+\.[0-9]+", channel):
-              raise SystemExit(f"::error::Unexpected release toolchain {channel!r}")
-          print(channel)
-          PY
-          )"
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
