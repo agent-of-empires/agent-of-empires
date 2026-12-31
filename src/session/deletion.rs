@@ -6414,7 +6414,7 @@ mod tests {
             let init: &[&str] = &["submodule", "update", "-q", "--init", "--recursive"];
             type Prepare = fn(&Path);
             // (case, clone the submodules, work to leave behind, what the refusal names)
-            let cases: [(&str, &[&str], Prepare, Option<&str>); 14] = [
+            let cases: [(&str, &[&str], Prepare, Option<&str>); 15] = [
                 ("pushed", init, |_| {}, None),
                 (
                     "pinned to an upstream tag",
@@ -6430,6 +6430,15 @@ mod tests {
                         git(&wt.join("sub"), &["checkout", "-q", "--detach", "HEAD~1"]);
                         git(wt, &["commit", "-qam", "unrecord"]);
                         git(wt, &["update-ref", "refs/remotes/origin/feature", "HEAD"]);
+                    },
+                    Some("fixture"),
+                ),
+                (
+                    "`.git` removed by hand",
+                    init,
+                    |wt| {
+                        commit_on_side_branch(&wt.join("sub"));
+                        std::fs::remove_file(wt.join(".git")).unwrap();
                     },
                     Some("fixture"),
                 ),

@@ -311,11 +311,11 @@ pub fn unpushed_submodule_message(main_repo: &Path, worktree_path: &Path) -> Opt
     })
 }
 
-/// The admin dir of a linked checkout. A checkout removed by hand leaves it, and its submodule git
-/// dirs, for the delete to prune.
+/// The admin dir of a linked checkout. A checkout removed or stripped of its `.git` by hand leaves
+/// it, and its submodule git dirs, for the delete to prune.
 fn admin_dir(main_repo: &Path, checkout: &Path) -> Option<PathBuf> {
-    if checkout.exists() {
-        return read_linked_worktree_gitdir(checkout);
+    if let Some(admin) = read_linked_worktree_gitdir(checkout) {
+        return Some(admin);
     }
     let checkout = canonicalize_or_raw(checkout);
     let worktrees = open_repo_at(main_repo).ok()?.commondir().join("worktrees");
