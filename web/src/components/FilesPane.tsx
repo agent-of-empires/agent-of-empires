@@ -309,15 +309,16 @@ function ProjectTree({
 
   // A link's listing says only that it is a link; the Daemon lists one that leads to a folder (#7969).
   const openLink = async (path: string) => {
+    const open = deferOpen?.() ?? ((link: string | null) => link && onOpenFile(link));
     const probe = await probeSessionDir(sessionId, path);
-    if (probe.ok)
-      return toastBus.handler?.error(
-        `${path} links to a folder, which the Files tree can't open yet. Open the folder it points to.`,
-      );
-    if (probe.status === undefined || probe.status >= 500)
-      return toastBus.handler?.error(`Couldn't open ${path}: no answer came back. Try again.`);
+    const refusal = probe.ok
+      ? `${path} links to a folder, which the Files tree can't open yet. Open the folder it points to.`
+      : probe.status === undefined || probe.status >= 500
+        ? `Couldn't open ${path}: no answer came back. Try again.`
+        : null;
     // A link to a file, or one the listing refuses: the viewer reads files the agent used outside the project too.
-    onOpenFile(path);
+    open(refusal ? null : path);
+    if (refusal) toastBus.handler?.error(refusal);
   };
 
   const activate = (row: TreeRow) => {

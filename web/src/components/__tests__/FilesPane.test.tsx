@@ -5,6 +5,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { FilesPane } from "../FilesPane";
 import * as api from "../../lib/api";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
+import { openingGate } from "../files/treeSelection";
 import { fileDraftKey, getFileDraft, setFileDraft, startFileSave } from "../../lib/fileEditGuard";
 
 const listing = (entries: api.DirEntry[]): api.DirListing => ({ entries, truncated: false });
@@ -230,6 +231,20 @@ describe("FilesPane", () => {
   });
 
   const refused = { ok: false, status: 409, error: "gone" };
+  it("does not open a link whose check answered after something else was opened", async () => {
+    vi.mocked(api.listSessionDir).mockImplementation(async () => listing([{ name: "link", kind: "symlink" }]));
+    const probe = Promise.withResolvers<{ ok: boolean; status?: number }>();
+    vi.spyOn(api, "probeSessionDir").mockReturnValue(probe.promise);
+    const gate = openingGate();
+    const onOpen = vi.fn();
+    render(<FilesPane sessionId="s37" onOpenFile={vi.fn()} deferOpen={() => gate.defer(() => true, onOpen)} />);
+    fireEvent.click(await screen.findByRole("button", { name: "link" }));
+    await waitFor(() => expect(api.probeSessionDir).toHaveBeenCalled());
+    gate.opened();
+    await act(async () => probe.resolve({ ok: false, status: 400 }));
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["saved, the open file follows unasked", { ok: true, status: 204, error: undefined }, false, null],
     ["refused while it runs, it is asked about", refused, false, "did not go through"],
