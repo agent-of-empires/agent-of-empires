@@ -1538,14 +1538,20 @@ pub struct RetryClaim {
     pub attempts: u32,
 }
 
+#[derive(Default)]
+struct SessionEpochs {
+    slot: u64,
+    runner: u64,
+}
+
 pub struct LifecycleTable {
     entries: HashMap<String, Entry>,
     /// Also the generation stamped on the next spawned runner, so it must
     /// stay unique across daemon restarts; the supervisor seeds it from
     /// the wall clock.
     next_epoch: u64,
-    /// Highest generation ever admitted or observed per session.
-    last_generation: HashMap<String, u64>,
+    /// Keep the slot epoch even after detach. It is not the physical runner's generation.
+    epochs: HashMap<String, SessionEpochs>,
     /// Stops asked of resumes that were abandoned before they installed,
     /// consumed by the next `admit` so the reconciler cannot spawn over
     /// the user's stop.
@@ -1557,7 +1563,7 @@ impl LifecycleTable {
         Self {
             entries: HashMap::new(),
             next_epoch: seed_epoch.max(1),
-            last_generation: HashMap::new(),
+            epochs: HashMap::new(),
             stale_cancels: HashMap::new(),
         }
     }
@@ -1566,8 +1572,10 @@ impl LifecycleTable {
     fn mint(&mut self, session_id: &str, stamped: bool) -> u64 {
         let epoch = self.next_epoch;
         self.next_epoch += 1;
+        let epochs = self.epochs.entry(session_id.to_owned()).or_default();
+        epochs.slot = epoch;
         if stamped {
-            self.note_generation(session_id, epoch);
+            epochs.runner = epochs.runner.max(epoch);
         }
         epoch
     }
@@ -1639,11 +1647,8 @@ impl LifecycleTable {
     /// Record a generation observed on disk so marker authority tracks
     /// runners this daemon did not spawn.
     pub fn note_generation(&mut self, session_id: &str, generation: u64) {
-        let slot = self
-            .last_generation
-            .entry(session_id.to_string())
-            .or_default();
-        *slot = (*slot).max(generation);
+        let epochs = self.epochs.entry(session_id.to_owned()).or_default();
+        epochs.runner = epochs.runner.max(generation);
     }
 
     pub fn forget_stale_cancel(&mut self, session_id: &str) {
@@ -1654,13 +1659,19 @@ impl LifecycleTable {
         if self.entries.contains_key(session_id) {
             return false;
         }
-        self.last_generation.remove(session_id);
+        self.epochs.remove(session_id);
         self.stale_cancels.remove(session_id);
         true
     }
 
     pub fn last_generation(&self, session_id: &str) -> u64 {
-        self.last_generation.get(session_id).copied().unwrap_or(0)
+        self.epochs
+            .get(session_id)
+            .map_or(0, |epochs| epochs.runner)
+    }
+
+    pub(crate) fn slot_epoch(&self, session_id: &str) -> u64 {
+        self.epochs.get(session_id).map_or(0, |epochs| epochs.slot)
     }
 
     /// Reserve the session for a spawn or attach.
