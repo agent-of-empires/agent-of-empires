@@ -1,8 +1,9 @@
 //! Freeze the failed-resume history decision before terminal handoff replay.
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
-use serde_json::Value;
+use serde::{de, Deserialize, Deserializer, Serialize};
+use serde_json::{map::Entry, Map, Value};
+use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
@@ -32,12 +33,12 @@ fn migrate_sessions(path: &Path) -> Result<()> {
     };
     let mut raw = Vec::new();
     snapshot.read_to_end(&mut raw)?;
-    let Some(mut rows) = read_component::<Vec<Value>>(&raw, path) else {
+    let Some(mut rows) = read_component::<Vec<UniqueJson>>(&raw, path) else {
         return Ok(());
     };
     let mut changed = 0;
     let mut handoffs = false;
-    for (index, row) in rows.iter_mut().enumerate() {
+    for (index, UniqueJson(row)) in rows.iter_mut().enumerate() {
         if let Some(recorded) = record_preservation(row).with_context(|| {
             format!(
                 "invalid terminal handoff at session row {index} in {}",
@@ -77,7 +78,7 @@ fn migrate_purge_snapshots(app: &Path) -> Result<()> {
             return Ok(());
         }
     };
-    let Some(mut journal) = read_component::<Value>(raw.as_bytes(), &path) else {
+    let Some(UniqueJson(mut journal)) = read_component(raw.as_bytes(), &path) else {
         return Ok(());
     };
     anyhow::ensure!(
@@ -122,6 +123,82 @@ fn read_component<T: serde::de::DeserializeOwned>(bytes: &[u8], path: &Path) -> 
             tracing::warn!(target: "migrations.v094", path = %path.display(), %error, "Preserved unreadable component; repair it and run aoe migrate");
             None
         }
+    }
+}
+
+// A whole-component rewrite must not turn duplicate fields into unambiguous authority.
+#[derive(Serialize)]
+#[serde(transparent)]
+struct UniqueJson(Value);
+
+impl<'de> Deserialize<'de> for UniqueJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UniqueJsonVisitor;
+
+        impl<'de> de::Visitor<'de> for UniqueJsonVisitor {
+            type Value = UniqueJson;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("JSON without duplicate object keys")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<UniqueJson, A::Error> {
+                let mut object = Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    match object.entry(key) {
+                        Entry::Vacant(entry) => {
+                            let UniqueJson(value) = map.next_value()?;
+                            entry.insert(value);
+                        }
+                        Entry::Occupied(entry) => {
+                            return Err(de::Error::custom(format_args!(
+                                "duplicate object key {:?}",
+                                entry.key()
+                            )));
+                        }
+                    }
+                }
+                Ok(UniqueJson(Value::Object(object)))
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<UniqueJson, A::Error> {
+                let mut values = Vec::new();
+                while let Some(UniqueJson(value)) = seq.next_element()? {
+                    values.push(value);
+                }
+                Ok(UniqueJson(Value::Array(values)))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<UniqueJson, E> {
+                Ok(UniqueJson(Value::Null))
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<UniqueJson, E> {
+                Ok(UniqueJson(value.into()))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<UniqueJson, E> {
+                Ok(UniqueJson(value.into()))
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<UniqueJson, E> {
+                Ok(UniqueJson(value.into()))
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<UniqueJson, E> {
+                Ok(UniqueJson(value.into()))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<UniqueJson, E> {
+                Ok(UniqueJson(value.into()))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<UniqueJson, E> {
+                Ok(UniqueJson(value.into()))
+            }
+        }
+
+        deserializer.deserialize_any(UniqueJsonVisitor)
     }
 }
 
@@ -258,6 +335,41 @@ mod tests {
         let handoff = &mut journal["owners"][0]["request"]["instance"]["terminal_handoff"];
         handoff["preserve_native_history"] = json!(true);
         assert_eq!(serde_json::from_slice::<Value>(&fs::read(&path)?)?, journal);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_session_scopes_preserve_entire_profile() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("sessions.json");
+        let handoff = serde_json::to_string(&old_row()?)?;
+        let mut plain = serde_json::to_value(Instance::new("plain", "/tmp/repo"))?;
+        plain["terminal_scopes"] = json!([]);
+        let plain = serde_json::to_string(&plain)?;
+        let bytes = format!(r#"[{handoff},{{"terminal_scopes":null,{}]"#, &plain[1..]);
+        fs::write(&path, &bytes)?;
+
+        run_in(root.path())?;
+
+        assert_eq!(fs::read(&path)?, bytes.as_bytes());
+        assert!(crate::session::migration_backups(&path)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn escaped_duplicate_runner_preserves_entire_purge_journal() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join(crate::session::purge_owners::FILE_NAME);
+        let row = serde_json::to_string(&old_row()?)?;
+        let bytes = format!(
+            r#"{{"version":3,"owners":[{{"runner":null,"r\u0075nner":{{}},"request":{{"instance":{row}}}}}]}}"#
+        );
+        fs::write(&path, &bytes)?;
+
+        run_in(root.path())?;
+
+        assert_eq!(fs::read(&path)?, bytes.as_bytes());
+        assert!(crate::session::migration_backups(&path)?.is_empty());
         Ok(())
     }
 

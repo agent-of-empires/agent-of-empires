@@ -1461,6 +1461,7 @@ fn reserve_handoff_in(
     expected: &Instance,
     context: HandoffContext,
     recorded: Option<TerminalConversation>,
+    preserve_native_history: bool,
     source_event_seq: u64,
     capture: HandoffReservationCapture,
     driver: Arc<crate::session::TerminalHandoffDriver>,
@@ -1604,7 +1605,7 @@ fn reserve_handoff_in(
             terminal,
             outcome,
             preserve_native_history: recorded == Some(TerminalConversation::Fresh)
-                && has_failed_terminal_target(row),
+                && (preserve_native_history || has_failed_terminal_target(row)),
             launch_required,
             launch_started: false,
             selector_ended: false,
@@ -1964,7 +1965,10 @@ async fn terminal_handoff_request(
     let TerminalSwitchRequest {
         conversation,
         expected,
+        preserve_native_history,
     } = request;
+    let preserve_native_history =
+        conversation == Some(TerminalConversation::Fresh) && preserve_native_history;
     if let Some(response) = read_only_block(&state) {
         return response;
     }
@@ -2015,6 +2019,14 @@ async fn terminal_handoff_request(
             return terminal_refusal(TerminalSwitchReason::CommandSelectsConversation, "");
         }
         let outcome = handoff_outcome(pending.outcome);
+        if preserve_native_history && !pending.preserve_native_history {
+            return crate::server::api::text_error_with_code_header(
+                crate::daemon::ApiErrorCode::TerminalSwitchRefused(
+                    TerminalSwitchReason::HandoffPending,
+                ),
+                "A switch that did not opt to preserve native history is already finishing",
+            );
+        }
         if !pending_handoff_honours(outcome, conversation) {
             let in_flight = match outcome {
                 TerminalConversation::Continue => "keeps the conversation",
@@ -2163,6 +2175,7 @@ async fn terminal_handoff_request(
                 &instance,
                 context,
                 recorded,
+                preserve_native_history,
                 source_event_seq,
                 capture,
                 reserve_driver,
@@ -4390,6 +4403,7 @@ mod tests {
                 &expected,
                 HandoffContext::Discard,
                 None,
+                false,
                 floor,
                 capture,
                 driver,
@@ -6551,6 +6565,7 @@ mod tests {
                         &source,
                         HandoffContext::Discard,
                         Some(TerminalConversation::Fresh),
+                        false,
                         seq,
                         capture,
                         save_driver,
@@ -7023,6 +7038,7 @@ mod tests {
                         &instance,
                         HandoffContext::Discard,
                         None,
+                        false,
                         seq,
                         capture,
                         driver,
@@ -7545,6 +7561,7 @@ mod tests {
                     &expected,
                     HandoffContext::Discard,
                     Some(TerminalConversation::Fresh),
+                    false,
                     floor,
                     capture,
                     driver,
@@ -7590,6 +7607,7 @@ mod tests {
                         &expected,
                         HandoffContext::Discard,
                         Some(recorded),
+                        false,
                         floor,
                         capture,
                         driver,
@@ -7707,11 +7725,23 @@ mod tests {
         let record = crate::process::worker_registry::load_strict(&row.id)?.unwrap();
         assert_eq!(record.stored_acp_session_id.as_deref(), Some(EARLIER_SID));
 
-        if failed_kept_target {
+        let body = if failed_kept_target {
+            let (status, check) =
+                response_json(acp_terminal_check(State(state.clone()), Path(row.id.clone())).await)
+                    .await?;
+            assert_eq!(status, StatusCode::OK, "{check}");
+            let expected = serde_json::json!({
+                "context": check["context"],
+                "reason": check["reason"],
+            });
             let refusal = acp_disable(
                 State(state.clone()),
                 Path(row.id.clone()),
-                axum::body::Bytes::from_static(br#"{"conversation":"continue"}"#),
+                serde_json::to_vec(&serde_json::json!({
+                    "conversation": "continue",
+                    "expected": expected,
+                }))?
+                .into(),
             )
             .await
             .into_response();
@@ -7721,7 +7751,27 @@ mod tests {
                 "previous_probe_failed"
             );
             assert!(!state.acp_supervisor.test_cancel_requested(&lease));
-        }
+
+            // A local resume-target reassertion can clear this marker after the user sees
+            // the refusal. The Fresh choice must still preserve the source history.
+            crate::session::Storage::open_unwatched("default")?.update(|rows, _| {
+                let current = rows.iter_mut().find(|r| r.id == row.id).unwrap();
+                assert_eq!(
+                    current.resume_probe_failed_sid.as_deref(),
+                    Some(EARLIER_SID)
+                );
+                current.resume_probe_failed_sid = None;
+                Ok(())
+            })?;
+            serde_json::to_vec(&serde_json::json!({
+                "conversation": "fresh",
+                "expected": expected,
+                "preserve_native_history": true,
+            }))?
+            .into()
+        } else {
+            axum::body::Bytes::from_static(body)
+        };
 
         if recover_persisted {
             let (native, expected) = load_handoff_row(&state, "default", &row.id).await?;
@@ -7736,6 +7786,7 @@ mod tests {
                         &expected,
                         HandoffContext::Discard,
                         Some(TerminalConversation::Fresh),
+                        true,
                         floor,
                         capture,
                         driver,
@@ -7753,13 +7804,9 @@ mod tests {
                 None
             } else {
                 Some(
-                    acp_disable(
-                        State(state.clone()),
-                        Path(row.id.clone()),
-                        axum::body::Bytes::from_static(body),
-                    )
-                    .await
-                    .into_response(),
+                    acp_disable(State(state.clone()), Path(row.id.clone()), body)
+                        .await
+                        .into_response(),
                 )
             }
         };

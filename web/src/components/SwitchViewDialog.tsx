@@ -169,7 +169,7 @@ function ToTerminalDialog({
     onConfirm?.();
     const { context, reason } = check.data;
     const conversation = offerFresh ? "fresh" : plan.conversation;
-    const result = await acpDisable(sessionId, conversation, { context, reason });
+    const result = await acpDisable(sessionId, conversation, { context, reason }, offerFresh);
     if (result.ok) return onSwitched();
     if (result.code === "plan_changed") {
       const fresh = await acpTerminalCheck(sessionId);

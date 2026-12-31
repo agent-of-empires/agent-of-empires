@@ -179,7 +179,11 @@ describe("SwitchViewDialog to terminal", () => {
       const disables = fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/acp/disable"));
       expect(disables.map(([, init]) => JSON.parse(init.body))).toEqual([
         { conversation: "continue", expected: { context: data.context, reason: data.reason } },
-        { conversation: "fresh", expected: { context: data.context, reason: data.reason } },
+        {
+          conversation: "fresh",
+          expected: { context: data.context, reason: data.reason },
+          preserve_native_history: true,
+        },
       ]);
     },
   );
