@@ -792,7 +792,6 @@ fn init_runner_logging(session_id: &str) -> Result<()> {
         log_cfg.show_spans,
         None,
         true,
-        false,
     );
     if let Some(c) = init.controller {
         crate::logging::install_controller(c);

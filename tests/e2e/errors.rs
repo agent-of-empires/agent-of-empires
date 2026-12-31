@@ -37,21 +37,38 @@ fn test_fatal_error_reaches_stderr_and_the_debug_log() {
 #[test]
 #[parallel]
 fn a_one_shot_command_logs_its_failure_but_not_its_start() {
+    const DEBUG_START_LINES: [&str; 2] = ["Current schema version", "config resolves"];
     let mut h = TuiTestHarness::new("cli_quiet_start");
     h.append_config("[logging]\ndefault_level = \"trace\"\n");
-    let debug_log = crate::harness::app_dir_in(h.home_path()).join("debug.log");
-    let log = || std::fs::read_to_string(&debug_log).unwrap_or_default();
+    let app_dir = crate::harness::app_dir_in(h.home_path());
+    let log = || std::fs::read_to_string(app_dir.join("debug.log")).unwrap_or_default();
+    let fail = |h: &TuiTestHarness| {
+        h.run_cli_err(&["--no-autostart", "remove", "nonexistent-session-id-12345"]);
+        log()
+    };
 
-    let output = h.run_cli(&["--no-autostart", "remove", "nonexistent-session-id-12345"]);
-    assert!(!output.status.success(), "a fatal error must exit non-zero");
-    let contents = log();
-    assert!(contents.contains("fatal:"), "{contents}");
-    for line in ["aoe started", "Current schema version", "config resolves"] {
-        assert!(!contents.contains(line), "{line:?} in:\n{contents}");
+    let quiet = fail(&h);
+    assert!(quiet.contains("fatal:"), "{quiet}");
+    for line in DEBUG_START_LINES {
+        assert!(!quiet.contains(line), "{line:?} in:\n{quiet}");
     }
+
+    h.set_env("AOE_LOG_LEVEL", "debug");
+    let asked = fail(&h);
+    for line in DEBUG_START_LINES {
+        assert!(asked.contains(line), "no {line:?} in:\n{asked}");
+    }
+    assert!(!asked.contains("aoe started"), "{asked}");
 
     h.stop_daemon_on_drop();
     h.start_daemon();
+    let pid = std::fs::read_to_string(app_dir.join("serve.pid")).expect("read serve.pid");
+    let started = format!("pid={}", pid.trim());
     let contents = log();
-    assert!(contents.contains("aoe started"), "{contents}");
+    assert!(
+        contents
+            .lines()
+            .any(|line| line.contains("aoe started") && line.ends_with(&started)),
+        "no start line for {started} in:\n{contents}"
+    );
 }

@@ -594,7 +594,7 @@ fn run_migrations_inner(
             );
         }
     }
-    debug!(target: "migrations.version", "Current schema version: {}", current);
+    debug!(target: "aoe_core::migrations::version", "Current schema version: {}", current);
     if current < CURRENT_VERSION {
         let pending: Vec<&Migration> = MIGRATIONS
             .iter()

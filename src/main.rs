@@ -178,10 +178,13 @@ async fn run_cli(mut cli: Cli, read_source: cli::runtime_read::ReadRequestSource
             && agent_of_empires::session::app_dir_exists());
 
     let (init, log_path_for_msg) = if init_sink {
-        let filter = env_filter
+        let mut filter = env_filter
             .clone()
             .or_else(logging::load_persisted_filter)
             .unwrap_or_else(logging::serve_default_filter);
+        if is_one_shot && env_filter.is_none() {
+            filter.push_str(logging::HIDE_START_LINES);
+        }
 
         match agent_of_empires::session::get_app_dir() {
             Ok(app_dir) => {
@@ -215,7 +218,6 @@ async fn run_cli(mut cli: Cli, read_source: cli::runtime_read::ReadRequestSource
                     log_cfg.show_spans,
                     session_tee,
                     ctx != ProcessContext::OneShotCli,
-                    is_one_shot && env_filter.is_none(),
                 );
                 if res.controller.is_some() && !is_one_shot {
                     logging::log_started();
