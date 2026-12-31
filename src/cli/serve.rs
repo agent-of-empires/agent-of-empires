@@ -3616,10 +3616,10 @@ async fn stop_daemon_locked(
 
 fn clear_stopped_daemon_state(pid: i32) -> Result<()> {
     clear_serve_state(pid).map(|_| ()).map_err(|error| {
-        tracing::warn!(target: "serve.shutdown", error = %format_args!("{error:#}"), "could not clear stopped daemon state");
         anyhow::anyhow!(
-            "The daemon stopped, but some state files remain. Run `aoe logs` for details. \
-             Fix access to the blocked path, then run `aoe serve --stop` again."
+            "The daemon stopped, but some state files remain. \
+             Fix the problem below, then run `aoe serve --stop` again.\n\
+             Cleanup details: {error:#}"
         )
     })
 }
@@ -5501,9 +5501,12 @@ mod tests {
             std::fs::create_dir(&blocked).unwrap();
 
             let error = clear_stopped_daemon_state(4242).unwrap_err().to_string();
-            assert!(error.starts_with("The daemon stopped"));
-            assert!(error.contains("`aoe serve --stop`"));
-            assert!(!error.contains(&blocked.display().to_string()));
+            let (guidance, detail) = error.split_once("\nCleanup details: ").unwrap();
+            assert!(guidance.starts_with("The daemon stopped"));
+            assert!(guidance.contains("`aoe serve --stop`"));
+            let path = blocked.display().to_string();
+            assert!(!guidance.contains(&path));
+            assert!(detail.contains(&path));
             assert_eq!(
                 std::fs::read_to_string(dir.join("serve.pid")).unwrap(),
                 "4242"

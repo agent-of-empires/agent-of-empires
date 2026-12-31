@@ -1,6 +1,6 @@
 //! `agent-of-empires uninstall` command implementation
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::Args;
 use std::fs;
 use std::io::{self, Write};
@@ -317,7 +317,15 @@ fn remove_tmux_config_block(path: &Path, content: &str) -> Result<Option<String>
     }
     new_content.truncate(new_content.trim_end().len());
     new_content.push('\n');
-    fs::write(path, new_content).with_context(|| format!("Could not update {}", path.display()))?;
+    if let Err(error) = fs::write(path, new_content) {
+        anyhow::bail!(
+            "The tmux configuration could not be updated. The original is saved at `{backup_path}`. \
+             To finish manually, make a copy of that backup, remove the Agent of Empires \
+             configuration block from the copy, and use it to replace `~/.tmux.conf`.\n\
+             Rewrite details: {}: {error}",
+            path.display()
+        );
+    }
     Ok(Some(backup_path))
 }
 
@@ -343,5 +351,25 @@ mod tests {
         assert!(guidance.contains("remove the Agent of Empires configuration block"));
         assert!(detail.contains(".tmux.conf.bak.aoe-uninstall"));
         assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+    }
+
+    #[test]
+    fn uninstall_keeps_backup_when_tmux_config_cannot_be_rewritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(".tmux.conf");
+        let backup = tmp.path().join(".tmux.conf.bak.aoe-uninstall");
+        let original = "# agent-of-empires configuration\nset -g mouse on\n\
+                        # End agent-of-empires configuration\n";
+        // A directory forces the rewrite to fail even when the test runs as root.
+        fs::create_dir(&path).unwrap();
+
+        let error = remove_tmux_config_block(&path, original).unwrap_err();
+
+        let message = error.to_string();
+        let (guidance, detail) = message.split_once("\nRewrite details: ").unwrap();
+        assert!(guidance.contains(&backup.display().to_string()));
+        assert!(guidance.contains("use it to replace `~/.tmux.conf`"));
+        assert!(detail.contains(&path.display().to_string()));
+        assert_eq!(fs::read(backup).unwrap(), original.as_bytes());
     }
 }
