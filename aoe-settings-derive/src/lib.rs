@@ -52,6 +52,20 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             continue;
         }
         let widget = build_widget(field, &attrs)?;
+        let widget = if attrs.widget.as_deref() == Some("select") {
+            quote!({
+                let widget = #widget;
+                #[cfg(test)]
+                crate::session::config::settings_schema::assert_select_options(
+                    &defaults.#field_ident,
+                    &widget,
+                    concat!(#section_name, ".", #field_name),
+                );
+                widget
+            })
+        } else {
+            widget
+        };
         let web = build_web(field, &attrs)?;
         let repo = build_repo_policy(field, &attrs, &section.repo_default)?;
         let validation = build_validation(field, &attrs)?;

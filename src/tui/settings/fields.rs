@@ -1415,6 +1415,8 @@ mod tests {
             if desc.web_only {
                 assert!(matches!(row.value, FieldValue::ReadOnly(_)), "{path}");
             }
+            row.validate()
+                .unwrap_or_else(|error| panic!("{path} default fails TUI validation: {error}"));
             // Bespoke and host-resolved widgets have their own value contracts.
             if matches!(
                 desc.widget,

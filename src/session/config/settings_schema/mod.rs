@@ -232,6 +232,84 @@ pub struct SelectOption {
     pub description: Option<String>,
 }
 
+#[cfg(test)]
+struct EnumVariantsProbe<'a> {
+    variants: &'a mut Option<&'static [&'static str]>,
+}
+
+#[cfg(test)]
+impl<'de> serde::Deserializer<'de> for EnumVariantsProbe<'_> {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+        Err(serde::de::Error::custom("enum variants probe"))
+    }
+
+    fn deserialize_enum<V: serde::de::Visitor<'de>>(
+        self,
+        _: &'static str,
+        variants: &'static [&'static str],
+        _: V,
+    ) -> Result<V::Value, Self::Error> {
+        *self.variants = Some(variants);
+        Err(serde::de::Error::custom("enum variants probe"))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct
+        map struct identifier ignored_any
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn assert_select_options<T: serde::de::DeserializeOwned>(
+    _: &T,
+    widget: &WidgetKind,
+    path: &str,
+) {
+    use crate::session::config::FunnelPort;
+    use std::any::type_name;
+
+    let WidgetKind::Select { options } = widget else {
+        panic!("{path} is not a Select widget");
+    };
+    let mut variants = None;
+    // The probe captures the enum domain before intentionally refusing a value.
+    let _ = T::deserialize(EnumVariantsProbe {
+        variants: &mut variants,
+    });
+    let mut expected: Vec<String> = if let Some(variants) = variants {
+        variants.iter().map(|value| (*value).to_string()).collect()
+    } else if type_name::<T>() == type_name::<String>() && path == "logging.default_level" {
+        // Logging accepts arbitrary strings; its Select offers common levels, not a closed domain.
+        return;
+    } else if type_name::<T>() == type_name::<FunnelPort>() {
+        // FunnelPort's custom Deserialize uses deserialize_any instead of deserialize_enum.
+        FunnelPort::ALL
+            .into_iter()
+            .map(
+                |port| match serde_json::to_value(port).expect("serialize Funnel port") {
+                    serde_json::Value::String(value) => value,
+                    _ => panic!("{path} Funnel port must serialize as a string"),
+                },
+            )
+            .collect()
+    } else {
+        panic!(
+            "{path}: Select type {} needs an explicit domain check",
+            type_name::<T>()
+        );
+    };
+    let mut declared: Vec<_> = options.iter().map(|option| option.value.as_str()).collect();
+    declared.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(
+        declared, expected,
+        "{path}: declared Select options differ from the backing type's domain"
+    );
+}
+
 impl SelectOption {
     pub fn new(value: &str, label: &str) -> Self {
         Self {
@@ -382,5 +460,38 @@ impl FieldDescriptor {
     /// `section.field`, the stable id in the web payload.
     pub fn path(&self) -> String {
         format!("{}.{}", self.section, self.field)
+    }
+}
+
+#[cfg(test)]
+mod select_domain_tests {
+    use super::*;
+
+    #[test]
+    fn select_options_require_the_complete_serde_domain() {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Choice {
+            Default,
+            Other,
+        }
+
+        for (values, accepted) in [
+            (&["default", "other"][..], true),
+            (&["default"][..], false),
+            (&["other"][..], false),
+            (&["default", "other", "invalid"][..], false),
+        ] {
+            let widget = WidgetKind::Select {
+                options: values
+                    .iter()
+                    .map(|value| SelectOption::new(value, value))
+                    .collect(),
+            };
+            let result = std::panic::catch_unwind(|| {
+                assert_select_options(&Choice::Default, &widget, "test.choice");
+            });
+            assert_eq!(result.is_ok(), accepted, "declared options: {values:?}");
+        }
     }
 }
