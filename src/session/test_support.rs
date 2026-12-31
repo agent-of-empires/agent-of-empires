@@ -676,8 +676,7 @@ pub fn launch_owed_handoff(
 /// Installs an approved API 21 declaration that takes OMP's listing the way a
 /// plugin release supersedes the bundled fallback. Bind an isolated app
 /// directory and `crate::plugin::ReloadRegistryOnDrop` around the caller.
-#[cfg(test)]
-pub(crate) fn install_omp_takeover(command: &str) {
+pub fn install_omp_takeover(command: &str) {
     let manifest = format!(
         r#"
 id = "aoe.omp-cutover"

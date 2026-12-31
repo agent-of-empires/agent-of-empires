@@ -561,14 +561,9 @@ fn custom_value_from_json(id: &str, current: &Value) -> FieldValue {
             FieldValue::Select { selected, options }
         }
         "default-tool" => {
-            let mut agents: Vec<_> = crate::agents::listed_agents().collect();
+            // Takeover changes the provider, not the native identity a user can choose.
+            let agents: Vec<_> = crate::agents::native_agents().collect();
             let name = current.as_str();
-            // A taken-over native identity stays selectable so the stored default survives.
-            if let Some(native) = name.and_then(crate::agents::native_definition) {
-                if !agents.iter().any(|agent| agent.name == native.name) {
-                    agents.push(native);
-                }
-            }
             let mut options = vec!["Auto (first available)".to_string()];
             options.extend(agents.iter().map(|agent| agent.display_name.to_string()));
             let selected = agents
@@ -1624,28 +1619,45 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn default_tool_keeps_a_taken_over_agent_selected() {
+    fn default_tool_can_select_taken_over_native_identities() {
         let dir = tempfile::tempdir().unwrap();
         // Declared first so it reloads after the app directory is restored.
         let _reload = crate::plugin::ReloadRegistryOnDrop;
         let _app = crate::session::test_support::isolate_app_dir_at(dir.path());
+        let rendered_before_takeover = ["claude", "omp"]
+            .map(|tool| (tool, custom_value_from_json("default-tool", &json!(tool))));
         crate::session::test_support::install_agent_plugin(
             "aoe.claude",
             "id = \"aoe.claude\"\nname = \"Claude\"\nversion = \"2.0.0\"\n\
              api_version = 28\n[[agent_integrations]]\ntool = \"claude\"\n\
              command = \"claude-next\"\n[agent_integrations.launch]\noneshot_flag = \"-p\"\n",
         );
-        assert!(crate::agents::get_agent("claude").is_none());
+        crate::session::test_support::install_omp_takeover("omp-next");
+        for (tool, value) in rendered_before_takeover {
+            assert!(crate::agents::get_agent(tool).is_none());
+            assert_eq!(custom_value_to_json("default-tool", &value), json!(tool));
+        }
 
-        let value = custom_value_from_json("default-tool", &json!("claude"));
-        let FieldValue::Select { selected, options } = &value else {
-            panic!("default tool should be a Select");
-        };
-        assert_ne!(*selected, 0, "{options:?}");
-        assert_eq!(
-            custom_value_to_json("default-tool", &value),
-            json!("claude")
-        );
+        for current in [Value::Null, json!("codex"), json!("claude"), json!("omp")] {
+            let value = custom_value_from_json("default-tool", &current);
+            assert_eq!(custom_value_to_json("default-tool", &value), current);
+            let FieldValue::Select { options, .. } = &value else {
+                panic!("default tool should be a Select");
+            };
+            for tool in ["claude", "omp"] {
+                let native = crate::agents::native_definition(tool).unwrap();
+                let selected = options
+                    .iter()
+                    .position(|label| label == native.display_name)
+                    .unwrap_or_else(|| panic!("{tool} missing from {options:?}"));
+                let mut picked = value.clone();
+                let FieldValue::Select { selected: pick, .. } = &mut picked else {
+                    unreachable!();
+                };
+                *pick = selected;
+                assert_eq!(custom_value_to_json("default-tool", &picked), json!(tool));
+            }
+        }
     }
 
     #[test]

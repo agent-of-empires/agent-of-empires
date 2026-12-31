@@ -3306,6 +3306,86 @@ fn plugin_cache_key(agent: crate::plugin::agent_integration::PluginAgent<'_>) ->
     )
 }
 
+/// Apply the same nonblank command override that launch uses, without executing
+/// the wrapper. Keep the effective command in the normal plugin cache key.
+fn effective_plugin_agents<'a>(
+    mut agents: Vec<crate::plugin::agent_integration::PluginAgent<'a>>,
+    session: Option<&'a crate::session::config::SessionConfig>,
+) -> Vec<crate::plugin::agent_integration::PluginAgent<'a>> {
+    if let Some(session) = session {
+        agents.retain(|agent| {
+            !session
+                .custom_agents
+                .get(agent.tool)
+                .is_some_and(|command| !command.trim().is_empty())
+        });
+        for agent in &mut agents {
+            if let Some(command) = session
+                .agent_command_override
+                .get(agent.tool)
+                .filter(|command| !command.trim().is_empty())
+            {
+                agent.command = command;
+            }
+        }
+    }
+    agents
+}
+
+/// The UI must not start a shell when changing profiles. The background scan
+/// warms every effective profile command so its login-shell hits are available
+/// to subsequent snapshots, including profiles that override the same tool.
+fn warm_profile_plugin_availability(
+    session: Option<&crate::session::config::SessionConfig>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+    force: bool,
+) {
+    let registry = crate::plugin::registry();
+    let declared = crate::plugin::agent_integration::catalog(
+        &registry,
+        crate::agents::builtin_tool_names(),
+        [],
+    );
+    if declared.is_empty() {
+        return;
+    }
+    let profiles: Vec<_> = crate::session::list_profiles()
+        .unwrap_or_default()
+        .iter()
+        .map(|profile| {
+            crate::session::config::profile_config::resolve_config_or_warn(profile).session
+        })
+        .collect();
+    let mut agents = Vec::new();
+    for profile in &profiles {
+        agents.extend(effective_plugin_agents(declared.clone(), Some(profile)));
+    }
+    agents.extend(effective_plugin_agents(declared, session));
+    let mut keys = HashSet::new();
+    agents.retain(|agent| keys.insert(plugin_cache_key(*agent)));
+    plugin_agents_available(&agents, true, cancel, force);
+}
+
+/// Cached login-shell hits plus local PATH checks, with no executable or shell
+/// invocation. Expired positive answers stay visible until the next Recheck.
+fn plugin_availability_snapshot(
+    agents: &[crate::plugin::agent_integration::PluginAgent<'_>],
+) -> HashSet<String> {
+    let cache = AGENT_AVAILABILITY.read().ok();
+    let cached = cache.as_ref().and_then(|cache| cache.as_ref());
+    agents
+        .iter()
+        .filter(
+            |agent| match cached.and_then(|cache| cache.get(&plugin_cache_key(**agent))) {
+                Some((true, _)) => true,
+                Some((false, at)) if at.elapsed() < AGENT_AVAILABILITY_TTL => false,
+                _ => plugin_command_on_path(agent.command),
+            },
+        )
+        .map(|agent| agent.tool.to_string())
+        .collect()
+}
+
 fn shell_basename(shell: &str) -> &str {
     std::path::Path::new(shell)
         .file_name()
@@ -3831,6 +3911,7 @@ pub fn agent_availability_snapshot(agents: &[&crate::agents::AgentDef<'_>]) -> H
 pub struct AvailableTools {
     available: Vec<String>,
     global_custom: Vec<String>,
+    plugin_available: Vec<String>,
 }
 
 impl AvailableTools {
@@ -3844,7 +3925,6 @@ impl AvailableTools {
             agent_availability_snapshot(&refs),
             false,
             None,
-            false,
             session.as_ref(),
         )
     }
@@ -3855,14 +3935,15 @@ impl AvailableTools {
         let session = crate::session::config::Config::load()
             .ok()
             .map(load_session);
-        Self::from_detected(found, true, None, false, session.as_ref())
+        warm_profile_plugin_availability(session.as_ref(), None, false);
+        Self::from_detected(found, true, None, session.as_ref())
     }
 
     pub fn detect_with_custom_agents(session: &crate::session::config::SessionConfig) -> Self {
         session.warn_custom_agent_issues();
         let refs: Vec<_> = crate::agents::listed_agents().collect();
         let found = probe_agents_available(&refs);
-        Self::from_detected(found, true, None, false, Some(session))
+        Self::from_detected(found, true, None, Some(session))
     }
 
     pub fn detect_cancellable(cancel: &tokio_util::sync::CancellationToken, force: bool) -> Self {
@@ -3871,25 +3952,34 @@ impl AvailableTools {
         let session = crate::session::config::Config::load()
             .ok()
             .map(load_session);
-        Self::from_detected(found, true, Some(cancel), force, session.as_ref())
+        warm_profile_plugin_availability(session.as_ref(), Some(cancel), force);
+        Self::from_detected(found, true, Some(cancel), session.as_ref())
     }
 
     fn from_detected(
         found: HashSet<String>,
         login_shell: bool,
         cancel: Option<&tokio_util::sync::CancellationToken>,
-        force: bool,
         session_config: Option<&crate::session::config::SessionConfig>,
     ) -> Self {
-        let mut available: Vec<String> = crate::agents::listed_agents()
+        let available = crate::agents::listed_agents()
             .filter(|agent| found.contains(agent.name))
             .map(|agent| agent.name.to_string())
             .collect();
+        Self::from_available(available, login_shell, cancel, session_config)
+    }
+
+    fn from_available(
+        mut available: Vec<String>,
+        login_shell: bool,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+        session_config: Option<&crate::session::config::SessionConfig>,
+    ) -> Self {
         let empty_custom_agents = std::collections::HashMap::new();
         let custom_agents = session_config
             .map(|config| &config.custom_agents)
             .unwrap_or(&empty_custom_agents);
-        let mut global_custom = unlisted_custom_names(custom_agents, &available);
+        let global_custom = unlisted_custom_names(custom_agents, &available);
         available.extend(global_custom.iter().cloned());
 
         let registry = crate::plugin::registry();
@@ -3898,21 +3988,21 @@ impl AvailableTools {
             crate::agents::builtin_tool_names(),
             [],
         );
+        let plugin_agents = effective_plugin_agents(plugin_agents, session_config);
         let found_plugins = if login_shell {
-            plugin_agents_available(&plugin_agents, true, cancel, force)
+            plugin_agents_available(&plugin_agents, true, cancel, false)
         } else {
-            plugin_agents
-                .iter()
-                .filter(|agent| plugin_command_on_path(agent.command))
-                .map(|agent| agent.tool.to_string())
-                .collect()
+            plugin_availability_snapshot(&plugin_agents)
         };
+        let mut plugin_available = Vec::new();
         let slots: Vec<&str> = crate::agents::native_agents().map(|a| a.name).collect();
         let slot = |tool: &str| slots.iter().position(|name| *name == tool);
-        for agent in plugin_agents.iter().filter(|agent| {
-            found_plugins.contains(agent.tool)
-                && !global_custom.iter().any(|name| name == agent.tool)
-        }) {
+        for agent in &plugin_agents {
+            if !found_plugins.contains(agent.tool)
+                || available.iter().any(|name| name == agent.tool)
+            {
+                continue;
+            }
             // A takeover agent keeps the slot of the fallback it replaces.
             let at = slot(agent.tool).map_or(available.len(), |i| {
                 available
@@ -3921,11 +4011,12 @@ impl AvailableTools {
                     .count()
             });
             available.insert(at, agent.tool.to_string());
+            plugin_available.push(agent.tool.to_string());
         }
-        global_custom.retain(|name| !found_plugins.contains(name));
         Self {
             available,
             global_custom,
+            plugin_available,
         }
     }
 
@@ -3934,23 +4025,29 @@ impl AvailableTools {
     }
 
     pub fn for_session(&self, session: &crate::session::config::SessionConfig) -> Self {
-        let has_command = |name: &String| {
-            session
-                .custom_agents
-                .get(name)
-                .is_some_and(|command| !command.trim().is_empty())
-        };
-        let mut available: Vec<String> = self
+        let available = self
             .available
             .iter()
-            .filter(|name| !self.global_custom.contains(name) || has_command(name))
+            .filter(|name| {
+                !self.plugin_available.contains(name)
+                    && (!self.global_custom.contains(name)
+                        || session
+                            .custom_agents
+                            .get(*name)
+                            .is_some_and(|command| !command.trim().is_empty()))
+            })
             .cloned()
             .collect();
-        available.extend(unlisted_custom_names(&session.custom_agents, &available));
-        Self {
-            available,
-            global_custom: self.global_custom.clone(),
+        let mut tools = Self::from_available(available, false, None, Some(session));
+        for name in &self.global_custom {
+            if tools.available.contains(name)
+                && !tools.global_custom.contains(name)
+                && !tools.plugin_available.contains(name)
+            {
+                tools.global_custom.push(name.clone());
+            }
         }
+        tools
     }
 
     pub fn for_profile(&self, profile: &str) -> Self {
@@ -3977,6 +4074,7 @@ impl AvailableTools {
             tools.available.push(tool.to_string());
         }
         tools.global_custom.retain(|name| name != tool);
+        tools.plugin_available.retain(|name| name != tool);
         tools
     }
 
@@ -3985,6 +4083,7 @@ impl AvailableTools {
         Self {
             available: tools.iter().map(|s| s.to_string()).collect(),
             global_custom: Vec::new(),
+            plugin_available: Vec::new(),
         }
     }
 
@@ -4147,8 +4246,79 @@ pub(crate) mod tests {
         std::fs::write(&executable, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
         let found = HashSet::from(["codex".to_owned()]);
-        let cached = AvailableTools::from_detected(found, false, None, false, None);
+        let cached = AvailableTools::from_detected(found, false, None, None);
         assert_eq!(cached.available_list(), ["claude", "codex"]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn takeover_discovery_follows_each_profiles_command_override() {
+        if run_probe_test_in_subprocess() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let _env = probe_environment(home.path());
+        let memo = AgentAvailabilityGuard::capture();
+        memo.clear();
+        let _registry = crate::plugin::ReloadRegistryOnDrop;
+        crate::session::test_support::install_agent_plugin(
+            "aoe.takeover",
+            "id = \"aoe.takeover\"\nname = \"Takeover\"\nversion = \"1.0.0\"\napi_version = 28\n\
+             [[agent_integrations]]\ntool = \"claude\"\ncommand = \"missing-claude\"\n\
+             [agent_integrations.launch]\noneshot_flag = \"-p\"\n",
+        );
+        crate::session::test_support::install_omp_takeover("declared-omp");
+        let login_bin = home.path().join("login-bin");
+        std::fs::create_dir(&login_bin).unwrap();
+        let executed = home.path().join("executed");
+        let touch = format!("#!/bin/sh\n/bin/touch {}\n", executed.display());
+        // Only the `login-shell` on this PATH finds `login-wrapper`.
+        let login_shell = format!(
+            "#!/bin/sh\nexport PATH={}:$PATH\nexec /bin/sh -c \"$2\"\n",
+            login_bin.display()
+        );
+        for (path, script) in [
+            (home.path().join("bin/direct-wrapper"), &touch),
+            (home.path().join("bin/declared-omp"), &touch),
+            (login_bin.join("login-wrapper"), &touch),
+            (home.path().join("bin/login-shell"), &login_shell),
+        ] {
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for (profile, command) in [
+            ("alpha", "TOKEN=x direct-wrapper --flag"),
+            ("beta", "missing-wrapper"),
+            ("gamma", "login-wrapper"),
+            ("blank", " "),
+        ] {
+            let dir = crate::session::get_profile_dir(profile).unwrap();
+            let config = format!(
+                "[session.agent_command_override]\nclaude = \"{command}\"\nomp = \"{command}\"\n"
+            );
+            std::fs::write(dir.join("config.toml"), config).unwrap();
+        }
+        // Whether `claude` and `omp` are listed.
+        let listed = |tools: &AvailableTools| {
+            ["claude", "omp"].map(|tool| tools.available_list().iter().any(|name| name == tool))
+        };
+        let startup = AvailableTools::detect_on_path();
+        assert_eq!(listed(&startup), [false, true]);
+        assert_eq!(listed(&startup.for_profile("alpha")), [true, true]);
+        assert_eq!(listed(&startup.for_profile("beta")), [false, false]);
+        assert_eq!(listed(&startup.for_profile("gamma")), [false, false]);
+        let back = startup.for_profile("alpha").for_profile("blank");
+        assert_eq!(listed(&back), [false, true]);
+        let refreshed =
+            AvailableTools::detect_cancellable(&tokio_util::sync::CancellationToken::new(), true);
+        assert_eq!(listed(&refreshed.for_profile("gamma")), [true, true]);
+        assert_eq!(listed(&refreshed.for_profile("beta")), [false, false]);
+        let alpha = crate::session::config::profile_config::resolve_config("alpha").unwrap();
+        let api = AvailableTools::detect_with_custom_agents(&alpha.session);
+        assert_eq!(listed(&api), [true, true]);
+        assert!(!executed.exists(), "discovery must not run a wrapper");
     }
 
     #[test]
@@ -4757,7 +4927,7 @@ pub(crate) mod tests {
             .collect(),
             ..Default::default()
         };
-        let cached = AvailableTools::from_detected(found, false, None, false, Some(&global))
+        let cached = AvailableTools::from_detected(found, false, None, Some(&global))
             .with_tool("plugin-agent");
         assert_eq!(
             cached.available_list(),
@@ -4861,7 +5031,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let cached =
-            AvailableTools::from_detected(HashSet::new(), false, None, false, Some(&custom("cmd")));
+            AvailableTools::from_detected(HashSet::new(), false, None, Some(&custom("cmd")));
         let blanked = custom("");
         assert!(!cached.for_session(&blanked).any_available());
         assert_eq!(
@@ -4902,7 +5072,6 @@ pub(crate) mod tests {
                 HashSet::new(),
                 false,
                 None,
-                false,
                 Some(&session("wrapper")),
             );
             assert_eq!(
