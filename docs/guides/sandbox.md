@@ -4,7 +4,11 @@ A sandboxed session runs its agent in a private container with the project mount
 
 Docker is the default. Podman and Apple Container are alternatives.
 
-Structured view reaches the runtime the way the Daemon does: from the Daemon's directory, with its runtime routing and client credentials. Sandbox, Session and provider environment values apply only inside the container, even when named `DOCKER_HOST` or `DOCKER_CUSTOM_HEADERS`; they cannot select a different engine for creation, probes, endpoint pinning or exec. Set runtime routing on the Daemon to use another engine. Separately, local Podman copies the Daemon's proxy variables into each container it creates unless `containers.conf` sets `http_proxy = false`. `docker exec` does not send its stream through `HTTP_PROXY`, so a Docker engine reachable only through a proxy cannot run a Session.
+Structured view reaches the runtime the way the Daemon does: from the Daemon's directory, with its runtime routing and client credentials. Sandbox, Session and provider values under runtime-owned names such as `DOCKER_HOST` and `DOCKER_CUSTOM_HEADERS` cannot select another engine for creation, probes, endpoint pinning or exec. Set runtime routing on the Daemon to use another engine. This isolates runtime routing, not all host visibility: eligible values passed by name with `-e KEY` are also visible in the host runner, runtime client and any trusted ACP proxy. Trusted sandbox values can also reach host `before_start` hooks; see [Environment Variables](#environment-variables).
+
+If the Daemon's launch directory has been removed, the sandbox runtime client and any ACP proxy start from `/`, never the Session's project directory. Relative runtime socket and configuration paths then resolve from `/` and can fail. Use absolute runtime paths or restart the Daemon from a stable directory.
+
+Separately, local Podman copies the Daemon's proxy variables into each container it creates unless `containers.conf` sets `http_proxy = false`. `docker exec` does not send its stream through `HTTP_PROXY`, so a Docker engine reachable only through a proxy cannot run a Session.
 
 ## Creating one
 
@@ -146,7 +150,9 @@ or confirmed absent. A failed container removal retains them for retry.
 
 ## Environment Variables
 
-Each `environment` entry is a bare `KEY` (pass the host value through) or `KEY=VALUE`. A value starting with `$` reads a host variable (`$$` escapes a literal `$`), so secrets can live in your shell profile rather than in `config.toml`; an unset variable is skipped. Keys must match `[A-Za-z_][A-Za-z0-9_]*`; anything else is dropped with a warning. A `KEY=VALUE` literal reaches only the container, through an env-file, so it cannot contain a newline. In structured view, inherited values and provider credentials go through this env-file too. A value with a line break is passed as `-e KEY` instead, unless it is a `KEY=VALUE` literal. The launch is refused, naming the variable and never its value, for a literal with a line break, for any value with a NUL, and for a multiline value under a name the runtime client or AoE reads itself, such as `DOCKER_HOST`, `CONTAINER_HOST`, `HTTP_PROXY`, `PATH` or `LD_*`.
+Each `environment` entry is a bare `KEY` (pass the host value through) or `KEY=VALUE`. A value starting with `$` reads a host variable (`$$` escapes a literal `$`), so secrets can live in your shell profile rather than in `config.toml`; an unset variable is skipped. Keys must match `[A-Za-z_][A-Za-z0-9_]*`; anything else is dropped with a warning.
+
+Configured literals use a protected env-file. Its encoded `KEY=VALUE` line, including the final newline, can be at most 64 KiB. In structured view, ordinary inherited values and provider credentials use this file too. An eligible inherited value containing a line break or exceeding that encoded limit uses `-e KEY` instead: argv holds only the name, while the host runner, runtime client and any trusted ACP proxy hold the value in their environment. It still cannot override a runtime-owned key. A literal or runtime-owned value that cannot fit the env-file, or any value with a NUL, refuses the launch with the variable's name and never its value.
 
 ```toml
 [sandbox]

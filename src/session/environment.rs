@@ -859,6 +859,18 @@ pub(crate) struct DockerExecEnv {
 pub(crate) const CONTAINER_EXEC_ENV_FD: u8 = 9;
 pub(crate) const CONTAINER_EXEC_ENV_PATH: &str = "/dev/fd/9";
 
+// The runtime's Go Scanner limit includes the terminating newline's buffer space.
+const CONTAINER_ENV_FILE_MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// Whether the UTF-8 bytes of `KEY=VALUE\n` fit the runtime's env-file line limit.
+/// Key and value validity are checked separately by the writer.
+pub(crate) fn container_env_file_entry_fits(key: &str, value: &str) -> bool {
+    key.len()
+        .checked_add(value.len())
+        .and_then(|len| len.checked_add(2))
+        .is_some_and(|len| len <= CONTAINER_ENV_FILE_MAX_LINE_BYTES)
+}
+
 pub(crate) fn container_env_file<'a>(
     environment: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> anyhow::Result<tempfile::NamedTempFile> {
@@ -878,9 +890,10 @@ pub(crate) fn container_env_file<'a>(
             "invalid container environment key {key:?}"
         );
         anyhow::ensure!(
-            !value
-                .bytes()
-                .any(|byte| matches!(byte, b'\0' | b'\n' | b'\r')),
+            container_env_file_entry_fits(key, value)
+                && !value
+                    .bytes()
+                    .any(|byte| matches!(byte, b'\0' | b'\n' | b'\r')),
             "container environment value for {key} cannot be represented in an env-file"
         );
         writeln!(file, "{key}={value}")?;
@@ -959,6 +972,47 @@ pub(crate) fn docker_exec_environment(
 mod tests {
     use super::*;
     use crate::session::test_support::EnvGuard;
+
+    #[test]
+    fn container_env_file_enforces_encoded_line_boundary() {
+        for key in ["FAKE", "FAKE_LONGER_KEY"] {
+            for line_bytes in [65_535, 65_536, 65_537] {
+                let mut value = "FAKE".repeat(line_bytes / 4);
+                value.truncate(line_bytes - key.len() - 2);
+                let result = container_env_file([(key, value.as_str())]);
+                if line_bytes <= 65_536 {
+                    let file = result.expect("boundary entry must fit");
+                    let contents = std::fs::read(file.path()).unwrap();
+                    assert_eq!(contents.len(), line_bytes);
+                    assert!(contents.starts_with(key.as_bytes()));
+                    assert_eq!(contents[key.len()], b'=');
+                    assert!(contents[key.len() + 1..line_bytes - 1] == *value.as_bytes());
+                    assert_eq!(contents[line_bytes - 1], b'\n');
+                } else {
+                    let error = result.expect_err("oversized entry must refuse").to_string();
+                    assert!(error.contains(key));
+                    assert!(!error.contains(&value));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn container_env_file_counts_utf8_bytes() {
+        let key = "FAKE_UTF";
+        let mut value = "é".repeat((65_536 - key.len() - 2) / 2);
+        let file = container_env_file([(key, value.as_str())]).unwrap();
+        let contents = std::fs::read(file.path()).unwrap();
+        assert_eq!(contents.len(), 65_536);
+        assert!(contents[key.len() + 1..contents.len() - 1] == *value.as_bytes());
+
+        value.push('F');
+        let error = container_env_file([(key, value.as_str())])
+            .expect_err("one extra UTF-8 byte must refuse")
+            .to_string();
+        assert!(error.contains(key));
+        assert!(!error.contains(&value));
+    }
 
     fn owned(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs

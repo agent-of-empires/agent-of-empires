@@ -140,7 +140,7 @@ pub(super) struct SandboxArgv {
     pub(super) docker_args: Vec<String>,
     pub(super) exec_prefix_len: usize,
     /// Set on whatever launches `docker_args`, which name these keys with `-e`: values with a
-    /// line break, which an env-file cannot hold.
+    /// line break or an encoded line exceeding the env-file limit.
     pub(super) client_env: Vec<(String, String)>,
     /// Attach to whatever launches `docker_args`, which name it as an env-file.
     pub(super) target_env: Option<crate::containers::container_interface::TargetEnvFile>,
@@ -156,6 +156,7 @@ pub(super) fn build_sandbox_docker_argv(
     container_workdir: &str,
 ) -> Result<SandboxArgv, AcpError> {
     use crate::containers::container_interface::{docker_env_args, EnvEntry, TargetEnvFile};
+    use crate::session::environment::container_env_file_entry_fits;
 
     let runtime = crate::containers::get_container_runtime();
     let docker_binary = runtime.base.binary.to_string();
@@ -249,7 +250,7 @@ pub(super) fn build_sandbox_docker_argv(
     env_entries.reverse();
     for entry in &mut env_entries {
         if let EnvEntry::Inherit { key, value } = entry {
-            if !value.contains(['\n', '\r'])
+            if (container_env_file_entry_fits(key, value) && !value.contains(['\n', '\r']))
                 || value.contains('\0')
                 || !may_set_on_runtime_client(key)
             {
@@ -842,6 +843,94 @@ mod tests {
         assert!(!argv.docker_args.iter().any(|a| a.contains("FAKE_BODY")));
         assert!(!env_file_contents(&argv).contains("FAKE_BODY"));
         assert_delivered_by_env_file(&argv, "FAKE_OVERRIDDEN", "operator");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn build_sandbox_docker_argv_forwards_oversized_inherited_values_by_name() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let info = sandbox("aoe-sandbox-fake-large", Some("/workspace/fake"));
+        let mut config = sandbox_config(home.path(), &info);
+        config.spec.env_allowlist = Some(Vec::new());
+        let key = "FAKE_LARGE";
+        for line_bytes in [65_535, 65_536, 65_537, 70 * 1024 + key.len() + 2] {
+            let mut value = "FAKE".repeat(line_bytes / 4);
+            value.truncate(line_bytes - key.len() - 2);
+            config.provider_env = vec![(key.into(), value.clone())];
+            let argv = build_sandbox_docker_argv(&config, &info, "/workspace/fake").unwrap();
+            let contents = env_file_contents(&argv);
+            if line_bytes <= 65_536 {
+                assert!(argv.client_env.is_empty());
+                assert!(!argv.docker_args.iter().any(|arg| arg == "-e"));
+                assert!(contents
+                    .lines()
+                    .any(|line| line.split_once('=') == Some((key, value.as_str()))));
+            } else {
+                assert!(argv.docker_args[..argv.exec_prefix_len]
+                    .windows(2)
+                    .any(|args| args == ["-e", key]));
+                assert_eq!(argv.client_env.len(), 1);
+                assert!(argv.client_env[0].0 == key && argv.client_env[0].1 == value);
+                assert!(!contents.contains(key));
+            }
+            assert!(!argv.docker_args.iter().any(|arg| arg.contains(&value)));
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn build_sandbox_docker_argv_refuses_oversized_protected_values_without_echoing_them() {
+        let home = crate::session::test_support::isolate_app_dir();
+        let large = "FAKE".repeat(70 * 1024 / 4);
+        for ambient_present in [false, true] {
+            let mut ambient =
+                crate::session::test_support::EnvGuard::unset(&["DOCKER_HOST", "DOCKER_CONTEXT"]);
+            if ambient_present {
+                ambient = ambient
+                    .and_set("DOCKER_HOST", "FAKE_AMBIENT")
+                    .and_set("DOCKER_CONTEXT", "FAKE_AMBIENT");
+            }
+            let _ambient = ambient;
+            for key in [
+                "DOCKER_HOST",
+                "DOCKER_CONTEXT",
+                crate::process::prime::AGENT_DIR_ENV,
+                crate::process::prime::RUNTIME_TEMP_DIR_ENV,
+                crate::process::runner::ACP_AGENT_ENV,
+                crate::process::systemd::INJECTED_VAR,
+                "LD_PRELOAD",
+                "FAKE_LITERAL",
+                "FAKE_MINTED",
+                "FAKE_NUL",
+                "INVALID-KEY",
+            ] {
+                let mut info = sandbox("aoe-sandbox-fake-large-refusal", Some("/workspace/fake"));
+                let value = if key == "FAKE_NUL" {
+                    "FAKE_SECRET\0FAKE_SUFFIX"
+                } else {
+                    large.as_str()
+                };
+                if key == "FAKE_LITERAL" {
+                    info.extra_env = Some(vec![format!("{key}={value}")]);
+                } else if key != "FAKE_MINTED" && key != "INVALID-KEY" {
+                    info.before_start_env = vec![(key.into(), value.into())];
+                }
+                let mut config = sandbox_config(home.path(), &info);
+                config.spec.env_allowlist = Some(Vec::new());
+                if key == "FAKE_MINTED" {
+                    config.mcp_credentials = vec![(key.into(), value.into())].into();
+                } else if key == "INVALID-KEY" {
+                    config.provider_env = vec![(key.into(), value.into())];
+                }
+                let error = match build_sandbox_docker_argv(&config, &info, "/workspace/fake") {
+                    Ok(_) => panic!("{key} must refuse the launch"),
+                    Err(error) => error.to_string(),
+                };
+                assert!(error.contains(key), "refusal must identify its key");
+                assert!(!error.contains(value));
+                assert!(!error.contains("FAKE_SECRET") && !error.contains("FAKE_SUFFIX"));
+            }
+        }
     }
 
     #[test]

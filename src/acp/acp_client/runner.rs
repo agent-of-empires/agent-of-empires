@@ -122,7 +122,7 @@ fn append_to_log(path: &std::path::Path) -> std::process::Stdio {
 }
 
 /// Host adapter overrides, with minted MCP credentials last. Sandboxed adapters
-/// receive every target-only override through the protected container env-file.
+/// use their separate target channels, never this host carrier.
 fn carrier_environment(config: &SpawnConfig, sandboxed: bool) -> Vec<(String, String)> {
     if sandboxed {
         return Vec::new();
@@ -149,7 +149,7 @@ fn carrier_environment(config: &SpawnConfig, sandboxed: bool) -> Vec<(String, St
 }
 
 /// Runtime transport always comes from the Daemon. Only the name-only `-e` fallback for
-/// multiline target values supplements the sandbox client's environment.
+/// target values the env-file cannot hold supplements the sandbox client's environment.
 fn prepare_runner_env(
     cmd: &mut std::process::Command,
     config: &SpawnConfig,
