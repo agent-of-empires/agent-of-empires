@@ -268,6 +268,7 @@ pub(crate) fn assert_select_options<T: serde::de::DeserializeOwned>(
     widget: &WidgetKind,
     path: &str,
 ) {
+    use crate::logging::LogLevel;
     use crate::session::config::FunnelPort;
     use std::any::type_name;
 
@@ -282,8 +283,17 @@ pub(crate) fn assert_select_options<T: serde::de::DeserializeOwned>(
     let mut expected: Vec<String> = if let Some(variants) = variants {
         variants.iter().map(|value| (*value).to_string()).collect()
     } else if type_name::<T>() == type_name::<String>() && path == "logging.default_level" {
-        // Logging accepts arbitrary strings; its Select offers common levels, not a closed domain.
-        return;
+        [
+            LogLevel::Trace,
+            LogLevel::Debug,
+            LogLevel::Info,
+            LogLevel::Warn,
+            LogLevel::Error,
+        ]
+        .map(LogLevel::as_str)
+        .into_iter()
+        .map(str::to_string)
+        .collect()
     } else if type_name::<T>() == type_name::<FunnelPort>() {
         // FunnelPort's custom Deserialize uses deserialize_any instead of deserialize_enum.
         FunnelPort::ALL
@@ -466,6 +476,18 @@ impl FieldDescriptor {
 #[cfg(test)]
 mod select_domain_tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "declared Select options differ from the backing type's domain")]
+    fn logging_select_rejects_a_missing_level() {
+        let widget = WidgetKind::Select {
+            options: ["debug", "info", "warn", "error"]
+                .into_iter()
+                .map(|value| SelectOption::new(value, value))
+                .collect(),
+        };
+        assert_select_options(&String::new(), &widget, "logging.default_level");
+    }
 
     #[test]
     fn select_options_require_the_complete_serde_domain() {

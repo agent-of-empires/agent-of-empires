@@ -6,7 +6,6 @@ use std::fs;
 use std::path::Path;
 
 #[cfg(test)]
-#[path = "../../src/plugin_docs_tests.rs"]
 mod plugin_docs_tests;
 
 #[cfg(test)]

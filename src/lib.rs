@@ -7,17 +7,6 @@ pub mod cli;
 pub mod server;
 pub mod tui;
 
-#[cfg(test)]
-mod plugin_docs_tests;
-
-#[cfg(test)]
-#[test]
-fn plugin_api_documented_manifests_are_valid_and_current() {
-    plugin_docs_tests::assert_plugin_api_docs(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/plugin-api.md"),
-    );
-}
-
 pub use aoe_core::{
     acp, agents, build_info, containers, daemon, events, file_watch, git, github, hooks, logging,
     mcp_oauth, migrations, plugin, process, runtime_work, session, sound, status_hooks, task_util,
