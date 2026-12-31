@@ -768,6 +768,15 @@ fn init_runner_logging(session_id: &str) -> Result<SizeRotatingWriter> {
     let _ = worker_log.write_all(startup.as_bytes());
     // The Daemon opened our stderr on this log before the lines above could rotate it.
     let _ = crate::process::move_stderr_file_to(&worker_log);
+    let default_hook = std::panic::take_hook();
+    let session = session_id.to_owned();
+    std::panic::set_hook(Box::new(move |info| {
+        // A later rotation leaves stderr on an old file again.
+        if let Ok(log) = worker_registry::open_log(&session) {
+            let _ = crate::process::move_stderr_file_to(&log);
+        }
+        default_hook(info);
+    }));
 
     let filter = crate::logging::LogConfig::from_env()
         .filter_string()
@@ -897,6 +906,33 @@ mod tests {
             );
         }
         assert!(!crate::logging::path_with_suffix(&path, ".3").exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_panic_after_a_later_rotation_reaches_the_active_log() {
+        const CHILD: &str = "AOE_TEST_RUNNER_PANIC_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            init_runner_logging("panics").unwrap();
+            let log = worker_registry::log_path_for("panics").unwrap();
+            std::fs::rename(&log, crate::logging::path_with_suffix(&log, ".1")).unwrap();
+            panic!("boom");
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        worker_registry::open_log("panics").unwrap();
+        let log = worker_registry::log_path_for("panics").unwrap();
+        let stderr = std::fs::File::options().append(true).open(&log).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg(std::thread::current().name().unwrap())
+            .env(CHILD, "1")
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        let active = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(active.contains("boom"), "active log: {active}");
     }
 
     #[tokio::test]
