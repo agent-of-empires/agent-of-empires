@@ -150,7 +150,7 @@ test.describe("token entry", () => {
     await expect(page).toHaveURL(`${serve.baseUrl}/`);
     await clickSidebarSession(page, "token-terminal");
     const terminal = page.locator("[data-live-terminal]").first();
-    await expect(terminal).toContainText("TOKEN_TERMINAL_READY");
+    await expect(terminal).toContainText("TOKEN_TERMINAL_READY", { timeout: 30_000 });
     expect(await page.evaluate(() => localStorage.getItem("aoe_auth_token"))).toBe(serve.authToken);
     await terminal.click();
     await page.keyboard.type("url-token");

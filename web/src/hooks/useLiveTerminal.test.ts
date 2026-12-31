@@ -258,7 +258,10 @@ describe("reconnect", () => {
     try {
       const { result } = mount(false);
       exhaustRetries();
+      act(() => vi.advanceTimersByTime(60_000));
       const exhausted = FakeWS.sockets.length;
+      expect(exhausted).toBe(MAX_RETRIES + 1);
+      expect(result.current.state).toMatchObject({ reconnecting: false, retryCount: MAX_RETRIES });
 
       act(wake);
       expect(FakeWS.sockets).toHaveLength(exhausted + 1);

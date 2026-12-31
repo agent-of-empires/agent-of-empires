@@ -374,17 +374,16 @@ describe("toolbar and send", () => {
     rerender(<Harness />);
     await waitFor(() => expect(textarea().value).toBe("hello world"));
 
+    // set-text restores the caret on the next frame, so hold that frame and move the caret away first.
+    const frames: FrameRequestCallback[] = [];
+    const raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation((frame) => frames.push(frame));
     entriesRef.current = [entry({ kind: "set-text", id: "op-3", text: "draft text" })];
     rerender(<Harness />);
-    await waitFor(() =>
-      expect([textarea().value, textarea().selectionStart, textarea().selectionEnd]).toEqual(["draft text", 10, 10]),
-    );
-    // set-text restores the caret on the next frame, after its controlled write.
-    await act(async () => {
-      const frame = Promise.withResolvers<void>();
-      requestAnimationFrame(() => frame.resolve());
-      await frame.promise;
-    });
+    await waitFor(() => expect(textarea().value).toBe("draft text"));
+    textarea().setSelectionRange(0, 0);
+    act(() => frames.splice(0).forEach((frame) => frame(0)));
+    raf.mockRestore();
+    expect([textarea().selectionStart, textarea().selectionEnd]).toEqual([10, 10]);
     textarea().setSelectionRange(0, 5);
     entriesRef.current = [entry({ kind: "replace-selection", id: "op-4", text: "new" })];
     rerender(<Harness />);

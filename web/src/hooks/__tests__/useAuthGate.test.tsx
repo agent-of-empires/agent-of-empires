@@ -58,6 +58,8 @@ it("a token accepted with login still required does not read settings; sign-out 
   await act(async () => result.current.handleTokenSuccess());
   expect(result.current.signedOut).toBe(true);
   expect(refresh).not.toHaveBeenCalled();
+  act(() => result.current.handleLoginSuccess());
+  expect(result.current.loginAuthenticated).toBe(true);
   const pending = Promise.withResolvers<void>();
   vi.mocked(logout).mockReturnValue(pending.promise);
   let signingOut!: Promise<void>;
@@ -70,6 +72,6 @@ it("a token accepted with login still required does not read settings; sign-out 
     await signingOut;
   });
   expect(clearAcpCache).toHaveBeenCalledOnce();
-  expect(clearErrors).toHaveBeenCalledTimes(2);
+  expect(clearErrors).toHaveBeenCalledTimes(3);
   expect(result.current.loginAuthenticated).toBe(false);
 });
