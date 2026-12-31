@@ -667,6 +667,12 @@ impl RetirementResources {
         }
     }
 
+    pub(super) fn publication_pending(&self) -> bool {
+        self.pending_publications
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
+    }
+
     /// Observe the drain's current item, not the next one it might receive.
     pub(super) async fn wait_for_pending_publication(&self) {
         let completed = self.publication_completed.notified();
