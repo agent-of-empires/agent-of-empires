@@ -2641,11 +2641,14 @@ mod tests {
         }
         // The last run started before the cutoff and finished after it.
         let cutoff = events.len() as i64 - 2;
-        super::super::prune_completed_pairs(&store.conn(), &store.schema, "s-1", cutoff);
+        let deleted =
+            super::super::prune_completed_pairs(&store.conn(), &store.schema, "s-1", cutoff)
+                .unwrap();
         assert_eq!(fold_log(&store).lifecycle_runs, live.lifecycle_runs);
-        assert!(
-            store.replay_from("s-1", 0).unwrap().len() < events.len(),
-            "the prune must delete rows"
+        assert!(deleted > 0, "the prune must delete rows");
+        assert_eq!(
+            store.replay_from("s-1", 0).unwrap().len() + deleted,
+            events.len()
         );
     }
 

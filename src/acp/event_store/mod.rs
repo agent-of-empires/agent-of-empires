@@ -27,6 +27,7 @@ pub use establishment::{EstablishmentSeal, ReplayCommit};
 #[cfg(test)]
 mod corpus;
 pub mod identity;
+mod prune;
 mod rate_limit;
 pub mod read_stats;
 mod replay;
@@ -52,6 +53,7 @@ use crate::events;
 pub use account_limits::{AccountState, WindowLimit};
 pub use attachments::AttachmentBlob;
 pub use checkpoint::{CheckpointHead, CheckpointWrite, StoredCheckpoint};
+pub use prune::{store_bytes, PrunePlan};
 pub(crate) use rate_limit::LEGACY_QUOTA_RESTART_STOP;
 pub use rate_limit::{RateLimitPark, ResetProvenance, LEGACY_REPLAY_SKIPPED_NOTICE};
 pub use replay::last_replay_gap_end;
@@ -135,6 +137,7 @@ const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "BackgroundAgentCompleted",
     "BackgroundTaskStarted",
     "BackgroundTaskFinished",
+    "MonitorTaskStarted",
     "WorkflowRunStarted",
     "WorkflowRunFinished",
     "WorkflowRunProgress",
@@ -1238,7 +1241,7 @@ fn prune_superseded_turn_starts(
     schema: &events::Schema,
     session_id: &str,
     cutoff: i64,
-) {
+) -> rusqlite::Result<usize> {
     let sql = format!(
         "DELETE FROM {t} WHERE session_id = ?1
            AND discriminant = 'TurnStarted'
@@ -1247,9 +1250,7 @@ fn prune_superseded_turn_starts(
              AND discriminant = 'TurnStarted')",
         t = schema.events_table()
     );
-    if let Err(e) = conn.execute(&sql, rusqlite::params![session_id, cutoff]) {
-        warn!(target: "acp.event_store", "prune superseded turn starts {session_id}: {e}");
-    }
+    conn.execute(&sql, rusqlite::params![session_id, cutoff])
 }
 
 /// The rows the fold needs to rebuild the finished runs it still lists in Recent:
@@ -1327,17 +1328,9 @@ fn prune_completed_pairs(
     schema: &events::Schema,
     session_id: &str,
     cutoff: i64,
-) {
+) -> Result<usize> {
     let events = schema.events_table();
-    let recent = match recent_run_rows(conn, schema, session_id)
-        .and_then(|rows| Ok(serde_json::to_string(&rows)?))
-    {
-        Ok(recent) => recent,
-        Err(e) => {
-            warn!(target: "acp.event_store", "prune completed work {session_id}: {e:#}");
-            return;
-        }
-    };
+    let recent = serde_json::to_string(&recent_run_rows(conn, schema, session_id)?)?;
     // Pinned progress goes once its run ended, before that end can be deleted, or
     // once another worker's start replaced it.
     let delete_progress = format!(
@@ -1362,13 +1355,12 @@ fn prune_completed_pairs(
                  AND json_extract(later.event_json, '$.WorkflowRunStarted.run_id') =
                      json_extract(progress.event_json, '$.WorkflowRunProgress.run_id')))"
     );
-    if let Err(e) = conn.execute(
-        &delete_progress,
-        rusqlite::params![session_id, cutoff, recent],
-    ) {
-        warn!(target: "acp.event_store", "prune run progress {session_id}: {e}");
-        return;
-    }
+    let mut deleted = conn
+        .execute(
+            &delete_progress,
+            rusqlite::params![session_id, cutoff, recent],
+        )
+        .context("prune run progress")?;
     // Another worker's start under the same run id supersedes this one, which would
     // otherwise read as open once that worker's pair is pruned.
     let delete_superseded = format!(
@@ -1385,13 +1377,12 @@ fn prune_completed_pairs(
                  AND json_extract(later.event_json, '$.WorkflowRunStarted.run_id') =
                      json_extract(started.event_json, '$.WorkflowRunStarted.run_id'))"
     );
-    if let Err(e) = conn.execute(
-        &delete_superseded,
-        rusqlite::params![session_id, cutoff, recent],
-    ) {
-        warn!(target: "acp.event_store", "prune superseded runs {session_id}: {e}");
-        return;
-    }
+    deleted += conn
+        .execute(
+            &delete_superseded,
+            rusqlite::params![session_id, cutoff, recent],
+        )
+        .context("prune superseded runs")?;
     for (start, start_id, end, end_id) in PAIRED_RETENTION_EVENTS {
         // Another worker's finish does not close a workflow run.
         let same_owner = if *start == "WorkflowRunStarted" {
@@ -1432,15 +1423,32 @@ fn prune_completed_pairs(
                          json_extract(started.event_json, '$.{start_id}'))"
         );
         for sql in [delete_started, delete_ended] {
-            if let Err(e) = conn.execute(&sql, rusqlite::params![session_id, cutoff, recent]) {
-                warn!(target: "acp.event_store", "prune completed work {session_id}: {e}");
-                return;
-            }
+            deleted += conn.execute(&sql, rusqlite::params![session_id, cutoff, recent])?;
         }
     }
-    if let Err(e) = prune_background_tasks(conn, schema, session_id, cutoff) {
-        warn!(target: "acp.event_store", "prune background tasks {session_id}: {e:#}");
+    deleted += conn
+        .execute(
+            &format!(
+                "DELETE FROM {events} AS started
+                 WHERE started.session_id = ?1 AND started.seq <= ?2
+                   AND started.discriminant = 'MonitorTaskStarted'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM {waits} AS wait
+                       WHERE wait.session_id = ?1
+                         AND wait.owner =
+                             json_extract(started.event_json, '$.MonitorTaskStarted.task_id'))",
+                waits = wakeups::WAITS_TABLE
+            ),
+            rusqlite::params![session_id, cutoff],
+        )
+        .context("prune ended monitors")?;
+    match prune_background_tasks(conn, schema, session_id, cutoff) {
+        Ok(tasks) => deleted += tasks,
+        Err(e) if e.is::<rusqlite::Error>() => return Err(e.context("prune background tasks")),
+        // A log that doesn't decode or fold keeps its task rows.
+        Err(e) => warn!(target: "acp.event_store", "prune background tasks {session_id}: {e:#}"),
     }
+    Ok(deleted)
 }
 
 /// Folds the task events up to `cutoff` with the live fold and prunes them:
@@ -1454,7 +1462,7 @@ fn prune_background_tasks(
     schema: &events::Schema,
     session_id: &str,
     cutoff: i64,
-) -> Result<()> {
+) -> Result<usize> {
     use super::state::{AcpState, BackgroundTaskStatus::Running};
 
     let events = schema.events_table();
@@ -1562,9 +1570,9 @@ fn prune_background_tasks(
             target: "acp.event_store",
             "kept the task log of {session_id} unpruned: the pruned log would not replay to the live state"
         );
-        return Ok(());
+        return Ok(0);
     }
-    conn.execute(
+    let deleted = conn.execute(
         &format!(
             "DELETE FROM {events}
              WHERE session_id = ?1 AND seq <= ?2 AND discriminant IN {task_events}
@@ -1581,7 +1589,7 @@ fn prune_background_tasks(
             serde_json::to_string(&full_ids)?
         ],
     )?;
-    Ok(())
+    Ok(deleted)
 }
 
 /// A `RateLimit`'s JSON with its stamps, see `record_rate_limit`.
@@ -2193,7 +2201,8 @@ mod tests {
                 &store.schema,
                 "s",
                 events::retention_cutoff(&conn, &store.schema, "s", 3).unwrap(),
-            );
+            )
+            .unwrap();
             let starts: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM acp_events WHERE session_id = 's'
@@ -2491,6 +2500,11 @@ mod tests {
             "TurnStarted" => Event::TurnStarted {
                 generation: 1,
                 ordinal: 1,
+            },
+            "MonitorTaskStarted" => Event::MonitorTaskStarted {
+                tool_call_id: "tc".into(),
+                task_id: "t".into(),
+                timeout_ms: None,
             },
             other => panic!("no factory for pinned discriminant {other}"),
         }
