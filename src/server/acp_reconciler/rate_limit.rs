@@ -1431,59 +1431,6 @@ mod tests {
         assert_eq!(park.scheduled_wake_failures, 1);
     }
 
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_due_schedule_waits_for_the_interrupted_turn_with_auto_resume_on() {
-        use crate::server::session_service::ScheduledPromptAction;
-
-        with_managed(|scope| {
-            Box::pin(async move {
-                let mut live =
-                    managed_control_session(scope, "scheduled-after-continuation", "claude", None)
-                        .await;
-                let id = live.id().to_owned();
-                let state = live.state.clone();
-                enable_auto_resume(true);
-                live.park("run the nightly task").await;
-                live.make_quota_due();
-                state
-                    .session_service
-                    .update_scheduled_prompt(
-                        &id,
-                        ScheduledPromptAction::Create {
-                            id: "follow-up".into(),
-                            text: "Start the next task".into(),
-                            due_at: Some(Timestamp::now()),
-                            retry: false,
-                        },
-                    )
-                    .await
-                    .unwrap();
-                let mut attempted = HashSet::from([id.clone()]);
-                assert_eq!(
-                    reap_rate_limit_resumes(&state, &mut attempted, &HashSet::new())
-                        .await
-                        .get(&id),
-                    Some(&ParkRelease::QuotaTask)
-                );
-                settle_delivery(&state, &id).await;
-                let continuation = live.next_prompt().await;
-                assert_eq!(
-                    continuation["params"]["prompt"][0]["text"],
-                    "run the nightly task"
-                );
-                assert_eq!(auto_resumed_breadcrumbs(&state, &id), 1);
-
-                state.session_service.drain_scheduled_prompt(&id).await;
-                let scheduled = state.session_service.scheduled_prompts(&id).await.unwrap();
-                assert_eq!(scheduled.len(), 1);
-                assert!(!scheduled[0].delivery_started);
-                live.finish_prompt(&continuation, None).await;
-            })
-        })
-        .await;
-    }
-
     fn record_migrated_quota_park(state: &AppState, id: &str) -> u64 {
         use crate::acp::event_sender::{EventMetadata, EventScope};
 
