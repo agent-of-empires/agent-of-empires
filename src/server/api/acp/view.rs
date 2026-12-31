@@ -2421,11 +2421,9 @@ fn drive_terminal_handoff(
                     }
                     intent.ensure_retirement_target(&id, &mut target)?;
                     let deadline = std::time::Duration::from_secs(5);
-                    // Continue and failed-resume recovery both retain native history. Check
-                    // the row too, for pending handoffs written before the intent recorded this.
+                    // Continue and failed-resume recovery both retain native history.
                     if handoff_outcome(intent.outcome) == TerminalConversation::Fresh
                         && !intent.preserve_native_history
-                        && !has_failed_terminal_target(&row)
                     {
                         state
                             .acp_supervisor

@@ -530,7 +530,8 @@ pub struct TerminalHandoffIntent {
     pub terminal: Option<ConversationState>,
     pub outcome: TerminalHandoffOutcome,
     /// Explicit Fresh abandoned a failed resume target without authorizing native deletion.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    // Historical purge journal upcasts and backup validation still decode frozen Instance snapshots.
+    #[serde(default)]
     pub preserve_native_history: bool,
     pub launch_required: bool,
     pub launch_started: bool,

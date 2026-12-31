@@ -1,0 +1,278 @@
+//! Freeze the failed-resume history decision before terminal handoff replay.
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use serde_json::Value;
+use std::io::Read;
+use std::path::Path;
+
+use crate::session::{ResumeIntent, TerminalHandoffIntent, TerminalHandoffOutcome};
+
+pub fn run() -> Result<()> {
+    run_in(&crate::session::get_app_dir()?)
+}
+
+fn run_in(app: &Path) -> Result<()> {
+    for path in super::sessions_file::session_files(app)? {
+        migrate_sessions(&path)?;
+    }
+    migrate_purge_snapshots(app)
+}
+
+fn migrate_sessions(path: &Path) -> Result<()> {
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let directory = path.parent().context("sessions file has no parent")?;
+    let _lock =
+        crate::session::acquire_storage_flock(directory, crate::session::STORAGE_LOCK_FILENAME)?;
+    let file = crate::session::ResolvedDataFile::open(path)?;
+    let Some((mut snapshot, _)) = file.open_read_snapshot()? else {
+        return Ok(());
+    };
+    let mut raw = Vec::new();
+    snapshot.read_to_end(&mut raw)?;
+    let Some(mut rows) = read_component::<Vec<Value>>(&raw, path) else {
+        return Ok(());
+    };
+    let mut changed = 0;
+    let mut handoffs = false;
+    for (index, row) in rows.iter_mut().enumerate() {
+        if let Some(recorded) = record_preservation(row).with_context(|| {
+            format!(
+                "invalid terminal handoff at session row {index} in {}",
+                path.display()
+            )
+        })? {
+            changed += recorded as usize;
+            handoffs = true;
+        }
+    }
+    if changed > 0 {
+        crate::session::backup_before_migration(path)?;
+        file.replace_preserving_permissions(&serde_json::to_vec_pretty(&rows)?)?;
+        tracing::info!(target: "migrations.v094", path = %path.display(), changed, "Recorded terminal handoff native history decisions");
+    }
+    if handoffs {
+        // Retry the directory sync even if a prior attempt already wrote the values.
+        file.sync_parent()?;
+    }
+    Ok(())
+}
+
+fn migrate_purge_snapshots(app: &Path) -> Result<()> {
+    let path = app.join(crate::session::purge_owners::FILE_NAME);
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let root = crate::session::AnchoredDir::open(app)?;
+    let file = root.bind_file(crate::session::purge_owners::FILE_NAME.as_ref())?;
+    let (lock, lock_path) = file.open_sidecar()?;
+    let _guard = crate::session::acquire_open_storage_flock(lock, &lock_path)?;
+    let raw = match file.read() {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            tracing::warn!(target: "migrations.v094", path = %path.display(), %error, "Preserved unreadable purge journal; repair it and run aoe migrate");
+            return Ok(());
+        }
+    };
+    let Some(mut journal) = read_component::<Value>(raw.as_bytes(), &path) else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        journal.get("version").and_then(Value::as_u64) == Some(3),
+        "unsupported pending purge journal version"
+    );
+    let owners = journal
+        .get_mut("owners")
+        .and_then(Value::as_array_mut)
+        .context("invalid pending purge journal owners")?;
+    let mut changed = 0;
+    let mut handoffs = false;
+    for (index, owner) in owners.iter_mut().enumerate() {
+        let Some(row) = owner
+            .get_mut("request")
+            .and_then(|request| request.get_mut("instance"))
+        else {
+            continue;
+        };
+        if let Some(recorded) = record_preservation(row)
+            .with_context(|| format!("invalid terminal handoff in purge journal owner {index}"))?
+        {
+            changed += recorded as usize;
+            handoffs = true;
+        }
+    }
+    if changed > 0 {
+        crate::session::backup_before_migration(&path)?;
+        file.replace(&serde_json::to_vec(&journal)?)?;
+        tracing::info!(target: "migrations.v094", path = %path.display(), changed, "Recorded terminal handoff native history decisions in purge snapshots");
+    }
+    if handoffs {
+        file.sync_parent()?;
+    }
+    Ok(())
+}
+
+fn read_component<T: serde::de::DeserializeOwned>(bytes: &[u8], path: &Path) -> Option<T> {
+    match serde_json::from_slice(bytes) {
+        Ok(component) => Some(component),
+        Err(error) => {
+            tracing::warn!(target: "migrations.v094", path = %path.display(), %error, "Preserved unreadable component; repair it and run aoe migrate");
+            None
+        }
+    }
+}
+
+/// None means no handoff; Some reports whether the existing handoff changed.
+fn record_preservation(row: &mut Value) -> Result<Option<bool>> {
+    let Some(handoff) = row.get("terminal_handoff").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let intent = TerminalHandoffIntent::deserialize(handoff)
+        .context("existing terminal handoff authority is malformed")?;
+    intent.validate_relationships()?;
+    if handoff.get("preserve_native_history").is_some() {
+        return Ok(Some(false));
+    }
+    let preserve = intent.outcome == TerminalHandoffOutcome::Fresh
+        && LegacyTargets::deserialize(&*row)?.matches_failed_target();
+    row["terminal_handoff"]["preserve_native_history"] = Value::Bool(preserve);
+    Ok(Some(true))
+}
+
+#[derive(Deserialize)]
+struct LegacyTargets<'a> {
+    #[serde(borrow)]
+    acp_session_id: Option<&'a str>,
+    #[serde(borrow)]
+    agent_session_id: Option<&'a str>,
+    #[serde(borrow)]
+    resume_probe_failed_sid: Option<&'a str>,
+    #[serde(default)]
+    resume_intent: ResumeIntent,
+}
+
+impl LegacyTargets<'_> {
+    fn matches_failed_target(&self) -> bool {
+        let target = match &self.resume_intent {
+            ResumeIntent::Cleared => None,
+            ResumeIntent::Use(sid) => Some(sid.as_str()),
+            ResumeIntent::Fork { from } => Some(from.as_str()),
+            ResumeIntent::Default => self.agent_session_id,
+        };
+        self.resume_probe_failed_sid
+            .is_some_and(|failed| self.acp_session_id == Some(failed) || target == Some(failed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::Instance;
+    use serde_json::json;
+    use std::fs;
+
+    fn old_row() -> Result<Value> {
+        let row = Instance::new("pending", "/tmp/repo");
+        let mut handoff = crate::session::test_support::launch_owed_handoff(&row);
+        handoff.stage = crate::session::TerminalHandoffStage::RetirementPending;
+        let mut value = serde_json::to_value(row)?;
+        let mut handoff = serde_json::to_value(handoff)?;
+        handoff
+            .as_object_mut()
+            .unwrap()
+            .remove("preserve_native_history");
+        handoff["unknown_capture"] = json!({"keep": 17});
+        value["terminal_handoff"] = handoff;
+        value["resume_probe_failed_sid"] = json!("failed");
+        Ok(value)
+    }
+
+    #[test]
+    fn legacy_pending_handoffs_freeze_the_failed_target_decision() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("sessions.json");
+        let mut acp = old_row()?;
+        acp["acp_session_id"] = json!("failed");
+        let mut default = old_row()?;
+        default["agent_session_id"] = json!("failed");
+        let mut selected = old_row()?;
+        selected["resume_intent"] = serde_json::to_value(ResumeIntent::Use("failed".into()))?;
+        let mut fork = old_row()?;
+        fork["resume_intent"] = serde_json::to_value(ResumeIntent::Fork {
+            from: "failed".into(),
+        })?;
+        let mut cleared = default.clone();
+        cleared["resume_intent"] = serde_json::to_value(ResumeIntent::Cleared)?;
+        let mut unrelated = default.clone();
+        unrelated["resume_intent"] = serde_json::to_value(ResumeIntent::Use("other".into()))?;
+        let mut continuing = acp.clone();
+        continuing["terminal_handoff"]["outcome"] = json!("continue");
+        let mut already_recorded = old_row()?;
+        already_recorded["terminal_handoff"]["preserve_native_history"] = json!(true);
+        let mut recorded_false = acp.clone();
+        recorded_false["terminal_handoff"]["preserve_native_history"] = json!(false);
+        let mut cases = [
+            (acp, true),
+            (default, true),
+            (selected, true),
+            (fork, true),
+            (cleared, false),
+            (unrelated, false),
+            (continuing, false),
+            (already_recorded, true),
+            (recorded_false, false),
+        ];
+        let mut rows = vec![serde_json::to_value(Instance::new("plain", "/tmp/repo"))?];
+        rows.extend(cases.iter().map(|(row, _)| row.clone()));
+        fs::write(&path, serde_json::to_vec(&rows)?)?;
+
+        run_in(root.path())?;
+
+        let committed = fs::read(&path)?;
+        let migrated: Vec<Value> = serde_json::from_slice(&committed)?;
+        assert_eq!(migrated[0], rows[0]);
+        for (index, (expected, preserve)) in cases.iter_mut().enumerate() {
+            expected["terminal_handoff"]["preserve_native_history"] = json!(preserve);
+            assert_eq!(&migrated[index + 1], &*expected);
+        }
+        run_in(root.path())?;
+        assert_eq!(fs::read(&path)?, committed);
+        assert_eq!(crate::session::migration_backups(&path)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_purge_snapshot_gets_the_same_decision() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join(crate::session::purge_owners::FILE_NAME);
+        let mut row = old_row()?;
+        row["acp_session_id"] = json!("failed");
+        let mut journal = json!({"version": 3, "owners": [{"request": {"instance": row}}]});
+        fs::write(&path, serde_json::to_vec(&journal)?)?;
+
+        run_in(root.path())?;
+
+        let handoff = &mut journal["owners"][0]["request"]["instance"]["terminal_handoff"];
+        handoff["preserve_native_history"] = json!(true);
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&path)?)?, journal);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_explicit_decision_does_not_rewrite_other_rows() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("sessions.json");
+        let mut malformed = old_row()?;
+        malformed["terminal_handoff"]["preserve_native_history"] = Value::Null;
+        let bytes = serde_json::to_vec(&[old_row()?, malformed])?;
+        fs::write(&path, &bytes)?;
+
+        assert!(run_in(root.path()).is_err());
+        assert_eq!(fs::read(&path)?, bytes);
+        assert!(crate::session::migration_backups(&path)?.is_empty());
+        Ok(())
+    }
+}
