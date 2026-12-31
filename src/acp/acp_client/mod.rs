@@ -195,6 +195,7 @@ pub struct CancelGrace {
     pub turn: u64,
     pub scope: Option<crate::acp::establishment::NativeRequestContext>,
     adopted_window: Option<crate::acp::protocol::AcpPromptWindowId>,
+    force_stopped: bool,
 }
 /// The neutral profile when a failed proxy left the adapter unmediated.
 fn launch_profile(agent_key: &str, degraded: bool) -> &'static agent_profiles::AgentProfile {

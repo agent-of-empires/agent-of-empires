@@ -10,6 +10,8 @@ use agent_client_protocol::v1::schema::{
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::Agent;
 use std::collections::VecDeque;
+#[cfg(any(test, debug_assertions))]
+use std::future::Future as _;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -717,14 +719,41 @@ impl Session {
                         if let Some(window) = grace.adopted_window {
                             sender.set_native_stop_window(window);
                         }
-                        let permit = sender.reserve().await
+                        let reservation = sender.reserve();
+                        tokio::pin!(reservation);
+                        #[cfg(any(test, debug_assertions))]
+                        let reservation = std::future::poll_fn(|cx| {
+                            let result = reservation.as_mut().poll(cx);
+                            if result.is_pending() {
+                                if let Some(entered) = shared.connection_state
+                                    .test_cancel_reservation_pending.lock().unwrap().take()
+                                {
+                                    let _ = entered.send(());
+                                }
+                            }
+                            result
+                        });
+                        let permit = reservation.await
                             .map_err(|_| acp_internal_error("agent connection unavailable".into()))?;
                         let authority = grace.scope.as_ref()
                             .map(NativeRequestContext::try_turn_continuation_guard)
                             .transpose();
                         let published = match authority {
                             Ok(_guard) => {
-                                shared.connection_state.admit(|| {
+                                #[cfg(any(test, debug_assertions))]
+                                {
+                                    let gate = shared.connection_state
+                                        .test_cancel_before_admission.lock().unwrap().take();
+                                    if let Some((entered, release)) = gate {
+                                        let _ = entered.send(());
+                                        // Model OS preemption in this synchronous guarded
+                                        // section without yielding the enclosing SDK poll.
+                                        std::thread::scope(|scope| {
+                                            let _ = scope.spawn(|| release.blocking_recv()).join();
+                                        });
+                                    }
+                                }
+                                let admitted = shared.connection_state.admit(|| {
                                     shared.terminal_claim.claim_and_publish(
                                         grace.turn,
                                         || shared.adopted_turn_active.load(Ordering::Acquire)
@@ -733,15 +762,43 @@ impl Session {
                                         || {
                                             shared.adopted_turn_active.store(false, Ordering::Release);
                                             permit.send(Event::Stopped {
-                                                reason: "agent_unresponsive".into(),
+                                                reason: if grace.force_stopped {
+                                                    "user_forced"
+                                                } else {
+                                                    "agent_unresponsive"
+                                                }.into(),
                                                 initiator: None,
                                             });
                                             shared.prompt_in_flight.store(false, Ordering::Release);
                                             shared.local_prompt_settled.notify_waiters();
                                         },
                                     )
-                                })
-                                .unwrap_or(false)
+                                });
+                                #[cfg(any(test, debug_assertions))]
+                                if matches!(&admitted, Err(AcpError::ConnectionUnavailable(_))) {
+                                    if let Some(refused) = shared.connection_state
+                                        .test_cancel_admission_refused.lock().unwrap().take()
+                                    {
+                                        let _ = refused.send(());
+                                    }
+                                }
+                                match admitted {
+                                    Ok(published) => published,
+                                    Err(AcpError::ConnectionUnavailable(_))
+                                        if grace.force_stopped
+                                            && shared.terminal_claim.current_turn() == grace.turn
+                                            && !shared.terminal_claim.claimed()
+                                            && shared.adopted_turn_active.load(Ordering::Acquire)
+                                            && shared.prompt_in_flight.load(Ordering::Acquire)
+                                            && shared.turns.current() == owner =>
+                                    {
+                                        // A submitted Force still owns this exact grace. A
+                                        // replacement control connection must retry it, not
+                                        // leave the same live runner ignoring Cancel forever.
+                                        return Err(acp_internal_error("agent connection unavailable".into()));
+                                    }
+                                    Err(_) => false,
+                                }
                             }
                             Err(error) if error.is::<crate::process::worker_registry::RegistryBusy>() => {
                                 drop(permit);
@@ -839,8 +896,17 @@ impl Session {
                     if shared.pre_assignment.is_handed_off(prompt.token) {
                         continue;
                     }
+                    let turn = shared.terminal_claim.current_turn();
+                    let force_stopped = shared
+                        .cancel_deadline
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|grace| grace.turn == turn && grace.force_stopped);
                     if shared.adopted_turn_active.load(Ordering::Acquire)
-                        && (!shared.carried_prompts.is_empty() || !self.pending_prompts.is_empty())
+                        && (force_stopped
+                            || !shared.carried_prompts.is_empty()
+                            || !self.pending_prompts.is_empty())
                     {
                         prompt.token = 0;
                         if let Err(deferred) = shared.carried_prompts.try_extend(vec![prompt]) {
@@ -975,8 +1041,46 @@ impl Session {
                         let _ = respond_to.send(Err(control_write_failed(&error)));
                         continue;
                     }
+                    let adopted = shared.adopted_turn_active.load(Ordering::Acquire)
+                        && shared.prompt_in_flight.load(Ordering::Acquire);
+                    let turn = shared.terminal_claim.current_turn();
+                    let adopted_stop = if adopted {
+                        match self.adopted_stop_scope(&scope, turn) {
+                            Ok(stop) => stop,
+                            Err(error) => {
+                                let _ = respond_to.send(Err(control_write_failed(&error)));
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     if let Err(error) = self.send_cancel(scope.clone()).await {
                         let _ = respond_to.send(Err(control_write_failed(&error)));
+                        continue;
+                    }
+                    if adopted {
+                        let (scope, adopted_window) = adopted_stop
+                            .map_or((None, None), |(context, window)| {
+                                (Some(context), Some(window))
+                            });
+                        // Force stop uses the same exact-turn publication and runner
+                        // retirement as an expired adopted Cancel, without its grace.
+                        shared.terminal_claim.with_current_epoch(turn, || {
+                            if shared.turns.current() == expect {
+                                *shared.cancel_deadline.lock().unwrap() =
+                                    Some(crate::acp::acp_client::CancelGrace {
+                                        deadline: tokio::time::Instant::now(),
+                                        turn,
+                                        scope,
+                                        adopted_window,
+                                        force_stopped: true,
+                                    });
+                            }
+                        });
+                        let _ = respond_to.send(Ok(ForceStopOutcome::Active));
+                        #[cfg(any(test, debug_assertions))]
+                        shared.wait_after_cancel_send().await;
                         continue;
                     }
                     self.stand_down_idle_completion(&scope);

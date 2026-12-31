@@ -997,6 +997,7 @@ impl Session {
                             turn: epoch,
                             scope: scope.clone(),
                             adopted_window,
+                            force_stopped: false,
                         });
                         Some((deadline, true))
                     }

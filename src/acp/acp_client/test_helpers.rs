@@ -288,6 +288,12 @@ impl super::AcpClient {
     }
 }
 
+impl super::SessionState {
+    pub async fn test_lock_publication(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.publication.lock().await
+    }
+}
+
 impl super::connection::ConnectionState {
     pub fn test_admission_available(&self) -> bool {
         self.admission.try_lock().is_ok()

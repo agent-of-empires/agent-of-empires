@@ -114,6 +114,12 @@ pub struct ConnectionState {
     #[cfg(any(test, debug_assertions))]
     pub test_prompt_admission_busy: std::sync::Mutex<Option<oneshot::Sender<()>>>,
     #[cfg(any(test, debug_assertions))]
+    pub test_cancel_reservation_pending: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_cancel_admission_refused: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_cancel_before_admission: std::sync::Mutex<Option<super::SdkTestGate>>,
+    #[cfg(any(test, debug_assertions))]
     pub test_queue: OnceLock<crate::acp::event_sender::WeakEventSender>,
     #[cfg(any(test, debug_assertions))]
     pub test_shim: OnceLock<Arc<Mutex<tokio::io::WriteHalf<tokio::io::DuplexStream>>>>,
