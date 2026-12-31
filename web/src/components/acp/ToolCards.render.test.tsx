@@ -319,19 +319,21 @@ describe("ToolCard headers", () => {
 });
 
 describe("presented card output", () => {
-  it.each<["markdown" | undefined, boolean, string]>([
-    ["markdown", true, "Use a queue."],
-    [undefined, false, "Use a **queue**."],
-  ])("output_format %s draws markdown: %s", (output_format, drawn, shown) => {
+  it.each<["markdown" | undefined, ActivityRow, boolean]>([
+    ["markdown", makeCompletion(), true],
+    [undefined, makeCompletion(), false],
+    ["markdown", makeStopped(), false],
+    ["markdown", makeError(), false],
+  ])("output_format %s with %j draws markdown: %s", (output_format, result, drawn) => {
     const tool = makeToolCall({
       kind: "other",
       args_preview: "{}",
       tool_presentation: asToolPresentation({ label: "Consult", output_format }),
     });
-    const { container, text, toggle } = renderCard(tool, makeCompletion({ text: "Use a **queue**." }));
-    toggle();
+    const { container, text, toggle } = renderCard(tool, { ...result, text: "Use a **queue**." });
+    if (result.kind !== "tool_error") toggle();
+    expect(text()).toContain(drawn ? "Use a queue." : "Use a **queue**.");
     expect(container.querySelector("strong") !== null).toBe(drawn);
-    expect(text()).toContain(shown);
   });
 });
 
@@ -525,6 +527,21 @@ describe("formatted tool input and output", () => {
     expect(highlighted).toContain("cc -c a.c");
     expect(highlighted.some((code) => code.includes("src/file4999.c"))).toBe(false);
     expect(container.querySelector('[data-testid="tool-output"]')?.textContent).toContain("src/file4999.c");
+  });
+
+  it.each(["--cc", "--combined"])("keeps a Skill's git diff %s in the diff view", (flag) => {
+    const patch = `diff ${flag} message.txt
+index 45cf141,c376d89..20b117f
+--- a/message.txt
++++ b/message.txt
+@@@ -1,1 -1,1 +1,1 @@@
+- left
+ -right
+++merged`;
+    const { getByTestId } = open(fixtures.skill, patch);
+    const output = getByTestId("tool-output");
+    expect(output.querySelector("pre")?.textContent).toContain("++merged");
+    expect(highlightSnippet).toHaveBeenCalledWith(patch, expect.objectContaining({ langHint: "diff" }));
   });
 
   it("renders markdown output without loading images or unsafe links", () => {

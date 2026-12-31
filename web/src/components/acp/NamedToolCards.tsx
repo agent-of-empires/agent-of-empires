@@ -478,7 +478,9 @@ export function PresentedToolCard({ tool, result }: ToolCardProps) {
       body={
         <ToolErrorBody status={status} errorText={result?.text}>
           {hasRawInput && <ToolInputBlock rawText={tool.args_preview} omit={omit} />}
-          {output && status !== "err" && <ToolOutputBlock text={output} prose={output_format === "markdown"} />}
+          {output && status !== "err" && (
+            <ToolOutputBlock text={output} prose={status === "ok" && output_format === "markdown"} />
+          )}
         </ToolErrorBody>
       }
     />

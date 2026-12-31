@@ -114,7 +114,7 @@ const rawSource = (value: unknown): string | null =>
 
 // A diff header after nothing but the lines diff tools print before one, so prose that quotes a diff does not match.
 const DIFF_OPENING =
-  /^(?:(?:Only in |Binary files |Index: |===|RCS file: |retrieving revision )[^\n]*\n)*(?:diff --git |@@ -\d|--- [^\n]*\n\+\+\+ |diff -[^\n]*\n--- )/;
+  /^(?:(?:Only in |Binary files |Index: |===|RCS file: |retrieving revision )[^\n]*\n)*(?:diff --(?:git|cc|combined) |@@ -\d|--- [^\n]*\n\+\+\+ |diff -[^\n]*\n--- )/;
 
 export function looksLikeDiff(text: string): boolean {
   if (/^diff --git /m.test(text)) return true;
