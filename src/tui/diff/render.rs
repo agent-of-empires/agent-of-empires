@@ -460,8 +460,6 @@ impl DiffView {
 
                 self.render_scrollable_lines(frame, area, inner, lines);
             } else {
-                // Nothing to scroll: the last file's length must not move this one.
-                self.total_lines = 0;
                 let msg =
                     Paragraph::new("Loading diff...").style(Style::default().fg(theme.dimmed));
                 frame.render_widget(msg, inner);

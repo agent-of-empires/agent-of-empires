@@ -669,8 +669,15 @@ impl DiffView {
     }
 
     pub fn scroll_down(&mut self, amount: u16) {
+        // While the file loads, `total_lines` still counts the one before it.
+        if self
+            .selected_file()
+            .is_some_and(|file| !self.diff_cache.contains_key(&file.path))
+        {
+            return;
+        }
         let max_scroll = self.total_lines.saturating_sub(self.visible_lines);
-        self.scroll_offset = (self.scroll_offset + amount).min(max_scroll);
+        self.scroll_offset = self.scroll_offset.saturating_add(amount).min(max_scroll);
     }
 
     pub fn scroll_up(&mut self, amount: u16) {
@@ -905,6 +912,7 @@ mod tests {
         view.files = vec![test_file("real.md"), test_file("old.txt")];
         let tx = pending_scan(&mut view);
         tx.send(Ok(scanned("main", &["stale.txt"]))).unwrap();
+        let read = pending_load(&mut view, "real.md");
 
         view.select_branch("review".into());
         assert!(!paths(&view).contains(&"stale.txt"));
@@ -917,6 +925,12 @@ mod tests {
         assert!(view.diff_cache.contains_key(Path::new("real.md")));
         assert!(view.file_contents_cache.contains_key(Path::new("real.md")));
         assert_eq!(view.base_branch, "review");
+
+        let mut old_base = loaded("real.md", None);
+        old_base.diff.placeholder = Some("old base".into());
+        read.send(Ok(old_base)).unwrap();
+        view.land_file(Duration::ZERO);
+        assert_eq!(view.diff_cache[Path::new("real.md")].placeholder, None);
     }
 
     #[test]
@@ -984,10 +998,11 @@ mod tests {
                 view.load_selected();
             }
             assert_eq!(view.loading.as_ref().unwrap().path, Path::new("a.txt"));
-            view.total_lines = 500;
             assert!(screen(&mut view).contains("Loading diff..."), "{case}");
+            (view.total_lines, view.scroll_offset) = (500, 30);
             view.handle_key(KeyCode::End.into());
-            assert_eq!(view.scroll_offset, 0, "{case}");
+            view.handle_key(KeyCode::PageDown.into());
+            assert_eq!(view.scroll_offset, 30, "{case}");
             if rescanned {
                 view.refresh_files();
             }
