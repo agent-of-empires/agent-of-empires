@@ -3017,6 +3017,242 @@ async fn synchronous_reveal_refusal_waits_for_the_input_owner() {
     }
 }
 
+/// A namespace write can refuse a real send preparation, then lose its own
+/// receipt. Keep Blocked waits for a later acknowledgement; neither choice
+/// consumes the unrelated send's reopening record.
+#[tokio::test]
+#[serial]
+async fn refused_send_waits_for_namespace_resolution() {
+    use crate::daemon::{GroupLocation, NamespaceMutation};
+    use crate::tui::home::{live_send::LiveSendTarget, NamespaceIntent};
+    for keep in [false, true] {
+        let (_temp, _guard) = test_home();
+        let mut owner = Instance::new("visible", "/tmp/owner");
+        owner.source_profile = "test".into();
+        Storage::new_unwatched("test")
+            .unwrap()
+            .update(|rows, groups| {
+                *rows = vec![owner.clone()];
+                let mut group = Group::new("collapsed", "collapsed");
+                group.collapsed = true;
+                *groups = vec![group];
+                Ok(())
+            })
+            .unwrap();
+        let state = native_state(&["test"]).await;
+        let mut view = test_view(Some("test"));
+        apply_published(&mut view, &state).await;
+        view.select_session_by_id(&owner.id);
+        let mut capture = view.session_feed.namespace_capture_for_test();
+        view.set_group_collapsed(
+            GroupLocation {
+                profile: "test".into(),
+                path: "collapsed".into(),
+            },
+            false,
+            NamespaceIntent::Plain,
+        )
+        .unwrap();
+        let Some((NamespaceMutation::CollapseGroup(command), reply)) = capture() else {
+            panic!("expected namespace collapse request");
+        };
+        let refusal = view
+            .prepare_send_target(&owner.id, LiveSendTarget::Agent, "draft".into(), None)
+            .unwrap_err();
+        assert!(
+            refusal.to_string().contains("namespace change pending"),
+            "{refusal}"
+        );
+        assert_eq!(view.info_dialog.as_ref().unwrap().title(), "Send Failed");
+        let (status, _, body) = request_with_headers(
+            &state,
+            "PATCH",
+            "/api/groups/collapse",
+            serde_json::to_value(command).unwrap(),
+        )
+        .await;
+        assert!(status.is_success(), "{status}: {body}");
+        reply.lose();
+        view.apply_session_feed_before_input();
+        assert!(view.session_feed.namespace_indeterminate());
+        assert!(view.confirm_dialog.is_none());
+        view.handle_key(key(KeyCode::Enter), None);
+        assert_eq!(
+            view.confirm_dialog.as_ref().unwrap().action(),
+            "resolve_namespace_indeterminate"
+        );
+        assert!(view.refused_send_belongs_to(&owner.id));
+        assert!(view.send_message_dialog.is_none());
+        apply_published(&mut view, &state).await;
+        assert!(view.session_feed.current_snapshot_applied());
+        if keep {
+            view.handle_key(key(KeyCode::Enter), None);
+            view.apply_session_feed();
+            assert!(view.session_feed.namespace_indeterminate());
+            assert!(view.confirm_dialog.is_none());
+            assert!(view.send_message_dialog.is_none());
+            assert!(view.refused_send_belongs_to(&owner.id));
+            view.handle_key(
+                KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+                None,
+            );
+            for ch in "Resolve unknown runtime change".chars() {
+                view.handle_key(key(KeyCode::Char(ch)), None);
+            }
+            view.handle_key(key(KeyCode::Enter), None);
+            assert_eq!(
+                view.confirm_dialog.as_ref().unwrap().action(),
+                "resolve_namespace_indeterminate"
+            );
+        }
+        view.handle_key(key(KeyCode::Left), None);
+        view.handle_key(key(KeyCode::Enter), None);
+        assert!(!view.session_feed.namespace_indeterminate());
+        assert!(view.send_message_dialog.is_none(), "no unseen composer");
+        view.apply_session_feed();
+        assert!(view.send_message_dialog.is_some());
+        assert!(!view.refused_send_belongs_to(&owner.id));
+        assert!(
+            capture().is_none(),
+            "acknowledgement never repeats the write"
+        );
+        let Some(Action::SendMessage(id, text)) = view.handle_key(key(KeyCode::Enter), None) else {
+            panic!("expected the original draft");
+        };
+        assert_eq!((&id, text.as_str()), (&owner.id, "draft"));
+        let target = view.take_send_target();
+        let mut capture_send = view.session_feed.capture_request_driver_for_test();
+        view.prepare_send_target(&id, target, text, None).unwrap();
+        let admitted = capture_send().expect("resumed send is actually admitted");
+        assert_eq!(admitted.id, owner.id);
+    }
+}
+
+/// A refused reveal retains its real collapse request. Retry commits it and
+/// restores the selected row before the unrelated send composer is reopened.
+#[tokio::test]
+#[serial]
+async fn refused_send_waits_for_retained_reveal() {
+    use crate::daemon::{MutationReceipt, NamespaceMutation, NamespaceOutcome};
+    use crate::tui::home::live_send::LiveSendTarget;
+    for retry in [false, true] {
+        let (_temp, _guard) = test_home();
+        let mut target = Instance::new("hidden", "/tmp/target");
+        target.source_profile = "test".into();
+        target.group_path = "collapsed".into();
+        let mut owner = Instance::new("visible", "/tmp/owner");
+        owner.source_profile = "test".into();
+        Storage::new_unwatched("test")
+            .unwrap()
+            .update(|rows, groups| {
+                *rows = vec![target.clone(), owner.clone()];
+                let mut group = Group::new("collapsed", "collapsed");
+                group.collapsed = true;
+                *groups = vec![group];
+                Ok(())
+            })
+            .unwrap();
+        let state = native_state(&["test"]).await;
+        let mut view = test_view(Some("test"));
+        view.group_by = crate::session::config::GroupByMode::Group;
+        apply_published(&mut view, &state).await;
+        view.select_session_by_id(&owner.id);
+        let mut respond = view.session_feed.namespace_driver_for_test();
+        assert!(!view.reveal_session(&target.id, false).unwrap());
+        let refusal = view
+            .prepare_send_target(&owner.id, LiveSendTarget::Agent, "draft".into(), None)
+            .unwrap_err();
+        assert!(
+            refusal.to_string().contains("namespace change pending"),
+            "{refusal}"
+        );
+        assert_eq!(view.info_dialog.as_ref().unwrap().title(), "Send Failed");
+        assert!(matches!(
+            respond(Err("group expansion refused".into())),
+            Some(NamespaceMutation::CollapseGroup(_))
+        ));
+        view.apply_session_feed_before_input();
+        view.handle_key(key(KeyCode::Enter), None);
+        assert_eq!(
+            view.confirm_dialog.as_ref().unwrap().action(),
+            "resume_reveal"
+        );
+        assert!(view.refused_send_belongs_to(&owner.id));
+        assert!(view.send_message_dialog.is_none());
+        if !retry {
+            view.handle_key(key(KeyCode::Esc), None); // explicit Keep Draft
+            view.apply_session_feed();
+            if view.info_dialog.is_some() {
+                view.handle_key(key(KeyCode::Enter), None);
+            }
+            view.apply_session_feed();
+            assert_eq!(view.selected_session.as_deref(), Some(owner.id.as_str()));
+            assert!(view.send_message_dialog.is_some());
+            assert!(!view.refused_send_belongs_to(&owner.id));
+        } else {
+            view.handle_key(key(KeyCode::Left), None);
+            view.handle_key(key(KeyCode::Enter), None);
+            assert!(view.session_feed.namespace_blocked());
+            view.apply_session_feed();
+            assert!(view.send_message_dialog.is_none());
+            assert!(view.refused_send_belongs_to(&owner.id));
+            let (status, headers, body) = request_with_headers(
+                &state,
+                "PATCH",
+                "/api/groups/collapse",
+                serde_json::json!({"group":{"profile":"test","path":"collapsed"},"collapsed":false}),
+            )
+            .await;
+            assert!(status.is_success(), "{status}: {body}");
+            assert!(matches!(
+                respond(Ok(MutationReceipt {
+                    cursor: receipt_cursor(&headers),
+                    outcome: NamespaceOutcome::Committed,
+                })),
+                Some(NamespaceMutation::CollapseGroup(command))
+                    if command.group.profile == "test" && command.group.path == "collapsed" && !command.collapsed
+            ));
+            view.apply_session_feed();
+            assert!(
+                view.send_message_dialog.is_none(),
+                "receipt alone is insufficient"
+            );
+            apply_published(&mut view, &state).await;
+            assert_eq!(view.selected_session.as_deref(), Some(target.id.as_str()));
+            assert!(view
+                .status_flash_text()
+                .is_some_and(|text| text.contains("kept as a draft")));
+            if view.info_dialog.is_some() {
+                view.handle_key(key(KeyCode::Enter), None);
+            }
+            view.apply_session_feed();
+            assert!(view.send_message_dialog.is_none());
+            assert!(!view.refused_send_belongs_to(&owner.id));
+            assert_eq!(
+                view.send_drafts
+                    .get(&(owner.id.clone(), LiveSendTarget::Agent))
+                    .map(String::as_str),
+                Some("draft")
+            );
+            assert_eq!(view.selected_session.as_deref(), Some(target.id.as_str()));
+            // Only the person's explicit choice to return to the original row
+            // may reopen the draft. Never attempt a send on the reveal target.
+            view.select_session_by_id(&owner.id);
+            view.open_send_dialog_for(owner.id.clone(), &owner.title, LiveSendTarget::Agent, None);
+        }
+        assert!(respond(Err("must not replay reveal".into())).is_none());
+        let Some(Action::SendMessage(id, text)) = view.handle_key(key(KeyCode::Enter), None) else {
+            panic!("expected draft");
+        };
+        assert_eq!((&id, text.as_str()), (&owner.id, "draft"));
+        let target = view.take_send_target();
+        let mut capture_send = view.session_feed.capture_request_driver_for_test();
+        view.prepare_send_target(&id, target, text, None).unwrap();
+        let admitted = capture_send().expect("owner's send is actually admitted");
+        assert_eq!(admitted.id, owner.id);
+    }
+}
+
 /// "+ New group…" closes the Group By popup and opens the dialog with the selected Session
 /// checked; the Group is created holding it in one Daemon commit, never empty.
 #[tokio::test]

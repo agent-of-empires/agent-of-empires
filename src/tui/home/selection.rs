@@ -237,6 +237,16 @@ impl HomeView {
             .ok_or_else(|| anyhow::anyhow!("The original session is not visible in this view"))?;
         self.cursor = position;
         self.update_selected();
+        // A successful explicit reveal selects its own row. Do not reopen an
+        // unrelated send on top of it: pane preparation requires its owner to
+        // be selected. The existing per-target draft remains available there.
+        if self
+            .refused_send
+            .as_ref()
+            .is_some_and(|(owner, ..)| owner != id)
+        {
+            self.keep_refused_send_as_draft();
+        }
         self.preview_scroll_offset = 0;
         self.manual_unread_hold = None;
         if *attach {

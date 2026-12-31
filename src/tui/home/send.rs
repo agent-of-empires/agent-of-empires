@@ -347,11 +347,21 @@ impl HomeView {
         if self.runtime_dialog_input_blocked()
             || !self.deferred_refusal_dialog.is_empty()
             || self.info_dialog.is_some()
+            || self.session_feed.namespace_blocked()
+            || self.namespace_dialog_pending
+            || self.retained_reveal_dialog_pending
         {
             return;
         }
-        if self.confirm_dialog.is_some() {
-            if self.pending_indeterminate_resolution.is_none() {
+        if let Some(dialog) = &self.confirm_dialog {
+            // Namespace and reveal confirmations, like a Session quarantine,
+            // are not a decision to discard this unrelated reopening record.
+            if self.pending_indeterminate_resolution.is_none()
+                && !matches!(
+                    dialog.action(),
+                    "resolve_namespace_indeterminate" | "resume_reveal"
+                )
+            {
                 self.keep_refused_send_as_draft();
             }
             return;
