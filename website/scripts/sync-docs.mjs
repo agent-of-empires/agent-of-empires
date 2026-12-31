@@ -11,7 +11,7 @@
 import { readFileSync, writeFileSync, mkdirSync } from "fs";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
-import { readDocumentation } from "./sync-docs-links.mjs";
+import { copyDocumentationAssets, readDocumentation, remapLinks } from "./sync-docs-links.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..", "..");
@@ -348,7 +348,9 @@ function escapeYaml(str) {
 console.log("Syncing docs to website...");
 
 // Validate unpublished docs too, before emitting any generated pages.
-const documentation = readDocumentation(ROOT, URL_MAP);
+const markdownAssets = new Map();
+const documentation = readDocumentation(ROOT, URL_MAP, markdownAssets);
+copyDocumentationAssets(markdownAssets, PUBLIC_DIR);
 const fullDocs = [];
 for (const page of PAGES) {
   let content = documentation.get(page.source);
@@ -372,13 +374,7 @@ for (const page of PAGES) {
   mkdirSync(dirname(destPath), { recursive: true });
   writeFileSync(destPath, frontmatter + content);
 
-  const mdContent = content
-    .replace(/\]\((\/[^)#\s]*)/g, (m, url) =>
-      MD_URL_MAP[url] ? `](${MD_URL_MAP[url]}` : m,
-    )
-    .replace(/href="(\/[^"#]*)/g, (m, url) =>
-      MD_URL_MAP[url] ? `href="${MD_URL_MAP[url]}` : m,
-    );
+  const mdContent = remapLinks(content, MD_URL_MAP);
   const markdown = `# ${page.title}\n\n${mdContent.trim()}\n`;
   const publicPath = join(PUBLIC_DIR, page.dest);
   mkdirSync(dirname(publicPath), { recursive: true });
