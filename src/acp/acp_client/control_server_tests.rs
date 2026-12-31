@@ -37,7 +37,7 @@ impl ManagedControlFixture {
                         if proxy_quota {
                             result["_meta"] = serde_json::json!({"aoe":{"proxy":{
                                 "plugin_id":"managed-quota-test","protocol_version":2,
-                                "primitive_schema_version":4,"handles":["rate_limit"]
+                                "primitive_schema_version":4,"handles":["rate_limit","ephemeral"]
                             }}});
                         }
                         Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}))
@@ -2667,6 +2667,61 @@ async fn managed_proxy_quota_parks_a_successful_written_result_without_leaking_t
                     .count(),
                 2
             );
+            fixture.client.shutdown().await.unwrap();
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn managed_replayed_quota_from_an_open_prompt_does_not_park_a_new_prompt() {
+    use crate::server::managed::with_managed;
+
+    with_managed(|scope| {
+        Box::pin(async move {
+            let mut fixture = ManagedControlFixture::with_proxy_quota(scope, true).await;
+            let original = fixture.start_prompt("limited prompt").await;
+            fixture
+                .native
+                .send(serde_json::json!({
+                    "jsonrpc":"2.0","method":"session/update","params":{
+                        "sessionId":original["params"]["sessionId"],
+                        "update":{"sessionUpdate":"agent_message_chunk",
+                            "content":{"type":"text","text":""},
+                            "_meta":{"aoe":{"v":4,"key":"old-quota","ephemeral":true,
+                                "rate_limit":{"status":"rejected",
+                                    "resets_at":"2100-01-01T00:00:00Z",
+                                    "window":"5h","overage":"rejected"}}}
+                        }
+                    }
+                }))
+                .await;
+            // Observe a later frame before detaching, so the runner has kept the report.
+            fixture
+                .native
+                .send(serde_json::json!({
+                    "jsonrpc":"2.0","method":"session/update","params":{
+                        "sessionId":original["params"]["sessionId"],
+                        "update":{"sessionUpdate":"usage_update","used":100,"size":200}
+                    }
+                }))
+                .await;
+            real_control_deadline(async {
+                while !matches!(fixture.next_event().await,
+                    Event::UsageUpdated { usage } if usage.used == 100)
+                {}
+            })
+            .await;
+            let mut fixture = fixture.adopt_in_flight(scope).await;
+            let next = fixture
+                .start_prompt("new prompt while original is still open")
+                .await;
+            fixture.complete(&next, "end_turn").await;
+            let events = real_events_until_stopped(&mut fixture, "prompt_complete").await;
+            assert!(!events
+                .iter()
+                .any(|event| matches!(event, Event::RateLimit { .. })));
             fixture.client.shutdown().await.unwrap();
         })
     })
