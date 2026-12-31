@@ -988,6 +988,13 @@ impl SessionProfile {
         self.profile.taxonomy_reviewed && Self::trusted(self.provenance)
     }
 
+    /// A featured plugin may vouch for declared modes of a canonical agent unknown to core.
+    pub(crate) fn reviewed_declared_modes(&self, agent_id: &str) -> bool {
+        self.provenance == Provenance::Featured
+            && crate::agents::native_definition(agent_id).is_none()
+            && core_profile(agent_id).is_none()
+    }
+
     /// `mode` bypasses permission prompts: core's YOLO mode id for the agent, or the one the
     /// session executes with. A plugin can add a floor but never lift core's.
     pub(crate) fn is_yolo_mode(&self, mode: &str) -> bool {
