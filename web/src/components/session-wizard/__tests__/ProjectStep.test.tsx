@@ -221,11 +221,11 @@ describe("Import session tab", () => {
       { initialTab: "import", agents: [CLAUDE] },
     );
     fireEvent.click(await row("Fix the spinner bug"));
-    expect(Object.fromEntries(onChange.mock.calls)).toMatchObject({
+    const changed = Object.fromEntries(onChange.mock.calls);
+    expect(changed).toMatchObject({
       importAcpSessionId: "713b",
       path: "/Users/me/alpha",
       tool: "claude",
-      useStructuredView: true,
       useWorktree: false,
       extraRepoPaths: [],
       repoBases: {},
@@ -235,6 +235,7 @@ describe("Import session tab", () => {
       worktreeBranch: "",
       baseBranch: "",
     });
+    expect(changed).not.toHaveProperty("useStructuredView");
   });
 
   it("explains instead of listing when a sandbox is required", async () => {
