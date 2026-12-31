@@ -2459,10 +2459,14 @@ mod tests {
         }
     }
 
+    fn runtime_tests_required() -> bool {
+        std::env::var("AOE_REQUIRE_CONTAINER_RUNTIME_TESTS").as_deref() == Ok("1")
+    }
+
     fn real_docker_available() -> bool {
         let available = DOCKER.is_available() && DOCKER.is_daemon_running();
         assert!(
-            available || std::env::var("AOE_REQUIRE_CONTAINER_RUNTIME_TESTS").as_deref() != Ok("1"),
+            available || !runtime_tests_required(),
             "AOE_REQUIRE_CONTAINER_RUNTIME_TESTS=1 requires a working Docker daemon"
         );
         available
@@ -2476,9 +2480,18 @@ mod tests {
             return;
         }
         let runtime = crate::containers::ContainerRuntime::docker();
-        let name = format!("aoe-runtime-test-{}", uuid::Uuid::new_v4());
+        let prefix = "aoe-runtime-test-";
+        let name = format!("{prefix}{}", uuid::Uuid::new_v4());
         assert!(!runtime.does_container_exist(&name).unwrap());
         assert!(!runtime.is_container_running(&name).unwrap());
+        // Only a run that names a local image creates containers, so no run pulls one.
+        let Ok(image) = std::env::var("AOE_SANDBOX_TEST_IMAGE") else {
+            assert!(
+                !runtime_tests_required(),
+                "AOE_SANDBOX_TEST_IMAGE must name a local image"
+            );
+            return;
+        };
         struct Cleanup(String);
         impl Drop for Cleanup {
             fn drop(&mut self) {
@@ -2486,28 +2499,39 @@ mod tests {
             }
         }
         let _cleanup = Cleanup(name.clone());
-        let image =
-            std::env::var("AOE_SANDBOX_TEST_IMAGE").unwrap_or_else(|_| "alpine:latest".into());
         let output = DOCKER
             .command()
-            .args(["create", "--name", &name, &image, "sleep", "60"])
+            .args(["run", "-d", "--name", &name, &image, "sleep", "60"])
             .output()
             .unwrap();
-        assert!(output.status.success(), "Docker create: {output:?}");
-        for query in [
-            STOP_SETTINGS_FORMAT,
-            "{{.State.Running}}",
-            "{{index .Config.Labels \"com.agent-of-empires.cgroup-parent\"}}",
-        ] {
-            let output = DOCKER
-                .command()
-                .args(["inspect", "--format", query, &name])
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{query}: {output:?}");
-        }
-        assert!(runtime.does_container_exist(&name).unwrap());
-        assert!(!runtime.is_container_running(&name).unwrap());
+        assert!(output.status.success(), "Docker run: {output:?}");
+
+        // Each call below fails, or comes back empty, when the daemon rejects its template.
+        use crate::containers::image_update::LocalDigest;
+        assert!(!matches!(
+            runtime.local_image_digest(&image),
+            LocalDigest::Missing | LocalDigest::Unavailable
+        ));
+        assert!(runtime.is_container_running(&name).unwrap());
+        let id = runtime.inspect_container_id(&name).unwrap();
+        assert!(runtime.container_working_dir(&name).is_some());
+        assert_eq!(runtime.workspace_root_identity(&name).unwrap(), None);
+        assert_eq!(
+            runtime.agent_tool_matches(&name, "codex").unwrap(),
+            Some(true)
+        );
+        assert!(runtime.batch_container_states(prefix).contains_key(&name));
+        assert!(runtime.batch_stats(prefix).contains_key(&name));
+        let snapshot =
+            crate::containers::execution::RuntimeExecutionSnapshot::capture(&runtime).unwrap();
+        crate::containers::execution::ContainerExecutionSnapshot::capture(snapshot, &name).unwrap();
+        assert!(!id.is_empty());
+        let output = DOCKER
+            .command()
+            .args(["inspect", "--format", STOP_SETTINGS_FORMAT, &name])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "stop settings: {output:?}");
     }
 
     /// Against a real daemon, when one is running; skipped otherwise.

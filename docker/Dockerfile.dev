@@ -31,8 +31,8 @@ ENV PATH="/root/.local/bin:${PATH}"
 ENV NVM_DIR="/root/.nvm"
 RUN curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash \
     && . "$NVM_DIR/nvm.sh" \
-    && nvm install 22.24.0 \
-    && nvm alias default 22.24.0 \
+    && nvm install 26.15.1 \
+    && nvm alias default 26.15.1 \
     && npm install -g pnpm@12.31.0 \
     && ln -s "$(which node)" /root/.local/bin/node \
     && ln -s "$(which npm)" /root/.local/bin/npm \

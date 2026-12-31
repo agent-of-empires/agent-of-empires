@@ -56,7 +56,7 @@ The release workflow also calls `docker.yml` for that exact tag, including on di
 gh workflow run docker.yml --ref main -f ref=vX.Y.Z -f tag=X.Y.Z
 ```
 
-Image-only dispatch skips the green-CI and advisory gates, not agent smoke. Every stable image rebuild moves the images' `latest` tag, so use it only for the newest release. The dev build always uses its matching base digest, never `latest`.
+Image-only dispatch skips the green-CI and advisory gates, not agent smoke. Only the newest release moves the images' `latest` tag. The dev build always uses its matching base digest, never `latest`.
 
 Historical tags can skip `build-binaries.yml`'s older packaged-binary smoke script or browser check when their tree predates those helpers. The required Docker gates use the current workflow's harness and do not skip for old tags. The build reads `[toolchain].channel` from the requested tag's `rust-toolchain.toml`: numeric pins are preserved; historical `stable` tags use today's stable compiler. Such rebuilds do not reproduce the original compiler version.
 

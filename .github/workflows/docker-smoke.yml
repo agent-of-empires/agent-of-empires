@@ -26,6 +26,8 @@ jobs:
       AOE_REQUIRE_DOCKER_TESTS: '1'
       AOE_REQUIRE_CONTAINER_RUNTIME_TESTS: '1'
       AOE_REQUIRE_TOOLS: '1'
+      # The image and the test binaries share the runner's disk.
+      CARGO_PROFILE_DEV_DEBUG: '0'
       AOE_SANDBOX_TEST_IMAGE: aoe-runtime-smoke:${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       # Keep the harness at the workflow revision, including when rebuilding an
@@ -39,7 +41,7 @@ jobs:
           ref: ${{ inputs.ref }}
           path: .smoke-source
           persist-credentials: false
-      - uses: ./.github/actions/rust-toolchain
+      - uses: $/.github/actions/rust-toolchain
       - uses: actions/setup-node@v7.2.0
         with:
           node-version: '22'
@@ -64,6 +66,9 @@ jobs:
             echo '::error::This leg requires Docker, not Podman'
             exit 1
           fi
+      # Loading the image keeps a second copy of it; hosted runners are short of disk.
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: docker/setup-buildx-action@v4.4.1
       - name: Build and load exact-ref sandbox
         uses: docker/build-push-action@v7.4.0
@@ -76,6 +81,8 @@ jobs:
           tags: ${{ env.AOE_SANDBOX_TEST_IMAGE }}
           cache-from: type=gha,scope=docker-smoke
           cache-to: type=gha,mode=max,scope=docker-smoke
+      - name: Drop the build cache
+        run: docker buildx prune -af
       - name: Download packaged Linux binary
         if: inputs.binary-artifact != ''
         uses: actions/download-artifact@v8.0.2
@@ -100,8 +107,9 @@ jobs:
       - name: Real runtime inspect and cgroup templates
         run: |
           set -euo pipefail
-          for test in cgroup_probe_template_is_accepted_by_a_real_runtime docker_missing_container_and_inspect_templates; do
-            name="containers::runtime_base::tests::$test"
+          for name in \
+            containers::runtime_base::tests::cgroup_probe_template_is_accepted_by_a_real_runtime \
+            containers::runtime_base::tests::docker_missing_container_and_inspect_templates; do
             cargo test --lib "$name" -- --list --exact | grep -Fx "$name: test"
             cargo test --lib "$name" -- --exact
           done

@@ -31,7 +31,7 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
 WORKDIR /root
 
 # Pin published agent releases; the image smoke checks every installed CLI.
-RUN npm install -g @anthropic-ai/claude-code@2.1.358
+RUN curl -fsSL https://claude.ai/install.sh | bash -s -- 2.1.358
 ENV PATH="/root/.local/bin:${PATH}"
 
 # Install Oh My Pi (OMP) using its official prebuilt-binary installer
@@ -82,10 +82,11 @@ RUN case "$(uname -m)" in \
     esac \
     && curl -fsSL "https://downloads.cursor.com/lab/2026.12.29-c9d2c23/linux/${arch}/agent-cli-package.tar.gz" -o /tmp/cursor.tar.gz \
     && echo "$sha  /tmp/cursor.tar.gz" | sha256sum -c - \
-    && mkdir -p /opt/cursor-agent \
-    && tar -xzf /tmp/cursor.tar.gz -C /opt/cursor-agent --strip-components=1 \
-    && ln -s /opt/cursor-agent/cursor-agent /root/.local/bin/cursor-agent \
-    && ln -s /opt/cursor-agent/cursor-agent /root/.local/bin/agent \
+    && dir=/root/.local/share/cursor-agent/versions/2026.12.29-c9d2c23 \
+    && mkdir -p "$dir" \
+    && tar -xzf /tmp/cursor.tar.gz -C "$dir" --strip-components=1 \
+    && ln -s "$dir/cursor-agent" /root/.local/bin/cursor-agent \
+    && ln -s "$dir/cursor-agent" /root/.local/bin/agent \
     && rm /tmp/cursor.tar.gz
 
 # Install Copilot CLI (GitHub)
