@@ -1277,14 +1277,16 @@ impl LiveInputRoute {
         submit: bool,
         delay: u64,
         stop: &tokio_util::sync::CancellationToken,
-        body_accepted: impl FnOnce(),
+        mut accepted: impl FnMut(),
     ) -> anyhow::Result<()> {
         crate::tmux::Session::send_observed_input_body(&self.pane, text, submit)?;
-        body_accepted();
+        accepted();
         if submit {
             Self::wait_before_submit(delay);
             anyhow::ensure!(!stop.is_cancelled(), "the connection ended before Enter");
+            let _writing = captures::writing(&self.pane);
             crate::tmux::Session::submit_observed_input(&self.pane)?;
+            accepted();
         }
         Ok(())
     }
@@ -2758,10 +2760,10 @@ async fn handle_live_ws_inner(
                                 if capture_stop.is_cancelled() {
                                     break;
                                 }
-                                let body_accepted = accepted();
+                                let on_accept = accepted();
                                 let stop = shutdown.clone();
                                 let sent = tokio::task::spawn_blocking(move || {
-                                    route.paste(&text, submit, enter_delay_ms, &stop, body_accepted)
+                                    route.paste(&text, submit, enter_delay_ms, &stop, on_accept)
                                 })
                                 .await;
                                 sizing.invalidate_captures(&tmux_name);
@@ -5061,8 +5063,8 @@ mod tests {
         Ok(())
     }
 
-    /// Each accepted chunk of typed bytes, and a paste body whose Enter can follow much
-    /// later, closes earlier captures before the send returns.
+    /// Input acceptance closes earlier captures; the delayed Enter additionally
+    /// prevents joining mid-write captures before its acknowledgement is delivered.
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial]
@@ -5082,7 +5084,7 @@ mod tests {
         let mut row = crate::session::Instance::new("accepted input", "/tmp");
         row.source_profile = "default".into();
         type Probe = Box<dyn Fn() -> bool + Send>;
-        let planted = std::sync::Mutex::new(None::<Probe>);
+        let planted = std::sync::Mutex::new(None::<(Probe, bool)>);
         let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
         let name = guard.name().to_owned();
         let server = spawn_live_server_for_row_with_hook(
@@ -5095,10 +5097,10 @@ mod tests {
             Some(Arc::new(move |invalidated| {
                 if !invalidated {
                     let admitted = captures::plant(&name, &receipt);
-                    assert!(admitted());
-                    *planted.lock().unwrap() = Some(Box::new(admitted));
-                } else if let Some(admitted) = planted.lock().unwrap().take() {
-                    let _ = seen_tx.send(admitted());
+                    let before = admitted();
+                    *planted.lock().unwrap() = Some((Box::new(admitted), before));
+                } else if let Some((admitted, before)) = planted.lock().unwrap().take() {
+                    let _ = seen_tx.send((before, admitted()));
                 }
             })),
             LiveKind::Shell,
@@ -5108,19 +5110,19 @@ mod tests {
             tokio_tungstenite::connect_async(format!("ws://{}/live", server.address)).await?;
         let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
         assert!(resize_owner(&mut client, timeout).await);
-        for (input, accepts) in [
-            (Ws::Binary(vec![b'x'; 7000].into()), 3),
+        for (input, admissions) in [
+            (Ws::Binary(vec![b'x'; 7000].into()), &[true, true, true][..]),
             (
                 Ws::Text(r#"{"type":"paste","text":"BODY","submit":true}"#.into()),
-                1,
+                &[true, false][..],
             ),
         ] {
             ws_send(&mut client, input).await;
-            for _ in 0..accepts {
+            for &before in admissions {
                 assert_eq!(
                     tokio::time::timeout(timeout, seen.recv()).await?,
-                    Some(false),
-                    "an earlier capture was still joinable at acceptance"
+                    Some((before, false)),
+                    "a capture stayed joinable across input acceptance"
                 );
             }
         }

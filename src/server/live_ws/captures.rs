@@ -60,8 +60,14 @@ impl Drop for CompleteOnDrop {
 }
 
 #[derive(Default)]
+struct Registry {
+    flights: Vec<(Key, Instant, Weak<SharedCapture>)>,
+    writers: Vec<(LegacyToolObservation, usize)>,
+}
+
+#[derive(Default)]
 struct Captures {
-    flights: Mutex<Vec<(Key, Instant, Weak<SharedCapture>)>>,
+    state: Mutex<Registry>,
 }
 
 static CAPTURES: LazyLock<Captures> = LazyLock::new(Captures::default);
@@ -73,22 +79,77 @@ struct Flight<'a> {
 
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
-        let mut flights = self.registry.flights.lock().unwrap();
+        let mut state = self.registry.state.lock().unwrap();
         if self.cell.result.initialized() || Arc::strong_count(&self.cell) == 1 {
-            flights.retain(|(_, _, cell)| cell.as_ptr() != Arc::as_ptr(&self.cell));
+            state
+                .flights
+                .retain(|(_, _, cell)| cell.as_ptr() != Arc::as_ptr(&self.cell));
+        }
+    }
+}
+
+struct Writing<'a> {
+    registry: &'a Captures,
+    receipt: &'a LegacyToolObservation,
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        let mut state = self.registry.state.lock().unwrap();
+        let index = state
+            .writers
+            .iter()
+            .position(|(target, _)| target == self.receipt)
+            .unwrap();
+        let (_, count) = &mut state.writers[index];
+        *count -= 1;
+        if *count == 0 {
+            state.writers.swap_remove(index);
         }
     }
 }
 
 impl Captures {
     fn invalidate(&self, name: &str, server: &crate::session::TmuxServerIdentity) {
-        self.flights.lock().unwrap().retain(|(key, _, _)| {
+        self.state.lock().unwrap().flights.retain(|(key, _, _)| {
             key.name.as_ref() != name || key.target.server.as_ref() != server
         });
     }
 
+    fn writing<'a>(&'a self, receipt: &'a LegacyToolObservation) -> Writing<'a> {
+        let mut state = self.state.lock().unwrap();
+        state
+            .flights
+            .retain(|(key, _, _)| key.target.as_ref() != receipt);
+        if let Some((_, count)) = state
+            .writers
+            .iter_mut()
+            .find(|(target, _)| target == receipt)
+        {
+            *count += 1;
+        } else {
+            state.writers.push((receipt.clone(), 1));
+        }
+        Writing {
+            registry: self,
+            receipt,
+        }
+    }
+
     fn admit(&self, key: Key, not_before: Option<Instant>) -> Flight<'_> {
-        let mut flights = self.flights.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        if state
+            .writers
+            .iter()
+            .any(|(target, _)| target == key.target.as_ref())
+        {
+            // Captures keep progressing, but work spanning a write is never joinable.
+            return Flight {
+                registry: self,
+                cell: Arc::new(SharedCapture::default()),
+            };
+        }
+        let flights = &mut state.flights;
         flights.retain(|(_, _, cell)| {
             cell.upgrade().is_some_and(|cell| {
                 !cell.result.initialized() && !cell.completed.load(Ordering::Acquire)
@@ -157,6 +218,11 @@ pub(super) fn invalidate(name: &str, server: &crate::session::TmuxServerIdentity
     CAPTURES.invalidate(name, server);
 }
 
+/// Fence shared admissions for this exact target until the input write finishes.
+pub(super) fn writing(receipt: &LegacyToolObservation) -> impl Drop + '_ {
+    CAPTURES.writing(receipt)
+}
+
 /// Admits a depth no viewer asks for; the probe says whether it can still be joined.
 #[cfg(all(test, unix))]
 pub(super) fn plant(
@@ -166,8 +232,9 @@ pub(super) fn plant(
     let key = Key::new(&name.into(), 0, Some(receipt), true).unwrap();
     let flight = CAPTURES.admit(key, None);
     move || {
-        let flights = CAPTURES.flights.lock().unwrap();
-        let admitted = flights
+        let state = CAPTURES.state.lock().unwrap();
+        let admitted = state
+            .flights
             .iter()
             .any(|(_, _, cell)| cell.as_ptr() == Arc::as_ptr(&flight.cell));
         admitted

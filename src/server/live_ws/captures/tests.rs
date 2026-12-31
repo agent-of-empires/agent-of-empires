@@ -92,7 +92,7 @@ async fn overlapping_equal_requests_share_one_work_and_never_reuse_completed_sna
         .await
         .unwrap();
     assert_eq!(next.result.unwrap().content, "after\n");
-    assert!(registry.flights.lock().unwrap().is_empty());
+    assert!(registry.state.lock().unwrap().flights.is_empty());
 }
 
 #[tokio::test]
@@ -337,7 +337,134 @@ async fn invalidation_replaces_all_matching_admissions_without_old_completion_ev
             &new,
             &bounded(new_waiter).await.unwrap().result.unwrap()
         ));
-        assert!(registry.flights.lock().unwrap().is_empty());
+        assert!(registry.state.lock().unwrap().flights.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn captures_spanning_a_write_never_admit_pollers_before_during_or_after_it() {
+    for outcome in 0..3 {
+        let registry = Captures::default();
+        let target = receipt();
+        let (entry, release_old, work) = held(|| frame("before write"));
+        let mut old = Box::pin(registry.run(None, Some(key()), work));
+        assert!(matches!(futures_util::poll!(&mut old), Poll::Pending));
+        bounded(entry).await.unwrap();
+        let writing = registry.writing(&target);
+        let (entry, release_during, work) = held(|| frame("during write"));
+        let mut during = Box::pin(registry.run(None, Some(key()), work));
+        assert!(matches!(futures_util::poll!(&mut during), Poll::Pending));
+        bounded(entry).await.unwrap();
+        for _ in 0..2 {
+            let poller = bounded(registry.run(None, Some(key()), || frame("independent")))
+                .await
+                .unwrap();
+            assert_eq!(poller.result.unwrap().content, "independent");
+        }
+        let finished = std::panic::catch_unwind(|| -> anyhow::Result<()> {
+            let _writing = writing;
+            match outcome {
+                1 => anyhow::bail!("write refused"),
+                2 => panic!("write panicked"),
+                _ => Ok(()),
+            }
+        });
+        match outcome {
+            0 => assert!(finished.unwrap().is_ok()),
+            1 => assert!(finished.unwrap().is_err()),
+            _ => assert!(finished.is_err()),
+        }
+        let (entry, release_after, work) = held(|| frame("after write"));
+        let mut after = Box::pin(registry.run(None, Some(key()), work));
+        assert!(matches!(futures_util::poll!(&mut after), Poll::Pending));
+        bounded(entry).await.unwrap();
+        release_old.send(()).unwrap();
+        release_during.send(()).unwrap();
+        assert_eq!(
+            bounded(old).await.unwrap().result.unwrap().content,
+            "before write"
+        );
+        assert_eq!(
+            bounded(during).await.unwrap().result.unwrap().content,
+            "during write"
+        );
+        let mut waiter =
+            Box::pin(registry.run(None, Some(key()), || panic!("post-write duplicate")));
+        assert!(matches!(futures_util::poll!(&mut waiter), Poll::Pending));
+        release_after.send(()).unwrap();
+        let after = bounded(after).await.unwrap().result.unwrap();
+        assert_eq!(after.content, "after write");
+        assert!(Arc::ptr_eq(
+            &after,
+            &bounded(waiter).await.unwrap().result.unwrap()
+        ));
+        let state = registry.state.lock().unwrap();
+        assert!(state.flights.is_empty());
+        assert!(state.writers.is_empty());
+    }
+}
+
+#[test]
+fn overlapping_writers_fence_all_aliases_and_depths_only_for_the_exact_receipt() {
+    let registry = Captures::default();
+    let target = receipt();
+    let mut alias = key();
+    alias.name = "another-name".into();
+    let mut deep = key();
+    deep.lines = 4000;
+    let matching = [key(), alias, deep];
+    let old: Vec<_> = matching
+        .iter()
+        .map(|key| registry.admit(key.clone(), None))
+        .collect();
+    let mut other_pane = key();
+    observation(&mut other_pane).identity.pane_id.push('2');
+    let mut other_server = key();
+    Arc::make_mut(&mut observation(&mut other_server).server)
+        .birth
+        .start_id
+        .push('2');
+    let unrelated = [other_pane, other_server];
+    let untouched: Vec<_> = unrelated
+        .iter()
+        .map(|key| registry.admit(key.clone(), None))
+        .collect();
+    let first = registry.writing(&target);
+    let second = registry.writing(&target);
+    for (key, original) in unrelated.iter().zip(&untouched) {
+        assert!(Arc::ptr_eq(
+            &original.cell,
+            &registry.admit(key.clone(), None).cell
+        ));
+    }
+    for (key, original) in matching.iter().zip(&old) {
+        let during = registry.admit(key.clone(), None);
+        assert!(!Arc::ptr_eq(&original.cell, &during.cell));
+        assert!(!Arc::ptr_eq(
+            &during.cell,
+            &registry.admit(key.clone(), None).cell
+        ));
+    }
+    drop(first);
+    let during: Vec<_> = matching
+        .iter()
+        .map(|key| registry.admit(key.clone(), None))
+        .collect();
+    for (key, active) in matching.iter().zip(&during) {
+        assert!(!Arc::ptr_eq(
+            &active.cell,
+            &registry.admit(key.clone(), None).cell
+        ));
+    }
+    drop(second);
+    for ((key, original), active) in matching.iter().zip(&old).zip(&during) {
+        let after = registry.admit(key.clone(), None);
+        assert!(!Arc::ptr_eq(&original.cell, &after.cell));
+        assert!(!Arc::ptr_eq(&active.cell, &after.cell));
+        assert!(Arc::ptr_eq(
+            &after.cell,
+            &registry.admit(key.clone(), None).cell
+        ));
     }
 }
 
@@ -379,7 +506,7 @@ async fn different_targets_depths_and_server_incarnations_never_join() {
     }
     release.send(()).unwrap();
     bounded(original).await.unwrap();
-    assert!(registry.flights.lock().unwrap().is_empty());
+    assert!(registry.state.lock().unwrap().flights.is_empty());
 }
 
 #[tokio::test]
@@ -454,7 +581,7 @@ async fn canceled_initializer_releases_waiter_and_canceled_last_caller_leaves_no
     assert!(matches!(futures_util::poll!(&mut last), Poll::Pending));
     bounded(entry).await.unwrap();
     drop(last);
-    assert!(registry.flights.lock().unwrap().is_empty());
+    assert!(registry.state.lock().unwrap().flights.is_empty());
     release.send(()).unwrap();
 }
 
@@ -595,5 +722,5 @@ async fn blocking_panic_reaches_all_waiters_as_join_failure_and_next_capture_rec
         .await
         .unwrap();
     assert_eq!(next.result.unwrap().content, "recovered");
-    assert!(registry.flights.lock().unwrap().is_empty());
+    assert!(registry.state.lock().unwrap().flights.is_empty());
 }
