@@ -988,6 +988,10 @@ a shell. A command-override session keeps its mode at a shell while its pane liv
 A row of an [unused session](guides/web/dashboard.md#unused-sessions) carries `unused_since`, the
 time its unused days count from.
 
+A structured-view row may carry `activity`, one short line of what its agent is doing or did last
+(the pending approval's title, else its latest tool call's title, cut to 80 characters). It is
+omitted when the Session has nothing to show, and pane Sessions do not carry it yet.
+
 **Example**
 
 ```bash

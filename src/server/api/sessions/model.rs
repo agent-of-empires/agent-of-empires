@@ -18,6 +18,7 @@ pub(crate) fn session_response_from_instance(inst: &Instance) -> SessionResponse
         &agents,
         inst,
         None,
+        None,
         crate::daemon::AcpWorkerState::Absent,
         (None, None),
         None,
@@ -67,6 +68,7 @@ pub(super) fn session_response_from_instance_with_plan(
     registry: &crate::acp::AgentRegistry,
     inst: &Instance,
     plan_summary: Option<PlanSummary>,
+    activity: Option<String>,
     acp_worker_state: crate::daemon::AcpWorkerState,
     (next_wakeup_at, next_wakeup_reason): (Option<String>, Option<String>),
     // `Some(description)` when the session has an armed `Monitor`, `None`
@@ -299,6 +301,7 @@ pub(super) fn session_response_from_instance_with_plan(
         }),
         warnings: Vec::new(),
         plan_summary,
+        activity,
         next_wakeup_at,
         next_wakeup_reason,
         monitor_active,

@@ -392,6 +392,51 @@ impl EventStore {
         (!dropped).then_some(plan)
     }
 
+    /// The title of the Session's pending approval, else its latest tool call, for the
+    /// sidebar activity line. `None` when the log has neither.
+    pub fn latest_activity(&self, session_id: &str) -> Option<String> {
+        if let Some(title) = self
+            .pending_approval_requests(session_id)
+            .into_iter()
+            .next()
+            .map(|approval| approval.tool_call.name)
+            .filter(|title| !title.trim().is_empty())
+        {
+            return Some(title);
+        }
+        let conn = self.conn();
+        let started =
+            events::latest_by_discriminant(&conn, &self.schema, session_id, "ToolCallStarted")
+                .and_then(|(seq, json)| {
+                    match decode_logged(&json, session_id, "latest_activity")? {
+                        Event::ToolCallStarted { tool_call } => Some((seq, tool_call.name)),
+                        _ => None,
+                    }
+                });
+        let updated =
+            events::latest_by_discriminant(&conn, &self.schema, session_id, "ToolCallUpdated")
+                .and_then(|(seq, json)| {
+                    match decode_logged(&json, session_id, "latest_activity")? {
+                        Event::ToolCallUpdated { title, .. } => title.map(|title| (seq, title)),
+                        _ => None,
+                    }
+                });
+        let (_, title) = match (started, updated) {
+            (Some(started), Some(updated)) => {
+                if updated.0 > started.0 {
+                    updated
+                } else {
+                    started
+                }
+            }
+            (Some(started), None) => started,
+            (None, Some(updated)) => updated,
+            (None, None) => return None,
+        };
+        let title = title.trim();
+        (!title.is_empty()).then(|| title.to_string())
+    }
+
     /// Latest advertised `(image, audio, embedded_context)` prompt capabilities.
     pub fn latest_prompt_capabilities(&self, session_id: &str) -> Option<(bool, bool, bool)> {
         let (_, json) = events::latest_by_discriminant(
@@ -2655,6 +2700,72 @@ mod tests {
             started_at: crate::time::Timestamp::now(),
             workflow: None,
         }
+    }
+
+    #[test]
+    fn latest_activity_follows_tool_titles_and_a_pending_approval() {
+        use crate::acp::approvals::{Approval, Nonce};
+        use crate::acp::state::ToolCall;
+        let tool = |id: &str, name: &str| ToolCall {
+            id: id.into(),
+            name: name.into(),
+            kind: "execute".into(),
+            args_preview: String::new(),
+            prompt: None,
+            started_at: Timestamp::now(),
+            parent_tool_call_id: None,
+            memory_recall: None,
+            tool_presentation: None,
+            diffs: Vec::new(),
+        };
+        let (_tmp, store) = open_store(1000);
+        assert!(store.latest_activity("s").is_none());
+        record_from(
+            &store,
+            "s",
+            1,
+            [Event::ToolCallStarted {
+                tool_call: tool("t1", "Read"),
+            }],
+        );
+        assert_eq!(store.latest_activity("s").as_deref(), Some("Read"));
+        record_from(
+            &store,
+            "s",
+            2,
+            [Event::ToolCallUpdated {
+                tool_call_id: "t1".into(),
+                title: Some("Reading package.json".into()),
+                args_preview: None,
+                prompt: None,
+                started_at: None,
+                diffs: None,
+                parent_tool_call_id: None,
+                tool_presentation: None,
+            }],
+        );
+        assert_eq!(
+            store.latest_activity("s").as_deref(),
+            Some("Reading package.json")
+        );
+        record_from(
+            &store,
+            "s",
+            3,
+            [Event::ApprovalRequested {
+                approval: Approval {
+                    nonce: Nonce("n1".into()),
+                    tool_call: tool("t2", "Bash"),
+                    destructive: false,
+                    options: Vec::new(),
+                    choice: false,
+                    plan: None,
+                    requested_at: Timestamp::now(),
+                    resolved: None,
+                },
+            }],
+        );
+        assert_eq!(store.latest_activity("s").as_deref(), Some("Bash"));
     }
 
     #[test]

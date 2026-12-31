@@ -168,8 +168,9 @@ export function deriveRowModel(
     effectiveSnoozedUntil,
     effectiveSnoozed: effectiveSnoozedUntil != null,
     effectiveUnread,
-    // The unread dot replaces only a resting glyph; live status outranks it.
-    showUnreadGlyph: isUnread && (status === "Idle" || status === "Unknown"),
+    // The unread dot sits in its own gutter; the glyph and status word still show.
+    isUnread,
+    activity: ((runningSession ?? firstSession)?.activity ?? "").trim() || null,
     needsAttention,
     // Any of its Sessions, as the group's waiting count has it; `status` names only one.
     hasWaiting: workspaceWaitingCount(workspace) > 0,

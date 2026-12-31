@@ -1,0 +1,111 @@
+// Session row layout (#7680): phone rows wrap the whole name and show the status word and activity line,
+// while desktop rows keep a single truncated name line and draw the activity under it.
+
+import { test, expect } from "./helpers/mockedTest";
+import { installSidebarMocks } from "./helpers/sidebarMocks";
+import { iPhone13 } from "./helpers/viewports";
+
+const LONG_NAME = "Investigate the long session name that must wrap on a phone without being cut off";
+
+test.describe("on a phone", () => {
+  test.use(iPhone13);
+
+  test("a long name wraps, an unread Running row shows its dot and word, and the activity line follows", async ({
+    page,
+  }) => {
+    await installSidebarMocks(page, {
+      sessions: [
+        {
+          id: "long",
+          title: LONG_NAME,
+          project_path: "/repo/shop",
+          branch: "feat/long-name",
+          fields: { status: "Idle" },
+        },
+        {
+          id: "build",
+          title: "Build",
+          project_path: "/repo/shop",
+          branch: "aoe-ui-worker",
+          fields: { status: "Running", unread: true },
+        },
+        {
+          id: "read",
+          title: "Refactor parser",
+          project_path: "/repo/shop",
+          branch: "aoe-contributor",
+          fields: { status: "Idle", activity: "Reading package.json" },
+        },
+      ],
+    });
+    await page.goto("/");
+    await page.getByTestId("topbar-menu").click();
+    const row = (title: string) => page.getByTestId("sidebar-session-row").filter({ hasText: title });
+
+    const name = row(LONG_NAME).getByTestId("sidebar-row-name");
+    await expect(name).toHaveText(LONG_NAME);
+    const wrapped = await name.evaluate((el) => {
+      const style = getComputedStyle(el);
+      const lineHeight = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2;
+      return {
+        lines: el.getBoundingClientRect().height / lineHeight,
+        overflow: el.scrollWidth - el.clientWidth,
+      };
+    });
+    expect(wrapped.lines).toBeGreaterThan(1.5);
+    expect(wrapped.overflow).toBeLessThanOrEqual(1);
+
+    const build = row("Build");
+    await expect(build.getByTestId("sidebar-unread-dot")).toBeVisible();
+    await expect(build.getByTestId("sidebar-row-status-line")).toContainText("Running");
+    await expect(build.getByTestId("sidebar-row-status-line")).toContainText("· aoe-ui-worker");
+    await expect(build.getByTestId("sidebar-status-glyph-phone")).toBeVisible();
+
+    const read = row("Refactor parser");
+    const activity = read.getByTestId("sidebar-row-activity");
+    await expect(activity).toHaveText("Reading package.json");
+    await expect(activity).toBeVisible();
+    const statusBox = (await read.getByTestId("sidebar-row-status-line").boundingBox())!;
+    const activityBox = (await activity.boundingBox())!;
+    expect(activityBox.y).toBeGreaterThanOrEqual(statusBox.y + statusBox.height - 1);
+    await expect(build.getByTestId("sidebar-row-activity")).toHaveCount(0);
+  });
+});
+
+test("desktop keeps the name on one truncated line and draws the activity under it", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const title = "A very long desktop session name that truncates on one line";
+  await installSidebarMocks(page, {
+    sessions: [
+      {
+        id: "work",
+        title,
+        project_path: "/repo/shop",
+        branch: "aoe-ui-worker",
+        fields: { status: "Waiting", activity: "Wants to run git push" },
+      },
+      {
+        id: "quiet",
+        title: "Quiet",
+        project_path: "/repo/shop",
+        branch: "aoe-contributor",
+        fields: { status: "Idle" },
+      },
+    ],
+  });
+  await page.goto("/");
+  const row = (name: string) => page.getByTestId("sidebar-session-row").filter({ hasText: name });
+  const work = row(title);
+  const name = work.getByTestId("sidebar-row-name");
+  await expect(name).toHaveAttribute("title", title);
+  const height = await name.evaluate((el) => el.getBoundingClientRect().height);
+  const lineHeight = await name.evaluate((el) => parseFloat(getComputedStyle(el).lineHeight) || 24);
+  expect(height).toBeLessThan(lineHeight * 1.5);
+
+  const activity = work.getByTestId("sidebar-row-activity");
+  await expect(activity).toHaveText("Wants to run git push");
+  const nameBox = (await name.boundingBox())!;
+  const activityBox = (await activity.boundingBox())!;
+  expect(activityBox.y).toBeGreaterThanOrEqual(nameBox.y + nameBox.height - 1);
+  await expect(row("Quiet").getByTestId("sidebar-row-activity")).toHaveCount(0);
+});

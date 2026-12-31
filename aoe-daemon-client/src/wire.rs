@@ -2875,6 +2875,10 @@ pub struct SessionResponse {
     /// structured view sessions whose agent has emitted a plan. See #1061.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_summary: Option<PlanSummary>,
+    /// What the Session's agent is doing, or did last, in one short line. Absent
+    /// when there is nothing to show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
     /// Absolute RFC3339 timestamp at which the structured view session's
     /// `ScheduleWakeup` tool will fire (i.e. the next turn is expected
     /// to start). Cleared once a `UserPromptSent` lands after the

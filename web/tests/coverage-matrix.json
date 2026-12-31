@@ -1992,7 +1992,7 @@
         "web/src/components/sidebar/RowBadges.tsx",
         "web/src/lib/sidebarCounts.ts"
       ],
-      "notes": "Header counts and the Needs you filter count a session waiting, in error, urgent, plugin-flagged, or, while the unread indicator is on, finished and unseen. A header shows one count of these besides errors, in the unread colour, or in the waiting colour while one of them waits; errors keep a red pill (#7679). `web.show_sidebar_counts` hides the counts on the headers and the sidebar toggle."
+      "notes": "Header counts and the Needs you filter count a session waiting, in error, urgent, plugin-flagged, or, while the unread indicator is on, finished and unseen. A header shows one count of unread Sessions, in the unread colour, or in the waiting colour while one needs you, with a tooltip and name that say both numbers; errors keep a red pill (#7679, #7680). `web.show_sidebar_counts` hides the counts on the headers and the sidebar toggle."
     },
     {
       "id": "sidebar.group-expand",
@@ -7871,7 +7871,15 @@
         "web/src/components/sidebar/SidebarGroupHeader.tsx",
         "web/src/lib/sessionRowChrome.ts"
       ],
-      "notes": "A Session waiting for you gets an amber-tinted, semibold row whose name ends ', waiting for you'; its phone line says 'Waiting for you' instead. Its group's header counts Waiting Sessions in an amber pill, visible when collapsed, while the red pill counts the rest of attention. #6427."
+      "notes": "A Session waiting for you gets an amber-tinted, semibold row whose name ends ', waiting for you'; its phone line says 'Needs you' beside the glyph. Its group's header counts unread Sessions, in the waiting colour while one of them needs you, and the count stays when the group is collapsed. #6427, #7680."
+    },
+    {
+      "id": "sidebar.row-layout",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/sidebar-row-layout.spec.ts", "src/lib/__tests__/sessionListRow.test.ts"],
+      "components": ["web/src/components/sidebar/SessionRow.tsx", "web/src/components/sidebar/rowModel.ts"],
+      "notes": "A phone row wraps its whole name and shows the braille glyph, a status word and the branch on the second line, with the activity line third when the Daemon sends one. An unread row keeps its dot in a leading gutter and still shows its glyph and word. Desktop truncates the name with a title and draws the activity under it. Vitest covers each status word and the second line with and without a branch. #7680."
     },
     {
       "id": "sidebar.row-actions",

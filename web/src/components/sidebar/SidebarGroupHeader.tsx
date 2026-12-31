@@ -3,13 +3,12 @@ import { Folder } from "lucide-react";
 import { archivableSessions, type SidebarGroup, type SidebarWorkspaceView } from "../../lib/sidebarGroups";
 import { SCRATCH_GROUP_ID } from "../../hooks/useRepoGroups";
 import { STATUS_DOT_CLASS } from "../../lib/session";
-import { usePluginAttention } from "../../lib/pluginUiContext";
 import { useUnreadIndicatorEnabled } from "../../lib/unreadIndicator";
 import {
   errorCountText,
-  needsYouCountText,
-  workspaceAttentionCount,
+  groupCountText,
   workspaceErrorCount,
+  workspaceUnreadCount,
   workspaceWaitingCount,
 } from "../../lib/sidebarSort";
 import { useSidebarCountsShown } from "../../lib/sidebarCounts";
@@ -55,7 +54,6 @@ interface Props {
 
 export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props) {
   const { group, hasActiveChild, onClick, onNewSession, offline, dragHandle, rowsId } = props;
-  const pluginAttention = usePluginAttention();
   const unreadCounts = useUnreadIndicatorEnabled();
   const archivableCount = props.onArchiveAll ? archivableSessions(group).length : 0;
   const canPin = !!props.onPin && group.capabilities.create === "repo" && !!group.repoPath && !group.pinned;
@@ -102,15 +100,11 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
 
   const shown = props.rows ?? group.workspaces;
   const sessionCount = rowSessionCount(shown, props.countSession);
-  const attentionCount = shown.reduce(
-    (n, v) => n + workspaceAttentionCount(v.workspace, pluginAttention, unreadCounts),
-    0,
-  );
+  const unreadCount = shown.reduce((n, v) => n + workspaceUnreadCount(v.workspace, unreadCounts), 0);
   const errorCount = shown.reduce((n, v) => n + workspaceErrorCount(v.workspace), 0);
   const waitingCount = shown.reduce((n, v) => n + workspaceWaitingCount(v.workspace), 0);
-  // One count for the rest, in the waiting colour while a Session waits and in unread otherwise.
-  const needsYou = attentionCount - errorCount;
-  const needsYouText = needsYouCountText(needsYou, waitingCount);
+  // One count of the unread Sessions, in the waiting colour while one of them waits.
+  const countText = groupCountText(unreadCount, waitingCount);
 
   return (
     <>
@@ -216,7 +210,7 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
           </span>
           {/* On the rail the counts stack, drop their dots but not the Waiting glyph, and can wrap below the icon and marker as text grows. */}
           {/* A hidden Group needs you only through its rows' own markers. */}
-          {countsShown && !props.hidden && (errorCount > 0 || needsYou > 0) && (
+          {countsShown && !props.hidden && (errorCount > 0 || unreadCount > 0) && (
             <span className={compact ? "shrink-0 flex flex-col items-end gap-0.5" : "contents"}>
               {errorCount > 0 && (
                 <Tooltip text={errorCountText(errorCount)}>
@@ -230,8 +224,8 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
                   </span>
                 </Tooltip>
               )}
-              {needsYou > 0 && (
-                <Tooltip text={needsYouText}>
+              {unreadCount > 0 && (
+                <Tooltip text={countText}>
                   <span
                     className={`${countPill} ${
                       waitingCount > 0
@@ -254,9 +248,9 @@ export const SidebarGroupHeader = memo(function SidebarGroupHeader(props: Props)
                       !compact && <span aria-hidden="true" className="size-1.5 rounded-full bg-status-unread" />
                     )}
                     <span aria-hidden="true" data-count>
-                      {needsYou}
+                      {unreadCount}
                     </span>
-                    <span className="sr-only">{needsYouText}</span>
+                    <span className="sr-only">{countText}</span>
                   </span>
                 </Tooltip>
               )}

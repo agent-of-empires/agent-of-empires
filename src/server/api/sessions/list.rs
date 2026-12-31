@@ -1,5 +1,6 @@
 //! Listing, recent projects, and workspace ordering endpoints.
 
+use super::model::truncate_title;
 use super::*;
 
 /// A structured session's pending approvals that can still be settled. A pending nonce only
@@ -109,6 +110,14 @@ pub(crate) async fn project_sessions(
             } else {
                 None
             };
+            let activity = if inst.is_structured() {
+                state
+                    .acp_event_store
+                    .latest_activity(&inst.id)
+                    .map(|title| truncate_title(&title, 80))
+            } else {
+                None
+            };
             // An archived session is sunk, so its wakeup/monitor badge is
             // meaningless and the per-poll SQLite lookups are skipped.
             // latest_plan stays ungated: a collapsed archived row may still
@@ -136,6 +145,7 @@ pub(crate) async fn project_sessions(
                 &acp_registry,
                 inst,
                 plan_summary,
+                activity,
                 acp_worker_state,
                 (next_wakeup_at, next_wakeup_reason),
                 active_monitor,
@@ -1783,6 +1793,7 @@ mod workspace_ordering_tests {
             workspace_cleanup_on_delete: None,
             warnings: Vec::new(),
             plan_summary: None,
+            activity: None,
             next_wakeup_at: None,
             next_wakeup_reason: None,
             monitor_active: false,

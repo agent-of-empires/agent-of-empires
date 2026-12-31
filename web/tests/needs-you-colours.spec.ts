@@ -136,7 +136,8 @@ for (const [name, theme] of Object.entries(THEMES)) {
     const header = (text: string) => page.getByTestId("sidebar-group-header").filter({ hasText: text });
     const count = (text: string) => header(text).getByTestId("sidebar-group-needs-you-badge");
     await expect(count("shop")).toHaveCSS("color", rgb(vars["--color-status-waiting-count-text"]));
-    await expect(count("shop")).toContainText("2 need you · 1 waiting");
+    await expect(count("shop")).toContainText("1 unread, 1 needs you");
+    await expect(count("docs")).toContainText("1 unread");
     await expect(count("docs")).toHaveCSS("color", rgb(vars["--color-status-unread-count-text"]));
     expect((await ink(count("docs"))).contrast).toBeGreaterThanOrEqual(4.5);
     const errors = header("ops").getByTestId("sidebar-group-error-badge");

@@ -27,6 +27,32 @@ export const STATUS_TEXT_CLASS: Record<SessionStatus, string> = {
   Creating: "text-status-starting",
 };
 
+/** The status word a row shows beside its glyph; colour is never the only signal. */
+export const STATUS_WORD: Record<SessionStatus, string> = {
+  Running: "Running",
+  Waiting: "Needs you",
+  Idle: "Idle",
+  Error: "Error",
+  Starting: "Starting",
+  Stopped: "Stopped",
+  Unknown: "Unknown",
+  Deleting: "Deleting",
+  Creating: "Creating",
+};
+
+/** Running and Waiting take their own colours, Idle stays plain, and the rest use their status colour. */
+export function statusWordClass(status: SessionStatus): string {
+  if (status === "Idle" || status === "Unknown") return "text-text-secondary";
+  return STATUS_TEXT_CLASS[status] ?? "text-text-secondary";
+}
+
+/** The phone row's second line: the status word, then any unused days and the branch. */
+export function statusLineText(status: SessionStatus, branch: string | null, unusedDays?: number | null): string {
+  return [STATUS_WORD[status], unusedDays != null ? `unused for ${unusedDays} days` : null, branch]
+    .filter(Boolean)
+    .join(" · ");
+}
+
 /** Null unless Idle with a non-future `idle_entered_at`. */
 export function idleAgeMs(session: Pick<SessionResponse, "status" | "idle_entered_at">): number | null {
   if (session.status !== "Idle") return null;

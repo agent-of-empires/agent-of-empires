@@ -66,46 +66,54 @@ afterEach(() => {
 });
 
 describe("SidebarGroupHeader", () => {
-  // (case, workspaces, red error pill, count of the rest, its colour, its tooltip): one count for what needs you,
-  // in the waiting colour while a Session waits and in unread otherwise; errors keep their own pill.
+  const unreadWaiting = (id: string) =>
+    makeWorkspace(id, [
+      makeSession({ id: `${id}-s0`, title: id, status: "Waiting", unread: true }),
+      makeSession({ id: `${id}-s1`, title: id, status: "Idle", unread: true }),
+    ]);
+  // (case, workspaces, red error pill, unread count, its colour, its tooltip): one count of unread Sessions,
+  // in the waiting colour while one needs you; errors keep their own pill.
   it.each([
-    ["unread only", views(unread("u")), undefined, "1", "unread", "1 needs you"],
+    ["unread only", views(unread("u")), undefined, "1", "unread", "1 unread"],
     [
       "one waiting among unread",
       views(unread("u"), workspace("a", ["Waiting", "Running"])),
       undefined,
-      "2",
+      "1",
       "waiting",
-      "2 need you · 1 waiting",
+      "1 unread, 1 needs you",
     ],
-    ["only waiting", views(workspace("a", ["Waiting", "Waiting"])), undefined, "2", "waiting", "2 waiting for you"],
+    ["two unread, one needs you", views(unreadWaiting("u")), undefined, "2", "waiting", "2 unread, 1 needs you"],
+    ["only waiting", views(workspace("a", ["Waiting", "Waiting"])), undefined, undefined, undefined, undefined],
     [
       "an error and a waiting",
       views(workspace("a", ["Waiting", "Error"]), workspace("b", ["Error"])),
       "2",
-      "1",
-      "waiting",
-      "1 waiting for you",
+      undefined,
+      undefined,
+      undefined,
     ],
     ["one error", views(workspace("b", ["Error"])), "1", undefined, undefined, undefined],
     // Archived Sessions count toward neither.
     [
-      "waiting plus an archived error",
-      views(workspace("a", ["Waiting"]), workspace("arch", ["Error"], "archived")),
-      undefined,
+      "an error plus an archived error",
+      views(workspace("a", ["Error"]), workspace("arch", ["Error"], "archived")),
       "1",
-      "waiting",
-      "1 waiting for you",
-    ],
-    [
-      "archived waiting",
-      views(workspace("arch", ["Waiting", "Waiting"], "archived")),
-      undefined,
       undefined,
       undefined,
       undefined,
     ],
     ["nothing needing attention", views(workspace("w1", idle(3))), undefined, undefined, undefined, undefined],
+    [
+      "an archived unread row",
+      views(
+        makeWorkspace("arch", [makeSession({ id: "a-s0", title: "a", status: "Idle", unread: true, ...ARCHIVED })]),
+      ),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ],
   ])("counts for %s", (_n, workspaces, errors, count, tone, tip) => {
     renderHeader({ group: group({ workspaces }) });
     expect(text("sidebar-group-error-badge")).toBe(errors);
@@ -126,7 +134,7 @@ describe("SidebarGroupHeader", () => {
     render(
       <SidebarCompactContext.Provider value>
         <SidebarGroupHeader
-          group={group({ workspaces: views(workspace("a", ["Waiting"])) })}
+          group={group({ workspaces: views(unreadWaiting("u")) })}
           hasActiveChild={false}
           onClick={() => {}}
           onNewSession={() => {}}
@@ -151,7 +159,7 @@ describe("SidebarGroupHeader", () => {
       removeEventListener() {},
     }));
     try {
-      renderHeader({ group: group({ workspaces: views(workspace("a", ["Waiting"])) }) });
+      renderHeader({ group: group({ workspaces: views(unreadWaiting("u")) }) });
       const mark = screen.getByTestId("sidebar-group-waiting-mark");
       const seen = new Set<string | null>();
       for (let i = 0; i < 20; i++) {

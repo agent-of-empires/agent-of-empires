@@ -12,7 +12,7 @@ import {
 import { MoreHorizontal, Pin } from "lucide-react";
 import type { Workspace } from "../../lib/types";
 import { renameSession, type SessionMutation } from "../../lib/api";
-import { isFreshIdle, isSessionActive } from "../../lib/session";
+import { isFreshIdle, isSessionActive, STATUS_WORD, statusWordClass } from "../../lib/session";
 import { useIdleDecayWindowMs } from "../../lib/idleDecay";
 import { sessionRowChromeClass } from "../../lib/sessionRowChrome";
 import { useSidebarCompact } from "../../lib/sidebarCompact";
@@ -180,13 +180,13 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
     );
   }
 
-  const attention = model.needsAttention && !model.showUnreadGlyph;
+  const attention = model.needsAttention;
   // Not gated on `attention`: an unread fresh-Idle Session shown first must not hide a Waiting one behind it.
   const waiting = model.hasWaiting;
-  // Only when the row says so in words does the glyph leave it out.
+  // The phone's second line says the status in words, so the desktop glyph leaves it out there.
   const statusWaiting = waiting && attention && model.status === "Waiting";
-  const labelTone = model.showUnreadGlyph
-    ? "text-status-unread-text font-semibold"
+  const labelTone = model.isUnread
+    ? "text-text-primary font-semibold"
     : waiting
       ? "text-status-waiting-text"
       : isSessionActive({ status: model.status, idle_entered_at: model.idleEnteredAt }, idleDecayWindowMs)
@@ -194,22 +194,16 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
         : isActive
           ? "text-text-primary"
           : "text-text-secondary";
-  const tooltip = model.showUnreadGlyph
-    ? { text: meaningText(MARK_MEANING.unread), detail: null }
-    : glyphTooltip(model.status, {
-        dormant: model.dormant,
-        fresh: isFreshIdle({ status: model.status, idle_entered_at: model.idleEnteredAt }, idleDecayWindowMs),
-        lastError: model.lastError,
-        structured: model.structuredError,
-      });
+  const tooltip = glyphTooltip(model.status, {
+    dormant: model.dormant,
+    fresh: isFreshIdle({ status: model.status, idle_entered_at: model.idleEnteredAt }, idleDecayWindowMs),
+    lastError: model.lastError,
+    structured: model.structuredError,
+  });
   // Only a recorded error's first line is a detail; the glyph's aria-label doesn't carry it.
   const errorLine = tooltip.detail;
-  // A phone row reads in two lines, as Claude's app lists sessions: what is happening, then where.
-  const phoneStatusLine = [
-    attention ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1) : model.status,
-    model.unusedDays != null ? `unused for ${model.unusedDays} days` : null,
-    model.branchLabel,
-  ]
+  const statusWord = STATUS_WORD[model.status] ?? model.status;
+  const statusRest = [model.unusedDays != null ? `unused for ${model.unusedDays} days` : null, model.branchLabel]
     .filter(Boolean)
     .join(" · ");
   const navigationSessionId = navigationSession?.id ?? null;
@@ -262,60 +256,17 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
         >
           {isSelected && <span className="sr-only">Selected</span>}
           <div className="flex items-start gap-2">
-            {/* One title line high (the zero-width ::before takes the title's font), so the glyph stays beside the
-                title however many lines the row grows below it. */}
-            <span className="flex shrink-0 items-center self-start text-[17px] md:text-body before:content-['\200b']">
-              <Tooltip
-                text={tooltip.text}
-                detail={
-                  // The attention hint lost its `title`; the tooltip is where a mouse user reads it. Waiting
-                  // and Error already say it in the glyph's meaning, so only other attention adds a line.
-                  [
-                    errorLine,
-                    // `needsAttention`, not `attention`: an unread glyph can stand in for the attention one,
-                    // and the reason still has to show.
-                    model.needsAttention && model.status !== "Waiting" && model.status !== "Error"
-                      ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1)
-                      : null,
-                    glyphTip === "focus" ? "Press Enter to open" : null,
-                  ]
-                    .filter(Boolean)
-                    .join(" \u00b7 ") || undefined
-                }
-                id={glyphTipId}
-                open={glyphTip !== null}
-                // A recorded error's first line can be a long path or token.
-                multiline={errorLine !== null}
-                bubbleClassName={errorLine !== null ? "break-words" : ""}
-              >
+            {model.isUnread && (
+              <span className="flex shrink-0 items-center self-start text-[17px] md:text-body before:content-['\200b']">
                 <span
-                  className={`text-sm shrink-0 leading-none font-mono ${model.showUnreadGlyph ? "text-status-unread font-semibold" : model.textClass} ${
-                    attention ? "motion-safe:animate-pulse font-semibold" : ""
-                  }`}
-                  data-attention={attention ? "true" : undefined}
-                  data-testid="sidebar-status-glyph"
-                  aria-label={attention && !statusWaiting ? `${model.status} · ${model.attentionHint}` : undefined}
-                  aria-hidden={statusWaiting || undefined}
-                  aria-describedby={errorLine ? errorLineId : undefined}
-                  // Only a mouse hover opens it; a tap fires emulated mouse events and must not.
-                  onPointerEnter={(e) => e.pointerType === "mouse" && setGlyphTip((tip) => tip ?? "hover")}
-                  onPointerLeave={() => setGlyphTip((tip) => (tip === "hover" ? null : tip))}
+                  aria-label="Unread"
+                  data-testid="sidebar-unread-dot"
+                  className="text-sm leading-none font-mono text-status-unread"
                 >
-                  {model.showUnreadGlyph ? (
-                    <span aria-label="Unread" data-testid="sidebar-unread-dot">
-                      ●
-                    </span>
-                  ) : (
-                    <StatusGlyph
-                      status={model.status}
-                      createdAt={model.createdAt}
-                      idleEnteredAt={model.idleEnteredAt}
-                      dormant={model.dormant}
-                    />
-                  )}
+                  ●
                 </span>
-              </Tooltip>
-            </span>
+              </span>
+            )}
             {errorLine && (
               <span id={errorLineId} hidden>
                 {errorLine}
@@ -325,6 +276,52 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
               <span
                 className={`flex items-center gap-1.5 text-[17px] md:text-body ${labelTone} ${model.effectivePinned || waiting ? "font-semibold" : ""} ${model.effectiveArchived || model.effectiveSnoozed ? "italic" : ""}`}
               >
+                {/* One title line high (the zero-width ::before takes the title's font), so the glyph stays beside the
+                    title however many lines the row grows below it. */}
+                <span className="max-md:hidden flex shrink-0 items-center text-[17px] md:text-body before:content-['\200b']">
+                  <Tooltip
+                    text={tooltip.text}
+                    detail={
+                      // The attention hint lost its `title`; the tooltip is where a mouse user reads it. Waiting
+                      // and Error already say it in the glyph's meaning, so only other attention adds a line.
+                      [
+                        errorLine,
+                        model.needsAttention && model.status !== "Waiting" && model.status !== "Error"
+                          ? model.attentionHint.charAt(0).toUpperCase() + model.attentionHint.slice(1)
+                          : null,
+                        glyphTip === "focus" ? "Press Enter to open" : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" \u00b7 ") || undefined
+                    }
+                    id={glyphTipId}
+                    open={glyphTip !== null}
+                    // A recorded error's first line can be a long path or token.
+                    multiline={errorLine !== null}
+                    bubbleClassName={errorLine !== null ? "break-words" : ""}
+                  >
+                    <span
+                      className={`text-sm shrink-0 leading-none font-mono ${model.textClass} ${
+                        attention ? "motion-safe:animate-pulse font-semibold" : ""
+                      }`}
+                      data-attention={attention ? "true" : undefined}
+                      data-testid="sidebar-status-glyph"
+                      aria-label={attention && !statusWaiting ? `${model.status} · ${model.attentionHint}` : undefined}
+                      aria-hidden={statusWaiting || undefined}
+                      aria-describedby={errorLine ? errorLineId : undefined}
+                      // Only a mouse hover opens it; a tap fires emulated mouse events and must not.
+                      onPointerEnter={(e) => e.pointerType === "mouse" && setGlyphTip((tip) => tip ?? "hover")}
+                      onPointerLeave={() => setGlyphTip((tip) => (tip === "hover" ? null : tip))}
+                    >
+                      <StatusGlyph
+                        status={model.status}
+                        createdAt={model.createdAt}
+                        idleEnteredAt={model.idleEnteredAt}
+                        dormant={model.dormant}
+                      />
+                    </span>
+                  </Tooltip>
+                </span>
                 {!compact && model.effectivePinned && (
                   <Tooltip text={meaningText(MARK_MEANING.pinned)}>
                     <span
@@ -336,7 +333,11 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
                     </span>
                   </Tooltip>
                 )}
-                <span className="truncate" title={label}>
+                <span
+                  className="min-w-0 md:flex-1 md:truncate max-md:break-words"
+                  title={label}
+                  data-testid="sidebar-row-name"
+                >
                   {label}
                 </span>
                 {/* A phone's second line says it too, unless another of its Sessions is the one waiting. */}
@@ -352,12 +353,34 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
                   />
                 )}
               </span>
-              {!compact && phoneStatusLine && (
+              {!compact && (
                 <span
                   data-testid="sidebar-row-status-line"
-                  className="md:hidden mt-0.5 block truncate text-[15px] text-text-secondary"
+                  className="md:hidden mt-0.5 flex items-baseline gap-1 min-w-0 text-[15px] text-text-secondary"
                 >
-                  {phoneStatusLine}
+                  <span
+                    aria-hidden="true"
+                    data-testid="sidebar-status-glyph-phone"
+                    className={`text-sm leading-none font-mono shrink-0 ${model.textClass}`}
+                  >
+                    <StatusGlyph
+                      status={model.status}
+                      createdAt={model.createdAt}
+                      idleEnteredAt={model.idleEnteredAt}
+                      dormant={model.dormant}
+                    />
+                  </span>
+                  <span className={`shrink-0 ${statusWordClass(model.status)}`}>{statusWord}</span>
+                  {statusRest && <span className="truncate text-text-secondary">{` · ${statusRest}`}</span>}
+                </span>
+              )}
+              {!compact && model.activity && (
+                <span
+                  data-testid="sidebar-row-activity"
+                  title={model.activity}
+                  className="mt-0.5 block truncate text-[14px] md:text-meta text-text-dim"
+                >
+                  {model.activity}
                 </span>
               )}
               {!compact && <RowSubRows first={model.firstSession} subagentGroups={subagentGroups} />}

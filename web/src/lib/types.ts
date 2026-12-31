@@ -200,6 +200,8 @@ export interface SessionResponse {
   /** Non-fatal notes: on create, rename, trash and restore responses. */
   warnings?: string[];
   plan_summary?: PlanSummary;
+  /** What the agent is doing, or did last, in one short line; absent when nothing is known. */
+  activity?: string | null;
   /** When the agent's pending `ScheduleWakeup` fires. */
   next_wakeup_at?: string;
   next_wakeup_reason?: string;
