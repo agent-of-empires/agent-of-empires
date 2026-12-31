@@ -232,6 +232,7 @@ pub(super) fn supervisor_error_response(context: &str, err: &SupervisorError) ->
         | SupervisorError::PurgeInProgress(_)
         | SupervisorError::EventStoreUnavailable(_)
         | SupervisorError::NativeStoreUnavailable
+        | SupervisorError::NativeStoreUnavailableAfterHandshake
         | SupervisorError::RegistryBusy
         | SupervisorError::Acp(AcpError::RegistryBusy) => {
             (StatusCode::SERVICE_UNAVAILABLE, err.to_string())
@@ -1013,6 +1014,94 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn retry_losing_native_store_after_handshake_persists_one_startup_error() {
+        use crate::acp::acp_client::AcpClient;
+        use crate::acp::supervisor::{test_support::Gate, Launcher};
+        use crate::server::test_support as support;
+        use crate::session::{Status, Storage};
+        use std::time::Duration;
+
+        let limit = Duration::from_secs(10);
+        let project = tempfile::tempdir().unwrap();
+        let diagnostic = "native session authority unavailable";
+        for endpoint in ["spawn", "restart"] {
+            let _app_dir = crate::session::test_support::isolate_app_dir();
+            let id = format!("store-{endpoint}");
+            let mut inst = retry_instance(project.path(), &id, Status::Stopped);
+            inst.tool = "codex".into();
+            inst.agent_name = Some("codex".into());
+            support::select_retained_for_test(&mut inst);
+            let gate = Gate::default();
+            let entered = Arc::clone(&gate.entered);
+            let open = Arc::clone(&gate.open);
+            let launcher: Launcher = Arc::new(move |_, sid| {
+                let entered = Arc::clone(&entered);
+                let open = Arc::clone(&open);
+                Box::pin(async move {
+                    entered.notify_one();
+                    open.notified().await;
+                    let (client, producer) = AcpClient::fake_for_test(sid);
+                    client.test_observe_native_ready();
+                    Ok(client.with_test_owned_event_producer(producer))
+                })
+            });
+            let state = stored_retry_state(inst, launcher).await;
+            let storage = Storage::new_unwatched("default").unwrap();
+            let mut launch = Box::pin(async {
+                if endpoint == "spawn" {
+                    spawn_acp(State(state.clone()), Path(id.clone()), retry_request())
+                        .await
+                        .into_response()
+                } else {
+                    restart_acp(State(state.clone()), Path(id.clone()), retry_request())
+                        .await
+                        .into_response()
+                }
+            });
+            tokio::select! {
+                response = &mut launch => panic!("{endpoint}: Retry ended before the launcher parked: {}", response.status()),
+                entered = tokio::time::timeout(limit, gate.entered.notified()) => {
+                    entered.expect("Retry reaches the launcher");
+                }
+            }
+            assert_eq!(
+                state.instances.read().await[0].status,
+                Status::Starting,
+                "{endpoint}"
+            );
+
+            // Keep the bound file and lifecycle lock intact so NativeSessionStore::load
+            // reaches its strict read and wraps the parse error as NativeStoreUnavailable.
+            std::fs::write(storage.sessions_path(), b"{").unwrap();
+            gate.open.notify_one();
+
+            let response = tokio::time::timeout(limit, launch)
+                .await
+                .expect("Retry finishes after the launcher returns");
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{endpoint}: {body}"
+            );
+            assert_eq!(body, diagnostic, "{endpoint}");
+
+            support::drain_runtime_work_for_test(&state).await;
+            let failures = startup_failures(&state, &id);
+            assert_eq!(failures.len(), 1, "{endpoint}: {failures:?}");
+            assert!(
+                failures[0].0.ends_with(diagnostic),
+                "{endpoint}: {failures:?}"
+            );
+        }
     }
 
     #[tokio::test]

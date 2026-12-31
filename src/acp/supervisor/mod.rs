@@ -295,6 +295,9 @@ pub enum SupervisorError {
     SessionGone(String),
     #[error("native session authority unavailable")]
     NativeStoreUnavailable,
+    /// The launch reached a client, but the Daemon could not recheck its stored admission.
+    #[error("native session authority unavailable")]
+    NativeStoreUnavailableAfterHandshake,
     /// The event log could not say whether a turn is open; the caller retries.
     #[error("session {0:?} event log is unavailable")]
     EventStoreUnavailable(String),
@@ -339,6 +342,7 @@ impl SupervisorError {
                 | Self::AgentRetired(_)
                 | Self::AgentNotAllowed(_)
                 | Self::InvalidAgentCommand(_)
+                | Self::NativeStoreUnavailableAfterHandshake
                 | Self::Acp(_)
         ) && !matches!(
             self,
@@ -1478,6 +1482,10 @@ impl<S: BroadcastSink> Supervisor<S> {
 
     pub fn current_lease(&self, session_id: &str) -> Option<Lease> {
         lock_recover(&self.lifecycle).current_lease(session_id)
+    }
+
+    pub fn refusal_slot_epoch(&self, session_id: &str) -> u64 {
+        lock_recover(&self.lifecycle).slot_epoch(session_id)
     }
 
     /// The exact pending launch may hold queue entries, not deliver Native input.

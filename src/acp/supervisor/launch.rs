@@ -1293,32 +1293,38 @@ impl<S: BroadcastSink> Supervisor<S> {
         let sink = Arc::clone(&self.sink);
         let next_seqs = Arc::clone(&self.next_seqs);
         let incompatible_binaries = Arc::clone(&self.incompatible_binaries);
-        let published = with_durable_row(admission, id.to_owned(), RowUse::Report, move || {
-            let id = lease.session_id();
-            let table = lock_recover(&lifecycle);
-            if !table.construction_is_pending(&lease)
-                || table.cancel_requested(&lease).is_some()
-                || lease.cancellation().is_cancelled()
-            {
-                return Ok(false);
-            }
-            if let Some(command) = incompatible_command {
-                lock_recover(&incompatible_binaries).insert(id.to_owned(), command);
-            }
-            // Never wait on the writer with the lifecycle table locked.
-            drop(table);
-            for event in detail.into_iter().chain([outcome]) {
-                let _ = sink
-                    .queue_persisted(
-                        id,
-                        Arc::clone(&next_seqs),
-                        crate::acp::event_sender::AcpEventData::from_host(event),
-                        None,
-                    )
-                    .wait();
-            }
-            Ok(true)
-        })
+        let cancellation = lease.cancellation().clone();
+        let published = with_durable_row(
+            admission,
+            id.to_owned(),
+            DurableRowAdmission::Report(&cancellation),
+            move || {
+                let id = lease.session_id();
+                let table = lock_recover(&lifecycle);
+                if !table.construction_is_pending(&lease)
+                    || table.cancel_requested(&lease).is_some()
+                    || lease.cancellation().is_cancelled()
+                {
+                    return Ok(false);
+                }
+                if let Some(command) = incompatible_command {
+                    lock_recover(&incompatible_binaries).insert(id.to_owned(), command);
+                }
+                // Never wait on the writer with the lifecycle table locked.
+                drop(table);
+                for event in detail.into_iter().chain([outcome]) {
+                    let _ = sink
+                        .queue_persisted(
+                            id,
+                            Arc::clone(&next_seqs),
+                            crate::acp::event_sender::AcpEventData::from_host(event),
+                            None,
+                        )
+                        .wait();
+                }
+                Ok(true)
+            },
+        )
         .await
         // A refused row has another owner, so this launch was superseded.
         .unwrap_or_else(|refusal| {
@@ -1679,11 +1685,22 @@ impl<S: BroadcastSink> Supervisor<S> {
                 })
                 .unwrap_or_else(|| RunnerIdentity::unattested(pid, lease.epoch()))
         });
-        if let Err(refused) = admit_durable_launch(req.launch_admission.as_ref(), session_id).await
+        if let Err(refused) = with_durable_row(
+            req.launch_admission.clone(),
+            session_id.to_owned(),
+            DurableRowAdmission::AfterHandshake(lease.cancellation()),
+            || Ok(()),
+        )
+        .await
         {
             // Reaping revokes the construction lease that a real failure needs to report.
             *retire_after_report = Some((client, identity));
-            return Err(refused);
+            return Err(match refused {
+                SupervisorError::NativeStoreUnavailable => {
+                    SupervisorError::NativeStoreUnavailableAfterHandshake
+                }
+                other => other,
+            });
         }
 
         if warmup_guard.is_some() {
@@ -2532,10 +2549,18 @@ impl<S: BroadcastSink> Supervisor<S> {
             gate = lease.retirement().claim_deferred_gate() => gate,
         });
         let admission = lease.admission();
+        let admit = || {
+            with_durable_row(
+                admission.clone(),
+                session_id.to_owned(),
+                DurableRowAdmission::DeferredLaunch,
+                || Ok(()),
+            )
+        };
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(SupervisorError::spawn_cancelled(session_id)),
-            result = admit_durable_launch(admission.as_ref(), session_id) => result?,
+            result = admit() => result?,
         }
         if let Some(Pending::Registration { connection, .. }) = reservation.deferred.as_mut() {
             let attested = tokio::select! {
@@ -2600,10 +2625,15 @@ impl<S: BroadcastSink> Supervisor<S> {
                 },
             )));
         }
+        #[cfg(any(test, debug_assertions))]
+        crate::acp::startup_claim::retry_test_gate::RevertGate::wait(&format!(
+            "{session_id}#deferred-install"
+        ))
+        .await;
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(SupervisorError::spawn_cancelled(session_id)),
-            result = admit_durable_launch(admission.as_ref(), session_id) => result?,
+            result = admit() => result?,
         }
         self.finish_construction(session_id, reservation).await?;
         Ok(true)
@@ -4048,7 +4078,7 @@ async fn capture_attach_store(
     with_durable_row(
         Some(admission),
         session_id.to_owned(),
-        RowUse::Check,
+        DurableRowAdmission::Attach,
         move || {
             let validate = || -> anyhow::Result<Option<crate::session::ExecutionBinding>> {
                 let row = captured
@@ -4099,7 +4129,7 @@ async fn admit_durable_attach(
     with_durable_row(
         admission.cloned(),
         session_id.to_owned(),
-        RowUse::Check,
+        DurableRowAdmission::Attach,
         || Ok(()),
     )
     .await
@@ -4111,54 +4141,94 @@ pub async fn with_durable_launch<T: Send + 'static>(
     session_id: String,
     operation: impl FnOnce() -> Result<T, AcpError> + Send + 'static,
 ) -> Result<T, SupervisorError> {
-    with_durable_row(admission, session_id, RowUse::Start, operation).await
+    with_durable_row(
+        admission,
+        session_id,
+        DurableRowAdmission::Launch,
+        operation,
+    )
+    .await
 }
 
-/// What an admitted launch is about to do with its stored row.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RowUse {
-    Start,
-    Check,
-    /// The connection may already have blocked or released the failed establishment.
-    Report,
+enum DurableRowAdmission<'a> {
+    Attach,
+    Launch,
+    DeferredLaunch,
+    AfterHandshake(&'a CancellationToken),
+    /// The failed handshake may already have blocked or released the establishment.
+    Report(&'a CancellationToken),
 }
 
 async fn with_durable_row<T: Send + 'static>(
     admission: Option<super::LaunchAdmission>,
     session_id: String,
-    row_use: RowUse,
+    mode: DurableRowAdmission<'_>,
     operation: impl FnOnce() -> Result<T, AcpError> + Send + 'static,
 ) -> Result<T, SupervisorError> {
     let Some(mut admission) = admission else {
         return operation().map_err(SupervisorError::Acp);
     };
-    let namespace = match admission.namespace.take() {
-        Some(namespace) => Some(namespace.read_owned().await),
-        None => None,
+    let nonblocking = matches!(mode, DurableRowAdmission::DeferredLaunch);
+    let reporting = matches!(mode, DurableRowAdmission::Report(_));
+    let attaching = matches!(mode, DurableRowAdmission::Attach);
+    let namespace = match (admission.namespace.take(), mode) {
+        (None, _) => None,
+        (Some(namespace), DurableRowAdmission::DeferredLaunch) => Some(
+            namespace
+                .try_read_owned()
+                .map_err(|_| SupervisorError::RegistryBusy)?,
+        ),
+        (
+            Some(namespace),
+            DurableRowAdmission::Report(cancel) | DurableRowAdmission::AfterHandshake(cancel),
+        ) => {
+            // A purge can hold a read guard while waiting for this constructor. A queued
+            // namespace writer would otherwise prevent a second read from making progress.
+            Some(tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(SupervisorError::spawn_cancelled(session_id)),
+                guard = namespace.read_owned() => guard,
+            })
+        }
+        (Some(namespace), DurableRowAdmission::Attach | DurableRowAdmission::Launch) => {
+            Some(namespace.read_owned().await)
+        }
     };
     tokio::task::spawn_blocking(move || {
         let _namespace = namespace;
-        let locked = admission
-            .store
-            .storage()
-            .acquire_instance_lifecycle_lock(&session_id)
-            .and_then(|lock| Ok((lock, admission.store.load()?)));
-        let (_lock, rows) = match locked {
-            Ok(locked) => locked,
-            Err(error) => {
-                let refusal = admission_error(error, &session_id);
-                // An unreadable store decides nothing, so a report rests on the lease alone.
-                if row_use == RowUse::Report
-                    && matches!(
-                        refusal,
-                        SupervisorError::NativeStoreUnavailable | SupervisorError::Acp(_)
-                    )
-                {
-                    warn!(target: "acp.supervisor", session = %session_id, %refusal,
-                        "reporting a launch failure without its stored row");
-                    return operation().map_err(SupervisorError::Acp);
+        let storage = admission.store.storage();
+        let (_lock, rows) = if nonblocking {
+            let lock = storage
+                .try_acquire_instance_lifecycle_lock(&session_id)
+                .map_err(|error| admission_error(error, &session_id))?
+                .ok_or(SupervisorError::RegistryBusy)?;
+            let rows = admission
+                .store
+                .try_load()
+                .map_err(|error| admission_error(error, &session_id))?
+                .ok_or(SupervisorError::RegistryBusy)?;
+            (lock, rows)
+        } else {
+            let locked = storage
+                .acquire_instance_lifecycle_lock(&session_id)
+                .and_then(|lock| Ok((lock, admission.store.load()?)));
+            match locked {
+                Ok(locked) => locked,
+                Err(error) => {
+                    let refusal = admission_error(error, &session_id);
+                    // An unreadable store decides nothing, so a report rests on the lease alone.
+                    if reporting
+                        && matches!(
+                            refusal,
+                            SupervisorError::NativeStoreUnavailable | SupervisorError::Acp(_)
+                        )
+                    {
+                        warn!(target: "acp.supervisor", session = %session_id, %refusal,
+                            "reporting a launch failure without its stored row");
+                        return operation().map_err(SupervisorError::Acp);
+                    }
+                    return Err(refusal);
                 }
-                return Err(refusal);
             }
         };
         match rows.into_iter().find(|row| row.id == session_id) {
@@ -4167,7 +4237,7 @@ async fn with_durable_row<T: Send + 'static>(
                 row.ensure_startable().map_err(SupervisorError::Blocked)?;
                 use crate::acp::establishment::{AcpEstablishment, EstablishmentRefusal};
                 match (&row.acp_establishment, &admission.establishment) {
-                    _ if row_use == RowUse::Report => {}
+                    _ if reporting => {}
                     (Some(AcpEstablishment::Pending { attempt, .. }), Some(expected))
                         if attempt.as_ref() == expected.as_ref() => {}
                     (Some(AcpEstablishment::Applied { attempt_id }), Some(expected))
@@ -4195,7 +4265,7 @@ async fn with_durable_row<T: Send + 'static>(
                         return Err(SupervisorError::spawn_cancelled(session_id));
                     }
                 }
-                if row_use == RowUse::Start {
+                if !attaching && !reporting {
                     crate::session::config::enforce_sandbox(row.is_sandboxed())
                         .map_err(|error| admission_error(error, &session_id))?;
                 }
@@ -6651,6 +6721,77 @@ time.sleep(60)
             "{refused:?}"
         );
         assert_eq!(launches.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn purge_cancels_a_startup_report_waiting_for_the_namespace() {
+        let _home = isolate_home();
+        let id = "purging-startup";
+        let mut row = crate::session::Instance::new(id, "/tmp");
+        row.id = id.into();
+        row.runtime = crate::session::View::Structured;
+        let storage = crate::session::Storage::new_unwatched(&row.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        let (admission, _) = capture_durable_launch(Some(&row.source_profile), id, None, false)
+            .await
+            .unwrap();
+        let mut admission = admission.unwrap();
+        let namespace = Arc::new(tokio::sync::RwLock::new(()));
+        admission.namespace = Some(namespace.clone());
+
+        let sink = VecSink::new();
+        let sup = Supervisor::new(sink.clone());
+        let reservation = sup
+            .reserve_spawn(
+                id,
+                ResumeKind::SpawnFirst,
+                worker_registry::ResumeAuthority::Explicit,
+            )
+            .await
+            .unwrap();
+        let purge_reader = namespace.read().await;
+        let writer = namespace.write();
+        tokio::pin!(writer);
+        assert!(futures_util::poll!(writer.as_mut()).is_pending());
+        let failure = SupervisorError::Acp(AcpError::Spawn("test launch failure".into()));
+        let report = sup.report_failed_spawn(
+            reservation.lease(),
+            Some(admission),
+            "codex",
+            false,
+            &failure,
+            None,
+        );
+        tokio::pin!(report);
+        assert!(futures_util::poll!(report.as_mut()).is_pending());
+
+        let refusal = sup.purge_session(id, true).unwrap_err();
+        assert!(
+            matches!(
+                refusal.downcast_ref::<SupervisorError>(),
+                Some(SupervisorError::TeardownPending(_))
+            ),
+            "{refusal}"
+        );
+        assert!(reservation.cancellation().is_cancelled());
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), report).await;
+        drop(purge_reader);
+        assert!(
+            matches!(result, Ok(Err(SupervisorError::SpawnCancelled(_)))),
+            "{result:?}"
+        );
+        assert!(sink
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, _, event)| !matches!(event, Event::AgentStartupError { .. })));
     }
 
     #[tokio::test]

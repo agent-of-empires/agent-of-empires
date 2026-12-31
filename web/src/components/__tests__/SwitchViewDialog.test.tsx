@@ -152,12 +152,49 @@ describe("SwitchViewDialog to terminal", () => {
     expect(onSwitched).not.toHaveBeenCalled();
   });
 
+  it.each(["previous_probe_failed", "previous_probe_failed_in_sandbox_transcript"])(
+    "offers explicit Fresh after %s without dropping the confirmed plan guard",
+    async (cause) => {
+      const data = check({ reason: "earlier_conversation" });
+      const { confirm, onSwitched } = await setupTerminal(json(data));
+      await waitFor(() => expect(confirm.disabled).toBe(false));
+      fetchSpy.mockResolvedValueOnce(
+        new Response("The previous Terminal resume probe failed. Choose Fresh explicitly.", {
+          status: 409,
+          headers: { "AoE-Error-Code": "managed_resume_refused", "AoE-Managed-Resume-Cause": cause },
+        }),
+      );
+      fireEvent.click(confirm);
+
+      const fresh = await screen.findByRole("button", { name: "Fresh" });
+      expect(screen.getByRole("alert").textContent).toContain("Choose Fresh explicitly.");
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
+      fireEvent.keyDown(document, { key: "Enter" });
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(onSwitched).not.toHaveBeenCalled();
+
+      fetchSpy.mockResolvedValueOnce(json({ session_id: "s-1", view: "terminal" }));
+      fireEvent.click(fresh);
+      await waitFor(() => expect(onSwitched).toHaveBeenCalledTimes(1));
+      const disables = fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/acp/disable"));
+      expect(disables.map(([, init]) => JSON.parse(init.body))).toEqual([
+        { conversation: "continue", expected: { context: data.context, reason: data.reason } },
+        {
+          conversation: "fresh",
+          expected: { context: data.context, reason: data.reason },
+          preserve_native_history: true,
+        },
+      ]);
+    },
+  );
+
   it("stays open and shows the server message when the switch fails, then allows a retry", async () => {
     const { confirm, onSwitched, onCancel } = await setupTerminal();
     await waitFor(() => expect(confirm.disabled).toBe(false));
     fetchSpy.mockResolvedValueOnce(new Response("Run set-session-id first", { status: 409 }));
     fireEvent.click(confirm);
     expect((await screen.findByRole("alert")).textContent).toBe("Run set-session-id first");
+    expect(screen.queryByRole("button", { name: "Fresh" })).toBeNull();
     expect(confirm.disabled).toBe(false);
     expect(onSwitched).not.toHaveBeenCalled();
     expect(onCancel).not.toHaveBeenCalled();

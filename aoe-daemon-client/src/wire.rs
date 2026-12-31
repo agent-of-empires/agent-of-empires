@@ -1332,7 +1332,6 @@ pub enum TerminalStartOutcome {
     Started,
     AssociationReplaced {
         prior_session_id: String,
-        after_failed_resume: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resume_command: Option<String>,
     },
@@ -1372,12 +1371,6 @@ pub struct RestartOutcome {
     pub lifecycle_generation: u64,
     pub profile: String,
     pub target: Option<TerminalTarget>,
-    /// A guarded Terminal restart started fresh after a prior failed resume.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prior_session_id: Option<String>,
-    /// The declared command that reopens `prior_session_id` in the agent, when one is declared.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume_command: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1415,9 +1408,6 @@ pub struct RestartAllTarget {
 pub enum RestartAllTargetOutcome {
     Restarted {
         generation: u64,
-        prior_session_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        resume_command: Option<String>,
     },
     Skipped,
     Failed {
@@ -3020,6 +3010,42 @@ pub struct SessionsEnvelope {
     /// Some stored Sessions may be missing, because a read failed. A missing row is then not a deleted one.
     #[serde(default)]
     pub incomplete: bool,
+}
+
+/// `GET /api/sessions/{id}/surfaces`: what a Session's runtime can serve each Client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSurfaces {
+    pub runtime: SurfaceRuntime,
+    /// Absent on a worker runtime, whose agent is a piped adapter with no terminal.
+    pub terminal: Option<TerminalSurface>,
+    pub structured: StructuredSurface,
+}
+
+/// Which process owns the agent: a tmux pane or a detached ACP worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceRuntime {
+    Pane,
+    Worker,
+}
+
+/// What the terminal surface carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalSurface {
+    pub keys: bool,
+    pub live_send: String,
+    pub attachment: String,
+}
+
+/// What the structured surface carries. Each capability is `worker` or `plugin` where the
+/// Daemon carries it, `control` for a worker's approvals, and `none` where nothing does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredSurface {
+    pub transcript: String,
+    pub prompt: String,
+    pub plan: String,
+    pub approvals: String,
+    pub keys: bool,
 }
 
 /// The companion extension one active plugin offers a tool, as the Daemon answers it.

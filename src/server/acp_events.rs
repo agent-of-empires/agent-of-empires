@@ -3,6 +3,7 @@
 
 use crate::acp::state::AcpSessionChange;
 use crate::server::push::{publish_boot_seed, publish_status_change, StatusChange};
+use crate::session::status_change::PublicationFence;
 use crate::session::Instance;
 use crate::session::Status;
 use std::future::Future;
@@ -924,8 +925,8 @@ async fn listen_to_acp_events(
                 .is_some_and(|lease| lease.epoch() == generation),
             _ => true,
         };
-        let mut canonical_changed = false;
-        let (profile_to_save, unread_profile, idle_stamp) = loop {
+        let mut metadata_changed = false;
+        let (profile_to_save, unread_profile, idle_stamp, status_fence) = loop {
             let mut instances = state.instances.write().await;
             let Some(inst) = instances.iter_mut().find(|i| i.id == frame.session_id) else {
                 continue 'frames;
@@ -946,7 +947,7 @@ async fn listen_to_acp_events(
                         Ok(changed)
                     },
                 ) {
-                    Ok(changed) => canonical_changed |= changed,
+                    Ok(changed) => metadata_changed |= changed,
                     Err(error) if error.is::<crate::acp::supervisor::NativeObservationBusy>() => {
                         drop(instances);
                         tokio::task::yield_now().await;
@@ -958,10 +959,13 @@ async fn listen_to_acp_events(
 
             let old_status = inst.status;
             let idle_before = inst.last_idle_at;
-            if let Some((policy, projected)) = status_update.filter(|_| live_worker) {
-                apply_retry_aware_status(&state, inst, frame.seq, policy, projected);
-            }
-            canonical_changed |= old_status != inst.status;
+            let status_fence =
+                status_update
+                    .filter(|_| live_worker)
+                    .and_then(|(policy, projected)| {
+                        apply_retry_aware_status(&state, inst, frame.seq, policy, projected)
+                    });
+            let status_changed = old_status != inst.status;
             let unread_profile =
                 should_mark_acp_unread(inst, old_status, crate::session::unread_enabled())
                     .then(|| inst.source_profile.clone());
@@ -972,16 +976,19 @@ async fn listen_to_acp_events(
                 false,
                 live_worker,
             );
-            canonical_changed |= profile_to_save.is_some();
+            metadata_changed |= profile_to_save.is_some();
             let idle_stamp = inst
                 .last_idle_at
                 .filter(|_| inst.last_idle_at != idle_before)
                 .map(|at| (at, inst.source_profile.clone()));
-            break (profile_to_save, unread_profile, idle_stamp);
+            let canonical_changed = metadata_changed || status_changed;
+            if canonical_changed {
+                state.note_row_mutation();
+            }
+            let status_fence =
+                status_changed.then(|| status_fence.unwrap_or_else(PublicationFence::capture));
+            break (profile_to_save, unread_profile, idle_stamp, status_fence);
         };
-        if canonical_changed {
-            state.note_row_mutation();
-        }
         // Turn-end helpers acquire the same per-session lock.
         if unread_profile.is_some() {
             drop(mutation_guard);
@@ -1014,9 +1021,10 @@ async fn listen_to_acp_events(
         // the unread write when there is one; otherwise its own write runs off the listener,
         // safe in any order because it only moves forward. The reload overlay keeps the larger
         // in-memory value until it lands.
+        let mut unread_persisted = false;
         if let Some(profile) = unread_profile {
             let lock = state.instance_lock(&frame.session_id).await;
-            persist_and_mirror_unread(
+            unread_persisted = persist_and_mirror_unread(
                 &state.instances,
                 &lock,
                 state.file_watch.clone(),
@@ -1078,8 +1086,10 @@ async fn listen_to_acp_events(
                 }
             }
         }
-        if canonical_changed {
+        if metadata_changed || unread_persisted {
             state.runtime.request_publish();
+        } else if let Some(fence) = status_fence {
+            state.runtime.request_publish_after(fence);
         }
     }
 }
@@ -1334,28 +1344,31 @@ async fn persist_native_runtime_observation(
                     );
                     let old = row.status;
                     let idle_before = row.last_idle_at;
-                    if let Some((policy, projected)) = status_update {
-                        apply_retry_aware_status(&owner, row, seq, policy, projected);
-                    }
-                    let mut changed = row.status != old;
+                    let status_fence = status_update.and_then(|(policy, projected)| {
+                        apply_retry_aware_status(&owner, row, seq, policy, projected)
+                    });
+                    let status_changed = row.status != old;
+                    let mut metadata_changed = false;
                     if let Some((capable, issued)) = load_session_capability {
                         if epoch == Some(issued) && row.acp_load_session_capable != Some(capable) {
                             row.acp_load_session_capable = Some(capable);
-                            changed = true;
+                            metadata_changed = true;
                         }
                     }
-                    if changed {
+                    if status_changed || metadata_changed {
                         owner.note_row_mutation();
                     }
                     Ok((
-                        changed,
+                        metadata_changed,
+                        status_changed
+                            .then(|| status_fence.unwrap_or_else(PublicationFence::capture)),
                         row.last_idle_at.filter(|_| row.last_idle_at != idle_before),
                         should_mark_acp_unread(row, old, crate::session::unread_enabled()),
                     ))
                 });
             drop(rows);
             drop(publication);
-            let (changed, idle_stamp, unread) = match applied {
+            let (metadata_changed, status_fence, idle_stamp, unread) = match applied {
                 Err(error) if error.is::<crate::acp::supervisor::NativeObservationBusy>() => {
                     drop(resource_guard);
                     drop(native_guard);
@@ -1364,8 +1377,10 @@ async fn persist_native_runtime_observation(
                 }
                 result => result?,
             };
-            if changed {
+            if metadata_changed {
                 owner.runtime.request_publish();
+            } else if let Some(fence) = status_fence {
+                owner.runtime.request_publish_after(fence);
             }
             if unread || idle_stamp.is_some() {
                 storage.update(|rows, _| {
@@ -1914,10 +1929,13 @@ async fn persist_identity_observation(
                             return Ok(());
                         }
                         let old = row.status;
-                        apply_retry_aware_status(&owner, row, seq, StatusPolicy::Heal, status);
+                        let status_fence =
+                            apply_retry_aware_status(&owner, row, seq, StatusPolicy::Heal, status);
                         if row.status != old {
                             owner.note_row_mutation();
-                            owner.runtime.request_publish();
+                            owner.runtime.request_publish_after(
+                                status_fence.unwrap_or_else(PublicationFence::capture),
+                            );
                         }
                     }
                     Ok(())
@@ -2174,8 +2192,9 @@ pub(crate) async fn seed_boot_status(state: &AppState, id: &str) {
     } else {
         boot_head_observation(state, id, boot_head).await
     };
-    let changed = {
+    let publication_fence = {
         let _namespace = state.profile_namespace.read().await;
+        // Orders the commit against every publish, so one projects it and drains its note.
         let _publication = state.publication.write().await;
         let mut instances = state.instances.write().await;
         if lock_boot_seeds(&state.boot_seeds).remove(id).is_none() {
@@ -2200,22 +2219,24 @@ pub(crate) async fn seed_boot_status(state: &AppState, id: &str) {
         let Some(mut observation) = observation else {
             return;
         };
-        let changed = observation.try_apply(id, inst, |inst, _, captured| {
-            if let Some(prev) = commit_status_seed(inst, captured.status) {
-                publish_boot_seed(&state.status_tx, inst, prev);
-            }
-            Ok(inst.status != boot_row.status)
-        }) == Some(true);
+        let Some((changed, broadcast)) = observation.try_apply(id, inst, |inst, _, captured| {
+            let broadcast = commit_status_seed(inst, captured.status)
+                .and_then(|prev| publish_boot_seed(&state.status_tx, inst, prev));
+            Ok((inst.status != boot_row.status, broadcast))
+        }) else {
+            return;
+        };
         if changed {
             state
                 .runtime
                 .note_boot_seed(id.to_owned(), boot_row.status, inst.status);
+            state.note_row_mutation();
         }
-        changed
+        // A trashed row can move without a broadcast, and still needs its publication.
+        changed.then(|| broadcast.unwrap_or_else(PublicationFence::capture))
     };
-    if changed {
-        state.note_row_mutation();
-        state.runtime.request_publish();
+    if let Some(fence) = publication_fence {
+        state.runtime.request_publish_after(fence);
     }
 }
 
@@ -2281,12 +2302,15 @@ pub(crate) async fn seed_owned_acp_status(state: &AppState, id: &str) {
     if let Some(inst) = instances.iter_mut().find(|i| i.id == id) {
         observation.try_apply(id, inst, |inst, _, observation| {
             let old = inst.status;
-            apply_retry_projection(state, inst, observation.seq, observation.status, |inst| {
-                apply_status_seed(inst, observation.status, &state.status_tx);
-            });
+            let status_fence =
+                apply_retry_projection(state, inst, observation.seq, observation.status, |inst| {
+                    apply_status_seed(inst, observation.status, &state.status_tx)
+                });
             if old != inst.status {
                 state.note_row_mutation();
-                state.runtime.request_publish();
+                state
+                    .runtime
+                    .request_publish_after(status_fence.unwrap_or_else(PublicationFence::capture));
             }
             Ok(())
         });
@@ -2452,10 +2476,9 @@ pub(crate) fn apply_status_seed(
     inst: &mut Instance,
     projected: Status,
     status_tx: &broadcast::Sender<StatusChange>,
-) {
-    if let Some(prev) = commit_status_seed(inst, projected) {
-        publish_status_change(status_tx, inst, prev);
-    }
+) -> Option<PublicationFence> {
+    commit_status_seed(inst, projected)
+        .and_then(|prev| publish_status_change(status_tx, inst, prev))
 }
 
 /// [`apply_status_seed`] without the publish.
@@ -2563,7 +2586,10 @@ fn take_rolled_back_retry(
 
 /// A rolled-back Retry's new worker failed to start. Its rollback put the Error back first,
 /// so the failure is new and re-arms push's error dwell.
-fn report_failure_after_rollback(inst: &mut Instance, status_tx: &broadcast::Sender<StatusChange>) {
+fn report_failure_after_rollback(
+    inst: &mut Instance,
+    status_tx: &broadcast::Sender<StatusChange>,
+) -> Option<PublicationFence> {
     tracing::info!(
         target: "acp.retry_starting",
         session = %inst.id,
@@ -2574,9 +2600,9 @@ fn report_failure_after_rollback(inst: &mut Instance, status_tx: &broadcast::Sen
         if !inst.is_trashed() {
             crate::server::push::publish_new_failure(status_tx, inst);
         }
-        return;
+        return None;
     }
-    apply_status_intent(inst, StatusPolicy::Authoritative, Status::Error, status_tx);
+    apply_status_intent(inst, StatusPolicy::Authoritative, Status::Error, status_tx)
 }
 
 /// Scoped callers have already checked the worker epoch and native subject.
@@ -2586,15 +2612,15 @@ fn apply_retry_aware_status(
     seq: u64,
     policy: StatusPolicy,
     projected: Status,
-) {
+) -> Option<PublicationFence> {
     apply_retry_projection(state, inst, seq, projected, |inst| {
         apply_status_intent(
             inst,
             policy,
             state.access_requests.hold(&inst.id, projected),
             &state.status_tx,
-        );
-    });
+        )
+    })
 }
 
 fn apply_retry_projection(
@@ -2602,15 +2628,18 @@ fn apply_retry_projection(
     inst: &mut Instance,
     seq: u64,
     projected: Status,
-    apply: impl FnOnce(&mut Instance),
-) {
+    apply: impl FnOnce(&mut Instance) -> Option<PublicationFence>,
+) -> Option<PublicationFence> {
     let old = inst.status;
     let retired = state.acp_supervisor.retired_through(&inst.id);
     if take_rolled_back_retry(&state.retry_starting, &inst.id, seq, projected, retired) {
-        report_failure_after_rollback(inst, &state.status_tx);
+        report_failure_after_rollback(inst, &state.status_tx)
     } else if !retired_before_retry(&state.retry_starting, inst, seq, retired) {
-        apply(inst);
+        let fence = apply(inst);
         settle_retry_starting(&state.retry_starting, inst, old);
+        fence
+    } else {
+        None
     }
 }
 
@@ -2704,17 +2733,14 @@ impl RetryStartingGuard {
             (Status::Starting, Some(earlier)) if !earlier.rolled_back => earlier.origin,
             (Status::Starting, _) => return None,
             _ => {
-                apply_status_intent(
+                let fence = apply_status_intent(
                     inst,
                     retry_policy(origin),
                     Status::Starting,
                     &state.status_tx,
-                );
-                if inst.status != Status::Starting {
-                    return None;
-                }
+                )?;
                 state.note_row_mutation();
-                state.runtime.request_publish();
+                state.runtime.request_publish_after(fence);
                 origin
             }
         };
@@ -2915,9 +2941,9 @@ async fn revert_retry_starting(
             };
             // The durable diagnostic is host history, not a Native status observation.
             let mut rows = state.instances.write().await;
-            let changed = state.acp_supervisor.with_sequence_lock(id, |latest| {
+            let fence = state.acp_supervisor.with_sequence_lock(id, |latest| {
                 if latest != seq {
-                    return false;
+                    return None;
                 }
                 let mut owners = state
                     .retry_starting
@@ -2927,30 +2953,25 @@ async fn revert_retry_starting(
                     .get(id)
                     .is_some_and(|owner| owner.attempt == attempt && !owner.rolled_back)
                 {
-                    return false;
+                    return None;
                 }
-                let Some(row) = rows.iter_mut().find(|row| {
+                let row = rows.iter_mut().find(|row| {
                     row.id == id
                         && row.status == Status::Starting
                         && row.created_at == identity.0
                         && row.lifecycle_generation == identity.1
                         && row.source_profile == identity.2
-                }) else {
-                    return false;
-                };
-                let Some(old) =
-                    commit_status_intent(row, StatusPolicy::Authoritative, Status::Error)
-                else {
-                    return false;
-                };
+                })?;
+                let old = commit_status_intent(row, StatusPolicy::Authoritative, Status::Error)?;
                 owners.remove(id);
-                publish_status_change(&state.status_tx, row, old);
+                let fence = publish_status_change(&state.status_tx, row, old)
+                    .unwrap_or_else(PublicationFence::capture);
                 state.note_row_mutation();
-                true
+                Some(fence)
             });
             drop(rows);
-            if changed {
-                state.runtime.request_publish();
+            if let Some(fence) = fence {
+                state.runtime.request_publish_after(fence);
             }
             return;
         }
@@ -2982,28 +3003,32 @@ async fn revert_retry_starting(
             restored = restored.is_some(),
             "Retry launch failed; rolled back its Starting"
         );
-        if let Some(prev) = restored {
-            crate::server::push::publish_retry_rollback(&state.status_tx, inst, prev);
+        let fence = restored.and_then(|prev| {
+            crate::server::push::publish_retry_rollback(&state.status_tx, inst, prev)
+        });
+        if fence.is_some() {
+            state.note_row_mutation();
         }
-        state.note_row_mutation();
         drop(instances);
-        state.runtime.request_publish();
+        if let Some(fence) = fence {
+            state.runtime.request_publish_after(fence);
+        }
     }
 }
 
 /// Fold a projected status into an `Instance` under `policy`. Pure mutation;
 /// callers hold the write lock. Sends a `StatusChange` on
 /// `status_tx` so push notifications and the dashboard see the
-/// transition like any tmux-driven one.
+/// transition like any tmux-driven one. Returns that broadcast's commit fence so a delayed
+/// publication request can share a subscriber's projection of the same change.
 pub(crate) fn apply_status_intent(
     inst: &mut Instance,
     policy: StatusPolicy,
     target: Status,
     status_tx: &broadcast::Sender<StatusChange>,
-) {
-    if let Some(prev) = commit_status_intent(inst, policy, target) {
-        publish_status_change(status_tx, inst, prev);
-    }
+) -> Option<PublicationFence> {
+    commit_status_intent(inst, policy, target)
+        .and_then(|prev| publish_status_change(status_tx, inst, prev))
 }
 
 /// [`apply_status_intent`] without the publish: the status it moved the row from, if it did.
@@ -3225,7 +3250,7 @@ pub(super) async fn recover_structured_unread_after_lag(
         let applied = observation.try_apply(&id, inst, |inst, storage, observation| {
             let old_status = inst.status;
             let idle_before = inst.last_idle_at;
-            apply_retry_projection(
+            let _ = apply_retry_projection(
                 &observation.owner,
                 inst,
                 observation.seq,
@@ -3236,7 +3261,7 @@ pub(super) async fn recover_structured_unread_after_lag(
                         StatusPolicy::Authoritative,
                         observation.status,
                         status_tx,
-                    );
+                    )
                 },
             );
             let unread = should_mark_acp_unread(inst, old_status, unread_enabled);
@@ -5795,7 +5820,7 @@ mod tests {
                 let mut rows = state.instances.write().await;
                 let row = rows.iter_mut().find(|row| row.id == id).unwrap();
                 let applied = observation.try_apply(&id, row, |row, _, captured| {
-                    apply_status_seed(row, captured.status, &state.status_tx);
+                    let _ = apply_status_seed(row, captured.status, &state.status_tx);
                     Ok(())
                 });
                 assert_eq!(
