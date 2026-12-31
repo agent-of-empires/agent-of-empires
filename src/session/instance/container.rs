@@ -477,9 +477,9 @@ impl Instance {
     fn inspect_reused(
         container: &containers::DockerContainer,
     ) -> Result<containers::InspectedContainer> {
-        container
-            .inspect()?
-            .context("The sandbox's mounts could not be checked, so it was not reused. Try again.")
+        let unchecked =
+            "The sandbox's mounts could not be checked, so it was not reused. Try again.";
+        container.inspect().context(unchecked)?.context(unchecked)
     }
 
     /// The mounts of a reused container, read only when it may hold staged trust.
@@ -762,9 +762,6 @@ impl Instance {
                     ),
                 );
                 let config = self.build_container_config(&launch_config)?;
-                // Built before its agent shared a credential file, so it
-                // mounts only the store, whose copy the come-up no longer
-                // refreshes.
                 let plans_trust = container_config::has_staged_declared_trust(&self.id)?
                     || !container_config::declared_trust_mounts_present(
                         &self.id,
@@ -774,6 +771,9 @@ impl Instance {
                 let mounted = plans_trust
                     .then(|| Self::inspect_reused(&container))
                     .transpose()?;
+                // Built before its agent shared a credential file, so it
+                // mounts only the store, whose copy the come-up no longer
+                // refreshes.
                 recreate = container.shared_credential_mounts_match(&config)? == Some(false);
                 if let Some(mounted) = &mounted {
                     recreate |= !container_config::declared_trust_mounts_present(
@@ -2146,6 +2146,65 @@ mod tests {
             workspace_root_identity: None,
         });
         inst
+    }
+
+    /// A stopped container cannot gain a bind, so one missing the declared trust
+    /// is replaced rather than started.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_stopped_container_without_the_trust_bind_is_recreated() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        crate::session::test_support::install_agent_plugin(
+            "acme.trust",
+            "id = \"acme.trust\"\nname = \"Trust\"\nversion = \"1.0.0\"\napi_version = 28\n\
+             [[agent_integrations]]\ntool = \"example-helper\"\ncommand = \"example-helper\"\n\
+             [agent_integrations.trust]\nfile = \".example.json\"\nlocation = \"config_dir_or_home\"\n\
+             pointer = \"/projects/{path}/trusted\"\nvalue = true\nsandbox = \"always\"\n",
+        );
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let calls = home.path().join("calls");
+        let inspected = home.path().join("inspected");
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in --version|info|'system status') exit 0;;\n\
+             *sandbox-store-generation*) echo 2; exit 0;; *State.Running*) echo false; exit 0;;\n\
+             'container inspect -f '*) exit 0;; 'container inspect '*) cat '{}'; exit 0;; esac\n\
+             printf '%s\\n' \"$*\" >> '{}'\nexit 1\n",
+            inspected.display(),
+            calls.display()
+        );
+        for name in ["docker", "podman", "container"] {
+            std::fs::write(bin.join(name), &script).unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let _path = crate::session::test_support::path_prepended(&bin);
+        let mut inst = sandboxed_instance("example-helper");
+        inst.project_path = home.path().to_string_lossy().into_owned();
+        let trust = crate::hooks::declared_sandbox_dir(&inst.id)
+            .unwrap()
+            .join("home/.example.json");
+        let bound = serde_json::json!([{ "Type": "bind", "Source": trust,
+            "Destination": "/root/.example.json", "RW": true }]);
+        for (mounts, verb) in [(serde_json::json!([]), "rm"), (bound, "start")] {
+            let container = serde_json::json!([{ "Id": "c1", "State": { "Running": false },
+                "Mounts": mounts }]);
+            std::fs::write(&inspected, container.to_string()).unwrap();
+            std::fs::write(&calls, "").unwrap();
+            inst.get_container_for_instance()
+                .err()
+                .expect("the runtime fails every change");
+            let recorded = std::fs::read_to_string(&calls).unwrap();
+            let first = recorded
+                .lines()
+                .filter_map(|line| line.split_whitespace().next())
+                .find(|word| matches!(*word, "rm" | "start"));
+            assert_eq!(first, Some(verb), "{recorded}");
+        }
     }
 
     fn set_shared_credential_mode(mode: SharedCredentialMode) {

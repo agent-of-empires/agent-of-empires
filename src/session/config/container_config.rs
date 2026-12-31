@@ -2650,25 +2650,30 @@ pub(crate) fn ensure_folder_trust_config_for_active_agent(
         let Some(volume) = desired else {
             return Ok(());
         };
-        // Bind-mounted into the container, which can plant a link here, and kept on
-        // one inode, which a reused container may still mount.
-        let file = Path::new(&volume.host_path);
-        std::fs::create_dir_all(file.parent().expect("staged under home"))?;
-        let stage = crate::hooks::declared_sandbox_dir(instance_id)?;
-        let marker = stage.join("trust-applied.json");
-        let applied = serde_json::json!([
-            &trust.file,
-            &trust.pointer,
-            &trust.value,
-            container_workspace_path
-        ])
-        .to_string();
-        // The marker is written last, so an interrupted update resets on retry.
-        if std::fs::read_to_string(&marker).ok().as_deref() != Some(applied.as_str()) {
-            blank_staged_file(file)?;
-        }
-        crate::hooks::write_declared_trust_in_place(file, trust, container_workspace_path)?;
-        return std::fs::write(&marker, applied).context("saving the sandbox folder-trust record");
+        let prepare = || -> Result<()> {
+            // Bind-mounted into the container, which can plant a link here, and kept on
+            // one inode, which a reused container may still mount.
+            let file = Path::new(&volume.host_path);
+            std::fs::create_dir_all(file.parent().expect("staged under home"))?;
+            let stage = crate::hooks::declared_sandbox_dir(instance_id)?;
+            let marker = stage.join("trust-applied.json");
+            let applied = serde_json::json!([
+                &trust.file,
+                &trust.pointer,
+                &trust.value,
+                container_workspace_path
+            ])
+            .to_string();
+            // The marker is written last, so an interrupted update resets on retry.
+            if std::fs::read_to_string(&marker).ok().as_deref() != Some(applied.as_str()) {
+                blank_staged_file(file)?;
+            }
+            crate::hooks::write_declared_trust_in_place(file, trust, container_workspace_path)?;
+            std::fs::write(&marker, applied).context("saving the sandbox folder-trust record")
+        };
+        return prepare().context(
+            "The sandbox's folder trust could not be saved, so the Session was not started. Check the permissions of AoE's app folder, then try again.",
+        );
     }
     // A takeover owns its trust policy, including the absence of a declaration.
     if declared.is_some() && crate::plugin::bundled_agents::contains(tool) {

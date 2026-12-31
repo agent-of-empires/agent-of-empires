@@ -4048,11 +4048,20 @@ impl AvailableTools {
         } else {
             plugin_availability_snapshot(&plugin_agents)
         };
+        // An override is shell text. One that only the shell can read is listed
+        // unprobed, as a custom agent is, rather than hiding a working wrapper.
+        let unprobed = |tool: &str| {
+            session_config
+                .and_then(|session| session.agent_command_override.get(tool))
+                .is_some_and(|command| {
+                    !command.trim().is_empty() && plugin_command_parts(command).is_none()
+                })
+        };
         let mut plugin_available = Vec::new();
         let slots: Vec<&str> = crate::agents::native_agents().map(|a| a.name).collect();
         let slot = |tool: &str| slots.iter().position(|name| *name == tool);
         for agent in &plugin_agents {
-            if !found_plugins.contains(agent.tool)
+            if (!found_plugins.contains(agent.tool) && !unprobed(agent.tool))
                 || available.iter().any(|name| name == agent.tool)
             {
                 continue;
@@ -4083,7 +4092,9 @@ impl AvailableTools {
             .available
             .iter()
             .filter(|name| {
-                !self.plugin_available.contains(name)
+                // A plugin's agent is decided again below, unless its plugin is
+                // gone and the native agent is listed once more.
+                (!self.plugin_available.contains(name) || crate::agents::get_agent(name).is_some())
                     && (!self.global_custom.contains(name)
                         || session
                             .custom_agents
@@ -4347,6 +4358,7 @@ pub(crate) mod tests {
             ("beta", "missing-wrapper"),
             ("gamma", "login-wrapper"),
             ("blank", " "),
+            ("shell", "'/opt/my tools/wrapper'"),
         ] {
             let dir = crate::session::get_profile_dir(profile).unwrap();
             let config = format!(
@@ -4372,7 +4384,16 @@ pub(crate) mod tests {
         let alpha = crate::session::config::profile_config::resolve_config("alpha").unwrap();
         let api = AvailableTools::detect_with_custom_agents(&alpha.session);
         assert_eq!(listed(&api), [true, true]);
+        assert_eq!(listed(&startup.for_profile("shell")), [true, true]);
         assert!(!executed.exists(), "discovery must not run a wrapper");
+
+        // The plugin stops taking `claude`, so the native agent is listed again.
+        let taken = refreshed.for_profile("alpha");
+        crate::session::test_support::install_agent_plugin(
+            "aoe.takeover",
+            "id = \"aoe.takeover\"\nname = \"Takeover\"\nversion = \"2.0.0\"\napi_version = 28\n",
+        );
+        assert_eq!(listed(&taken.for_profile("blank")), [true, true]);
     }
 
     #[test]
