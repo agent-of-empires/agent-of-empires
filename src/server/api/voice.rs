@@ -13,7 +13,7 @@ use super::mutation_guard::ElevatedMutationGuard;
 use super::{api_error, api_error_with_code_header, cityhall_block, read_only_block, AppState};
 use crate::daemon::ApiErrorCode;
 use crate::server::voice::providers::{self, Connection, SignIn, VoiceError};
-use crate::server::voice::session::VoiceRegistry;
+use crate::server::voice::session::{VoiceRegistry, VoiceSession};
 
 async fn stored<T: Send + 'static>(
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
@@ -49,9 +49,11 @@ async fn require_enabled() -> Result<(), Response> {
     }
 }
 
-fn current_profile(state: &AppState) -> String {
-    let profile = state.profile.read().unwrap();
-    profile.clone()
+fn profile_guard(state: &AppState) -> std::sync::RwLockReadGuard<'_, String> {
+    state
+        .profile
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn describe(connection: &Connection) -> serde_json::Value {
@@ -123,11 +125,11 @@ pub async fn delete_voice(
     State(_state): State<Arc<AppState>>,
     _guard: ElevatedMutationGuard,
 ) -> Response {
-    if let Err(response) = require_enabled().await {
-        return response;
-    }
     match stored(providers::forget).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            VoiceRegistry::instance().end_all();
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(response) => response,
     }
 }
@@ -164,8 +166,9 @@ pub async fn post_voice_session(
         Err(e) => return e.into_response(),
     };
 
-    let profile = current_profile(&state);
-
+    // Hold the profile name steady from lookup through the registry insert, so
+    // a rename cannot move the served profile past the new session.
+    let profile = profile_guard(&state);
     let session = match VoiceRegistry::instance().start(
         &profile,
         connection,
@@ -176,7 +179,9 @@ pub async fn post_voice_session(
         Ok(s) => s,
         Err(e) => return e.into_response(),
     };
+    drop(profile);
 
+    VoiceRegistry::instance().spawn_idle_reaper(session.id.clone());
     Json(json!({ "session_id": session.id, "state": session.state })).into_response()
 }
 
@@ -190,7 +195,7 @@ pub async fn get_voice_session(State(state): State<Arc<AppState>>) -> Response {
     if let Err(response) = require_enabled().await {
         return response;
     }
-    let profile = current_profile(&state);
+    let profile = profile_guard(&state);
     let registry = VoiceRegistry::instance();
     if let Some(session) = registry.get(&profile) {
         let described = session.describe();
@@ -200,11 +205,11 @@ pub async fn get_voice_session(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-fn active_session(profile: &str, id: &str) -> Result<(), Response> {
+fn active_session(profile: &str, id: &str) -> Result<Arc<VoiceSession>, Response> {
     match VoiceRegistry::instance().get(profile) {
-        Some(session) if session.id == id => Ok(()),
+        Some(session) if session.id == id => Ok(session),
         _ => Err(api_error_with_code_header(
-            ApiErrorCode::VoiceNotConfigured,
+            ApiErrorCode::VoiceSessionNotFound,
             "No such voice session for this profile.",
         )),
     }
@@ -225,38 +230,33 @@ pub async fn post_voice_sdp(
     if let Err(response) = require_enabled().await {
         return response;
     }
-    let profile = current_profile(&state);
+    let profile = profile_guard(&state);
     if let Err(response) = active_session(&profile, &id) {
         return response;
     }
-    Json(json!({ "status": "sdp_recorded" })).into_response()
+    // The provider SDP exchange lands in PR 2; do not report success before then.
+    api_error_with_code_header(
+        ApiErrorCode::VoiceFailed,
+        "Voice calls are not available yet. This route will work in a later release.",
+    )
 }
 
 pub async fn post_voice_end(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    _guard: ElevatedMutationGuard,
 ) -> Response {
     if let Some(response) = cityhall_block(&state) {
         return response;
     }
-    if let Err(response) = require_enabled().await {
+    let profile = profile_guard(&state);
+    let registry = VoiceRegistry::instance();
+    if let Err(response) = active_session(&profile, &id) {
         return response;
     }
-    let profile = current_profile(&state);
-    let registry = VoiceRegistry::instance();
-    if let Some(session) = registry.get(&profile) {
-        if session.id != id {
-            return api_error_with_code_header(
-                ApiErrorCode::VoiceNotConfigured,
-                "No such voice session for this profile.",
-            );
-        }
-        if let Err(e) = registry.end(&profile, &session.id) {
-            return e.into_response();
-        }
+    match registry.end(&profile, &id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => e.into_response(),
     }
-    StatusCode::NO_CONTENT.into_response()
 }
 
 pub async fn voice_call_ws(
@@ -273,14 +273,20 @@ pub async fn voice_call_ws(
     if let Err(response) = require_enabled().await {
         return response;
     }
-    let profile = current_profile(&state);
-    if let Err(response) = active_session(&profile, &id) {
-        return response;
-    }
-    ws.on_upgrade(|ws| async move {
-        // In PR 1 this just echoes and denies tool calls.
-        // The actual sideband task will be implemented in PR 2.
-        let _ = ws;
+    let session = {
+        let profile = profile_guard(&state);
+        match active_session(&profile, &id) {
+            Ok(session) => session,
+            Err(response) => return response,
+        }
+    };
+    ws.on_upgrade(move |mut socket| async move {
+        // PR 1 holds the socket to release the session when the client
+        // disconnects; audio relay and sideband control arrive in PR 2.
+        while let Some(Ok(_)) = socket.recv().await {
+            session.touch();
+        }
+        VoiceRegistry::instance().end_by_id(&session.id);
     })
 }
 

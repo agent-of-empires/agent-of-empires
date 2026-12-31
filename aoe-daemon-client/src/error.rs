@@ -237,6 +237,8 @@ pub enum ApiErrorCode {
     VoiceNotConfigured,
     /// A voice session already exists for this profile.
     VoiceBusy,
+    /// No voice session with this id for this profile.
+    VoiceSessionNotFound,
     /// The provider rejected the API key.
     VoiceSignInRefused,
     /// The provider is unreachable.
@@ -435,6 +437,7 @@ impl ApiErrorCode {
             Self::VoiceDisabled => "voice_disabled",
             Self::VoiceNotConfigured => "voice_not_configured",
             Self::VoiceBusy => "voice_busy",
+            Self::VoiceSessionNotFound => "voice_session_not_found",
             Self::VoiceSignInRefused => "voice_sign_in_refused",
             Self::VoiceUnreachable => "voice_unreachable",
             Self::VoiceFailed => "voice_failed",
@@ -581,6 +584,7 @@ impl ApiErrorCode {
             | Self::AmbiguousSession
             | Self::SurfaceUnavailable => StatusCode::BAD_REQUEST,
             Self::SessionNotFound
+            | Self::VoiceSessionNotFound
             | Self::ProjectNotFound
             | Self::ProfileNotFound
             | Self::McpServerNotFound
@@ -833,6 +837,7 @@ impl ApiErrorCode {
             b"voice_disabled" => Self::VoiceDisabled,
             b"voice_not_configured" => Self::VoiceNotConfigured,
             b"voice_busy" => Self::VoiceBusy,
+            b"voice_session_not_found" => Self::VoiceSessionNotFound,
             b"voice_sign_in_refused" => Self::VoiceSignInRefused,
             b"voice_unreachable" => Self::VoiceUnreachable,
             b"voice_failed" => Self::VoiceFailed,
@@ -1422,6 +1427,7 @@ mod tests {
             VoiceFailed,
             VoiceNotConfigured,
             VoiceSdpExchangeFailed,
+            VoiceSessionNotFound,
             VoiceSignInRefused,
             VoiceToolConfirmationRequired,
             VoiceToolDenied,

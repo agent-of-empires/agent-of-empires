@@ -2050,7 +2050,7 @@ mod tests {
         ("DELETE", "/api/voice", Elevation::Elevated, "{}"),
         ("POST", "/api/voice/sessions", Elevation::Elevated, "{}"),
         ("POST", "/api/voice/sessions/{id}/sdp", Elevation::Elevated, "{}"),
-        ("POST", "/api/voice/sessions/{id}/end", Elevation::Elevated, "{}"),
+        ("POST", "/api/voice/sessions/{id}/end", Elevation::NotElevated, "{}"),
         ("DELETE", "/api/sandbox/login", Elevation::Elevated, "{}"),
         ("POST", "/api/sandbox/login", Elevation::Elevated, "{}"),
         ("DELETE", "/api/sandbox/login/{login_id}", Elevation::Elevated, "{}"),

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -10,6 +11,9 @@ use super::providers::VoiceErrorCode;
 use super::providers::{Connection, VoiceState};
 use super::VoiceError;
 
+/// A session with no activity for this long ends by itself.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// A live voice call, in memory only. No audio, no transcript text is ever logged.
 #[derive(Debug)]
 pub struct VoiceSession {
@@ -17,9 +21,19 @@ pub struct VoiceSession {
     /// Snapshot of the connection at start; the key never leaves this struct.
     pub connection: Connection,
     pub state: VoiceState,
+    last_activity: Mutex<Instant>,
 }
 
 impl VoiceSession {
+    /// Record activity so the idle deadline moves forward.
+    pub fn touch(&self) {
+        *self.last_activity.lock() = Instant::now();
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.last_activity.lock().elapsed()
+    }
+
     pub fn describe(&self) -> SessionDescription {
         SessionDescription {
             id: self.id.clone(),
@@ -111,6 +125,7 @@ impl VoiceRegistry {
             id: uuid::Uuid::new_v4().to_string(),
             connection,
             state: VoiceState::Connecting,
+            last_activity: Mutex::new(Instant::now()),
         });
         sessions.insert(profile.to_string(), session.clone());
         // Log metadata only: no key, no audio, no transcript text.
@@ -129,7 +144,7 @@ impl VoiceRegistry {
             }
         }
         Err(VoiceError::new(
-            VoiceErrorCode::VoiceNotConfigured,
+            VoiceErrorCode::VoiceSessionNotFound,
             "No such voice session for this profile.",
         ))
     }
@@ -137,6 +152,51 @@ impl VoiceRegistry {
     /// Look up the active session for a profile.
     pub fn get(&self, profile: &str) -> Option<Arc<VoiceSession>> {
         self.sessions.lock().get(profile).cloned()
+    }
+
+    fn session_by_id(&self, id: &str) -> Option<Arc<VoiceSession>> {
+        self.sessions.lock().values().find(|s| s.id == id).cloned()
+    }
+
+    /// End the session with this id under any profile name.
+    pub fn end_by_id(&self, id: &str) -> bool {
+        let mut sessions = self.sessions.lock();
+        let profile = sessions
+            .iter()
+            .find_map(|(profile, session)| (session.id == id).then(|| profile.clone()));
+        if let Some(profile) = profile {
+            sessions.remove(&profile);
+            tracing::info!(target: "voice.session", "voice session ended");
+            true
+        } else {
+            false
+        }
+    }
+
+    /// End every active session, for example when voice is turned off.
+    pub fn end_all(&self) {
+        let mut sessions = self.sessions.lock();
+        if !sessions.is_empty() {
+            sessions.clear();
+            tracing::info!(target: "voice.session", "voice sessions ended");
+        }
+    }
+
+    /// End the session when its client never connects or goes idle.
+    pub fn spawn_idle_reaper(&'static self, id: String) {
+        tokio::spawn(async move {
+            loop {
+                let Some(session) = self.session_by_id(&id) else {
+                    return;
+                };
+                let idle_for = session.idle_for();
+                if idle_for >= IDLE_TIMEOUT {
+                    self.end_by_id(&id);
+                    return;
+                }
+                tokio::time::sleep(IDLE_TIMEOUT - idle_for).await;
+            }
+        });
     }
 
     /// Move the active session to the profile's new name after a rename.
@@ -156,7 +216,7 @@ mod tests {
     fn connection() -> Connection {
         Connection {
             provider: super::super::providers::Provider::GptLive,
-            model: "gpt-realtime-2.1".to_string(),
+            model: "gpt-live-1.2".to_string(),
             voice: "alloy".to_string(),
             backend: BackendConfig::default(),
             sign_in: SignIn::Key {
@@ -222,6 +282,25 @@ mod tests {
         registry
             .start("p", connection(), true, false, false)
             .unwrap();
+    }
+
+    #[test]
+    fn end_by_id_and_end_all_release_sessions() {
+        let registry = VoiceRegistry::new();
+        let first = registry
+            .start("p", connection(), true, false, false)
+            .unwrap();
+        registry
+            .start("q", connection(), true, false, false)
+            .unwrap();
+        assert!(registry.end_by_id(&first.id));
+        assert!(registry.get("p").is_none());
+        assert!(registry.get("q").is_some());
+        assert!(!registry.end_by_id(&first.id));
+        let err = registry.end("p", "missing").unwrap_err();
+        assert_eq!(err.code, VoiceErrorCode::VoiceSessionNotFound);
+        registry.end_all();
+        assert!(registry.get("q").is_none());
     }
 
     #[test]

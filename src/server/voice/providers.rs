@@ -1,14 +1,17 @@
-/// Realtime voice provider types and connection store. First provider: GPT-Live.
-/// The Daemon keeps the provider API key, creates the call, mints an ephemeral
-/// client secret for the browser, and controls the call over a sideband WebSocket.
-/// PR 1 ships only the configuration store and provider-neutral types; the
-/// provider sideband connection and event mapping are deferred.
+/// GPT-Live voice provider types and connection store.
+/// The Daemon keeps the provider API key and, in a later PR, creates the call
+/// with `POST /v1/live/sessions` and controls it over a sideband WebSocket.
+/// PR 1 ships only the configuration store, key/model validation, and the
+/// provider-neutral event types.
 use reqwest::header::{self, HeaderName};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 use crate::daemon::ApiErrorCode;
+
+const ERROR_BODY_LIMIT: usize = 1024;
+const ERROR_CODE_MAX_LEN: usize = 64;
 
 /// Provider kind stored in the connection.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -24,11 +27,9 @@ impl Provider {
         (header::AUTHORIZATION, format!("Bearer {key}"))
     }
 
-    /// Mint an ephemeral client secret for the browser to open WebRTC.
-    pub async fn mint_client_secret(
-        &self,
-        connection: &Connection,
-    ) -> Result<ClientSecret, VoiceError> {
+    /// Check that the key can reach GPT-Live and that the model is available.
+    /// This uses the Models API so setup never creates or bills a live session.
+    pub async fn validate(&self, connection: &Connection) -> Result<(), VoiceError> {
         let key = match &connection.sign_in {
             SignIn::Key { key } => key,
             _ => {
@@ -39,18 +40,15 @@ impl Provider {
             }
         };
 
-        let client = reqwest::Client::new();
-        let response = client
-            .post("https://api.openai.com/v1/realtime/client_secrets")
+        let mut url = reqwest::Url::parse("https://api.openai.com/v1/models/")
+            .map_err(|_| VoiceError::new(VoiceErrorCode::VoiceFailed, "Invalid provider URL"))?;
+        url.path_segments_mut()
+            .map_err(|_| VoiceError::new(VoiceErrorCode::VoiceFailed, "Invalid provider URL"))?
+            .push(&connection.model);
+
+        let response = reqwest::Client::new()
+            .get(url)
             .header(header::AUTHORIZATION, format!("Bearer {key}"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .json(&serde_json::json!({
-                "session": {
-                    "type": "realtime",
-                    "model": connection.model,
-                    "audio": { "output": { "voice": connection.voice } },
-                }
-            }))
             .timeout(Duration::from_secs(10))
             .send()
             .await
@@ -60,8 +58,13 @@ impl Provider {
 
         let status = response.status();
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            tracing::warn!(target: "voice.provider", status = %status, "provider refused the request: {body}");
+            let provider_code = provider_error_code(response).await;
+            tracing::warn!(
+                target: "voice.provider",
+                %status,
+                provider_code = provider_code.as_deref(),
+                "voice provider refused the request"
+            );
             let (code, message) =
                 if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
                     (
@@ -77,57 +80,75 @@ impl Provider {
             return Err(VoiceError::new(code, message));
         }
 
-        let secret: ClientSecret = response.json().await.map_err(|_| {
-            VoiceError::new(VoiceErrorCode::VoiceFailed, "Invalid provider response")
-        })?;
-
-        Ok(secret)
+        Ok(())
     }
 
-    /// Provider sideband WebSocket URL for the Daemon to connect with the key.
-    pub fn sideband_url(&self, _connection: &Connection, call_id: &str) -> String {
-        format!("wss://api.openai.com/v1/realtime?call_id={call_id}")
+    /// GPT-Live sideband WebSocket URL for the Daemon to attach with the key.
+    pub fn sideband_url(&self, _connection: &Connection, session_id: &str) -> String {
+        format!("wss://api.openai.com/v1/live/sessions/{session_id}/attach")
     }
 
-    /// Map a provider-specific event to a neutral VoiceEvent.
+    /// Map a GPT-Live event to a neutral VoiceEvent.
     pub fn map_event(&self, event: serde_json::Value) -> Option<VoiceEvent> {
-        // OpenAI Realtime API events mapping
         let event_type = event.get("type")?.as_str()?;
         match event_type {
-            "session.created" => Some(VoiceEvent::State {
-                state: VoiceState::Created,
-            }),
-            "session.updated" => Some(VoiceEvent::State {
+            "session.started" | "session.resumed" | "session.updated" => Some(VoiceEvent::State {
                 state: VoiceState::Active,
             }),
-            "conversation.item.created" => {
-                let item = event.get("item")?;
-                let role = match item.get("role")?.as_str()? {
-                    "user" => TranscriptRole::User,
-                    "assistant" => TranscriptRole::Assistant,
-                    _ => return None,
-                };
-                let text = item
-                    .get("content")?
-                    .get(0)?
-                    .get("text")?
-                    .as_str()?
-                    .to_string();
-                Some(VoiceEvent::TranscriptDelta { role, text })
-            }
-            "input_audio_buffer.speech_started" => Some(VoiceEvent::SpeechStarted),
-            "input_audio_buffer.speech_stopped" => Some(VoiceEvent::SpeechStopped),
-            "response.done" => Some(VoiceEvent::ResponseDone),
+            "session.closed" => Some(VoiceEvent::State {
+                state: VoiceState::Ended,
+            }),
+            "session.input_transcript.delta" => Some(VoiceEvent::TranscriptDelta {
+                role: TranscriptRole::User,
+                text: event.get("delta")?.as_str()?.to_string(),
+            }),
+            "session.output_transcript.delta" => Some(VoiceEvent::TranscriptDelta {
+                role: TranscriptRole::Assistant,
+                text: event.get("delta")?.as_str()?.to_string(),
+            }),
             "error" => {
                 let error = event.get("error")?;
+                let code = error
+                    .get("code")
+                    .and_then(|value| value.as_str())
+                    .or_else(|| error.get("type").and_then(|value| value.as_str()))
+                    .unwrap_or("error");
                 Some(VoiceEvent::Error {
-                    code: error.get("code")?.as_str()?.to_string(),
-                    message: error.get("message")?.as_str()?.to_string(),
+                    code: code.to_string(),
+                    message: error
+                        .get("message")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("Provider error")
+                        .to_string(),
                 })
             }
             _ => None,
         }
     }
+}
+
+/// Read at most `ERROR_BODY_LIMIT` bytes and return the provider's error code.
+async fn provider_error_code(mut response: reqwest::Response) -> Option<String> {
+    let mut body = Vec::new();
+    while body.len() < ERROR_BODY_LIMIT {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = chunk.len().min(ERROR_BODY_LIMIT - body.len());
+                body.extend_from_slice(&chunk[..take]);
+            }
+            _ => break,
+        }
+    }
+    let value: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    let code = value
+        .get("error")
+        .and_then(|error| error.get("code").or_else(|| error.get("type")))
+        .and_then(|code| code.as_str())?;
+    (code.len() <= ERROR_CODE_MAX_LEN
+        && code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+    .then(|| code.to_string())
 }
 
 /// Neutral event set for call WebSocket messages.
@@ -227,13 +248,6 @@ pub struct ConnectRequest {
     pub sign_in: Option<SignIn>,
 }
 
-/// Ephemeral client secret for browser WebRTC.
-#[derive(Serialize, Deserialize, Debug)]
-pub struct ClientSecret {
-    pub value: String,
-    pub expires_at: u64,
-}
-
 /// Connection store path.
 fn store_path() -> anyhow::Result<std::path::PathBuf> {
     Ok(crate::session::get_app_dir()?.join("voice.json"))
@@ -296,19 +310,13 @@ pub async fn connect(
     let connection = Connection {
         provider: request.provider,
         sign_in,
-        model: request
-            .model
-            .unwrap_or_else(|| "gpt-realtime-2.1".to_string()),
-        voice: request.voice.unwrap_or_else(|| "alloy".to_string()),
+        model: request.model.unwrap_or_else(|| "gpt-live-1.2".to_string()),
+        voice: request.voice.unwrap_or_else(|| "marin".to_string()),
         backend: request.backend.unwrap_or_default(),
     };
 
     let started = std::time::Instant::now();
-    // Test the connection by minting a client secret (no audio).
-    let _secret = connection
-        .strategy()
-        .mint_client_secret(&connection)
-        .await?;
+    connection.strategy().validate(&connection).await?;
     Ok((connection, started.elapsed().as_secs_f64()))
 }
 
@@ -325,6 +333,7 @@ pub enum VoiceErrorCode {
     VoiceDisabled,
     VoiceNotConfigured,
     VoiceBusy,
+    VoiceSessionNotFound,
     VoiceReadOnly,
     VoiceCityhallMode,
     VoiceSignInRefused,
@@ -344,6 +353,7 @@ impl VoiceErrorCode {
             Self::VoiceDisabled => "voice_disabled",
             Self::VoiceNotConfigured => "voice_not_configured",
             Self::VoiceBusy => "voice_busy",
+            Self::VoiceSessionNotFound => "voice_session_not_found",
             Self::VoiceReadOnly => "read_only",
             Self::VoiceCityhallMode => "cityhall_mode",
             Self::VoiceSignInRefused => "voice_sign_in_refused",
@@ -363,6 +373,7 @@ impl VoiceErrorCode {
             VoiceErrorCode::VoiceDisabled => ApiErrorCode::VoiceDisabled,
             VoiceErrorCode::VoiceNotConfigured => ApiErrorCode::VoiceNotConfigured,
             VoiceErrorCode::VoiceBusy => ApiErrorCode::VoiceBusy,
+            VoiceErrorCode::VoiceSessionNotFound => ApiErrorCode::VoiceSessionNotFound,
             VoiceErrorCode::VoiceSignInRefused => ApiErrorCode::VoiceSignInRefused,
             VoiceErrorCode::VoiceUnreachable => ApiErrorCode::VoiceUnreachable,
             VoiceErrorCode::VoiceFailed => ApiErrorCode::VoiceFailed,

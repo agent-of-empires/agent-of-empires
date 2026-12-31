@@ -2240,7 +2240,7 @@ mod tests {
                 let project = scope.tempdir();
                 let mut row = Instance::new("budget restart", &project.path().to_string_lossy());
                 row.source_profile = "test".into();
-                row.view = crate::session::View::Structured;
+                row.runtime = crate::session::View::Structured;
                 row.agent_name = Some("claude".into());
                 row.status = crate::session::Status::Error;
                 let sid = uuid::Uuid::new_v4().to_string();
@@ -2356,7 +2356,7 @@ mod tests {
     ) -> Instance {
         let mut row = Instance::new("workerless restart", &project.to_string_lossy());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.agent_name = Some("claude".into());
         row.status = status;
         crate::server::test_support::select_retained_for_test(&mut row);
@@ -3954,7 +3954,7 @@ mod tests {
         let mut row = Instance::new("queue", project.path().to_str().unwrap());
         row.id = id.into();
         row.tool = "claude".into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.status = Status::Idle;
         row.acp_session_id = Some(format!("acp-{id}"));
         crate::server::test_support::seed_applied_acp_selection_for_test(&mut row);

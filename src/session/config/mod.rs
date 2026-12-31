@@ -3467,17 +3467,17 @@ impl Default for SpeechConfig {
     }
 }
 
-/// Realtime duplex voice session: the feature switch (off by default).
+/// Realtime duplex voice sessions: the feature switch (off by default).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, SettingsSection)]
 #[setting_section(name = "voice", category = "Voice")]
 pub struct VoiceConfig {
-    /// Enable realtime voice sessions with the GPT-Live provider.
+    /// Enable the realtime voice sessions feature (calls are not available yet).
     #[serde(default)]
     #[setting(
         label = "Enable voice sessions",
         widget = "toggle",
         global_only,
-        summary = "Realtime duplex voice sessions with AoE tools. Off by default."
+        summary = "Realtime voice sessions. Calls are not available yet. Off by default."
     )]
     pub enabled: bool,
 }

@@ -192,8 +192,8 @@ pub static SETTINGS_GROUPS: &[SettingsGroup] = &[
                 ..page("speech", "Speech")
             },
             SettingsPage {
-                blurb: Some("Talk to AoE with realtime voice sessions."),
-                intro: Some("Turn on realtime voice sessions and choose how a call connects."),
+                blurb: Some("Realtime voice sessions. Calls are not available yet."),
+                intro: Some("Turn on realtime voice sessions. Calls are not available yet."),
                 keywords: &["voice", "realtime", "talk", "microphone"],
                 sections: &["voice"],
                 ..page("voice", "Voice")

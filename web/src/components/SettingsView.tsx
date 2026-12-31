@@ -1095,7 +1095,7 @@ export function SettingsView({
           <SchemaSection
             {...common}
             title="Voice"
-            description="Realtime voice sessions that talk to AoE with your tools."
+            description="Realtime voice sessions. Calls are not available yet."
             section="voice"
             values={settings?.voice ?? {}}
           />

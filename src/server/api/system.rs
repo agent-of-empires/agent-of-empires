@@ -1160,6 +1160,9 @@ async fn save_settings_patch(
                 })
                 .await;
             if let Ok((Ok((config, changed)), _)) = &ran {
+                if !config.voice.enabled {
+                    crate::server::voice::session::VoiceRegistry::instance().end_all();
+                }
                 // No-op and restart-only edits preserve temporary runtime filters.
                 if *changed {
                     if let Ok(app_dir) = crate::session::get_app_dir() {
