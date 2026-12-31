@@ -23,7 +23,7 @@ async fn native_binding_checkpoint_rejects_a_successor_and_never_enriches_its_se
         let mut row =
             crate::session::Instance::new("binding-checkpoint", tmp.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.tool = "claude".into();
         row.acp_session_id = Some("selected-native".into());
         row.agent_session_id = Some("selected-native".into());

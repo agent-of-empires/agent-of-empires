@@ -22,6 +22,7 @@ mod history;
 mod install;
 mod pane;
 mod prompt;
+mod prune;
 mod quickstart;
 mod view;
 mod worker;
@@ -44,6 +45,7 @@ pub use prompt::{
     acp_prompt, acp_prompt_diff_comments, resolve_approval, resolve_elicitation,
 };
 pub(crate) use prompt::{submit_prompt, PromptSubmission, PromptSubmitError, PromptSubmitted};
+pub use prune::{apply_acp_prune, plan_acp_prune};
 pub use quickstart::apply_quickstart;
 pub use view::{acp_disable, acp_enable, acp_terminal_check};
 pub(crate) use view::{
@@ -721,7 +723,7 @@ mod tests {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = crate::session::Instance::new("acp-4116", "/tmp/aoe-4116-acp");
         inst.source_profile = "default".into();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
         inst.resume_intent = crate::session::ResumeIntent::Use("retained-launch-boundary".into());
         let id = inst.id.clone();
@@ -773,7 +775,7 @@ mod tests {
         let mut instance =
             crate::session::Instance::new("namespace-launch", project.path().to_str().unwrap());
         instance.source_profile = "default".into();
-        instance.view = crate::session::View::Structured;
+        instance.runtime = crate::session::View::Structured;
         instance.resume_intent =
             crate::session::ResumeIntent::Use("retained-namespace-launch".into());
         let id = instance.id.clone();
@@ -871,7 +873,7 @@ mod tests {
         inst.acp_session_id = Some("retained-conversation".into());
         inst.agent_session_id = inst.acp_session_id.clone();
         inst.source_profile = "default".into();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = status;
         inst
     }
@@ -1371,7 +1373,7 @@ mod tests {
                 crate::session::Instance::new("acp-4116-hook", barrier.path().to_str().unwrap());
             inst.id = format!("sess-4116-hook-{endpoint}");
             inst.source_profile = "default".into();
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.status = crate::session::Status::Idle;
             inst.resume_intent = crate::session::ResumeIntent::Use("retained-hook-boundary".into());
             let id = inst.id.clone();
@@ -1457,7 +1459,7 @@ mod tests {
                 crate::session::Instance::new("acp-3650", project.path().to_str().unwrap());
             inst.id = format!("sess-3650-acp-{which}");
             inst.source_profile = "default".into();
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.status = crate::session::Status::Idle;
             inst.acp_load_session_capable = Some(true);
             inst.command = "sleep 60".into();
@@ -1577,7 +1579,7 @@ mod tests {
             inst.agent_name = Some("claude-agent-acp".into());
             inst.resume_binding = Some(inst.asserted_resume_binding(sid, None).unwrap());
             inst.resume_intent = crate::session::ResumeIntent::Use(sid.into());
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.acp_session_id = Some(sid.into());
             let id = inst.id.clone();
             let state = crate::server::test_support::build_test_app_state(vec![inst.clone()]);
@@ -1595,10 +1597,10 @@ mod tests {
             assert_eq!(response.status(), StatusCode::CONFLICT);
             let rows = storage.load().unwrap();
             let row = rows.iter().find(|row| row.id == id).unwrap();
-            assert_eq!(row.view, crate::session::View::Structured);
+            assert_eq!(row.runtime, crate::session::View::Structured);
             assert_eq!(row.acp_session_id.as_deref(), changed);
             assert_eq!(
-                state.instances.read().await[0].view,
+                state.instances.read().await[0].runtime,
                 crate::session::View::Structured
             );
         }
@@ -1619,7 +1621,7 @@ mod tests {
         inst.tool = "shell".into();
         inst.command = "sleep 60".into();
         inst.source_profile = profile.into();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.acp_session_id = Some("original-acp".into());
         inst.agent_session_id = Some("native-preserved".into());
         let id = inst.id.clone();
@@ -1629,7 +1631,7 @@ mod tests {
         let expected = inst.conversation_state();
         let mut other = crate::session::Instance::new("other", "/tmp/other");
         other.source_profile = profile.into();
-        other.view = crate::session::View::Structured;
+        other.runtime = crate::session::View::Structured;
         let other_id = other.id.clone();
         let rows = vec![inst, other];
         let storage = crate::session::Storage::new_unwatched(profile).unwrap();
@@ -1819,7 +1821,7 @@ mod tests {
         }
         let assert_committed = |rows: &[crate::session::Instance]| {
             let row = rows.iter().find(|row| row.id == id).unwrap();
-            assert_eq!(row.view, crate::session::View::Terminal);
+            assert_eq!(row.runtime, crate::session::View::Terminal);
             assert_eq!(row.acp_session_id, None);
             assert!(expected.matches(row));
         };

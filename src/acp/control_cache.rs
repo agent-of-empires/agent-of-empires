@@ -702,6 +702,19 @@ impl ControlStateCache {
         super::transcript_rung::build(store, session_id, &slot.gate)
     }
 
+    /// [`EventStore::prune_before`] while no transcript rung is being built. Blocking.
+    pub fn prune(
+        &self,
+        store: &EventStore,
+        session_id: &str,
+        before_ms: i64,
+        deleted: &mut u64,
+    ) -> anyhow::Result<()> {
+        let slot = self.slot(session_id);
+        let _flight = lock(&slot.rung_flight);
+        store.prune_before(session_id, before_ms, deleted)
+    }
+
     /// An append failure is not durable history. Retain only its original,
     /// bounded semantics, scoped just like a live native observation.
     pub fn record_failed_observation(
@@ -1390,7 +1403,7 @@ mod tests {
             ),
         ] {
             let mut row = Instance::new("recover", home.path().to_str().unwrap());
-            row.view = View::Structured;
+            row.runtime = View::Structured;
             row.source_profile = "default".into();
             row.resume_intent = intent;
             let fresh = matches!(&row.resume_intent, ResumeIntent::Default).then(|| {
@@ -1461,7 +1474,7 @@ mod tests {
         let storage = Storage::new_unwatched("default").unwrap();
         let cache = ControlStateCache::new();
         let mut row = Instance::new("recover", home.path().to_str().unwrap());
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.source_profile = "default".into();
         row.resume_intent = ResumeIntent::Use("saved".into());
         let attempt = row.arm_acp_establishment(&storage, None).unwrap();
@@ -1501,7 +1514,7 @@ mod tests {
 
         for (birth, can_retry) in [(birth, false), (previous_boot, true)] {
             let mut row = Instance::new("recover", home.path().to_str().unwrap());
-            row.view = View::Structured;
+            row.runtime = View::Structured;
             row.source_profile = "default".into();
             row.resume_intent = ResumeIntent::Use("saved".into());
             let attempt = row.arm_acp_establishment(&storage, None).unwrap();
