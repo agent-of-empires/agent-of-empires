@@ -735,14 +735,15 @@ async fn a_wakeup_only_lease_stays_one_after_control_recovery() {
             let mut runner = Runner::new(scope).await;
             runner.lease("wake", "acquire", true).await;
             runner.published(0, "wake acquire").await;
-            // The reply follows the daemon's report on the same channel.
-            let create = json!({"command": "true"});
-            runner.call("terminal/create", create).await;
             let old = runner.close_control().await;
+            // The runner may be the only one to see this one acquired.
+            runner.lease("gap", "acquire", true).await;
+            runner.recover(&old).await;
             let start = runner.events.len();
             runner.lease("wake", "renew", false).await;
-            runner.recover(&old).await;
             runner.published(start, "wake renew").await;
+            runner.lease("gap", "renew", false).await;
+            runner.published(start, "gap renew").await;
             runner.lease("work", "acquire", false).await;
             runner.published(start, "work acquire").await;
             runner.clear_conversation().await;
@@ -757,7 +758,7 @@ async fn a_wakeup_only_lease_stays_one_after_control_recovery() {
             assert_eq!(
                 runner.native.requests(),
                 ["initialize", "session/new", "session/new"],
-                "the renewed wakeup lease holds no reset"
+                "the renewed wakeup leases hold no reset"
             );
             runner.shutdown().await;
         })

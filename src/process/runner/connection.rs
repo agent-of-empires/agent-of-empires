@@ -344,10 +344,6 @@ pub(super) async fn handle_control_connection(
         let command = match body {
             ControlBody::Initialize { request } => HandshakeCommand::Initialize(request),
             ControlBody::ResumeSession => HandshakeCommand::ResumeSession,
-            ControlBody::WakeupLeases { session_id, ids } => {
-                shared.control.lock().await.wakeup_leases = (session_id, ids);
-                continue;
-            }
             ControlBody::EstablishSession {
                 method,
                 request,

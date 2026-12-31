@@ -76,8 +76,6 @@ pub struct DaemonControlClient {
     prompt_in_flight: Arc<AtomicBool>,
     /// The agent sent a valid proxy hello on this connection.
     proxied: Arc<AtomicBool>,
-    /// The runner keeps wakeup-only lease ids for the next daemon.
-    keeps_wakeup_leases: Arc<AtomicBool>,
 }
 
 struct ApplicationSlot {
@@ -1013,18 +1011,8 @@ impl DaemonControlClient {
         }
     }
 
-    /// Keeps the runner's copy of the wakeup-only marks current, for the next daemon.
-    pub(super) async fn report_wakeup_leases(&self, session_id: String, ids: Vec<String>) {
-        if self.keeps_wakeup_leases.load(AtomicOrdering::Acquire) {
-            // A failed write is a lost channel, which its reader reports.
-            let _ = self
-                .send(ControlBody::WakeupLeases { session_id, ids })
-                .await;
-        }
-    }
-
-    /// Obtain the runner's committed identity and the wakeup-only lease ids it
-    /// kept, without touching agent session state.
+    /// Obtain the runner's committed identity and wakeup-only lease ids without
+    /// touching agent session state.
     pub(super) async fn resume_session(
         &self,
     ) -> Result<(String, Vec<String>), agent_client_protocol::Error> {
@@ -1051,7 +1039,7 @@ impl DaemonControlClient {
                 && receipt.owner == self.peer_identity
                 && native_stores_match(&receipt.store, &store) =>
             {
-                Ok((acp_session_id, wakeup_leases.unwrap_or_default()))
+                Ok((acp_session_id, wakeup_leases))
             }
             Some(ControlBody::EstablishmentFailed { error, receipt, .. })
                 if receipt.attempt.id == expected
@@ -1450,8 +1438,6 @@ pub(super) async fn connect_runner_control(
     let loss = Arc::new(std::sync::OnceLock::new());
     let (reader_closed_locally, reader_loss) = (closed_locally.clone(), loss.clone());
     let proxied = Arc::new(AtomicBool::new(false));
-    let keeps_wakeup_leases = Arc::new(AtomicBool::new(false));
-    let reader_keeps_wakeup_leases = Arc::clone(&keeps_wakeup_leases);
     let client = Arc::new(DaemonControlClient {
         correlation: Arc::clone(&correlation),
         reverse_changed,
@@ -1474,7 +1460,6 @@ pub(super) async fn connect_runner_control(
         loss,
         prompt_in_flight,
         proxied,
-        keeps_wakeup_leases,
     });
     let _ = client.connection_state.control.set(Arc::downgrade(&client));
     #[cfg(any(test, debug_assertions))]
@@ -1685,13 +1670,9 @@ pub(super) async fn connect_runner_control(
                             acp_session_id,
                             native_channel,
                             adapter_frames,
-                            wakeup_leases,
                             ..
                         } = &frame
                         {
-                            if wakeup_leases.is_some() {
-                                reader_keeps_wakeup_leases.store(true, AtomicOrdering::Release);
-                            }
                             reader_native_cache.store(true, AtomicOrdering::Release);
                             if let NativeChannelAvailability::Unavailable { cause } = native_channel
                             {

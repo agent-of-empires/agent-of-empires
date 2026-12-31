@@ -326,6 +326,14 @@ impl AoeIngress {
                     Err(LeaseTableFull) => {}
                 }
             }
+            // A live frame buffered while a reattach was pending takes no
+            // lease, but still says what the lease covers.
+            if let Some(envelope) = envelope.as_ref().filter(|_| frame.live_original) {
+                if let Some(lease) = &envelope.lease {
+                    self.leases
+                        .classify_untaken(lease, envelope.wakeup.is_some());
+                }
+            }
             deliver.push(Delivered {
                 notification: frame.notification,
                 local_prompt_signals: frame.local_prompt_signals,
@@ -377,11 +385,10 @@ impl AoeIngress {
             return Ok((false, false));
         }
         let was_open = self.leases.apply_all(&ops, now_ms)?;
-        if let (Some(lease), Some(_)) = (&envelope.lease, &envelope.wakeup) {
-            // The explicit op is first; a lease already open keeps what it covers.
-            if lease.op != aoe_meta::LeaseVerb::Release && !was_open[0] {
-                self.leases.mark_wakeup_only(&lease.id);
-            }
+        if let Some(lease) = &envelope.lease {
+            // The explicit op is first.
+            self.leases
+                .classify(lease, envelope.wakeup.is_some(), was_open[0]);
         }
         let open = |slot: Option<usize>| slot.is_some_and(|i| was_open[i]);
         Ok((open(slots.0), open(slots.1)))

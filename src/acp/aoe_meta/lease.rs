@@ -2,7 +2,6 @@
 
 use super::{LeaseKind, LeaseOp, LeaseVerb, RunState};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 /// More simultaneous leases than any real agent holds; a larger table is a
@@ -35,8 +34,6 @@ pub struct LeaseTable {
     /// Explicit leases that cover only a pending wakeup. Kept past expiry, so a
     /// late renewal is not taken for work. Always locked after `held`.
     wakeup_only: Mutex<HashSet<String>>,
-    /// `wakeup_only` changed since `take_wakeup_change`.
-    wakeup_changed: AtomicBool,
 }
 
 /// The lease op a `started` or `ended` frame derives: `started` acquires or
@@ -92,8 +89,8 @@ impl LeaseTable {
             open.push(held.contains_key(&key) || lapsed.contains(&key));
             match op.op {
                 LeaseVerb::Release => {
-                    if *ns == LeaseNamespace::Explicit && wakeup_only.remove(&op.id) {
-                        self.wakeup_changed.store(true, Ordering::Relaxed);
+                    if *ns == LeaseNamespace::Explicit {
+                        wakeup_only.remove(&op.id);
                     }
                     lapsed.retain(|k| *k != key);
                     held.remove(&key);
@@ -132,11 +129,10 @@ impl LeaseTable {
     pub fn clear(&self) -> Vec<(LeaseNamespace, String)> {
         let mut held = self.held.lock().expect("lease table mutex poisoned");
         let mut lapsed = self.lapsed.lock().expect("lease table mutex poisoned");
-        let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
-        if !wakeup_only.is_empty() {
-            wakeup_only.clear();
-            self.wakeup_changed.store(true, Ordering::Relaxed);
-        }
+        self.wakeup_only
+            .lock()
+            .expect("lease table mutex poisoned")
+            .clear();
         let mut open = std::mem::take(&mut *lapsed);
         open.extend(held.drain().map(|(key, _)| key));
         open.retain(|(ns, _)| *ns != LeaseNamespace::Explicit);
@@ -145,7 +141,7 @@ impl LeaseTable {
 
     /// Records that an explicit lease was first acquired for a wakeup. At the
     /// bound, the mark of a lease no longer held makes room.
-    pub fn mark_wakeup_only(&self, id: &str) {
+    fn mark_wakeup_only(&self, id: &str) {
         let held = self.held.lock().expect("lease table mutex poisoned");
         let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
         if wakeup_only.len() >= MAX_LEASES && !wakeup_only.contains(id) {
@@ -157,24 +153,46 @@ impl LeaseTable {
                 wakeup_only.remove(&stale);
             }
         }
-        if wakeup_only.insert(id.to_string()) {
-            self.wakeup_changed.store(true, Ordering::Relaxed);
+        wakeup_only.insert(id.to_string());
+    }
+
+    /// Marks an explicit lease first acquired on a frame carrying `wakeup`; one
+    /// already open keeps what it covers.
+    pub(crate) fn classify(&self, lease: &LeaseOp, wakeup: bool, was_open: bool) {
+        if wakeup && !was_open && lease.op != LeaseVerb::Release {
+            self.mark_wakeup_only(&lease.id);
         }
     }
 
-    /// The marks, when they changed since the last call.
-    pub(crate) fn take_wakeup_change(&self) -> Option<Vec<String>> {
-        let changed = self.wakeup_changed.swap(false, Ordering::Relaxed);
-        changed.then(|| {
-            let marks = self.wakeup_only.lock().expect("lease table mutex poisoned");
-            marks.iter().cloned().collect()
-        })
+    /// Keeps the mark current for a frame whose lease is not taken.
+    pub(crate) fn classify_untaken(&self, lease: &LeaseOp, wakeup: bool) {
+        match lease.op {
+            LeaseVerb::Release => {
+                let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
+                wakeup_only.remove(&lease.id);
+            }
+            LeaseVerb::Acquire if wakeup => {
+                let key = (LeaseNamespace::Explicit, lease.id.clone());
+                let open = self
+                    .held
+                    .lock()
+                    .expect("lease table mutex poisoned")
+                    .contains_key(&key);
+                self.classify(lease, wakeup, open);
+            }
+            _ => {}
+        }
     }
 
-    /// Takes over a previous daemon's marks. Acquires no lease and sets no deadline.
+    pub(crate) fn wakeup_only_ids(&self) -> Vec<String> {
+        let wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
+        wakeup_only.iter().cloned().collect()
+    }
+
+    /// Takes over the marks a runner kept. Acquires no lease and sets no deadline.
     pub(crate) fn restore_wakeup_only(&self, ids: Vec<String>) {
-        let mut marks = self.wakeup_only.lock().expect("lease table mutex poisoned");
-        marks.extend(ids.into_iter().take(MAX_LEASES));
+        let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
+        wakeup_only.extend(ids.into_iter().take(MAX_LEASES));
     }
 
     fn live_besides_wakeups(&self, now_ms: i64, counts: impl Fn(LeaseKind) -> bool) -> bool {
@@ -247,6 +265,16 @@ mod tests {
             t.holds_reset(300),
             "the id is ordinary work after a release"
         );
+
+        // Frames that take no lease still end and start a mark.
+        let release = op("late", LeaseKind::Task, LeaseVerb::Release, None);
+        t.restore_wakeup_only(vec!["late".into()]);
+        t.classify_untaken(&release, false);
+        t.classify_untaken(
+            &op("gap", LeaseKind::Task, LeaseVerb::Acquire, Some(10)),
+            true,
+        );
+        assert_eq!(t.wakeup_only_ids(), ["gap"]);
     }
 
     fn apply_derived(

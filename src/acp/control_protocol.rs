@@ -539,10 +539,9 @@ pub enum ControlBody {
         /// frames to a daemon that adopts it. Absent from an older runner.
         #[serde(default)]
         turn_signals_kept: bool,
-        /// The wakeup-only lease ids an earlier daemon of this conversation
-        /// reported. Absent from a runner that does not keep them.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        wakeup_leases: Option<Vec<String>>,
+        /// The conversation's wakeup-only lease ids, as the runner relayed them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        wakeup_leases: Vec<String>,
     },
     /// Adapter frames the runner shed from a full queue. They stay numbered by
     /// the proxy, so the daemon counts them in the position they held.
@@ -635,12 +634,6 @@ pub enum ControlBody {
     },
     /// Return the established session without sending an ACP load/new request.
     ResumeSession,
-    /// The conversation's wakeup-only lease ids, for the runner to hand to the
-    /// next daemon. Sent only to a runner whose `SessionReady` carried them.
-    WakeupLeases {
-        session_id: String,
-        ids: Vec<String>,
-    },
     /// Run a turn.
     Prompt {
         request: serde_json::Value,

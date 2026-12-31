@@ -5,6 +5,7 @@ use super::jsonrpc::{
     parse_agent_call_outcome, parse_native_message, parse_prompt_outcome, NativeMessage,
 };
 use crate::acp::aoe_meta;
+use crate::acp::aoe_meta::lease::{LeaseNamespace, LeaseTable};
 use crate::acp::control_protocol::{
     self, AgentErrorOrigin, ControlBody, HandshakeFailure, HandshakeFailureOrigin,
     NativeChannelAvailability, NativeChannelLossCause, NativeChannelLostMarker,
@@ -590,7 +591,7 @@ impl NativeSessionCache {
                 // Filled in under the queue lock at admission.
                 adapter_frames: 0,
                 turn_signals_kept: false,
-                wakeup_leases: None,
+                wakeup_leases: Vec::new(),
             },
             outcome => ControlBody::EstablishmentFailed {
                 receipt: Arc::clone(&self.receipt),
@@ -666,8 +667,9 @@ pub(super) struct ControlChannel {
     kept_turn_bytes: usize,
     /// Every adapter frame observed, including those represented by shed markers.
     pub(super) adapter_frames: u64,
-    /// The native conversation a daemon last reported wakeup-only lease ids for, and those ids.
-    pub(super) wakeup_leases: (String, Vec<String>),
+    /// The explicit leases of the named conversation, kept for the wakeup-only
+    /// marks a reattaching daemon needs.
+    leases: (String, LeaseTable),
     /// Updates and shed counts already written to the current attachment.
     attachment_adapter_frames: u64,
     prompt_head: Option<control_protocol::NativePromptHead>,
@@ -693,6 +695,28 @@ const MAX_SHED_MARKER_BYTES: usize =
     4 + br#"{"kind":"adapter_frames_shed","count":18446744073709551615}"#.len();
 
 impl ControlChannel {
+    /// Follows the explicit lease of a live update as the daemon does.
+    fn observe_lease(&self, params: &serde_json::Value) {
+        let Some(update) = aoe_meta::session_update_of(params)
+            .filter(|update| update.pointer("/_meta/aoe/lease").is_some())
+        else {
+            return;
+        };
+        let Ok(Some(envelope)) = aoe_meta::from_update_value(update) else {
+            return;
+        };
+        let Some(lease) = envelope.lease else {
+            return;
+        };
+        let ops = [(LeaseNamespace::Explicit, lease)];
+        let now_ms = crate::time::Timestamp::now().as_millis();
+        if let Ok(was_open) = self.leases.1.apply_all(&ops, now_ms) {
+            self.leases
+                .1
+                .classify(&ops[0].1, envelope.wakeup.is_some(), was_open[0]);
+        }
+    }
+
     fn replay_delivery(&self, receipt: &NativeEstablishmentReceipt) -> NativeReplayDelivery {
         let mut delivery = NativeReplayDelivery {
             after: receipt.replay.notifications,
@@ -732,7 +756,7 @@ impl ControlChannel {
         delivery
     }
 
-    fn refresh_handshake_accounting(&self, body: &mut ControlBody) -> bool {
+    fn refresh_handshake_accounting(&mut self, body: &mut ControlBody) -> bool {
         let (receipt, delivery, baseline_changed) = match body {
             ControlBody::SessionReady {
                 acp_session_id,
@@ -748,16 +772,14 @@ impl ControlChannel {
                 let changed = *adapter_frames != baseline || *turn_signals_kept != kept;
                 *adapter_frames = baseline;
                 *turn_signals_kept = kept;
-                let (session, ids) = &self.wakeup_leases;
-                let ids = if session == acp_session_id {
-                    ids.as_slice()
-                } else {
-                    &[]
-                };
-                let stale = wakeup_leases.as_deref() != Some(ids);
-                if stale {
-                    *wakeup_leases = Some(ids.to_vec());
+                let (session, leases) = &mut self.leases;
+                if session != acp_session_id {
+                    leases.clear();
+                    session.clone_from(acp_session_id);
                 }
+                let marks = leases.wakeup_only_ids();
+                let stale = *wakeup_leases != marks;
+                *wakeup_leases = marks;
                 (receipt, delivery, changed || stale)
             }
             ControlBody::EstablishmentFailed {
@@ -1892,7 +1914,7 @@ impl RunnerShared {
             }
             let replay = {
                 let mut channel = self.control.lock().await;
-                channel
+                let replay = channel
                     .replay
                     .as_mut()
                     .filter(|replay| replay.open)
@@ -1908,7 +1930,12 @@ impl RunnerShared {
                             replay.lost = true;
                             None
                         }
-                    })
+                    });
+                // Replayed history grants no lease.
+                if replay.is_none() && method == "session/update" {
+                    channel.observe_lease(&params);
+                }
+                replay
             };
             let kind = if control_protocol::NativeAutonomousPhase::from_method(&method).is_some() {
                 QueuedKind::AutonomousLifecycle
@@ -2297,18 +2324,6 @@ impl RunnerShared {
         let adapter_frame = matches!(&*body, ControlBody::Notify { method, params, .. }
             if method == "session/update"
                 && aoe_meta::session_update_of(params).is_some_and(|u| !aoe_meta::is_anchored(u)));
-        // A release the daemon may never report ends the mark here, so a later
-        // lease under that id is not exempted from a reset.
-        if let ControlBody::Notify { params, .. } = &*body {
-            if let Some(id) = aoe_meta::session_update_of(params)
-                .and_then(|u| u.pointer("/_meta/aoe/lease"))
-                .filter(|lease| lease["op"] == "release")
-                .and_then(|lease| lease["id"].as_str())
-            {
-                let mut channel = self.control.lock().await;
-                channel.wakeup_leases.1.retain(|kept| kept != id);
-            }
-        }
         if matches!(
             body,
             ControlBody::SessionReady { .. } | ControlBody::EstablishmentFailed { .. }
@@ -5375,7 +5390,7 @@ mod tests {
             local_failure: None,
             adapter_frames: 0,
             turn_signals_kept: false,
-            wakeup_leases: None,
+            wakeup_leases: Vec::new(),
         }
     }
 

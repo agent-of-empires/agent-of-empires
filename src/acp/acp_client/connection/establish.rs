@@ -477,7 +477,6 @@ impl Session {
             None => control.resume_session().await,
         }
         .map(|(id, wakeup_leases)| {
-            // Before the queued frames apply, so their releases win.
             self.shared.aoe.leases.restore_wakeup_only(wakeup_leases);
             SessionId::from(id)
         });

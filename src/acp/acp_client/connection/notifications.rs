@@ -1676,24 +1676,9 @@ impl Shared {
         }
     }
 
-    async fn report_wakeup_leases(&self) {
-        let Some(control) = &self.control else {
-            return;
-        };
-        if let (Some(ids), Some(session)) =
-            (self.aoe.leases.take_wakeup_change(), self.ingress.current())
-        {
-            control
-                .report_wakeup_leases(session.0.to_string(), ids)
-                .await;
-        }
-    }
-
     /// The caller holds `lifecycle_gate` from before `ingest` admitted the
     /// leases until the last event is emitted.
     async fn handle_ingested(&self, ingested: Ingested) {
-        // Ahead of the events, which can wait on a slow consumer.
-        self.report_wakeup_leases().await;
         let (frames, lost) = match ingested {
             Ingested::Deliver(frames) => (frames, None),
             Ingested::Lost(reason, finished) => (Vec::new(), Some((reason, finished))),
