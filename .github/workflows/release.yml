@@ -306,31 +306,48 @@ jobs:
     permissions:
       contents: read
     env:
-      CLAWHUB_TOKEN: ${{ secrets.CLAWHUB_TOKEN }}
+      # Old tags may pin stable; keep this check on the workflow's reviewed compiler.
+      RUSTUP_TOOLCHAIN: '1.101.0'
     steps:
+      - name: Check ClawHub token configuration
+        id: clawhub-token
+        env:
+          CLAWHUB_TOKEN: ${{ secrets.CLAWHUB_TOKEN }}
+        run: |
+          if [ -n "$CLAWHUB_TOKEN" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ env.RELEASE_REF }}
           persist-credentials: false
 
-      - uses: ./.github/actions/rust-toolchain
-        if: env.CLAWHUB_TOKEN != ''
+      # Resolve the action from the workflow commit, not an old release tag
+      # that may predate it. Lock its dependencies for this workflow too.
+      - uses: $/.github/actions/rust-toolchain
+        if: steps.clawhub-token.outputs.configured == 'true'
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
 
       - name: Check skill before publishing
-        if: env.CLAWHUB_TOKEN != ''
+        if: steps.clawhub-token.outputs.configured == 'true'
         run: cargo xtask check-skill
 
       - uses: oven-sh/setup-bun@v2.2.0
-        if: env.CLAWHUB_TOKEN != ''
+        if: steps.clawhub-token.outputs.configured == 'true'
 
       - name: Install clawhub CLI
-        if: env.CLAWHUB_TOKEN != ''
+        if: steps.clawhub-token.outputs.configured == 'true'
         run: |
           bun install -g clawhub@0.28.3
 
       - name: Publish skill
-        if: env.CLAWHUB_TOKEN != ''
+        if: steps.clawhub-token.outputs.configured == 'true'
         env:
+          CLAWHUB_TOKEN: ${{ secrets.CLAWHUB_TOKEN }}
           VERSION: ${{ needs.release.outputs.version }}
         run: |
           VERSION_NUM="${VERSION#v}"
@@ -342,5 +359,5 @@ jobs:
             --tags latest
 
       - name: Skip notice
-        if: env.CLAWHUB_TOKEN == ''
+        if: steps.clawhub-token.outputs.configured == 'false'
         run: echo "::notice::Skipping ClawHub publish -- CLAWHUB_TOKEN secret not configured"

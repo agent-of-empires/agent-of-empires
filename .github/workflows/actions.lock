@@ -105,8 +105,10 @@ workflows:
         - 'release-plz/action@v0.5.149'
         - 'runs-on/action@v2.7.1'
     '.github/workflows/release.yml':
+        - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v8.0.2'
+        - 'dtolnay/rust-toolchain@master'
         - 'oven-sh/setup-bun@v2.2.0'
         - 'softprops/action-gh-release@v3.0.6'
     '.github/workflows/removed-tests.yml': []
