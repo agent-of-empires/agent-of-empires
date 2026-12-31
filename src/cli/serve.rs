@@ -3447,7 +3447,7 @@ fn tui_observed_exit(
 
 fn bail_foreign_pid(pid: i32) -> Result<()> {
     let cleared = clear_serve_state(pid)
-        .with_context(|| format!("PID {pid} belongs to a different process"))?;
+        .map_err(|error| serve_cleanup_error("The other process was left untouched", error))?;
     if cleared {
         bail!("PID {pid} belongs to a different process (stale PID file). Cleaned up.");
     }
@@ -5542,6 +5542,10 @@ mod tests {
                 (
                     stale_cleanup_notice(4242, true).unwrap_err(),
                     "No daemon is running",
+                ),
+                (
+                    bail_foreign_pid(4242).unwrap_err(),
+                    "The other process was left untouched",
                 ),
             ] {
                 let message = error.to_string();
