@@ -621,10 +621,8 @@ jobs:
       - name: Cargo test (macOS, acp live-daemon e2e)
         run: cargo nextest run --test e2e --no-tests=fail --no-capture -E 'test(acp_)'
       - name: Cargo test (macOS, ACP integration)
-        if: github.event_name != 'pull_request'
         run: cargo nextest run --test integration --no-tests=fail --no-fail-fast -E 'test(acp_)'
       - name: Cargo test (macOS, lifecycle smoke)
-        if: github.event_name != 'pull_request'
         run: |
           set -euo pipefail
           terms=(new_session:: tool_sessions:: serve_lock:: autostart:: live_send archive_restore:: stop_confirm:: cli_c_locale_plain_output_survives_session_lifecycle)

@@ -95,7 +95,7 @@ Both `nightly.yml` and `release.yml` call `platform-tests.yml` on the commit bei
 
 A ref that predates `platform-tests.yml` skips these tests with a notice, so an old tag can still be rebuilt.
 
-The macOS job in `tests.yml` additionally runs the lifecycle e2e smoke and ACP integration tests outside pull requests. A merge group that reuses its pull request's macOS pass skips the whole job, so those steps then first run on the push to `main`. The release's green-CI gate requires the job on the packaged commit either way.
+The macOS job in `tests.yml` runs the lifecycle e2e smoke and ACP tests on pull requests as well as pushes and merge groups, so a merge group can reuse its pull request's macOS pass. Its existing path gate is unchanged. The release's green-CI gate requires that job on the packaged commit.
 
 A nightly's release body carries the same grouped changelog bullets a stable release gets, which is what the in-app What's New dialog shows when a nightly update is applied. `.github/scripts/nightly-notes.py` renders them from the `[changelog]` rules in `release-plz.toml` (which commits are listed and in which group) between the previous `nightly-*` tag and the built commit, or the last stable tag for the first nightly. Its bullet shape copies that section's `body` template, so a template change is a change to both. Author handles are omitted, since they would need one API call per commit.
 

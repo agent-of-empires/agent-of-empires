@@ -108,6 +108,37 @@ fn tmux_server_identity(h: &TuiTestHarness, name: &str) -> (String, u32) {
     )
 }
 
+fn plain_cli_output(h: &TuiTestHarness, args: &[&str]) -> String {
+    let output = h.run_cli(args);
+    assert_eq!(output.status.code(), Some(0), "aoe {args:?}: {output:?}");
+    for bytes in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains("panicked at"), "aoe {args:?}: {text}");
+        assert!(
+            !text.contains('\u{1b}'),
+            "aoe {args:?} emitted ANSI: {text:?}"
+        );
+    }
+    String::from_utf8(output.stdout).expect("CLI output must remain UTF-8 in the C locale")
+}
+
+fn wait_for_pane_text(h: &TuiTestHarness, name: &str, text: &str, previous_pid: Option<&str>) {
+    wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
+        let output = h
+            .tmux()
+            .args(["capture-pane", "-p", "-t", name])
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        }
+        let screen = String::from_utf8_lossy(&output.stdout);
+        (screen.contains(text) && previous_pid.is_none_or(|pid| tmux_pane_pid(h, name) != pid))
+            .then_some(())
+            .ok_or_else(|| screen.into_owned())
+    });
+}
+
 #[test]
 #[parallel]
 fn cli_c_locale_plain_output_survives_session_lifecycle() {
@@ -140,59 +171,18 @@ fn cli_c_locale_plain_output_survives_session_lifecycle() {
         agent.to_str().unwrap(),
         "--terminal-view",
     ]);
-    let plain = |args: &[&str]| {
-        let output = h.run_cli(args);
-        assert_eq!(output.status.code(), Some(0), "aoe {args:?}: {output:?}");
-        for bytes in [&output.stdout, &output.stderr] {
-            let text = String::from_utf8_lossy(bytes);
-            assert!(!text.contains("panicked at"), "aoe {args:?}: {text}");
-            assert!(
-                !text.contains('\u{1b}'),
-                "aoe {args:?} emitted ANSI: {text:?}"
-            );
-        }
-        String::from_utf8(output.stdout).expect("CLI output must remain UTF-8 in the C locale")
-    };
-    plain(&["--help"]);
-    assert!(plain(&["list"]).contains("Locale"));
+    plain_cli_output(&h, &["--help"]);
+    assert!(plain_cli_output(&h, &["list"]).contains("Locale"));
     let name = tmux_name(&id, "Locale");
-    let capture = || {
-        let output = h
-            .tmux()
-            .args(["capture-pane", "-p", "-t", &name])
-            .output()
-            .map_err(|error| error.to_string())?;
-        if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    };
     for _ in 0..2 {
-        plain(&["session", "start", &id]);
-        wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
-            let screen = capture()?;
-            screen
-                .contains("Ask anything...")
-                .then_some(())
-                .ok_or(screen)
-        });
-        plain(&["send", &id, "locale message"]);
-        wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
-            let screen = capture()?;
-            screen
-                .contains("GOT:[locale message]")
-                .then_some(())
-                .ok_or(screen)
-        });
+        plain_cli_output(&h, &["session", "start", &id]);
+        wait_for_pane_text(&h, &name, "Ask anything...", None);
+        plain_cli_output(&h, &["send", &id, "locale message"]);
+        wait_for_pane_text(&h, &name, "GOT:[locale message]", None);
         let before = tmux_pane_pid(&h, &name);
-        plain(&["session", "restart", &id]);
-        wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
-            let screen = capture()?;
-            (tmux_pane_pid(&h, &name) != before && screen.contains("Ask anything..."))
-                .then_some(())
-                .ok_or(screen)
-        });
-        plain(&["session", "stop", &id]);
+        plain_cli_output(&h, &["session", "restart", &id]);
+        wait_for_pane_text(&h, &name, "Ask anything...", Some(&before));
+        plain_cli_output(&h, &["session", "stop", &id]);
         wait_until(Duration::from_secs(10), Duration::from_millis(20), || {
             let row = json_out(&h, &["session", "show", &id, "--json"]);
             (row["status"] == "stopped" && !h.tmux_has_session(&name))
