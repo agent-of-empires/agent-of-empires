@@ -326,9 +326,11 @@ impl AoeIngress {
                     Err(LeaseTableFull) => {}
                 }
             }
-            // A live frame buffered while a reattach was pending takes no
-            // lease, but still says what the lease covers.
-            if let Some(envelope) = envelope.as_ref().filter(|_| frame.live_original) {
+            // Selected live frames buffered during reattach can update marks without taking leases.
+            if let Some(envelope) = envelope
+                .as_ref()
+                .filter(|_| frame.live_original && frame.notification.routed_to_root)
+            {
                 if let Some(lease) = &envelope.lease {
                     self.leases
                         .classify_untaken(lease, envelope.wakeup.is_some(), now_ms);

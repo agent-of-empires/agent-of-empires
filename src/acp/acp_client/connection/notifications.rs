@@ -1109,6 +1109,7 @@ impl Shared {
             current_scope,
             metadata_scope,
             resource_start,
+            routed_to_root: _,
             history,
             suppress_replay,
         } = update;
