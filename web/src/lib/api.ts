@@ -754,6 +754,19 @@ export function listSessionDir(id: string, path: string): Promise<DirListing | n
   return fetchJson<DirListing>(`/api/sessions/${id}/files?${new URLSearchParams({ path }).toString()}`);
 }
 
+/** Lists a tree path only to learn what it is: listed, refused with a status and the Daemon's reason, or unanswered. */
+export async function probeSessionDir(
+  id: string,
+  path: string,
+): Promise<{ ok: boolean; status?: number; error?: string }> {
+  try {
+    const response = await send(`/api/sessions/${id}/files?${new URLSearchParams({ path }).toString()}`);
+    return { ok: response.ok, status: response.status, error: stringField(response.payload, "message") };
+  } catch {
+    return { ok: false };
+  }
+}
+
 /**
  * A project tree change; `error` carries the Daemon's refusal. `unanswered`: no reply, or a 5xx without the
  * Daemon's message, which a proxy sends while the request may still run.

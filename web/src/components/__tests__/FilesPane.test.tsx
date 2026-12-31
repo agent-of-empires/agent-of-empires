@@ -131,21 +131,28 @@ describe("FilesPane", () => {
   });
 
   it.each([
-    ["a file opens", null, true],
-    ["a folder is refused in plain words", listing([]), false],
-  ])("checks what a link leads to before opening it: %s", async (_, target, opens) => {
+    ["a file opens", { ok: false, status: 400, error: "Not a folder" }, null],
+    ["a folder is refused in plain words", { ok: true, status: 200 }, "links to a folder"],
+    [
+      "one leaving the project says why",
+      { ok: false, status: 403, error: "Path escapes project" },
+      "Path escapes project",
+    ],
+    ["an unanswered check says so", { ok: false }, "no answer came back"],
+  ])("checks what a link leads to before opening it: %s", async (_, probe, toast) => {
     const base = vi.mocked(api.listSessionDir).getMockImplementation()!;
     vi.mocked(api.listSessionDir).mockImplementation(async (id, path) =>
-      path === "" ? listing([{ name: "link", kind: "symlink" }]) : path === "link" ? target : base(id, path),
+      path === "" ? listing([{ name: "link", kind: "symlink" }]) : base(id, path),
     );
+    vi.spyOn(api, "probeSessionDir").mockResolvedValue(probe);
     const error = vi.fn();
     toastBus.handler = { error } as unknown as ToastApi;
     const onOpenFile = vi.fn();
     render(<FilesPane sessionId="s15" onOpenFile={onOpenFile} />);
     fireEvent.click(await screen.findByRole("button", { name: "link" }));
-    if (opens) await waitFor(() => expect(onOpenFile).toHaveBeenCalledWith("link"));
-    else await waitFor(() => expect(error).toHaveBeenCalledWith(expect.stringContaining("links to a folder")));
-    expect(onOpenFile).toHaveBeenCalledTimes(opens ? 1 : 0);
+    if (!toast) await waitFor(() => expect(onOpenFile).toHaveBeenCalledWith("link"));
+    else await waitFor(() => expect(error).toHaveBeenCalledWith(expect.stringContaining(toast)));
+    expect(onOpenFile).toHaveBeenCalledTimes(toast ? 0 : 1);
   });
 
   it.each([

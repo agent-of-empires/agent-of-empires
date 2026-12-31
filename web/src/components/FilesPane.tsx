@@ -12,8 +12,8 @@ import { File, FilePlus, FileSymlink, Folder, FolderPlus, RefreshCw } from "luci
 import {
   createSessionEntry,
   deleteSessionEntry,
-  listSessionDir,
   moveSessionEntry,
+  probeSessionDir,
   sessionRawFileUrl,
 } from "../lib/api";
 import { useWebSettings } from "../hooks/useWebSettings";
@@ -300,9 +300,13 @@ function ProjectTree({
   // A link's listing says only that it is a link; the Daemon lists one that leads to a folder (#7969).
   const openLink = async (path: string) => {
     const open = deferOpen?.() ?? onOpenFile;
-    if (!(await listSessionDir(sessionId, path))) return open(path);
+    const probe = await probeSessionDir(sessionId, path);
+    // The Daemon refuses to list a link to a file as not a folder.
+    if (probe.status === 400) return open(path);
     toastBus.handler?.error(
-      `${path} links to a folder, which the Files tree can't open yet. Open the folder it points to.`,
+      probe.ok
+        ? `${path} links to a folder, which the Files tree can't open yet. Open the folder it points to.`
+        : `Couldn't open ${path}: ${probe.error ?? "no answer came back."}`,
     );
   };
 
