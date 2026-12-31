@@ -202,6 +202,10 @@ struct ContentView: View {
                     Text(message)
                         .foregroundStyle(.secondary)
                 }
+            case .unconfirmed(_, let message):
+                Text(message)
+                    .foregroundStyle(.secondary)
+                Button("Check again") { model.recheckPairing() }
             case .ended(let message), .failed(let message):
                 Text(message)
                     .foregroundStyle(.secondary)
