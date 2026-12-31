@@ -66,6 +66,7 @@ test.describe("scratch sessions", () => {
       acp: true,
       extraEnv: (home) => ({ FAKE_ACP_STALL_NEW: (stallMarker = join(home, "stall-new")) }),
       seedFn: ({ home, xdg, env }) => {
+        structuredViewConfig()({ home, xdg });
         for (const args of [
           ["profile", "create", profile],
           ["profile", "default", profile],
@@ -73,7 +74,6 @@ test.describe("scratch sessions", () => {
           const result = spawnSync(resolveAoeBinary(), args, { env, encoding: "utf8" });
           expect(result.status, result.stderr).toBe(0);
         }
-        structuredViewConfig()({ home, xdg });
       },
     });
     const wizard = await openWizard(page, serve);
