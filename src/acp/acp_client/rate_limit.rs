@@ -15,6 +15,14 @@ pub(crate) struct CapturedReset {
 }
 
 impl CapturedReset {
+    pub(super) fn to_limit(&self) -> RateLimitInfo {
+        RateLimitInfo {
+            status: "usage limit reached".into(),
+            resets_at: self.resets_at,
+            kind: self.kind(),
+        }
+    }
+
     /// The window names the limit, so reports for different windows of one account stay apart.
     fn kind(&self) -> String {
         if self.window.is_empty() {
@@ -267,29 +275,6 @@ fn parse_month_day(date: &str) -> Option<(i8, i8)> {
     Some((month, day.trim().parse().ok()?))
 }
 
-/// A stored session ID the agent no longer knows, as opposed to an
-/// unsupported session feature.
-pub(crate) fn is_unsupported_session_error(err: &agent_client_protocol::Error) -> bool {
-    const PHRASES: &[&str] = &[
-        "unsupported acp session",
-        "unknown session",
-        "session not found",
-        "no such session",
-        "session does not exist",
-    ];
-    // 0.99.0+ answers an unknown id with `-32002` and `data.sessionId`.
-    if err.code == agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
-        && err
-            .data
-            .as_ref()
-            .is_some_and(|d| d.get("sessionId").is_some())
-    {
-        return true;
-    }
-    let msg = err.message.to_ascii_lowercase();
-    PHRASES.iter().any(|phrase| msg.contains(phrase))
-}
-
 /// A rejected window from a `usage_update`'s `_meta["_claude/rateLimit"]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RateLimitRejection {
@@ -337,28 +322,42 @@ pub(super) fn rate_limit_rejection_from_meta(
     })
 }
 
+pub(super) fn recovered_rate_limit_window(
+    meta: &Option<agent_client_protocol::v1::schema::Meta>,
+) -> Option<&str> {
+    let info = meta.as_ref()?.get("_claude/rateLimit")?;
+    (overage_covers(info)
+        || info
+            .get("status")
+            .and_then(|status| status.as_str())
+            .is_some_and(|status| status != "rejected"))
+    .then(|| {
+        info.get("rateLimitType")
+            .and_then(|window| window.as_str())
+            .unwrap_or_default()
+    })
+}
+
 /// Records a rejected window and drops one a later report shows has recovered,
 /// so a stale rejection cannot park a turn. Returns whether a rejection was kept.
 pub(super) fn record_rate_limit_report(
     captures: &CapturedWindows,
     meta: &Option<agent_client_protocol::v1::schema::Meta>,
 ) -> bool {
-    let Some(info) = meta.as_ref().and_then(|m| m.get("_claude/rateLimit")) else {
+    if meta
+        .as_ref()
+        .and_then(|meta| meta.get("_claude/rateLimit"))
+        .is_none()
+    {
         return false;
-    };
+    }
     let mut captures = captures.lock().expect("rate-limit capture mutex poisoned");
     if let Some(r) = rate_limit_rejection_from_meta(meta) {
         captures.insert(r.window, Some(r.resets_at_secs));
         return true;
     }
-    if overage_covers(info)
-        || info
-            .get("status")
-            .and_then(|s| s.as_str())
-            .is_some_and(|s| s != "rejected")
-    {
-        let window = info.get("rateLimitType").and_then(|v| v.as_str());
-        captures.remove(window.unwrap_or_default());
+    if let Some(window) = recovered_rate_limit_window(meta) {
+        captures.remove(window);
     }
     false
 }
@@ -370,28 +369,60 @@ pub(super) fn record_primitive_rate_limit(
     report: &crate::acp::aoe_meta::RateLimit,
     now: i64,
 ) -> bool {
-    use crate::acp::aoe_meta::{OverageStatus, RateLimitStatus};
-    let window = report.window.clone().unwrap_or_default();
     let mut captures = captures.lock().expect("rate-limit capture mutex poisoned");
+    match primitive_rate_limit_update(report) {
+        Some(Ok((window, reset))) => {
+            keep_rejected_window(&mut captures, window, reset, now);
+            true
+        }
+        Some(Err(window)) => {
+            captures.remove(window);
+            false
+        }
+        None => false,
+    }
+}
+
+fn keep_rejected_window(
+    captures: &mut HashMap<String, Option<i64>>,
+    window: &str,
+    reset: Option<i64>,
+    received_secs: i64,
+) {
+    if reset.is_none()
+        && captures
+            .get(window)
+            .copied()
+            .flatten()
+            .is_some_and(|at| at > received_secs)
+    {
+        return;
+    }
+    if let Some(kept) = captures.get_mut(window) {
+        *kept = reset;
+    } else {
+        captures.insert(window.to_owned(), reset);
+    }
+}
+
+pub(super) fn primitive_rate_limit_update(
+    report: &crate::acp::aoe_meta::RateLimit,
+) -> Option<Result<(&str, Option<i64>), &str>> {
+    use crate::acp::aoe_meta::{OverageStatus, RateLimitStatus};
+    let window = report.window.as_deref().unwrap_or_default();
     let covered = report.overage == Some(OverageStatus::Allowed);
     if report.status == RateLimitStatus::Rejected && !covered {
-        let Ok(resets_at) = report
-            .resets_at
-            .as_deref()
-            .map(crate::time::Timestamp::parse_rfc3339)
-            .transpose()
-        else {
-            return false;
+        let reset = match report.resets_at.as_deref() {
+            Some(at) => Some(
+                crate::time::Timestamp::parse_rfc3339(at)
+                    .ok()?
+                    .as_unix_secs(),
+            ),
+            None => None,
         };
-        let resets_at = resets_at.map(|at| at.as_unix_secs());
-        let kept = captures.entry(window).or_default();
-        if resets_at.is_some() || kept.is_none_or(|secs| secs <= now) {
-            *kept = resets_at;
-        }
-        return true;
+        return Some(Ok((window, reset)));
     }
-    captures.remove(&window);
-    false
+    Some(Err(window))
 }
 
 /// The limit a `turn_error` names, read with the captured window and no status prose.
@@ -415,9 +446,8 @@ pub(super) fn turn_error_limit(
     })
 }
 
-/// The window with the latest future reset, since every rejected window must clear. A window
-/// with no reset counts only when none has a future one.
-fn latest_future_reset<'a>(
+/// The window with the latest future reset, since every rejected window must clear.
+pub(super) fn latest_future_reset<'a>(
     captures: impl Iterator<Item = (&'a String, &'a Option<i64>)>,
     now: crate::time::Timestamp,
 ) -> Option<CapturedReset> {
@@ -460,11 +490,9 @@ pub(super) fn take_rate_limit_from_captured_rejection(
     now: crate::time::Timestamp,
 ) -> Option<RateLimitInfo> {
     let drained = std::mem::take(&mut *captures.lock().expect("rate-limit capture mutex poisoned"));
-    latest_future_reset(drained.iter(), now).map(|captured| RateLimitInfo {
-        status: "usage limit reached".to_string(),
-        resets_at: captured.resets_at,
-        kind: captured.kind(),
-    })
+    latest_future_reset(drained.iter(), now)
+        .as_ref()
+        .map(CapturedReset::to_limit)
 }
 
 /// The agent text of the current turn while it has no prompt and ran no tool,
@@ -755,6 +783,40 @@ mod tests {
     }
 
     #[test]
+    fn a_window_with_no_reset_parks_only_without_a_known_future_one() {
+        use crate::acp::aoe_meta::RateLimit;
+        const FUTURE: &str = "2099-01-01T00:00:00Z";
+        let report = |status: &str, window: &str, resets_at: Option<&str>| -> RateLimit {
+            serde_json::from_value(
+                json!({ "status": status, "window": window, "resets_at": resets_at }),
+            )
+            .unwrap()
+        };
+        let unknown = |window| report("rejected", window, None);
+        let known = |window| report("rejected", window, Some(FUTURE));
+        let past = report("rejected", "a", Some("2000-01-01T00:00:00Z"));
+        // (reports, parked window and reset)
+        let cases = [
+            (vec![unknown("a")], Some(("a", None))),
+            (vec![unknown("b"), known("a")], Some(("a", utc(FUTURE)))),
+            (vec![known("a"), unknown("a")], Some(("a", utc(FUTURE)))),
+            (vec![past, unknown("a")], Some(("a", None))),
+            (vec![unknown("a"), report("allowed", "a", None)], None),
+            (vec![report("rejected", "a", Some("soon"))], None),
+        ];
+        for (reports, want) in cases {
+            let captures = CapturedWindows::default();
+            for r in &reports {
+                record_primitive_rate_limit(&captures, r, now().as_unix_secs());
+            }
+            let got = take_rate_limit_from_captured_rejection(&captures, now())
+                .map(|i| (i.kind, i.resets_at));
+            let want = want.map(|(kind, at)| (kind.to_string(), at));
+            assert_eq!(got, want, "{reports:?}");
+        }
+    }
+
+    #[test]
     fn rate_limit_reset_windows() {
         let secs = 4_102_444_800_i64;
         let meta = |value| {
@@ -914,79 +976,5 @@ mod tests {
                 assert!(take_rate_limit_from_captured_rejection(&captures, now).is_none());
             }
         }
-    }
-
-    #[test]
-    fn a_window_with_no_reset_parks_only_without_a_known_future_one() {
-        use crate::acp::aoe_meta::RateLimit;
-        const FUTURE: &str = "2099-01-01T00:00:00Z";
-        let report = |status: &str, window: &str, resets_at: Option<&str>| -> RateLimit {
-            serde_json::from_value(
-                json!({ "status": status, "window": window, "resets_at": resets_at }),
-            )
-            .unwrap()
-        };
-        let unknown = |window| report("rejected", window, None);
-        let known = |window| report("rejected", window, Some(FUTURE));
-        let past = report("rejected", "a", Some("2000-01-01T00:00:00Z"));
-        // (reports, parked window and reset)
-        let cases = [
-            (vec![unknown("a")], Some(("a", None))),
-            (vec![unknown("b"), known("a")], Some(("a", utc(FUTURE)))),
-            (vec![known("a"), unknown("a")], Some(("a", utc(FUTURE)))),
-            (vec![past, unknown("a")], Some(("a", None))),
-            (vec![unknown("a"), report("allowed", "a", None)], None),
-            (vec![report("rejected", "a", Some("soon"))], None),
-        ];
-        for (reports, want) in cases {
-            let captures = CapturedWindows::default();
-            for r in &reports {
-                record_primitive_rate_limit(&captures, r, now().as_unix_secs());
-            }
-            let got = take_rate_limit_from_captured_rejection(&captures, now())
-                .map(|i| (i.kind, i.resets_at));
-            let want = want.map(|(kind, at)| (kind.to_string(), at));
-            assert_eq!(got, want, "{reports:?}");
-        }
-    }
-
-    #[test]
-    fn is_unsupported_session_error_matches_only_stale_session_rejections() {
-        let cases = [
-            ("Unsupported ACP session", true),
-            ("Unknown session 01a040bb-...", true),
-            ("session not found", true),
-            ("no such session: abc", true),
-            ("Session does not exist", true),
-            ("You've hit your limit", false),
-            ("transport closed", false),
-            ("unsupported model", false),
-            ("unknown tool", false),
-            ("Unsupported content block in session/prompt", false),
-            ("Method not found: session/prompt", false),
-            ("Unsupported session mode", false),
-            ("Unsupported session capability: fork", false),
-        ];
-        for (msg, expected) in cases {
-            assert_eq!(
-                is_unsupported_session_error(&err(msg, None)),
-                expected,
-                "{msg:?}"
-            );
-        }
-
-        // 0.99.0+ rejects an unknown id with a bare `-32002` and no phrase.
-        let not_found = |data| {
-            let mut e = err("Resource not found", data);
-            e.code = agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND;
-            e
-        };
-        assert!(is_unsupported_session_error(&not_found(Some(
-            json!({ "sessionId": "abc" })
-        ))));
-        assert!(!is_unsupported_session_error(&not_found(None)));
-        assert!(!is_unsupported_session_error(&not_found(Some(
-            json!({ "uri": "file:///x" })
-        ))));
     }
 }
