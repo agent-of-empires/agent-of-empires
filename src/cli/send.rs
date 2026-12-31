@@ -38,11 +38,7 @@ pub async fn run(profile: &str, args: SendArgs) -> Result<()> {
 
     // A prompt reaches the structured surface only where the Daemon carries one; every other
     // Session takes its message as terminal input.
-    let surfaces = client
-        .daemon_client()
-        .await?
-        .session_surfaces(&session.id)
-        .await?;
+    let surfaces = client.session_surfaces(&session.id).await?;
     let result = if surfaces.structured.prompt != "none" {
         client
             .prompt(
