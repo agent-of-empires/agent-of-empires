@@ -1512,9 +1512,10 @@ mod tests {
     /// a `flag_pair` resume strategy must open that child with `existing`, not
     /// `new_session`.
     #[test]
+    #[serial_test::serial]
     fn store_fork_opens_child_with_existing_flag_for_flag_pair_resume() {
         let mut takeover = crate::agents::get_agent("opencode").unwrap().clone();
-        let mut support = takeover.session_support.clone().unwrap();
+        let mut support = takeover.session_support.unwrap();
         support.resume = crate::agents::ResumeStrategy::FlagPair {
             existing: "--resume",
             new_session: "--session-id",
