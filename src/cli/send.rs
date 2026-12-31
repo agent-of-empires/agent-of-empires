@@ -65,7 +65,7 @@ pub async fn run(profile: &str, args: SendArgs) -> Result<()> {
             .await
             .map(|()| "Sent")
     };
-    let verb = result.map_err(|e| refusal(e, &args.identifier))?;
+    let verb = result.map_err(|e| refusal(e, &session.id))?;
     println!("{verb} message to '{}'", session.title);
     Ok(())
 }
