@@ -34,9 +34,19 @@ pub struct LeaseTable {
     /// Derived leases that expired and are not yet reported by `drain_expired`.
     /// Always locked after `held`.
     lapsed: Mutex<Vec<Key>>,
+    /// Work observed without taking a lease. Locked after `held`, before `wakeup_only`.
+    untaken_work: Mutex<UntakenWork>,
     /// Explicit leases that cover only a pending wakeup. Kept past expiry, so a
     /// late renewal is not taken for work. Always locked after `held`.
     wakeup_only: Mutex<HashSet<String>>,
+}
+
+#[derive(Debug, Default)]
+struct UntakenWork {
+    /// Classification evidence only; these times never contribute a hold.
+    until: HashMap<String, i64>,
+    /// Too many unexpired ids: grant no new wakeup exemptions until reset.
+    overflowed: bool,
 }
 
 /// The lease op a `started` or `ended` frame derives: `started` acquires or
@@ -55,8 +65,9 @@ pub fn derived_op(id: &str, state: RunState, ttl_ms: Option<u64>) -> LeaseOp {
 
 impl LeaseTable {
     /// Applies the ops of one frame together: all, or none when the new keys do
-    /// not fit beside the held leases and the unreported lapses. Returns per op whether its id was already open: held, or
-    /// lapsed and not yet reported. A renew of an unknown or expired id
+    /// not fit beside the held leases and the unreported lapses. Returns per op
+    /// whether its id was held, lapsed and not yet reported, or observed as work
+    /// in an untaken frame. A renew of an unknown or expired id
     /// re-acquires it: the renew can race the expiry.
     pub fn apply_all(
         &self,
@@ -65,8 +76,13 @@ impl LeaseTable {
     ) -> Result<Vec<bool>, LeaseTableFull> {
         let mut held = self.held.lock().expect("lease table mutex poisoned");
         let mut lapsed = self.lapsed.lock().expect("lease table mutex poisoned");
+        let mut untaken_work = self
+            .untaken_work
+            .lock()
+            .expect("lease table mutex poisoned");
         let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
         Self::expire(&mut held, &mut lapsed, now_ms);
+        untaken_work.until.retain(|_, until| *until > now_ms);
         let mut added = HashSet::new();
         let mut freed = HashSet::new();
         for (ns, op) in ops {
@@ -89,7 +105,9 @@ impl LeaseTable {
         let mut open = Vec::with_capacity(ops.len());
         for (ns, op) in ops {
             let key = (*ns, op.id.clone());
-            open.push(held.contains_key(&key) || lapsed.contains(&key));
+            let observed_work =
+                *ns == LeaseNamespace::Explicit && untaken_work.until.remove(&op.id).is_some();
+            open.push(held.contains_key(&key) || lapsed.contains(&key) || observed_work);
             match op.op {
                 LeaseVerb::Release => {
                     if *ns == LeaseNamespace::Explicit {
@@ -132,6 +150,10 @@ impl LeaseTable {
     pub fn clear(&self) -> Vec<(LeaseNamespace, String)> {
         let mut held = self.held.lock().expect("lease table mutex poisoned");
         let mut lapsed = self.lapsed.lock().expect("lease table mutex poisoned");
+        *self
+            .untaken_work
+            .lock()
+            .expect("lease table mutex poisoned") = Default::default();
         self.wakeup_only
             .lock()
             .expect("lease table mutex poisoned")
@@ -146,6 +168,13 @@ impl LeaseTable {
     /// bound, the mark of a lease no longer held makes room.
     fn mark_wakeup_only(&self, id: &str) {
         let held = self.held.lock().expect("lease table mutex poisoned");
+        let untaken_work = self
+            .untaken_work
+            .lock()
+            .expect("lease table mutex poisoned");
+        if untaken_work.overflowed || untaken_work.until.contains_key(id) {
+            return;
+        }
         let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
         if wakeup_only.len() >= MAX_LEASES && !wakeup_only.contains(id) {
             let stale = wakeup_only
@@ -178,11 +207,28 @@ impl LeaseTable {
             return;
         }
         drop(held);
+        let mut work = self
+            .untaken_work
+            .lock()
+            .expect("lease table mutex poisoned");
+        work.until.retain(|_, until| *until > now_ms);
+        let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
         if lease.op == LeaseVerb::Release {
-            let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
+            work.until.remove(&lease.id);
             wakeup_only.remove(&lease.id);
+        } else if work.until.contains_key(&lease.id)
+            || (!wakeup && !wakeup_only.contains(&lease.id))
+        {
+            if work.until.len() < MAX_LEASES || work.until.contains_key(&lease.id) {
+                let ttl = lease.ttl_ms.unwrap_or(0).min(i64::MAX as u64) as i64;
+                work.until
+                    .insert(lease.id.clone(), now_ms.saturating_add(ttl));
+            } else {
+                work.overflowed = true;
+            }
         } else {
-            // Not held, so a renewal acquires it too.
+            drop(wakeup_only);
+            drop(work);
             self.classify(lease, wakeup, false);
         }
     }
@@ -295,6 +341,77 @@ mod tests {
         apply(&t, &acquire, 400).unwrap();
         t.classify(&acquire, true, false);
         assert_eq!(t.wakeup_only_ids(), ["late"], "too long to hand over");
+    }
+
+    #[test]
+    fn untaken_work_keeps_its_classification_without_a_hold() {
+        let t = LeaseTable::default();
+        let acquire = op("work", LeaseKind::Task, LeaseVerb::Acquire, Some(10));
+        let renew = op("work", LeaseKind::Task, LeaseVerb::Renew, Some(10));
+        t.classify_untaken(&acquire, false, 100);
+        t.classify_untaken(&renew, true, 105);
+        assert!(t.wakeup_only_ids().is_empty());
+        assert!(!t.working(105), "classification grants no lease");
+
+        let ops = [(LeaseNamespace::Explicit, renew.clone())];
+        let was_open = t.apply_all(&ops, 106).unwrap();
+        t.classify(&renew, true, was_open[0]);
+        assert!(t.wakeup_only_ids().is_empty());
+        t.classify_untaken(&renew, true, 110);
+        assert!(t.working(115));
+        assert!(
+            !t.working(116),
+            "an untaken renewal does not extend the hold"
+        );
+    }
+
+    #[test]
+    fn untaken_work_evidence_ends_without_changing_lease_expiry() {
+        for end in ["release", "expiry", "reset"] {
+            let t = LeaseTable::default();
+            let work = op("w", LeaseKind::Task, LeaseVerb::Acquire, Some(10));
+            t.classify_untaken(&work, false, 100);
+            match end {
+                "release" => t.classify_untaken(
+                    &op("w", LeaseKind::Task, LeaseVerb::Release, None),
+                    false,
+                    105,
+                ),
+                "expiry" => {}
+                "reset" => {
+                    t.clear();
+                }
+                _ => unreachable!(),
+            }
+            let now = if end == "expiry" { 110 } else { 105 };
+            t.classify_untaken(&work, true, now);
+            assert_eq!(t.wakeup_only_ids(), ["w"], "{end}");
+            assert!(!t.working(now), "classification grants no lease");
+        }
+    }
+
+    #[test]
+    fn too_many_untaken_work_ids_add_no_wakeup_exemptions() {
+        let t = LeaseTable::default();
+        for id in 0..=MAX_LEASES {
+            t.classify_untaken(
+                &op(
+                    &id.to_string(),
+                    LeaseKind::Task,
+                    LeaseVerb::Acquire,
+                    Some(10),
+                ),
+                false,
+                100,
+            );
+        }
+        assert_eq!(t.untaken_work.lock().unwrap().until.len(), MAX_LEASES);
+        let wake = op("wake", LeaseKind::Task, LeaseVerb::Acquire, Some(10));
+        t.classify_untaken(&wake, true, 110);
+        assert!(t.wakeup_only_ids().is_empty());
+        t.clear();
+        t.classify_untaken(&wake, true, 110);
+        assert_eq!(t.wakeup_only_ids(), ["wake"]);
     }
 
     #[test]

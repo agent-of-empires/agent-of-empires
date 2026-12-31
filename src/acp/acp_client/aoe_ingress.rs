@@ -490,6 +490,36 @@ mod tests {
     }
 
     #[test]
+    fn selected_untaken_frames_keep_work_classification() {
+        let i = ingress(true);
+        for (key, verb, wakeup) in [("a", "acquire", false), ("b", "renew", true)] {
+            let mut aoe = json!({"v":4,"key":key,
+                "lease":{"id":"work","kind":"task","op":verb,"ttl_ms":1000}});
+            if wakeup {
+                aoe["wakeup"] = json!({"at":"2030-01-01T00:00:00Z"});
+            }
+            let mut notification = frame(key, aoe.clone());
+            notification.routed_to_root = true;
+            i.deliver(
+                vec![Frame {
+                    notification,
+                    local_prompt_signals: false,
+                    admit_leases: false,
+                    live_original: true,
+                    replayed_history: false,
+                    received_ms: 100,
+                    epoch: 0,
+                    turn: 0,
+                    envelope: aoe_meta::from_update_value(&json!({"_meta":{"aoe":aoe}})).unwrap(),
+                }],
+                100,
+            );
+        }
+        assert!(i.leases.wakeup_only_ids().is_empty());
+        assert!(!i.leases.working(100), "no lease was taken");
+    }
+
+    #[test]
     fn a_primitive_the_hello_does_not_claim_breaks_the_contract() {
         let i = AoeIngress::default();
         i.begin_connection(true, [Primitive::Wakeup].into_iter().collect());
