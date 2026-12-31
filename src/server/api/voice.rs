@@ -12,8 +12,9 @@ use serde_json::json;
 use super::mutation_guard::ElevatedMutationGuard;
 use super::{api_error, api_error_with_code_header, cityhall_block, read_only_block, AppState};
 use crate::daemon::ApiErrorCode;
+use crate::server::login::SocketStop;
 use crate::server::voice::providers::{self, Connection, SignIn, VoiceError};
-use crate::server::voice::session::{VoiceRegistry, VoiceSession};
+use crate::server::voice::session::{VoiceAttachment, VoiceRegistry, VoiceSession};
 
 async fn stored<T: Send + 'static>(
     work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
@@ -125,11 +126,14 @@ pub async fn delete_voice(
     State(_state): State<Arc<AppState>>,
     _guard: ElevatedMutationGuard,
 ) -> Response {
-    match stored(providers::forget).await {
-        Ok(()) => {
-            VoiceRegistry::instance().end_all();
-            StatusCode::NO_CONTENT.into_response()
-        }
+    match stored(|| {
+        providers::forget()?;
+        VoiceRegistry::instance().end_all();
+        Ok(())
+    })
+    .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(response) => response,
     }
 }
@@ -145,6 +149,8 @@ pub async fn post_voice_session(
     if let Some(response) = cityhall_block(&state) {
         return response;
     }
+    let registry = VoiceRegistry::instance();
+    let generation = registry.generation();
     let voice_enabled = voice_enabled().await;
     if !voice_enabled {
         return api_error_with_code_header(
@@ -169,19 +175,20 @@ pub async fn post_voice_session(
     // Hold the profile name steady from lookup through the registry insert, so
     // a rename cannot move the served profile past the new session.
     let profile = profile_guard(&state);
-    let session = match VoiceRegistry::instance().start(
+    let session = match registry.start(
         &profile,
         connection,
         voice_enabled,
         read_only,
         cityhall_mode,
+        generation,
     ) {
         Ok(s) => s,
         Err(e) => return e.into_response(),
     };
     drop(profile);
 
-    VoiceRegistry::instance().spawn_idle_reaper(session.id.clone());
+    registry.spawn_idle_reaper(session.id.clone());
     Json(json!({ "session_id": session.id, "state": session.state })).into_response()
 }
 
@@ -263,6 +270,7 @@ pub async fn voice_call_ws(
     Path(id): Path<String>,
     ws: axum::extract::WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
+    stop: SocketStop,
 ) -> Response {
     if let Some(response) = read_only_block(&state) {
         return response;
@@ -280,14 +288,34 @@ pub async fn voice_call_ws(
             Err(response) => return response,
         }
     };
-    ws.on_upgrade(move |mut socket| async move {
-        // PR 1 holds the socket to release the session when the client
-        // disconnects; audio relay and sideband control arrive in PR 2.
-        while let Some(Ok(_)) = socket.recv().await {
-            session.touch();
+    let Some(attachment) = session.try_attach() else {
+        return api_error_with_code_header(
+            ApiErrorCode::VoiceBusy,
+            "A client is already attached to this voice session.",
+        );
+    };
+    let session_id = attachment.session().id.clone();
+    ws.protocols(["aoe-auth"])
+        .on_upgrade(move |socket| async move {
+            let _ = stop.run(serve_call(socket, attachment)).await;
+            VoiceRegistry::instance().end_by_id(&session_id);
+        })
+}
+
+// PR 1 holds the socket to release the session when the client disconnects;
+// audio relay and sideband control arrive in PR 2.
+async fn serve_call(mut socket: axum::extract::ws::WebSocket, attachment: VoiceAttachment) {
+    let session = attachment.session();
+    loop {
+        tokio::select! {
+            biased;
+            _ = session.stopped() => break,
+            incoming = socket.recv() => match incoming {
+                Some(Ok(axum::extract::ws::Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(_)) => session.touch(),
+            },
         }
-        VoiceRegistry::instance().end_by_id(&session.id);
-    })
+    }
 }
 
 impl IntoResponse for VoiceError {

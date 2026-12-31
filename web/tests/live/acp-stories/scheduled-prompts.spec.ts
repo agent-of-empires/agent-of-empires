@@ -90,7 +90,7 @@ test("an overdue message respects a durable Stop and sends after an explicit sta
 
   const start = await fetch(`${serve.baseUrl}/api/sessions/${sessionId}/start`, { method: "POST" });
   expect(start.ok).toBe(true);
-  await expect.poll(() => replayJson(serve.baseUrl, sessionId), { timeout: 30_000 }).toContain(text);
+  await expect.poll(() => replayJson(serve.baseUrl, sessionId), { timeout: 15_000 }).toContain(text);
   await expect.poll(async () => (await fetch(`${acp}/scheduled-prompts`)).json()).toEqual([]);
 
   await serve.restart();

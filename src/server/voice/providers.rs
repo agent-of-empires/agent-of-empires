@@ -11,7 +11,7 @@ use std::time::Duration;
 use crate::daemon::ApiErrorCode;
 
 const ERROR_BODY_LIMIT: usize = 1024;
-const ERROR_CODE_MAX_LEN: usize = 64;
+const LIVE_MODEL: &str = "gpt-live-1.2";
 
 /// Provider kind stored in the connection.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -40,11 +40,7 @@ impl Provider {
             }
         };
 
-        let mut url = reqwest::Url::parse("https://api.openai.com/v1/models/")
-            .map_err(|_| VoiceError::new(VoiceErrorCode::VoiceFailed, "Invalid provider URL"))?;
-        url.path_segments_mut()
-            .map_err(|_| VoiceError::new(VoiceErrorCode::VoiceFailed, "Invalid provider URL"))?
-            .push(&connection.model);
+        let url = model_url(&connection.model)?;
 
         let response = reqwest::Client::new()
             .get(url)
@@ -58,13 +54,19 @@ impl Provider {
 
         let status = response.status();
         if !status.is_success() {
-            let provider_code = provider_error_code(response).await;
-            tracing::warn!(
-                target: "voice.provider",
-                %status,
-                provider_code = provider_code.as_deref(),
-                "voice provider refused the request"
-            );
+            match provider_error_code(response).await {
+                Some(provider_code) => tracing::warn!(
+                    target: "voice.provider",
+                    %status,
+                    provider_code,
+                    "voice provider refused the request"
+                ),
+                None => tracing::warn!(
+                    target: "voice.provider",
+                    %status,
+                    "voice provider refused the request"
+                ),
+            }
             let (code, message) =
                 if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
                     (
@@ -127,8 +129,52 @@ impl Provider {
     }
 }
 
-/// Read at most `ERROR_BODY_LIMIT` bytes and return the provider's error code.
-async fn provider_error_code(mut response: reqwest::Response) -> Option<String> {
+fn model_url(model: &str) -> Result<reqwest::Url, VoiceError> {
+    let mut url = reqwest::Url::parse("https://api.openai.com/v1/models")
+        .map_err(|_| VoiceError::new(VoiceErrorCode::VoiceFailed, "Invalid provider URL"))?;
+    url.path_segments_mut()
+        .map_err(|_| VoiceError::new(VoiceErrorCode::VoiceFailed, "Invalid provider URL"))?
+        .push(model);
+    Ok(url)
+}
+
+fn supported_live_model(requested: Option<&str>) -> Result<String, VoiceError> {
+    match requested {
+        None => Ok(LIVE_MODEL.to_string()),
+        Some(model) if model == LIVE_MODEL => Ok(LIVE_MODEL.to_string()),
+        Some(_) => Err(VoiceError::new(
+            VoiceErrorCode::VoiceFailed,
+            "This model cannot run voice calls. Use gpt-live-1.2 and try again.",
+        )),
+    }
+}
+
+fn known_error_code(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "authentication_error" => "authentication_error",
+        "insufficient_quota" => "insufficient_quota",
+        "invalid_api_key" => "invalid_api_key",
+        "invalid_request_error" => "invalid_request_error",
+        "model_not_found" => "model_not_found",
+        "not_found_error" => "not_found_error",
+        "permission_error" => "permission_error",
+        "rate_limit_exceeded" => "rate_limit_exceeded",
+        _ => return None,
+    })
+}
+
+fn provider_error_code_from_body(body: &[u8]) -> Option<&'static str> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let error = value.get("error")?;
+    let code = error
+        .get("code")
+        .or_else(|| error.get("type"))
+        .and_then(|code| code.as_str())?;
+    known_error_code(code)
+}
+
+/// Read at most `ERROR_BODY_LIMIT` bytes and return a known provider error code.
+async fn provider_error_code(mut response: reqwest::Response) -> Option<&'static str> {
     let mut body = Vec::new();
     while body.len() < ERROR_BODY_LIMIT {
         match response.chunk().await {
@@ -139,16 +185,7 @@ async fn provider_error_code(mut response: reqwest::Response) -> Option<String> 
             _ => break,
         }
     }
-    let value: serde_json::Value = serde_json::from_slice(&body).ok()?;
-    let code = value
-        .get("error")
-        .and_then(|error| error.get("code").or_else(|| error.get("type")))
-        .and_then(|code| code.as_str())?;
-    (code.len() <= ERROR_CODE_MAX_LEN
-        && code
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.'))
-    .then(|| code.to_string())
+    provider_error_code_from_body(&body)
 }
 
 /// Neutral event set for call WebSocket messages.
@@ -307,10 +344,11 @@ pub async fn connect(
             .unwrap_or_default(),
     };
 
+    let model = supported_live_model(request.model.as_deref())?;
     let connection = Connection {
         provider: request.provider,
         sign_in,
-        model: request.model.unwrap_or_else(|| "gpt-live-1.2".to_string()),
+        model,
         voice: request.voice.unwrap_or_else(|| "marin".to_string()),
         backend: request.backend.unwrap_or_default(),
     };
@@ -411,5 +449,44 @@ impl From<VoiceError> for axum::response::Response {
     fn from(err: VoiceError) -> Self {
         let code = err.code.api_code();
         crate::server::api::api_error_with_code_header(code, err.message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_lookup_url_has_one_slash() {
+        assert_eq!(
+            model_url("gpt-live-1.2").unwrap().as_str(),
+            "https://api.openai.com/v1/models/gpt-live-1.2"
+        );
+    }
+
+    #[test]
+    fn only_the_live_model_is_accepted() {
+        assert_eq!(supported_live_model(None).unwrap(), "gpt-live-1.2");
+        assert_eq!(
+            supported_live_model(Some("gpt-live-1.2")).unwrap(),
+            "gpt-live-1.2"
+        );
+        assert!(supported_live_model(Some("gpt-realtime-2.1")).is_err());
+    }
+
+    #[test]
+    fn provider_error_code_accepts_only_known_codes() {
+        assert_eq!(
+            provider_error_code_from_body(br#"{"error":{"code":"invalid_api_key"}}"#),
+            Some("invalid_api_key")
+        );
+        assert_eq!(
+            provider_error_code_from_body(br#"{"error":{"type":"authentication_error"}}"#),
+            Some("authentication_error")
+        );
+        assert_eq!(
+            provider_error_code_from_body(br#"{"error":{"code":"sk-secret123"}}"#),
+            None
+        );
     }
 }

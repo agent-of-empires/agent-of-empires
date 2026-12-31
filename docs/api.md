@@ -276,17 +276,18 @@ and an active session can be ended.
 | Endpoint | What it does |
 | --- | --- |
 | `GET /api/voice` | `{"configured", "connection"}`. `connection` is `null` or `{"provider", "model", "voice", "signed_in"}`. |
-| `PUT /api/voice` | Body `{"provider": "gptlive", "model"?, "voice"?, "backend"?, "sign_in"?: {"kind": "key", "key"}}`. Without `sign_in`, the saved one is kept while the provider stays `gptlive`. Defaults: model `gpt-live-1.2`, voice `marin`. The Daemon checks the key and model with OpenAI before saving: `{"connection", "seconds"}`. Needs an elevated session and voice on. |
+| `PUT /api/voice` | Body `{"provider": "gptlive", "model"?, "voice"?, "backend"?, "sign_in"?: {"kind": "key", "key"}}`. Without `sign_in`, the saved one is kept while the provider stays `gptlive`. The model is fixed to `gpt-live-1.2` for now; any other value is refused. Default voice: `marin`. The Daemon checks the key and model with OpenAI before saving: `{"connection", "seconds"}`. Needs an elevated session and voice on. |
 | `DELETE /api/voice` | Forgets the connection and ends every active voice session (`204`). Needs an elevated session; works while voice is off. |
 | `POST /api/voice/sessions` | Starts the single voice session for the served profile: `{"session_id", "state"}`. Needs an elevated session. A second start answers `voice_busy` (`429`). The session ends after 5 minutes without activity, when its WebSocket closes, when voice is turned off, or when the connection is forgotten. |
 | `GET /api/voice/sessions` | The served profile's session: `{"session_id", "state"}`, or `{"session_id": null, "state": "idle"}`. |
 | `POST /api/voice/sessions/{id}/sdp` | Stub. Always refuses with `voice_failed` (`502`): voice calls are not available yet. An unknown or stale id answers `404` `voice_session_not_found`. Needs an elevated session. |
 | `POST /api/voice/sessions/{id}/end` | Ends the session (`204`). An unknown or stale id answers `404` `voice_session_not_found`. Needs no elevation; works while voice is off. |
-| `GET /api/voice/sessions/{id}/ws` | Call WebSocket. Refused unless the id is active and voice is on. In this slice it holds the socket and ends the session when it closes; audio relay arrives later. An unknown or stale id answers `404` `voice_session_not_found`. |
+| `GET /api/voice/sessions/{id}/ws` | Call WebSocket with the `aoe-auth` subprotocol. Refused unless the id is active and voice is on. Only one client can attach at a time; a second attachment answers `voice_busy` (`429`). In this slice it holds the socket and ends the session when it closes or ends; audio relay arrives later. An unknown or stale id answers `404` `voice_session_not_found`. |
 
 Voice failures carry an `AoE-Error-Code`: `voice_disabled` (`400`), `voice_not_configured` (`400`),
 `voice_session_not_found` (`404`), `voice_changed` (`409`, the connection changed while a new one
-was tested), `voice_busy` (`429`), and `voice_sign_in_refused`, `voice_unreachable`,
+was tested, or voice settings changed while a call was starting), `voice_busy` (`429`), and
+`voice_sign_in_refused`, `voice_unreachable`,
 `voice_failed` and `voice_sdp_exchange_failed` (`502`). The later tool features add
 `voice_tool_denied`, `voice_tool_confirmation_required` (`400`), `voice_tool_timeout` (`504`)
 and `voice_tool_rate_limited` (`429`).
