@@ -1531,7 +1531,9 @@ impl Instance {
         };
         if default
             && manual_terminal_start
-            && (self.status_agent().is_some() || self.default_selector_agent().is_some())
+            && (self.status_agent().is_some()
+                || self.default_selector_agent().is_some()
+                || self.supports_native_resume())
             && auto_resume_disabled()
         {
             return Ok(true);
@@ -2880,6 +2882,62 @@ command = "prime-agent"
                 );
             }
         }
+    }
+
+    #[test]
+    #[serial]
+    fn aliasless_plugin_honors_configured_fresh_only_for_manual_start_and_restart() {
+        use ResumeAttemptPolicy::{
+            Allow, Automatic, ExplicitTerminalStart, HonorAutoResumeSetting,
+        };
+
+        let temp = tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        crate::session::update_config(|config| {
+            config.session.auto_resume_on_restart = false;
+        })
+        .unwrap();
+        crate::session::test_support::install_agent_plugin(
+            "test.aliasless",
+            r#"
+id = "test.aliasless"
+name = "Aliasless agent"
+version = "1.0.0"
+api_version = 34
+[[agent_integrations]]
+tool = "aliasless-agent"
+command = "aliasless-agent"
+[agent_integrations.launch.resume]
+kind = "flag"
+flag = "--resume"
+[agent_integrations.launch.capture]
+backend = "extension_sidecar"
+host = "pane_scoped"
+sandbox = "pane_scoped"
+"#,
+        );
+        let sid = "44444444-4444-4444-8444-444444444444";
+        let mut inst = Instance::new("aliasless", temp.path().to_str().unwrap());
+        inst.tool = "aliasless-agent".into();
+        inst.command = "aliasless-agent".into();
+        inst.agent_session_id = Some(sid.into());
+
+        for policy in [ExplicitTerminalStart, HonorAutoResumeSetting] {
+            let mut launch = inst.clone();
+            launch.apply_resume_policy(policy).unwrap();
+            assert!(launch.apply_fresh_launch_intent(), "{policy:?}");
+            assert!(launch.conversation_target().is_none(), "{policy:?}");
+        }
+
+        let error = inst.apply_resume_policy(Automatic).unwrap_err();
+        assert_eq!(
+            managed_resume_cause(&error),
+            ManagedResumeCause::AutomaticResumeDisabled
+        );
+        inst.apply_resume_policy(Allow).unwrap();
+        inst.apply_fresh_launch_intent();
+        assert_eq!(inst.conversation_target().unwrap().0, sid);
     }
 
     #[test]
