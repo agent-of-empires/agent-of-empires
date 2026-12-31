@@ -7238,7 +7238,8 @@ async fn prepare_agent_session_inner(
                     code.sandbox_migration_message().unwrap(),
                 )
             } else {
-                tracing::warn!(target: "http.api.sessions", session = %id, %error, "session start failed");
+                let cause = crate::logging::redact(&format!("{error:#}"));
+                tracing::warn!(target: "http.api.sessions", session = %id, error = %cause, "session start failed");
                 let message = "Session start failed; check the Daemon logs for the cause";
                 if (report_start || report_restart)
                     && (launch_failed_before_pane

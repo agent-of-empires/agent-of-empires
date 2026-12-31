@@ -1137,7 +1137,8 @@ pub async fn ensure_container_terminal(
             {
                 return response;
             }
-            tracing::warn!(target: "http.api.sessions", session = %id, %error, "container terminal ensure failed");
+            let cause = crate::logging::redact(&format!("{error:#}"));
+            tracing::warn!(target: "http.api.sessions", session = %id, error = %cause, "container terminal ensure failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
