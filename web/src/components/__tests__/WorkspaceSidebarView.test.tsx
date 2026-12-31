@@ -693,6 +693,25 @@ describe("Rename group", () => {
     expect(renames()).toHaveLength(at + 1);
   });
 
+  it("reads again after a later profile finds its Sessions changed, and leaves a profile that gained the new name", async () => {
+    const answer = fetchSpy.getMockImplementation()!;
+    fetchSpy.mockImplementation(async (url, init) => {
+      if (init?.method !== "PATCH" || renames().length !== 2) return answer(url, init);
+      // Another client moved the mid Session to /app in the zed profile, so the Daemon refuses mid's write.
+      listed = listed.map((s) => (s.profile === "mid" ? { ...s, profile: "zed", group_path: "/app" } : s));
+      return new Response(null, MOVED);
+    });
+    renderSidebar(["default", "mid", "zed"].map((profile) => ws(profile, { group_path: "web", profile })));
+    await rename("web", "app");
+    const said = [
+      "Renamed web to app in the default profile.",
+      "The mid profile changed since, so it wasn't renamed.",
+      "The zed profile has a group named app now, so it wasn't renamed.",
+    ];
+    expect(notices()).toEqual([said.join(" ")]);
+    expect(renames().map((r) => r.source.profile)).toEqual(["default", "mid"]);
+  });
+
   it("keeps each partial rename's notice until that rename finishes or it is dismissed", async () => {
     partial();
     const at = (team: string, web: string) => [
@@ -738,6 +757,15 @@ describe("Rename group", () => {
       "another profile made its own crew",
       () => listing([...listed, ...ws("z", { group_path: "crew", profile: "zed" }).sessions]),
       "The zed profile already has a group named crew.",
+    ],
+    [
+      "the renamed profile stored an empty /crew of its own",
+      () =>
+        Response.json(
+          { sessions: listed, workspace_ordering: [], group_order: { default: ["crew", "/crew"] } },
+          { headers: LISTED },
+        ),
+      "The default profile already has a group named crew.",
     ],
   ])("keeps what a partial rename did when its Retry can't run: %s", async (_n, list, reason) => {
     partial();
