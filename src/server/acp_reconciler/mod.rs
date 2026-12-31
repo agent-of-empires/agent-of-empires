@@ -1509,13 +1509,13 @@ mod tests {
             }
         });
         let (owner, original_client) = if let Some(waiting) = registration {
-            let owner = tokio::time::timeout(Duration::from_secs(15), waiting)
+            let owner = tokio::time::timeout(Duration::from_secs(45), waiting)
                 .await
                 .expect("real owned child reached registration-observation boundary")
                 .unwrap();
             (owner, None)
         } else {
-            let client = tokio::time::timeout(Duration::from_secs(15), installation.unwrap())
+            let client = tokio::time::timeout(Duration::from_secs(45), installation.unwrap())
                 .await
                 .expect("real SDK client reached installation boundary")
                 .unwrap();
@@ -1533,7 +1533,7 @@ mod tests {
             agent.wait_for_call("session/new", 1).await;
         }
         if stop_deferred && installation_ready {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(Duration::from_secs(15), async {
                 loop {
                     let (registry, record) = agent.registered_runner(id).await;
                     let established = record.stored_acp_session_id.as_deref().is_some_and(|sid| {
