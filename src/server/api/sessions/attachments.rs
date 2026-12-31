@@ -127,13 +127,19 @@ pub async fn attach_surface(
     if let Err(response) = instance_for_surface(&state, &id, surface).await {
         return response;
     }
-    let attached = state.surface_attachments.attach(
-        &id,
-        surface,
-        body.client,
-        &body.connection,
-        body.takeover,
-    );
+    let attachments = state.surface_attachments.clone();
+    let attach_id = id.clone();
+    let client = body.client;
+    let connection = body.connection.clone();
+    let takeover = body.takeover;
+    let attached = match tokio::task::spawn_blocking(move || {
+        attachments.attach(&attach_id, surface, client, &connection, takeover)
+    })
+    .await
+    {
+        Ok(attached) => attached,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
     (
         StatusCode::OK,
         Json(AttachSurfaceResponse {
@@ -164,10 +170,18 @@ pub async fn detach_surface(
     if let Err(response) = instance_for_surface(&state, &id, surface).await {
         return response;
     }
-    match state
-        .surface_attachments
-        .detach(&id, surface, &body.attachment_id)
+    let attachments = state.surface_attachments.clone();
+    let detach_id = id.clone();
+    let attachment_id = body.attachment_id.clone();
+    let outcome = match tokio::task::spawn_blocking(move || {
+        attachments.detach(&detach_id, surface, &attachment_id)
+    })
+    .await
     {
+        Ok(outcome) => outcome,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    match outcome {
         DetachOutcome::Detached(view) => (StatusCode::OK, Json(view)).into_response(),
         DetachOutcome::NotFound => api_error_with_code_header(
             ApiErrorCode::SurfaceAttachmentNotFound,
@@ -188,7 +202,16 @@ pub async fn list_surface_attachments(
     if let Err(response) = instance_for_surface(&state, &id, surface).await {
         return response;
     }
-    Json(state.surface_attachments.view(&id, surface)).into_response()
+    let attachments = state.surface_attachments.clone();
+    let view_id = id.clone();
+    let view = match tokio::task::spawn_blocking(move || attachments.view(&view_id, surface)).await
+    {
+        Ok(view) => view,
+        Err(_) => {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    Json(view).into_response()
 }
 
 #[cfg(test)]
@@ -325,7 +348,7 @@ mod tests {
         pane.source_profile = "default".into();
         let mut worker = crate::session::Instance::new("attachments worker", "/tmp");
         worker.source_profile = "default".into();
-        worker.view = crate::session::View::Structured;
+        worker.runtime = crate::session::View::Structured;
         let state =
             crate::server::test_support::build_test_app_state(vec![pane.clone(), worker.clone()]);
 

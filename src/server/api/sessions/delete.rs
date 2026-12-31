@@ -428,6 +428,7 @@ pub(super) async fn finish_committed_purge<S: crate::session::SessionStore + 'st
             // A pane Session holds no supervisor state, but a plugin may have recorded its
             // turns, so its rows go too. A failure keeps the journal owner, which retries.
             state.acp_event_store.delete_session_checked(id)?;
+            state.surface_attachments.remove_session(id);
             crate::acp::mcp_stamp::McpStamp::forget(id)?;
             prune_unused_session_locks(&state, id);
             Ok(())
@@ -531,6 +532,7 @@ fn cleanup_abandoned_native(
     // Report a transcript that stayed stored, but only after the rest of the cleanup ran:
     // nothing retries this path once its caller has dropped the row.
     state.acp_event_store.delete_session_checked(&id)?;
+    state.surface_attachments.remove_session(&id);
     Ok(())
 }
 

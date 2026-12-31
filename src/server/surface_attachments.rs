@@ -204,6 +204,13 @@ impl SurfaceAttachments {
         DetachOutcome::Detached(view)
     }
 
+    /// Drop a Session's attachment record, e.g. when the Session is deleted.
+    pub fn remove_session(&self, session: &str) {
+        let mut sessions = self.lock();
+        sessions.remove(session);
+        self.save(&mut sessions);
+    }
+
     pub fn view(&self, session: &str, surface: SurfaceKind) -> SurfaceAttachmentsView {
         let sessions = self.lock();
         sessions

@@ -2151,6 +2151,18 @@ mod tests {
         ("POST", "/api/sessions/{id}/stop", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/stop-terminal", Elevation::NotElevated, "{\"expected_profile\":\"default\"}"),
         ("POST", "/api/sessions/{id}/summarize", Elevation::NotElevated, "{}"),
+        (
+            "POST",
+            "/api/sessions/{id}/surfaces/{surface}/attach",
+            Elevation::NotElevated,
+            r#"{"client":"web","connection":"test"}"#,
+        ),
+        (
+            "POST",
+            "/api/sessions/{id}/surfaces/{surface}/detach",
+            Elevation::NotElevated,
+            r#"{"attachment_id":"test"}"#,
+        ),
         ("DELETE", "/api/sessions/{id}/terminal", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/terminal", Elevation::NotElevated, "{}"),
         ("POST", "/api/sessions/{id}/tools/ensure", Elevation::NotElevated, "{}"),

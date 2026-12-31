@@ -1925,10 +1925,14 @@ again returns its existing attachment instead of adding another.
 
 On `terminal` the first attachment holds the `live_send` raw-key writer; later
 attachments are read-only (`live_send: false`). With `takeover: true` the caller
-becomes the writer and the previous holder drops to read-only (`live_send: false`
-in the record and in `GET .../attachments`). Detaching the writer makes the
-earliest remaining attachment the writer, so a non-empty terminal surface
-always has exactly one. On `structured` every attachment is a reader:
+becomes the recorded writer and the previous holder drops to read-only
+(`live_send: false` in the record and in `GET .../attachments`). Detaching the
+writer makes the earliest remaining attachment the writer, so a non-empty
+terminal surface always has exactly one. `live_send` records the assigned writer
+only: it does not transfer or revoke live terminal input, which the terminal's
+separate size-owner state controls. Integration between the attachment record
+and that state is deferred, so a takeover should not be relied on to change who
+can type. On `structured` every attachment is a reader:
 `live_send` is always `false` and `writer` is `null`.
 
 **Response**
@@ -1972,7 +1976,8 @@ terminal attachment's id that holds `live_send`, and `attachments` lists each
 `{id, client, connection, live_send}`. It touches no instance directory and does
 not require write access, so it works under `--read-only`. Unknown surface and
 `terminal` on a `worker` runtime answer `400 surface_unavailable`; an unknown
-Session answers `404 session_not_found`.
+Session answers `404 session_not_found`. In CityHall mode a pane or unknown
+Session answers `403 cityhall_mode`.
 
 ## GET /api/sessions/{id}/acp/replay?view=retained
 
