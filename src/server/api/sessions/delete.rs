@@ -1795,7 +1795,7 @@ mod tests {
         crate::tmux::tool_retirement::initialize(&app_dir)?;
         let project = tempfile::tempdir()?;
         let mut row = Instance::new("purge admission", project.path().to_str().unwrap());
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.source_profile = "default".into();
         let id = row.id.clone();
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);

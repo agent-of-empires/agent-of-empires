@@ -1455,7 +1455,7 @@ impl SessionService {
                 row.title.clone(),
                 row.lifecycle_generation,
                 row.agent_provider.clone(),
-                row.view,
+                row.runtime,
                 row.is_idle_dormant(),
             )
         };
@@ -1670,7 +1670,7 @@ impl SessionService {
                 expected.title,
                 expected.lifecycle_generation,
                 expected.agent_provider,
-                expected.view,
+                expected.runtime,
                 namespace,
                 guard,
                 reservation,
@@ -6915,7 +6915,7 @@ fn prompt_touch_rejection(
     if row.lifecycle_generation != generation
         || row.title != title
         || row.agent_provider.as_deref() != provider
-        || row.view != view
+        || row.runtime != view
         || row.terminal_handoff.is_some()
         || (row.is_structured() && !row.launch_is_finalized() && !creation_queue_start)
     {
@@ -7947,7 +7947,7 @@ mod tests {
         row.id = id.into();
         row.source_profile = "default".into();
         row.tool = tool.into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.status = crate::session::Status::Idle;
         crate::server::test_support::seed_applied_acp_selection_for_test(&mut row);
         row
@@ -9140,7 +9140,7 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
         let id = "stopped-queue";
         let mut row = Instance::new("stopped", "/tmp/aoe-stopped-queue");
         row.id = id.into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.status = crate::session::Status::Idle;
         let service = crate::server::test_support::build_test_app_state(vec![row])
             .session_service
@@ -9193,7 +9193,7 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("requeue", "/tmp/aoe-requeue-origin");
         inst.id = "sess-requeue".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.source_profile = "default".into();
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![inst.clone()]);
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
@@ -9251,7 +9251,7 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
 
         let mut inst = Instance::new("queue-mut", "/tmp/aoe-queue-mutations");
         inst.id = "sess-mut".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.status = crate::session::Status::Idle;
         let service = persisted_queue_service(inst);
         service
@@ -9329,7 +9329,7 @@ tokio::time::timeout(std::time::Duration::from_secs(10),async { while native.req
         let mut inst = Instance::new(title, "/tmp/aoe-term-drain");
         inst.id = id.to_string();
         inst.tool = "opencode".into();
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
         inst.status = crate::session::Status::Idle;
         inst.pending_initial_turn = Some(crate::session::PendingInitialTurn {
             text: text.to_string(),
@@ -11192,7 +11192,7 @@ ready_markers = ["ask anything"]
         let stale = crate::time::Timestamp::now() - crate::time::Duration::seconds(600);
         let mut inst = Instance::new("queue", "/tmp/aoe-queue-recency");
         inst.id = "sess-recency".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.source_profile = profile.to_string();
         inst.last_accessed_at = Some(stale);
 
@@ -11270,7 +11270,7 @@ ready_markers = ["ask anything"]
 
         let mut inst = Instance::new("queue", "/tmp/aoe-queue-concurrent");
         inst.id = "sess-cc".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.source_profile = profile.to_string();
         let seed = inst.clone();
         crate::session::Storage::new_unwatched(profile)
@@ -11347,7 +11347,7 @@ ready_markers = ["ask anything"]
                 for cancel in [true, false] {
                     let mut inst = Instance::new("queue", "/tmp/aoe-queue-terminal");
                     inst.source_profile = "default".into();
-                    inst.view = crate::session::View::Structured;
+                    inst.runtime = crate::session::View::Structured;
                     let id = inst.id.clone();
                     let mut seed = inst.clone();
                     seed.title = "disk title".into();
@@ -11504,7 +11504,7 @@ ready_markers = ["ask anything"]
         for (name, pending_turn, dormant, mutate, check) in cases {
             let mut inst = Instance::new("race", "/tmp/aoe-reload-race");
             inst.id = "s".to_string();
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.source_profile = "default".into();
             inst.pending_initial_turn = pending_turn;
             crate::server::test_support::select_retained_for_test(&mut inst);
@@ -11651,7 +11651,7 @@ ready_markers = ["ask anything"]
             };
             let mut visible = Instance::new("prompt-wake", "/tmp/aoe-prompt-wake");
             visible.source_profile = "default".into();
-            visible.view = crate::session::View::Structured;
+            visible.runtime = crate::session::View::Structured;
             visible.idle_dormant_since = Some(crate::time::Timestamp::now());
             if reason.ends_with("_idle") {
                 // Not stopped, but no worker runs, so a prompt would start one.
@@ -11757,7 +11757,7 @@ ready_markers = ["ask anything"]
         let project = tempfile::tempdir().unwrap();
         let mut row = Instance::new("stopped-without-dormancy", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.agent_name = Some("claude".into());
         row.acp_session_id = Some("retain-the-native-conversation".into());
         row.status = crate::session::Status::Stopped;
@@ -11844,7 +11844,7 @@ ready_markers = ["ask anything"]
         crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
         let mut instance = Instance::new("failed-prompt-wake", "/tmp/aoe-failed-prompt-wake");
         instance.source_profile = "default".into();
-        instance.view = crate::session::View::Structured;
+        instance.runtime = crate::session::View::Structured;
         instance.idle_dormant_since = Some(crate::time::Timestamp::now());
         crate::server::test_support::select_retained_for_test(&mut instance);
         let storage = crate::session::Storage::new_unwatched("default").unwrap();
@@ -11892,7 +11892,7 @@ ready_markers = ["ask anything"]
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("queue", "/tmp/aoe-queue-project");
         inst.id = "sess-supersede".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         crate::server::test_support::select_retained_for_test(&mut inst);
         inst.pending_initial_turn = Some(crate::session::PendingInitialTurn {
             error: None,
@@ -11975,7 +11975,7 @@ ready_markers = ["ask anything"]
         };
         let mut inst = Instance::new("queue", "/tmp/aoe-queue-project");
         inst.id = "sess-undo".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         crate::server::test_support::select_retained_for_test(&mut inst);
         inst.pending_initial_turn = Some(seeded.clone());
         let state = crate::server::test_support::build_test_app_state(vec![inst]);
@@ -12066,7 +12066,7 @@ ready_markers = ["ask anything"]
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("keep-turnover", "/tmp/aoe-queue-project");
         inst.id = "sess-turnover".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         let service = persisted_queue_service(inst);
         let enqueue = |id: &'static str| {
             service.enqueue_prompt(
@@ -12124,7 +12124,7 @@ ready_markers = ["ask anything"]
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("queue", "/tmp/aoe-queue-project");
         inst.id = "sess-q".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         let service = persisted_queue_service(inst);
 
         // Enqueue two.
@@ -12288,7 +12288,7 @@ ready_markers = ["ask anything"]
     async fn clear_queued_prompts_keeps_rows_and_blobs_if_persistence_fails() {
         let _app_dir = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("clear", "/tmp/aoe-clear");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         let id = inst.id.clone();
         let profile = inst.source_profile.clone();
         crate::server::test_support::seed_instances_on_disk_for_test(&profile, vec![inst.clone()]);
@@ -12803,7 +12803,7 @@ ready_markers = ["ask anything"]
             let id = &format!("sess-login-turn-{n}");
             let mut row = Instance::new("login", "/tmp/aoe-login-turn");
             row.id = id.to_string();
-            row.view = crate::session::View::Structured;
+            row.runtime = crate::session::View::Structured;
             crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
             crate::server::test_support::select_retained_for_test(&mut row);
             let state = crate::server::test_support::build_native_test_app_state(vec![row]).await;
@@ -12875,7 +12875,7 @@ ready_markers = ["ask anything"]
         let storage = crate::session::Storage::new_unwatched("default").unwrap();
         let mut row = Instance::new("login-wake-creation", home.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.status = crate::session::Status::Stopped;
         crate::session::test_support::sandbox_needing_login(home.path(), &mut row);
         insert_created_instance(&mut Vec::new(), &mut row, &storage).unwrap();
