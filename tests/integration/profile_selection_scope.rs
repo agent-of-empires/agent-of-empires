@@ -143,8 +143,11 @@ fn agents_answers_for_the_named_profile() {
 
     create_profile("work").expect("work");
     let app = app_dir(home);
-    let global = "session.custom_agents.global_custom = 'do-not-print-global-secret'\n\
+    // The non-finite volume is unrelated to agents and cannot pass through a whole-config merge.
+    let global = "sound.server_volume = nan\n\
+        session.custom_agents.global_custom = 'do-not-print-global-secret'\n\
         session.custom_agents.'' = 'do-not-print-empty-name-secret'\n\
+        session.custom_agents.'  ' = 'do-not-print-blank-name-secret'\n\
         session.custom_agents.blank_custom = '   '\n";
     let work = "session.custom_agents.work_custom = 'do-not-print-work-secret'\n";
     std::fs::write(app.join("config.toml"), global).expect("global config");

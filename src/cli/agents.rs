@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 
+use crate::session::config::SessionConfig;
+use crate::session::{load_profile_config, merge_configs, Config};
+
 #[derive(Subcommand)]
 pub enum AgentsCommand {
     /// Evaluate a detection manifest over a saved pane capture
@@ -33,15 +36,8 @@ pub struct DetectArgs {
 
 #[tracing::instrument(target = "cli.agents", skip_all)]
 pub fn run(profile: &str) -> Result<()> {
-    // Without a named profile this answers from the global config alone, as `settings explain`
-    // does; `resolve_config` would read the default profile instead.
-    let config = if profile.is_empty() {
-        crate::session::Config::load_or_warn()
-    } else {
-        crate::session::resolve_existing_profile(profile)?;
-        crate::session::config::profile_config::resolve_config_or_warn(profile)
-    };
-    let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config.session);
+    let config = session_config(profile)?;
+    let available = crate::tmux::AvailableTools::detect_with_custom_agents(&config);
     let available_list = available.available_list();
     let colorize = crate::cli::color_enabled();
     let installed_mark = if colorize {
@@ -76,7 +72,6 @@ pub fn run(profile: &str) -> Result<()> {
         &registry,
         crate::agents::builtin_tool_names(),
         config
-            .session
             .custom_agents
             .iter()
             .filter(|(_, command)| !command.trim().is_empty())
@@ -100,11 +95,10 @@ pub fn run(profile: &str) -> Result<()> {
     }
 
     let mut custom_agents: Vec<_> = config
-        .session
         .custom_agents
         .iter()
         .filter(|(name, command)| {
-            !name.is_empty()
+            !name.trim().is_empty()
                 && !command.trim().is_empty()
                 && !crate::agents::listed_agents().any(|agent| agent.name == name.as_str())
         })
@@ -141,6 +135,29 @@ pub fn run(profile: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The `[session]` settings of `profile`, or the global ones when it is empty.
+fn session_config(profile: &str) -> Result<SessionConfig> {
+    // `resolve_config` would read the default profile for an empty name.
+    if !profile.is_empty() {
+        crate::session::resolve_existing_profile(profile)?;
+    }
+    let global = Config::load_or_warn().session;
+    if profile.is_empty() {
+        return Ok(global);
+    }
+    let overrides = load_profile_config(profile).unwrap_or_else(|error| {
+        tracing::warn!(target: "session.profile", profile, %error, "Ignoring the profile config");
+        Default::default()
+    });
+    // Only `session` is carried into the merge: a non-finite float elsewhere in the global
+    // config would panic its JSON round trip.
+    let base = Config {
+        session: global,
+        ..Default::default()
+    };
+    Ok(merge_configs(base, &overrides).session)
 }
 
 /// Exits 0 when a rule matched, 1 when none did, 2 when an input could not be used.
