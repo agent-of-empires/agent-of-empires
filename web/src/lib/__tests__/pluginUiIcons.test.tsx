@@ -28,7 +28,7 @@ it("keeps valid icon-only badges while pending, then forwards SVG props and refs
         stateKey="pending-icons"
       />
       <Icon
-        {...{ name: "not-a-real-icon" }}
+        {...{ name: "star" }}
         ref={ref}
         size={19}
         strokeWidth={3}
@@ -48,12 +48,15 @@ it("keeps valid icon-only badges while pending, then forwards SVG props and refs
   expect(screen.queryByTitle("Invalid")).toBeNull();
 
   await act(async () => rendererChunk.resolve());
-  await waitFor(() => expect(container.querySelectorAll("svg")).toHaveLength(2));
+  await waitFor(() => {
+    const badge = screen.getByRole("button", { name: "Checked" }).querySelector("svg");
+    expect(badge?.classList.value.split(/\s+/)).toContain("lucide-alarm-check");
+    expect(ref.current?.classList.value.split(/\s+/)).toContain("lucide-bell");
+  });
   expect(ref.current).toBe(container.querySelector("svg.plugin-icon"));
   expect(ref.current?.getAttribute("width")).toBe("19");
   expect(ref.current?.getAttribute("height")).toBe("19");
   expect(ref.current?.getAttribute("stroke-width")).toBe("3");
   expect(ref.current?.style.color).toBe("red");
   expect(ref.current?.getAttribute("aria-label")).toBe("Notification");
-  expect(screen.getByRole("button", { name: "Checked" }).querySelector("svg")).not.toBeNull();
 });
