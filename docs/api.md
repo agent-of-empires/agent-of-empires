@@ -1677,7 +1677,9 @@ The outgoing worker must exit before its replacement is admitted.
 
 `expected_terminal_profile` guards a plain restart: the request must carry
 `aoe-runtime-epoch`, and the session must still be a Terminal session in that
-source profile. It does not move the session. A guarded
+source profile. A worker Session has no terminal surface, so a guarded restart
+refuses it with `400` and `aoe-error-code: surface_unavailable` without changing
+the session. It does not move the session. A guarded
 restart that starts fresh after a previous resume failed includes
 `outcome.prior_session_id`. When the agent declares a resume command, the outcome
 also carries `resume_command`, the command that reopens the prior conversation;
@@ -1764,7 +1766,7 @@ Before delivery, the HTTP endpoint removes bracketed-paste delimiters and remain
 | --- | --- | --- |
 | `200` | `{"sent": true}` | Keys delivered to the tmux pane |
 | `400` | `{"error": "message_empty"}` | `message` is empty or whitespace-only |
-| `400` | `{"error": "acp_mode_unsupported"}` | Session is structured-view/ACP mode and has no tmux pane |
+| `400` | `{"error": "surface_unavailable", "message": "..."}` | Session is structured-view/ACP mode and has no tmux pane |
 | `403` | `{"error": "read_only"}` | Server is in read-only mode |
 | `404` | `{"error": "not_found"}` | No session with that id |
 | `409` | `{"error": "session_not_running"}` | Session exists but the tmux pane is gone |
@@ -2460,7 +2462,7 @@ an aoe session as a controlled subagent. A typical loop:
 3. Capture the trailing region of `content` as the agent's reply.
 
 This loop works for terminal-view sessions only. A structured-view
-session answers `send` with `400 acp_mode_unsupported`; drive it with
+session answers `send` with `400 surface_unavailable`; drive it with
 `POST /api/sessions/{id}/acp/prompt`.
 
 For long-running prompts in a terminal-view session, prefer polling status via
