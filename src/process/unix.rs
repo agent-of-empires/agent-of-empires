@@ -172,6 +172,15 @@ pub(crate) fn detach_daemon_stdin() -> std::io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn move_stderr_file_to(log: impl std::os::fd::AsFd) -> std::io::Result<()> {
+    use std::os::fd::AsFd as _;
+    let stderr = std::fs::File::from(std::io::stderr().as_fd().try_clone_to_owned()?);
+    if stderr.metadata()?.is_file() {
+        nix::unistd::dup2_stderr(log)?;
+    }
+    Ok(())
+}
+
 pub(super) fn stdin_readable_within(timeout: std::time::Duration) -> std::io::Result<bool> {
     let mut event = libc::pollfd {
         fd: 0,

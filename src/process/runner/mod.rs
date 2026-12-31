@@ -766,6 +766,8 @@ fn init_runner_logging(session_id: &str) -> Result<SizeRotatingWriter> {
     ));
     let mut worker_log = worker_registry::open_log(session_id)?;
     let _ = worker_log.write_all(startup.as_bytes());
+    // The Daemon opened our stderr on this log before the lines above could rotate it.
+    let _ = crate::process::move_stderr_file_to(&worker_log);
 
     let filter = crate::logging::LogConfig::from_env()
         .filter_string()

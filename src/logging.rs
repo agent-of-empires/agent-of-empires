@@ -827,6 +827,13 @@ impl SizeRotatingWriter {
     }
 }
 
+#[cfg(unix)]
+impl std::os::fd::AsFd for SizeRotatingWriter {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+}
+
 impl Write for SizeRotatingWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let mut consumed = 0;
