@@ -195,7 +195,7 @@ import { parseSystemHealthEnabled, SystemHealthEnabledContext } from "./lib/syst
 import { toastBus, reportError, reportInfo } from "./lib/toastBus";
 import { writeClipboard } from "./lib/clipboard";
 import { startPendingCreates } from "./lib/pendingCreates";
-import { usePhoneAppLinks, usePhoneAppPageState } from "./lib/phoneApp";
+import { tellAppOfSettings, usePhoneAppLinks, usePhoneAppPageState } from "./lib/phoneApp";
 import { isAbsolutePath, resolveToRepoRelative, type FileRef } from "./lib/fileRef";
 import {
   NAVIGATE_EVENT,
@@ -341,7 +341,13 @@ const AboutModal = withOpener(
   ),
 );
 const SettingsView = lazyView(
-  () => import("./components/SettingsView").then((m) => m.SettingsView),
+  () =>
+    import("./components/SettingsView")
+      .then((m) => m.SettingsView)
+      .catch((error: unknown) => {
+        tellAppOfSettings({ failed: true });
+        throw error;
+      }),
   <LazyFallback label="Loading settings…" />,
 );
 const loadSendCommentsDialog = () => import("./components/diff/comments/SendCommentsDialog");

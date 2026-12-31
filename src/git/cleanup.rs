@@ -464,8 +464,8 @@ pub enum SandboxCleanup {
     Blocked(String),
 }
 
-/// Leaves the attached files at the root of a Workspace. No repository there shows a changed one, and
-/// the host removes the others.
+/// Leaves the attached files at the root of a Workspace. No repository there shows a changed
+/// one, and the host removes the others.
 fn preclean_command(instance: &Instance) -> Vec<&'static str> {
     let mut command = vec!["find", ".", "-mindepth", "1"];
     if instance.workspace_info.is_some() {

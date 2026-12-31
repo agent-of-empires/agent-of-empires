@@ -35,16 +35,17 @@ mod suggestions;
 pub(crate) mod suggestions_tests;
 pub(crate) mod system;
 mod telemetry;
+mod voice;
 
 pub(crate) use acp::PaneApprovals;
 pub use acp::{
     acp_attachment, acp_cancel, acp_cancel_subagent, acp_cancel_turn, acp_context_primer,
     acp_disable, acp_enable, acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments,
     acp_replay, acp_set_config_option, acp_set_mode, acp_task_output, acp_terminal_check,
-    acp_worker_log, agent_install_info, apply_quickstart, get_option_catalog, install_agent,
-    list_acp_agents, list_acp_launches, list_importable_sessions, resolve_approval,
-    resolve_elicitation, restart_acp, shutdown_acp, spawn_acp, stop_acp_worker, switch_acp_agent,
-    switch_acp_provider,
+    acp_worker_log, agent_install_info, apply_acp_prune, apply_quickstart, get_option_catalog,
+    install_agent, list_acp_agents, list_acp_launches, list_importable_sessions, plan_acp_prune,
+    resolve_approval, resolve_elicitation, restart_acp, shutdown_acp, spawn_acp, stop_acp_worker,
+    switch_acp_agent, switch_acp_provider,
 };
 pub(crate) use acp::{
     admit_startup_error, publish_startup_error_if_current,
@@ -163,6 +164,10 @@ pub use telemetry::{
     get_telemetry_status, post_telemetry_feature_use, post_telemetry_seen,
     post_telemetry_structured_interaction, reset_telemetry_id, set_telemetry_consent,
     TelemetryMutation,
+};
+pub use voice::{
+    delete_voice, get_voice, get_voice_session, post_voice_end, post_voice_sdp, post_voice_session,
+    put_voice, voice_call_ws,
 };
 
 /// A clone of the live instance with this id.
@@ -303,9 +308,10 @@ pub(crate) fn sandbox_policy_response(error: &anyhow::Error) -> Response {
 pub(crate) fn sandbox_required_response(
     required: &crate::session::config::SandboxRequired,
 ) -> Response {
+    tracing::debug!(target: "http.api", %required, "sandbox policy refused a launch");
     api_error_with_code_header(
         crate::daemon::ApiErrorCode::SandboxRequired,
-        required.to_string(),
+        "This server only runs agents in a sandbox. Create a session with the sandbox enabled.",
     )
 }
 
@@ -921,6 +927,17 @@ mod tests {
             ],
         ),
         (
+            "voice.rs",
+            include_str!("voice.rs"),
+            &[
+                "delete_voice",
+                "post_voice_end",
+                "post_voice_sdp",
+                "post_voice_session",
+                "put_voice",
+            ],
+        ),
+        (
             "groups.rs",
             include_str!("groups.rs"),
             &[
@@ -952,6 +969,11 @@ mod tests {
             "acp/install.rs",
             include_str!("acp/install.rs"),
             &["install_agent"],
+        ),
+        (
+            "acp/prune.rs",
+            include_str!("acp/prune.rs"),
+            &["apply_acp_prune"],
         ),
     ];
 
@@ -988,6 +1010,12 @@ mod tests {
             "/api/sessions/worktree-cleanup/plan",
             "api::plan_worktree_cleanup",
             "Preview reads Session rows and checkouts; read-only Daemons cannot issue an applicable plan.",
+        ),
+        (
+            "POST",
+            "/api/acp/prune/plan",
+            "api::plan_acp_prune",
+            "Preview counts events and reads file sizes; the cleanup it tries is rolled back.",
         ),
         (
             "POST",
@@ -2071,6 +2099,7 @@ mod tests {
             ("PATCH", "/api/sessions/missing/queue/p1"),
             ("POST", "/api/sessions/missing/acp/approvals/n1"),
             ("POST", "/api/sessions/missing/acp/elicitations/n1"),
+            ("POST", "/api/acp/prune/apply"),
         ];
         // Body-less writes sharing those routes, which already refuse in the handler.
         const BODYLESS: &[(&str, &str)] = &[
@@ -2177,6 +2206,7 @@ mod tests {
         // Read-only Ensure answers the existing agent target, and prepare mutates nothing.
         for (path, body) in [
             ("/api/sessions/missing/ensure", "{}"),
+            ("/api/acp/prune/plan", r#"{"before_ms":0}"#),
             (
                 "/api/suggestions/prepare",
                 r#"{"provider_id":"p","id":"i"}"#,

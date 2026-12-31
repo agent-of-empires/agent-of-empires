@@ -102,6 +102,7 @@ pub(super) fn session_response_from_instance_with_plan(
             != Some(crate::server::session_service::DEFERRED_RATE_LIMIT_REPLAY)
     });
     SessionResponse {
+        agent_launch_at: timestamp(inst.capture_started_at.map(Timestamp::from)),
         agent_pane: inst.agent_pane.clone(),
         auxiliary: inst.auxiliary.clone(),
         id: row.id.to_string(),
@@ -205,13 +206,14 @@ pub(super) fn session_response_from_instance_with_plan(
         notify_on_waiting: inst.notify_on_waiting,
         notify_on_idle: inst.notify_on_idle,
         notify_on_error: inst.notify_on_error,
-        view: inst.view,
+        view: inst.runtime,
         // Overlaid by callers, which resolve each profile's config once.
         context_resume: None,
         acp_worker_state,
         acp_worker_start: None,
         pending_approvals: Vec::new(),
         rate_limit: None,
+        rate_limit_known: None,
         rate_limit_auto_resume: None,
         rate_limit_failover_to: None,
         rate_limit_pool_exhausted: None,
