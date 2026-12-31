@@ -185,6 +185,7 @@ export function AskUserQuestionCard({ elicitation, canDecide, onResolve }: Props
 
   const setSingle = useCallback(
     (field: string, value: string) => {
+      setError(null);
       setAnswers((prev) => ({ ...prev, [field]: { ...entryFor(prev, field), single: value } }));
     },
     [setAnswers],
@@ -192,6 +193,7 @@ export function AskUserQuestionCard({ elicitation, canDecide, onResolve }: Props
 
   const toggleMulti = useCallback(
     (field: string, value: string) => {
+      setError(null);
       setAnswers((prev) => {
         const prevEntry = entryFor(prev, field);
         const multi = new Set(prevEntry.multi);

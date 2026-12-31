@@ -69,6 +69,22 @@ it("revokes an edited form before submit and keeps the answer for a later valid 
   expect(onResolve).toHaveBeenCalledWith({ action: "accept", answers: { answer: "retained answer" } });
 });
 describe("AskUserQuestionCard submission", () => {
+  it("drops the error when an answer changes, and still validates the next submit", () => {
+    const onResolve = renderCard([
+      q({ field_key: "name", title: "Name", required: true }),
+      q({ field_key: "tags", title: "Tags", required: true, kind: "multi_select", options: TAGS }),
+    ]);
+    submit();
+    expect(screen.getByText("Please answer: Name")).toBeTruthy();
+    type("Ada");
+    expect(screen.queryByText(/^Please answer:/)).toBeNull();
+    submit();
+    expect(screen.getByText("Please answer: Tags")).toBeTruthy();
+    expect(onResolve).not.toHaveBeenCalled();
+    check("a");
+    expect(screen.queryByText(/^Please answer:/)).toBeNull();
+  });
+
   it.each<[string, ElicitationQuestion[], Step[]]>([
     ["free text", [q({ field_key: "name" })], [[() => type("Ada"), { name: "Ada" }]]],
     [
