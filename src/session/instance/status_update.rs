@@ -1650,7 +1650,7 @@ mod tests {
 
         let mut inst = Instance::new("aoe_test_6910_shell_hold", "/tmp");
         inst.tool = "claude".into();
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
         let name = tmux::Session::generate_name(&inst.id, &inst.title);
         let cache = crate::tmux::SessionCacheGuard::capture();
         cache.force_present(&[name.as_str()]);
@@ -1738,7 +1738,7 @@ contains = "task failed"
             }]);
         let mut inst = Instance::new("hooked pane", "/tmp");
         inst.tool = "hookedhelper".into();
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
         (registry, inst)
     }
 
@@ -1919,7 +1919,7 @@ contains = "task failed"
         let cache = crate::tmux::SessionCacheGuard::capture();
         let mut inst = Instance::new("aoe_test_owned_hook_wins", "/tmp");
         inst.tool = "claude".into();
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
         inst.status = Status::Running;
         inst.launch_declaration = Some(crate::session::LaunchDeclaration {
             plugin: "aoe.takeover".into(),
@@ -2014,7 +2014,7 @@ contains = "task failed"
         let mut inst = Instance::new("aoe_test_hook_rules_recapture", "/tmp");
         inst.tool = "claude".into();
         inst.source_profile = PROFILE.to_string();
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
         let name = tmux::Session::generate_name(&inst.id, &inst.title);
         let cache = crate::tmux::SessionCacheGuard::capture();
         cache.force_present(&[name.as_str()]);
@@ -2067,7 +2067,7 @@ contains = "task failed"
         let mut inst = Instance::new("aoe_test_6228_hookless_rules", "/tmp");
         inst.tool = "claude".into();
         inst.source_profile = PROFILE.to_string();
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
         let name = tmux::Session::generate_name(&inst.id, &inst.title);
         let cache = crate::tmux::SessionCacheGuard::capture();
         cache.force_present(&[name.as_str()]);
@@ -2408,7 +2408,7 @@ contains = "task failed"
         let mut inst = Instance::new("kept viewer", home.path().to_str().unwrap());
         inst.tool = "claude".into();
         inst.command = "claude".into();
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
         inst.status = Status::Running;
         let name = tmux::Session::generate_name(&inst.id, &inst.title);
         let frame = home.path().join("viewer.txt");
@@ -2502,7 +2502,7 @@ contains = "task failed"
         }
         let mut inst = Instance::new("aoe_test_pane_read_claude", "/tmp");
         inst.tool = "claude".into();
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
         let session_name = tmux::Session::generate_name(&inst.id, &inst.title);
         let _guard = spawn_pane(&session_name, "exec cat");
         let first = format!("={session_name}:^");
@@ -2539,7 +2539,7 @@ contains = "task failed"
 
         let mut inst = Instance::new("aoe_test_1913_wait", "/tmp");
         inst.tool = "claude".into();
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
 
         // The approval prompt remains visible above the live spinner.
         let pane = "  Bash command\n    \
@@ -3429,7 +3429,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
 
         let mut polled = Instance::new("aoe_test_3712_polled", "/tmp");
         polled.tool = "claude".into();
-        polled.view = crate::session::View::Terminal;
+        polled.runtime = crate::session::View::Terminal;
 
         // A parked Claude prompt carrying half-typed text.
         let pane = "earlier output\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\u{276f} half typed prompt\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)\n";
@@ -3463,7 +3463,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         // The same screen once Claude has exited to a shell: the footer is history.
         let mut exited = Instance::new("aoe_test_3712_exited", "/tmp");
         exited.tool = "claude".into();
-        exited.view = crate::session::View::Terminal;
+        exited.runtime = crate::session::View::Terminal;
         exited.status = Status::Running;
         exited.agent_mode = Some("auto mode on".into());
         let mut shell = live_pane_metadata(&session_name, "bash", None);
@@ -3476,7 +3476,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         // record, and none it can ever meet.
         let mut once = Instance::new("aoe_test_3712_once", "/tmp");
         once.tool = "claude".into();
-        once.view = crate::session::View::Terminal;
+        once.runtime = crate::session::View::Terminal;
         once.status = Status::Running;
         cache.force_present(&[session_name.as_str()]);
         once.update_status_once(Some(&metadata), Some(&session_name));

@@ -24,7 +24,7 @@ impl Fixture {
         .unwrap();
         let mut row = Instance::new("Disk must not answer", "/isolated/project");
         row.id = "daemon-only-row".into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         std::fs::write(
             profile.join("sessions.json"),
             serde_json::to_vec(&vec![row]).unwrap(),
@@ -1015,7 +1015,7 @@ fn pin_writes_require_a_writable_daemon_and_stay_in_profile() {
     rows[0].trash();
     let mut marked = Instance::new("Already\npinned\u{1b}", "/isolated/marked");
     marked.id = "marked-row".into();
-    marked.view = View::Structured;
+    marked.runtime = View::Structured;
     marked.pin();
     rows.push(marked);
     std::fs::write(&main, serde_json::to_vec(&rows).unwrap()).unwrap();
