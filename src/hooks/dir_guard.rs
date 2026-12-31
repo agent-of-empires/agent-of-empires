@@ -55,7 +55,25 @@ pub fn hook_base_path() -> PathBuf {
             return p.into();
         }
     }
+    default_hook_base_path()
+}
+
+fn default_hook_base_path() -> PathBuf {
     PathBuf::from(format!("/tmp/aoe-hooks-{}", geteuid().as_raw()))
+}
+
+pub(super) fn uninstall_hook_base() -> Option<PathBuf> {
+    let default = default_hook_base_path();
+    #[cfg(any(test, debug_assertions))]
+    {
+        let resolved = hook_base_path();
+        if resolved != default {
+            // Overrides can direct hook I/O, but only the fixed fixture directory is removable.
+            let fixture = crate::session::get_app_dir_path().ok()?.join("test-hooks");
+            return (resolved == fixture).then_some(fixture);
+        }
+    }
+    Some(default)
 }
 
 #[cfg(any(test, debug_assertions))]

@@ -7675,7 +7675,17 @@ async fn permanent_deletion_waits_for_an_in_flight_submission() {
 #[tokio::test]
 #[serial_test::serial]
 async fn retention_purges_only_expired_trash_including_dirty_worktrees() -> anyhow::Result<()> {
+    use crate::git::test_support::{in_git_test_child, isolate_git_in_test_child};
+
+    if !in_git_test_child(
+        module_path!(),
+        "retention_purges_only_expired_trash_including_dirty_worktrees",
+    ) {
+        return Ok(());
+    }
     let _home = crate::session::test_support::isolate_app_dir();
+    let git_config = tempfile::tempdir()?;
+    let _git = isolate_git_in_test_child(git_config.path());
     let app = crate::session::get_app_dir()?;
     crate::tmux::tool_retirement::initialize(&app)?;
     std::fs::write(
@@ -7683,7 +7693,16 @@ async fn retention_purges_only_expired_trash_including_dirty_worktrees() -> anyh
         "[session]\ntrash_retention_minutes = 60\n[worktree]\nauto_cleanup = true\n",
     )?;
     let (main_repo, workspace) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    let repo = git2::Repository::init(main_repo.path())?;
+    let repo = git2::Repository::init_opts(
+        main_repo.path(),
+        git2::RepositoryInitOptions::new().external_template(false),
+    )?;
+    let excludes = repo.path().canonicalize()?.join(".empty-excludes");
+    std::fs::write(&excludes, b"")?;
+    repo.config()?.set_str(
+        "core.excludesFile",
+        excludes.to_str().expect("UTF-8 fixture path"),
+    )?;
     let signature = git2::Signature::now("Test", "test@example.com")?;
     let tree = repo.find_tree(repo.index()?.write_tree()?)?;
     repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])?;
@@ -7691,6 +7710,11 @@ async fn retention_purges_only_expired_trash_including_dirty_worktrees() -> anyh
     crate::git::GitWorktree::new(main_repo.path().into())?
         .create_worktree("expired", &checkout, true, None)?;
     std::fs::write(checkout.join("uncommitted"), b"expired work")?;
+    assert_eq!(
+        crate::git::test_support::run_git(&checkout, &["status", "--porcelain", "-uall"]).trim(),
+        "?? uncommitted",
+        "the expired checkout must be dirty before the retention sweep"
+    );
     let mut expired = Instance::new("expired", workspace.path().to_str().unwrap());
     expired.workspace_info = Some(serde_json::from_value(serde_json::json!({
         "branch": "expired",

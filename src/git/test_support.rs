@@ -6,6 +6,43 @@ use std::path::Path;
 use git2::{Oid, Repository, Signature, Time};
 use tempfile::TempDir;
 
+const GIT_ENV_SET: &[(&str, &str)] = &[
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_SYSTEM", "/dev/null"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_ATTR_NOSYSTEM", "1"),
+    ("GIT_TEMPLATE_DIR", ""),
+    ("GIT_AUTHOR_NAME", "t"),
+    ("GIT_AUTHOR_EMAIL", "t@t"),
+    ("GIT_COMMITTER_NAME", "t"),
+    ("GIT_COMMITTER_EMAIL", "t@t"),
+];
+
+const GIT_ENV_UNSET: &[&str] = &[
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_EXEC_PATH",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_DEFAULT_HASH",
+    "GIT_DEFAULT_REF_FORMAT",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_DATE",
+    "GIT_ALLOW_PROTOCOL",
+    "GIT_PROTOCOL_FROM_USER",
+    "GIT_ATTR_SOURCE",
+    "GIT_NO_REPLACE_OBJECTS",
+];
+
 /// Runs Git without inherited repository state or user configuration, asserting success.
 pub fn run_git(path: &Path, args: &[&str]) -> String {
     run_git_os(path, args)
@@ -18,29 +55,15 @@ where
     S: AsRef<OsStr>,
 {
     let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
-    let output = std::process::Command::new("git")
+    let mut command = std::process::Command::new("git");
+    command
         .args(&args)
         .current_dir(path)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_CONFIG")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .env_remove("GIT_PREFIX")
-        .env("GIT_TEMPLATE_DIR", "")
-        .env("GIT_AUTHOR_NAME", "t")
-        .env("GIT_AUTHOR_EMAIL", "t@t")
-        .env("GIT_COMMITTER_NAME", "t")
-        .env("GIT_COMMITTER_EMAIL", "t@t")
-        .output()
-        .unwrap();
+        .envs(GIT_ENV_SET.iter().copied());
+    for &key in GIT_ENV_UNSET {
+        command.env_remove(key);
+    }
+    let output = command.output().unwrap();
     assert!(
         output.status.success(),
         "git {args:?} in {} failed:\nstdout: {}\nstderr: {}",
@@ -49,6 +72,51 @@ where
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Re-executes one test so changing libgit2's process-wide search paths cannot race other tests.
+/// Returns false after the parent has verified the child's result. In the child, call
+/// `isolate_git_in_test_child` before doing fixture or product Git work.
+pub fn in_git_test_child(module: &str, test: &str) -> bool {
+    const CHILD: &str = "AOE_ISOLATED_GIT_TEST_CHILD";
+    let module = module.split_once("::").unwrap().1;
+    let name = format!("{module}::{test}");
+    if std::env::var_os(CHILD).as_deref() == Some(OsStr::new(&name)) {
+        return true;
+    }
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+        .env(CHILD, &name);
+    let output = crate::process::run_with_timeout_process_group(
+        &mut command,
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap()
+    .expect("isolated Git test child timed out");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.lines().any(|line| line == "running 1 test"),
+        "isolated Git test {name} failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+/// Keep the returned guard and the private config directory alive through all the Git work.
+pub fn isolate_git_in_test_child(config_dir: &Path) -> crate::session::test_support::EnvGuard {
+    use git2::ConfigLevel;
+
+    let env = crate::session::test_support::EnvGuard::set(GIT_ENV_SET).and_unset(GIT_ENV_UNSET);
+    // SAFETY: the exact-test child calls this before starting Git work or spawning any
+    // workers that use libgit2. The search paths last for the lifetime of that child.
+    // Explicit-path opens (including GitWorktree's) need these, not just GIT_CONFIG_*.
+    unsafe {
+        for level in [ConfigLevel::System, ConfigLevel::Global, ConfigLevel::XDG] {
+            git2::opts::set_search_path(level, config_dir).unwrap();
+        }
+    }
+    env
 }
 
 /// Commits `files` (path, content) on top of `parents` to `refname`, at
@@ -134,25 +202,19 @@ pub(crate) fn repo_with_nested_submodules(branch: &str, outer_path: &Path) -> Ve
         format!("file://{}", bare.display())
     }
     fn add_submodule(repo: &Path, url: &str, path: &Path) {
-        let output = std::process::Command::new("git")
-            .current_dir(repo)
-            .args([
-                "-c",
-                "protocol.file.allow=always",
-                "submodule",
-                "add",
-                "-q",
-                "--name",
-                "fixture",
-            ])
-            .arg(url)
-            .arg(path)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git submodule add failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+        run_git_os(
+            repo,
+            [
+                OsStr::new("-c"),
+                OsStr::new("protocol.file.allow=always"),
+                OsStr::new("submodule"),
+                OsStr::new("add"),
+                OsStr::new("-q"),
+                OsStr::new("--name"),
+                OsStr::new("fixture"),
+                OsStr::new(url),
+                path.as_os_str(),
+            ],
         );
         commit_all(repo, "add submodule");
     }

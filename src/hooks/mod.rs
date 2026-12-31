@@ -164,7 +164,9 @@ pub fn uninstall_all_hooks() {
         }
     }
 
-    let base = dir_guard::hook_base_path();
+    let Some(base) = dir_guard::uninstall_hook_base() else {
+        return;
+    };
     if base.exists() {
         if let Err(e) = std::fs::remove_dir_all(&base) {
             tracing::warn!(target: "hooks.uninstall", "Failed to remove {}: {}", base.display(), e);

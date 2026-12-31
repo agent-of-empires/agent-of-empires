@@ -206,7 +206,7 @@ fn profile_delete_decline_and_eof_preserve_data_without_starting_daemon() {
     not(debug_assertions),
     ignore = "needs the debug hook directory override"
 )]
-fn uninstall_decline_eof_and_dry_run_preserve_installation() {
+fn uninstall_preserves_installation_until_confirmed_and_confines_hook_cleanup() {
     // Uninstall probes these absolute paths, so a broken prompt would remove a real install.
     if [
         "/usr/local/bin/aoe",
@@ -241,8 +241,7 @@ fn uninstall_decline_eof_and_dry_run_preserve_installation() {
     for (path, content) in paths.iter().zip(contents) {
         std::fs::write(path, content).unwrap();
     }
-    // A real uninstall removes the hook directory, which `HOME` does not move.
-    let hooks = fixture.home.path().join("hooks");
+    let hooks = fixture.app.join("test-hooks");
     std::fs::create_dir(&hooks).unwrap();
     for (args, input) in [
         (vec!["uninstall"], b"n\n".as_slice()),
@@ -268,6 +267,60 @@ fn uninstall_decline_eof_and_dry_run_preserve_installation() {
             .exists());
         fixture.assert_not_started();
     }
+
+    let unrelated = fixture.home.path().join("unrelated");
+    std::fs::create_dir(&unrelated).unwrap();
+    let witness = unrelated.join("keep");
+    std::fs::write(&witness, b"unrelated").unwrap();
+    for (base, keeps_hooks) in [(&unrelated, true), (&hooks, false)] {
+        if !installed.exists() {
+            std::fs::copy(env!("CARGO_BIN_EXE_aoe"), &installed).unwrap();
+        }
+        let output = fixture
+            .command_at(
+                &installed,
+                &["uninstall", "-y", "--keep-data", "--keep-tmux-config"],
+            )
+            .env("PATH", installed.parent().unwrap())
+            .env("AOE_HOOK_BASE", base)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(!installed.exists());
+        assert_eq!(hooks.is_dir(), keeps_hooks);
+        assert_eq!(std::fs::read(&witness).unwrap(), b"unrelated");
+    }
+}
+
+#[cfg(unix)]
+struct FixtureDaemon(agent_of_empires::process::CapturedProcess);
+
+#[cfg(unix)]
+impl FixtureDaemon {
+    fn start(fixture: &Fixture) -> Self {
+        use agent_of_empires::process::{process_birth_identity, CapturedProcess};
+
+        let start = fixture.run(&["serve", "--core-only"]);
+        assert!(start.status.success(), "{start:?}");
+        let raw = std::fs::read_to_string(fixture.app.join("serve.pid")).unwrap();
+        let pid = agent_of_empires::daemon::status::parse_positive_pid(&raw).unwrap() as u32;
+        let birth = process_birth_identity(pid)
+            .unwrap()
+            .expect("Daemon exited at startup");
+        Self(
+            CapturedProcess::capture(pid, &birth)
+                .unwrap()
+                .expect("Daemon identity changed at startup"),
+        )
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FixtureDaemon {
+    fn drop(&mut self) {
+        // The captured incarnation cannot target a recycled PID, even without serve.pid.
+        let _ = self.0.signal(nix::libc::SIGKILL);
+    }
 }
 
 #[tokio::test]
@@ -285,10 +338,7 @@ async fn killall_stops_owned_runtimes_without_confirmation_and_keeps_stored_sess
     // A running Daemon reaps workers no session owns, so the worker cases run without one.
     for (daemon, keep_daemon) in [(false, false), (false, true), (true, false), (true, true)] {
         let fixture = Fixture::new();
-        if daemon {
-            let start = fixture.run(&["serve", "--core-only"]);
-            assert!(start.status.success(), "{start:?}");
-        }
+        let daemon = daemon.then(|| FixtureDaemon::start(&fixture));
         let pid = std::fs::read(fixture.app.join("serve.pid")).ok();
         let sessions = fixture.app.join("profiles/main/sessions.json");
         let owned = format!("{}killall_fixture", agent_of_empires::tmux::SESSION_PREFIX);
@@ -296,7 +346,7 @@ async fn killall_stops_owned_runtimes_without_confirmation_and_keeps_stored_sess
             let output = fixture.tmux(&["new-session", "-d", "-s", name, "sleep 600"]);
             assert!(output.status.success(), "{output:?}");
         }
-        let mut worker = (!daemon).then(|| fixture.worker("owned-worker"));
+        let mut worker = daemon.is_none().then(|| fixture.worker("owned-worker"));
         let mut command = tokio::process::Command::from(fixture.command(&["killall"]));
         if keep_daemon {
             command.arg("--keep-daemon");
@@ -334,6 +384,17 @@ async fn killall_stops_owned_runtimes_without_confirmation_and_keeps_stored_sess
         assert_eq!(stored[0].id, "daemon-only-row");
         let after = std::fs::read(fixture.app.join("serve.pid")).ok();
         assert_eq!(after, if keep_daemon { pid } else { None });
+        if let Some(daemon) = daemon {
+            assert_eq!(
+                daemon.0.exited().unwrap(),
+                !keep_daemon,
+                "original Daemon liveness"
+            );
+            if keep_daemon {
+                let stop = fixture.run(&["serve", "--stop"]);
+                assert!(stop.status.success(), "{stop:?}");
+            }
+        }
     }
 }
 

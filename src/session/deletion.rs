@@ -3014,7 +3014,17 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn delete_without_force_keeps_a_dirty_submodule() {
+        use crate::git::test_support::{in_git_test_child, isolate_git_in_test_child};
+
+        if !in_git_test_child(
+            module_path!(),
+            "delete_without_force_keeps_a_dirty_submodule",
+        ) {
+            return;
+        }
         let _home = crate::session::test_support::isolate_app_dir();
+        let git_config = tempfile::tempdir().unwrap();
+        let _git = isolate_git_in_test_child(git_config.path());
         crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
         let repos = crate::git::test_support::repo_with_nested_submodules(
             "subject",
