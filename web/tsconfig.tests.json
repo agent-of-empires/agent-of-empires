@@ -4,8 +4,8 @@
     "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.tests.tsbuildinfo",
     "types": ["node"]
   },
-  // Only the live-ws mock helper, so the wire types it uses are enforced
+  // Only these helpers, so the live-ws mock's wire types are enforced
   // while the rest of web/tests stays unchecked.
-  "include": ["tests/helpers/terminal-mocks.ts"],
+  "include": ["tests/helpers/terminal-mocks.ts", "tests/helpers/vmWebStreams.ts"],
   "exclude": []
 }

@@ -6,6 +6,20 @@ import { codecovVitePlugin } from "@codecov/vite-plugin";
 
 export const SESSION_WS_PROXY = "^/sessions/.+/(?:ws|live-ws)(?:\\?.*)?$";
 
+// Files that fail in a VM pool: most replace `window.location`, which its jsdom locks;
+// the last two need `using` disposal and Node's `registerHooks`.
+const forkTests = [
+  "src/components/__tests__/DisconnectBanner.test.tsx",
+  "src/components/__tests__/ReplacedBinaryBanner.test.tsx",
+  "src/components/__tests__/SessionRowTriage.test.tsx",
+  "src/hooks/useFocusMode.test.tsx",
+  "src/hooks/usePushSubscription.test.ts",
+  "src/lib/__tests__/sessionRoute.test.ts",
+  "src/lib/logger.test.ts",
+  "src/components/__tests__/LiveTerminalView.restart.test.tsx",
+  "src/viteConfig.test.ts",
+];
+
 export default defineConfig(({ mode, command }) => {
   const env = loadEnv(mode, process.cwd(), "");
 
@@ -58,14 +72,26 @@ export default defineConfig(({ mode, command }) => {
       sourcemap: collectCoverage ? (env.AOE_COVERAGE_INLINE_SOURCEMAP === "1" ? "inline" : true) : false,
     },
     test: {
-      include: ["src/**/*.{test,spec}.{ts,tsx}", "tests/helpers/**/*.test.ts"],
+      // Each file still gets a fresh VM context; workers reuse the loaded jsdom until this limit.
+      vmMemoryLimit: "1GiB",
+      projects: [
+        {
+          test: {
+            name: "vm",
+            pool: "vmForks",
+            include: ["src/**/*.{test,spec}.{ts,tsx}", "tests/helpers/**/*.test.ts"],
+            exclude: forkTests,
+            typecheck: {
+              enabled: true,
+              include: ["src/**/*.types.test.ts"],
+              tsconfig: "./tsconfig.vitest.json",
+            },
+          },
+        },
+        { test: { name: "forks", pool: "forks", include: forkTests } },
+      ],
       exclude: ["tests/**/*.spec.{ts,tsx}", "node_modules/**", "dist/**", "src/**/*.types.test.ts"],
-      typecheck: {
-        enabled: true,
-        include: ["src/**/*.types.test.ts"],
-        tsconfig: "./tsconfig.vitest.json",
-      },
-      setupFiles: ["./src/test-setup.ts"],
+      setupFiles: ["./tests/helpers/vmWebStreams.ts", "./src/test-setup.ts"],
       reporters: env.AOE_DEBUG_RERUN ? ["verbose"] : ["default"],
       printConsoleTrace: Boolean(env.AOE_DEBUG_RERUN),
       coverage: {
