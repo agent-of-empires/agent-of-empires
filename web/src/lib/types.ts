@@ -417,6 +417,8 @@ export interface AgentInfo {
   /** A non-sandboxed structured create will accept this agent, in the requested profile and project
    *  (`path`, or `scratch`), counting their config and hooks. Without a project only the profile's count. */
   acp_create_ready?: boolean;
+  /** No terminal launch command is configured, so a create without a command override runs a worker. */
+  worker_only?: boolean;
   /** Allowed by `[acp] allowed_agents`; `acp_capable` stays the intrinsic fact. Absent means permitted. */
   acp_allowed?: boolean;
   /** Built-in ACP launch command after `${aoe_data_dir}` substitution; absent for custom agents. */

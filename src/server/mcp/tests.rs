@@ -1059,12 +1059,10 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
     assert_eq!(row.parent_session_id.as_deref(), Some("parent"));
     assert_eq!(row.group_path, "team");
     assert!(row.is_structured());
-    assert!(row.pending_initial_turn.is_none());
-    let queued = state.session_service.queued_prompts_snapshot(id).await;
-    assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0].text, "review the diff");
-    assert_eq!(queued[0].origin, crate::daemon::PromptOrigin::Mcp);
-    assert_eq!(queued[0].origin_session, None);
+    let turn = row.pending_initial_turn.unwrap();
+    assert_eq!(turn.text, "review the diff");
+    assert_eq!(turn.origin, crate::daemon::PromptOrigin::Mcp);
+    assert_eq!(turn.origin_session, None);
 
     // A caller that names no parent becomes it where the new session is in its profile; a group only places it.
     // (caller, extra arguments, parent, group)
@@ -1095,16 +1093,13 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
             .as_str()
             .unwrap();
         let rows = state.instances.read().await;
-        let row = rows.iter().find(|row| row.id == id).unwrap().clone();
+        let row = rows.iter().find(|row| row.id == id).unwrap();
         assert_eq!(row.parent_session_id.as_deref(), parent, "{caller} {extra}");
         assert_eq!(row.group_path, group, "{caller} {extra}");
-        assert!(row.pending_initial_turn.is_none());
-        drop(rows);
-        let queued = state.session_service.queued_prompts_snapshot(id).await;
-        assert_eq!(queued.len(), 1, "{caller} {extra}");
-        assert_eq!(queued[0].text, "go", "{caller} {extra}");
+        let turn = row.pending_initial_turn.as_ref().unwrap();
+        assert_eq!(turn.text, "go", "{caller} {extra}");
         assert_eq!(
-            queued[0].origin_session.as_deref(),
+            turn.origin_session.as_deref(),
             Some(caller),
             "{caller} {extra}"
         );
@@ -1806,9 +1801,9 @@ async fn create_session_refuses_an_empty_prompt() {
     assert!(state.instances.read().await.is_empty());
 }
 
-/// A prompt of paste escapes alone strips to nothing for a terminal session, so an omitted view
-/// refuses it before the create runs. The `idempotency_key` is left unused, so a corrected retry
-/// with that key is a fresh create rather than a replay that delivers nothing.
+/// An empty prompt is refused before the create runs, so the `idempotency_key` is left unused
+/// and a corrected retry with that key is a fresh create rather than a replay that delivers
+/// nothing.
 #[tokio::test]
 #[serial_test::serial]
 async fn create_session_refuses_an_empty_prompt_before_the_create_uses_its_key() {
@@ -1845,7 +1840,7 @@ async fn create_session_refuses_an_empty_prompt_before_the_create_uses_its_key()
         json!({
             "path": project.path(),
             "tool": "claude",
-            "prompt": "\u{1b}[200~\u{1b}[201~",
+            "prompt": " \n\t ",
             "idempotency_key": key,
         }),
     )
@@ -1871,8 +1866,8 @@ async fn create_session_refuses_an_empty_prompt_before_the_create_uses_its_key()
     assert_ne!(created["prompt_delivery"], "replayed", "{created}");
 }
 
-/// An omitted view that opens Structured submits the prompt after create. A
-/// finished launch without proof of a conversation cannot deliver or queue it.
+/// An omitted view that opens Structured stores the prompt with the create, so a worker that
+/// cannot start keeps it pending instead of losing it.
 #[tokio::test]
 #[serial_test::serial]
 async fn create_session_submits_an_omitted_views_prompt_into_the_structured_view() {
@@ -1891,7 +1886,7 @@ async fn create_session_submits_an_omitted_views_prompt_into_the_structured_view
     crate::session::Storage::new_unwatched("test").unwrap();
     test_support::seed_instances_on_disk_for_test("test", Vec::new());
 
-    for (case, succeeds) in [("unestablished", true), ("launch_failed", false)] {
+    for (case, succeeds) in [("launched", true), ("launch_failed", false)] {
         let state = test_support::build_test_app_state_impl(
             Vec::new(),
             vecs(&["localhost"]),
@@ -1927,33 +1922,17 @@ async fn create_session_submits_an_omitted_views_prompt_into_the_structured_view
             .cloned()
             .unwrap();
         assert!(row.is_structured(), "{case}: {created}");
-        assert!(row.pending_initial_turn.is_none(), "{case}: {created}");
-        assert_eq!(created["prompt_delivery"], "failed", "{case}: {created}");
-        assert!(
-            !state
-                .acp_event_store
-                .replay_from(id, 0)
-                .unwrap()
-                .iter()
-                .any(|row| matches!(row.event.as_ref(), crate::acp::Event::UserPromptSent { .. })),
+        assert_eq!(
+            created["prompt_delivery"], "pending_initial_turn",
             "{case}: {created}"
         );
-        assert_eq!(created["prompt_sent"], false, "{case}: {created}");
-        assert!(
-            created["prompt_error"]
-                .as_str()
-                .is_some_and(|message| message
-                    .contains("We could not confirm which conversation can receive messages")),
-            "{case}: {created}"
-        );
-        assert!(
-            state
-                .session_service
-                .queued_prompts_snapshot(id)
-                .await
-                .is_empty(),
-            "{case}: {created}"
-        );
+        assert_eq!(created["prompt_sent"], true, "{case}: {created}");
+        assert!(created["prompt_error"].is_null(), "{case}: {created}");
+        if !succeeds {
+            let turn = row.pending_initial_turn.as_ref().unwrap();
+            assert_eq!(turn.text, "review the diff", "{case}: {created}");
+            assert_eq!(turn.origin, crate::daemon::PromptOrigin::Mcp, "{case}");
+        }
     }
 }
 
@@ -3305,6 +3284,10 @@ async fn a_host_session_cannot_be_created_under_a_sandboxed_parent() {
         state.has_acknowledged_agent_hooks = true;
     })
     .expect("acknowledge the agent hook paths");
+    crate::session::config::update_config(|config| {
+        config.acp.structured_view_agents = vec!["claude".into()];
+    })
+    .expect("configure the Agent's default view");
     let project = tempfile::tempdir().unwrap();
     let mut rows = access_fleet(Profile);
     rows.iter_mut()
@@ -3621,6 +3604,10 @@ async fn create_session_keeps_the_new_level_at_or_below_the_callers() {
         state.has_acknowledged_agent_hooks = true;
     })
     .expect("acknowledge the agent hook paths");
+    crate::session::config::update_config(|config| {
+        config.acp.structured_view_agents = vec!["claude".into()];
+    })
+    .expect("configure the Agent's default view");
     let project = tempfile::tempdir().unwrap();
     let create = |extra: Value| {
         let mut arguments = json!({

@@ -646,6 +646,13 @@ fn resolve_host_creation(
             };
         } else if let Some(tool) = normalize_tool(name) {
             body.tool = tool;
+        } else if config
+            .session
+            .agent_acp_cmd
+            .get(name)
+            .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(name, cmd).is_ok())
+        {
+            body.tool = name.to_owned();
         } else {
             body.tool = match plugin_tool(name) {
                 Ok(tool) => tool,

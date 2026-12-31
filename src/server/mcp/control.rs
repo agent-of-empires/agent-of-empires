@@ -275,20 +275,41 @@ impl McpServer {
                 .caller_as_parent(&context, params.profile.as_deref())
                 .await;
         }
-        // The Daemon resolves the runtime from the agent and its config, so the create decides
-        // how the prompt is delivered. A terminal prompt is typed into the pane once the agent
-        // starts, so it gets what `send` does to keys; it is normalized as a terminal prompt
-        // here, which refuses what a terminal would never type before the create keeps the
+        let body = create_body(&params).map_err(|e| tool_error("invalid_request", e))?;
+        // The create resolves an omitted view the same way, so the prompt is normalized and
+        // stored along the path it will actually take.
+        let profile = body
+            .profile
+            .clone()
+            .unwrap_or_else(|| self.state.served_profile().to_string());
+        let resolved_view = match body.view {
+            Some(view) => view,
+            None => crate::server::api::sessions::resolve_omitted_view(&body, &profile).await,
+        };
+        let stored_with_create = resolved_view == View::Structured;
+        // A structured prompt keeps its bytes; a terminal one gets what `send` does to keys,
+        // which refuses what a terminal would never type before the create keeps the
         // session and the `idempotency_key` it consumed.
-        let prompt = params.prompt.clone().and_then(terminal_text);
+        let prompt = if stored_with_create {
+            params.prompt.clone().filter(|p| !p.trim().is_empty())
+        } else {
+            params.prompt.clone().and_then(terminal_text)
+        };
         // `send` refuses the same input, so a create does not quietly drop it.
         if params.prompt.is_some() && prompt.is_none() {
             return Err(tool_error("invalid_request", "The prompt is empty"));
         }
-        let body = create_body(&params).map_err(|e| tool_error("invalid_request", e))?;
-        let initial_turn = None;
-        // The delivery below runs once the pane or worker is up.
-        let wait_ready = prompt.is_some();
+        let initial_turn = prompt.clone().filter(|_| stored_with_create).map(|text| {
+            crate::server::session_spawn::InitialTurn {
+                origin_session: caller_session_id(&context),
+                ..crate::server::session_spawn::InitialTurn::new(
+                    text,
+                    crate::daemon::PromptOrigin::Mcp,
+                )
+            }
+        });
+        // A stored turn is delivered from the session once its worker starts.
+        let wait_ready = prompt.is_some() && !stored_with_create;
         // Names this create in failure logs and responses, as an HTTP request's id does.
         let reference = format!("mcp-{}", uuid::Uuid::new_v4());
         let response = create_session_with(
@@ -333,6 +354,7 @@ impl McpServer {
         let (prompt_sent, prompt_delivery, prompt_error, prompt_error_code) = match prompt {
             None => (false, PromptDelivery::None, None, None),
             Some(_) if !fresh => (false, PromptDelivery::Replayed, None, None),
+            Some(_) if stored_with_create => (true, PromptDelivery::PendingInitialTurn, None, None),
             // A session that opened Structured has no stored turn to deliver the prompt,
             // so it is submitted now that the session's view is known.
             Some(text) if structured => {

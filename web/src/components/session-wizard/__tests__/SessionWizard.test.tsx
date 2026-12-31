@@ -322,7 +322,7 @@ describe("SessionWizard runtime payload", () => {
   it("has no Structured vs Terminal choice in the form", async () => {
     renderWizard();
     await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("claude"));
-    fireEvent.click(screen.getByTestId("wizard-more-options"));
+    await waitFor(() => expect(screen.getByTestId("wizard-more-options").getAttribute("aria-expanded")).toBe("true"));
     expect(screen.queryByTestId("wizard-view-row")).toBeNull();
     expect(screen.queryByRole("radio", { name: "Structured view" })).toBeNull();
     expect(screen.queryByRole("radio", { name: "Terminal view" })).toBeNull();
@@ -2248,6 +2248,22 @@ describe("SessionWizard create failures", () => {
     expect(payload(1).sandbox).toBeFalsy();
     expect(payload(1).idempotency_key).toBeTruthy();
     expect(payload(1).idempotency_key).not.toBe(payload(0).idempotency_key);
+  });
+
+  it("Launch without Sandbox refuses rather than drop First message when the host adapter is missing", async () => {
+    vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude", { acp_create_ready: false })]);
+    createSession.mockResolvedValueOnce(
+      failure("sandbox_image_pull_failed", "starting_container", "Couldn't pull the Sandbox image ghcr.io/x/y:1."),
+    );
+    sandboxed();
+    const field = (await screen.findByLabelText("First message")) as HTMLTextAreaElement;
+    await waitFor(() => expect(field.disabled).toBe(false));
+    fireEvent.change(field, { target: { value: "fix it" } });
+    await launch();
+    await screen.findByTestId("create-failure");
+    fireEvent.click(screen.getByTestId("create-failure-launch_without_sandbox"));
+    await waitFor(() => expect(screen.getByTestId("session-wizard").textContent).toContain("leave out First message"));
+    expect(createSession).toHaveBeenCalledTimes(1);
   });
 
   it("Create without setup resends with skip_on_create under a new key, and only that once", async () => {

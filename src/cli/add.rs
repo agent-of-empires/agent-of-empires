@@ -274,6 +274,10 @@ const PROMPT_UNDELIVERABLE: &str =
 /// another profile, or the only install of a plugin, can still refuse the
 /// delivery it owns.
 fn terminal_prompt_is_deliverable(profile: &str, args: &AddArgs) -> bool {
+    // A session the Daemon resolves to a worker takes the prompt as its stored first turn.
+    if args.agent.is_some() {
+        return true;
+    }
     let Some(tool) = args
         .tool
         .as_deref()
@@ -288,10 +292,6 @@ fn terminal_prompt_is_deliverable(profile: &str, args: &AddArgs) -> bool {
         args.path.as_deref().unwrap_or(std::path::Path::new(".")),
     )
     .ok();
-    // A session the Daemon resolves to a worker takes the prompt as its stored first turn.
-    if args.agent.is_some() {
-        return true;
-    }
     if let Some(config) = config.as_ref() {
         let override_ = args.cmd_override.as_deref().unwrap_or("");
         let worker_only = override_.trim().is_empty()

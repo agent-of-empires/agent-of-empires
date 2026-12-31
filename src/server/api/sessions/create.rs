@@ -701,6 +701,11 @@ pub(crate) async fn default_view_for(
         if !crate::session::builder::structured::tool_acp_capable(agent, &config) {
             return false;
         }
+        // A defaulted view respects the operator's agent allowlist, so an agent excluded
+        // from ACP opens in terminal view instead of failing the later policy refusal.
+        if !crate::acp::agent_policy::AgentPolicy::load().allows(agent) {
+            return false;
+        }
         // A worker-only tool has no terminal program to launch, so its agent chooses the worker
         // runtime whatever the default view says. A caller that names no view reads `auto` as
         // terminal view.
@@ -933,6 +938,11 @@ pub(crate) fn validate_session_tool_identity(
                 .get(tool)
                 .is_some_and(|command| !command.trim().is_empty())
                 || crate::plugin::agent_integration::agent_command(tool, custom_agents).is_some()
+                || config
+                    .session
+                    .agent_acp_cmd
+                    .get(tool)
+                    .is_some_and(|cmd| crate::acp::AgentSpec::from_acp_cmd(tool, cmd).is_ok())
         }
         Err(e) => {
             tracing::warn!(

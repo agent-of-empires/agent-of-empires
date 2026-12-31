@@ -31,9 +31,13 @@ const PNG_1X1_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mN
 const IMAGE_CAPABLE = { promptCapabilities: { image: true } };
 
 function aoeAdd(env: NodeJS.ProcessEnv, projectDir: string, title: string) {
-  const res = spawnSync(resolveAoeBinary(), ["add", projectDir, "-t", title, "-c", "fake-agent", "--structured-view"], {
-    env,
-  });
+  const res = spawnSync(
+    resolveAoeBinary(),
+    ["add", projectDir, "-t", title, "-c", "fake-agent", "--agent", "fake-agent"],
+    {
+      env,
+    },
+  );
   if (res.status !== 0)
     throw new Error(`aoe add ${title} failed: status=${res.status} stderr=${res.stderr?.toString() ?? "<none>"}`);
 }

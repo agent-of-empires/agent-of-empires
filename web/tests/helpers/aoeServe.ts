@@ -184,7 +184,8 @@ export function seedSessionViaAoeAdd(opts: {
     if (opts.files) writeFiles(projectDir, opts.files);
     opts.prepare?.(projectDir, env);
     const args = ["add", projectDir, "-t", opts.title, "-c", opts.tool ?? "fake-agent"];
-    if (opts.structuredView) args.push("--structured-view");
+    // A create has no view flag; naming the Agent opens its structured view when one is configured.
+    if (opts.structuredView) args.push("--agent", opts.tool ?? "fake-agent");
     if (opts.agentScript) {
       const script = join(shimBin, `${opts.title}-agent`);
       writeFileSync(script, opts.agentScript, { mode: 0o755 });

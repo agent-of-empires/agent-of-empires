@@ -6616,12 +6616,22 @@ async fn a_defaulted_view_opens_terminal_without_an_adapter() {
 #[tokio::test]
 #[serial_test::serial]
 async fn an_omitted_view_opens_a_worker_for_a_worker_only_tool() {
+    use crate::server::test_support as support;
     let _home = crate::session::test_support::isolate_app_dir();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let app = crate::session::get_app_dir().unwrap();
+    crate::session::purge_owners::initialize(&app).unwrap();
+    crate::tmux::tool_retirement::initialize(&app).unwrap();
+    crate::session::config::update_app_state(|state| {
+        state.has_acknowledged_agent_hooks = true;
+    })
+    .expect("acknowledge the agent hook paths");
+    crate::session::Storage::new_unwatched("test").unwrap();
     crate::session::config::update_config(|config| {
         config
             .session
             .agent_acp_cmd
-            .insert("worker-only".into(), "worker-only-acp".into());
+            .insert("worker-only".into(), "claude-agent-acp".into());
     })
     .unwrap();
     let project = tempfile::tempdir().unwrap();
@@ -6630,6 +6640,36 @@ async fn an_omitted_view_opens_a_worker_for_a_worker_only_tool() {
     let overridden =
         create::default_view_for("default", project.path(), "worker-only", None, "/bin/true").await;
     assert_eq!(overridden, crate::session::View::Terminal);
+    assert!(validate_session_tool_identity(
+        "worker-only",
+        "default",
+        project.path()
+    ));
+
+    support::seed_instances_on_disk_for_test("test", Vec::new());
+    let (launcher, _) = support::counting_failing_launcher();
+    let state = support::build_test_app_state_with_launcher(Vec::new(), launcher);
+    support::refresh_canonical_metadata_for_test(&state).await;
+    let (status, created) = post_create(
+        &state,
+        serde_json::json!({
+            "path": "", "scratch": true, "tool": "worker-only",
+            "profile": "test", "title": "worker-only", "initial_prompt": "go", "cli": {},
+        }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap();
+    let row = state
+        .instances
+        .read()
+        .await
+        .iter()
+        .find(|row| row.id == id)
+        .cloned()
+        .unwrap();
+    assert_eq!(row.view, crate::session::View::Structured);
+    assert_eq!(row.pending_initial_turn.as_ref().unwrap().text, "go");
 }
 
 #[test]

@@ -1131,7 +1131,10 @@ pub fn plan_instance(
         &params.command_override,
         Some(params.yolo_mode),
     );
-    if instance.command.trim().is_empty() && crate::agents::get_agent(&params.tool).is_none() {
+    if instance.command.trim().is_empty()
+        && crate::agents::get_agent(&params.tool).is_none()
+        && !structured::tool_acp_capable(&params.tool, &config)
+    {
         bail!(
             "No launch command resolved for custom agent '{}'. Config may have changed since validation.",
             params.tool

@@ -40,7 +40,7 @@ export function profileDefaults(settings: Settings, preferredTool: string, curre
     modelTool,
     structuredViewOffered: structuredView !== "off",
     // A create that names no view resolves `auto` as terminal, so only an explicit
-    // `structured` (or the Agent list) opens the worker runtime.
+    // `structured` (or the Agent list, including a worker-only Agent) opens the worker runtime.
     profileStructuredDefault: structuredView === "structured",
     structuredViewAgents,
   };

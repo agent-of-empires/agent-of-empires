@@ -166,6 +166,16 @@ describe("acp.structured_view_agents", () => {
     const initial = reducer(reducer(makeState(), seeded()), set("useStructuredView", true));
     expect(reducer(initial, set("tool", "claude")).data.useStructuredView).toBe(true);
   });
+
+  it("opens a worker-only Agent structured until a command override", () => {
+    const listed = [{ name: "worker", kind: "custom", installed: true, worker_only: true } as AgentInfo];
+    const state = run(
+      makeState({ tool: "worker", profileStructuredDefault: false, structuredViewOffered: true }, "p"),
+      { type: "SET_AGENTS", agents: listed, agentsFor: "p", agentsProject: "" },
+    );
+    expect(state.data.useStructuredView).toBe(true);
+    expect(reducer(state, set("commandOverride", "worker-cli")).data.useStructuredView).toBe(false);
+  });
 });
 
 describe("leaving an import under structured_view off", () => {

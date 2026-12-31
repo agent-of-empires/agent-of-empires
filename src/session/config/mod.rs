@@ -474,8 +474,9 @@ pub struct AcpConfig {
     /// open in. `off` hides the structured option everywhere: creation and
     /// switching a terminal session into it. `terminal` and `structured` pick
     /// the default runtime; `auto` leaves it to the Agent (terminal unless it
-    /// can only run as a worker). Creation never asks for a view; the Client
-    /// picks its display surface separately. Opening structured sessions and
+    /// can only run as a worker). The web, CLI and MCP creates never ask for a
+    /// view; the TUI dialog keeps its Structured checkbox. Each Client picks
+    /// its display surface separately. Opening structured sessions and
     /// switching one back to a terminal are never gated. A structured session
     /// runs the ACP adapter, so it never registers with Claude's Remote Control
     /// app (#3517).

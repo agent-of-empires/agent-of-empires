@@ -104,6 +104,10 @@ pub struct AgentInfo {
     /// repository's while its trust isn't declined). The repository's `agent_detect_as` can
     /// make this true for an agent that isn't `acp_capable`.
     pub acp_create_ready: bool,
+    /// No terminal launch command is configured for this agent, so a create without a
+    /// command override resolves to the worker runtime whatever `acp.structured_view` says.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub worker_only: bool,
     /// True when `[acp] allowed_agents` permits this agent in the structured
     /// view. Deliberately separate from `acp_capable`, which states an intrinsic
     /// fact (an ACP adapter exists for this agent) that an operator policy does
@@ -193,6 +197,7 @@ fn unavailable_agent_infos<'a>(
                 acp_capable: false,
                 acp_installed: false,
                 acp_create_ready: false,
+                worker_only: false,
                 acp_allowed: false,
                 acp_command: None,
                 acp_args: Vec::new(),
@@ -238,6 +243,7 @@ fn remote_held_agent_infos<'a>(
         acp_capable: false,
         acp_installed: false,
         acp_create_ready: false,
+        worker_only: false,
         acp_allowed: false,
         acp_command: None,
         acp_args: Vec::new(),
@@ -337,6 +343,7 @@ fn build_custom_agent_infos(
                 // Set by `list_agents`, which holds the config the probe needs.
                 acp_installed: false,
                 acp_create_ready: false,
+                worker_only: false,
                 // Custom agents' command values are deliberately never
                 // serialized here; they can hold hostnames or secrets.
                 acp_command: None,
@@ -436,6 +443,7 @@ pub async fn list_agents(
                     acp_capable: acp_registry.get(a.name).is_some(),
                     acp_installed: false,
                     acp_create_ready: false,
+                    worker_only: false,
                     acp_allowed: policy.allows(a.name),
                     acp_command,
                     acp_args,
@@ -513,6 +521,7 @@ pub async fn list_agents(
                 acp_capable,
                 acp_installed: false,
                 acp_create_ready: false,
+                worker_only: false,
                 acp_allowed: policy.allows(integration.tool),
                 acp_command,
                 acp_args,
@@ -560,13 +569,19 @@ pub async fn list_agents(
                         adapter_install_command(spec, agent.acp_command.as_deref());
                 }
             }
+            let launch_config = create_config.as_ref().unwrap_or(&config);
             // Every row, since the repository may give a profile-terminal agent an ACP base.
             agent.acp_create_ready = adapter_installed(
                 &agent.name,
-                create_config.as_ref().unwrap_or(&config),
+                launch_config,
                 create_environment.as_deref().unwrap_or(&host_environment),
                 &hooks_apply,
             );
+            agent.worker_only = launch_config
+                .session
+                .launch_command_for(&agent.name)
+                .trim()
+                .is_empty();
         }
         // After the adapter checks, so a held agent stays unready for a structured create too.
         let held =

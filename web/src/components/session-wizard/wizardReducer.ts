@@ -228,7 +228,7 @@ export const PROFILE_FIELDS = [
   "agentEffort",
 ];
 
-function setField(data: WizardData, field: string, value: unknown): WizardData {
+function setField(data: WizardData, field: string, value: unknown, agents: AgentInfo[] = []): WizardData {
   const next = { ...data, [field]: value };
   if (field === "title" && !data.worktreeBranchDirty && !data.importAcpSessionId) {
     next.worktreeBranch = slugifyBranch(String(value));
@@ -258,7 +258,7 @@ function setField(data: WizardData, field: string, value: unknown): WizardData {
       data.profileToolDefault || data.baseTool || (data.tool === data.projectToolOverride ? "" : data.tool);
     if (!data.toolDirty && scratchTool !== data.tool) {
       Object.assign(next, { tool: scratchTool, agentModel: "", agentEffort: "" });
-      if (!next.structuredViewDirty) next.useStructuredView = defaultStructuredView(next, scratchTool);
+      if (!next.structuredViewDirty) next.useStructuredView = defaultStructuredView(next, scratchTool, agents);
     }
   }
   if (
@@ -299,8 +299,11 @@ function setField(data: WizardData, field: string, value: unknown): WizardData {
     next.toolDirty = true;
     // Each Agent can carry its own default view, so another Agent's view is not its own.
     if (!next.structuredViewDirty && !next.importAcpSessionId)
-      next.useStructuredView = defaultStructuredView(next, String(value));
+      next.useStructuredView = defaultStructuredView(next, String(value), agents);
   }
+  // A command override gives a worker-only Agent a terminal program again.
+  if (field === "commandOverride" && !next.structuredViewDirty)
+    next.useStructuredView = defaultStructuredView(next, next.tool, agents);
   if (field === "useWorktree") next.worktreeDirty = true;
   if (field === "useWorkspace") next.workspaceDirty = true;
   if (field === "sandboxEnabled") next.sandboxDirty = true;
@@ -316,12 +319,18 @@ function setField(data: WizardData, field: string, value: unknown): WizardData {
  *  profile default, and `off` offers no Structured view at all. Agent names are trimmed as
  *  the Daemon trims them, so a padded entry still names its Agent. */
 function defaultStructuredView(
-  data: Pick<WizardData, "structuredViewOffered" | "profileStructuredDefault" | "structuredViewAgents">,
+  data: Pick<
+    WizardData,
+    "structuredViewOffered" | "profileStructuredDefault" | "structuredViewAgents" | "commandOverride"
+  >,
   tool: string,
+  agents: AgentInfo[] = [],
 ): boolean {
+  const workerOnly =
+    !data.commandOverride.trim() && agents.some((agent) => agent.name === tool && agent.worker_only === true);
   return (
     data.structuredViewOffered &&
-    (data.structuredViewAgents.some((agent) => agent.trim() === tool) || data.profileStructuredDefault)
+    (workerOnly || data.structuredViewAgents.some((agent) => agent.trim() === tool) || data.profileStructuredDefault)
   );
 }
 
@@ -348,8 +357,8 @@ function untouchedProfileDefaults(
 }
 
 /** Replays field edits as direct ones, dirty flags included. */
-export function applyEdits(data: WizardData, edits: Array<[string, unknown]>): WizardData {
-  return edits.reduce((d, [field, value]) => setField(d, field, value), data);
+export function applyEdits(data: WizardData, edits: Array<[string, unknown]>, agents: AgentInfo[] = []): WizardData {
+  return edits.reduce((d, [field, value]) => setField(d, field, value, agents), data);
 }
 
 /** An import (structured on disk) outranks everything; `off` outranks a hand-set view. */
@@ -449,10 +458,26 @@ function withOfferedAgent(state: WizardState): WizardState {
   const own =
     offeredTool(listed, data.baseTool) ?? offeredTool(listed, data.rememberedTool) ?? launchableDefault(listed);
   const tool = projectToolOverride ?? (profileToolDefault || own);
-  if (offeredTool(listed, data.tool) || (!tool && !data.tool))
-    return projectToolOverride === data.projectToolOverride && profileToolDefault === data.profileToolDefault
-      ? state
-      : { ...state, data: { ...data, projectToolOverride, profileToolDefault } };
+  if (offeredTool(listed, data.tool) || (!tool && !data.tool)) {
+    const useStructuredView = data.structuredViewDirty
+      ? data.useStructuredView
+      : defaultStructuredView(data, data.tool, listed);
+    if (
+      projectToolOverride === data.projectToolOverride &&
+      profileToolDefault === data.profileToolDefault &&
+      useStructuredView === data.useStructuredView
+    )
+      return state;
+    return {
+      ...state,
+      data: {
+        ...data,
+        projectToolOverride,
+        profileToolDefault,
+        ...(useStructuredView !== data.useStructuredView && { useStructuredView }),
+      },
+    };
+  }
   // With every listed Agent missing its plugin, none can run, so the form holds none.
   if (!tool) return { ...state, data: { ...data, projectToolOverride, profileToolDefault, tool: "" } };
   return {
@@ -465,7 +490,7 @@ function withOfferedAgent(state: WizardState): WizardState {
       toolDirty: false,
       agentModel: "",
       agentEffort: "",
-      ...(!data.structuredViewDirty && { useStructuredView: defaultStructuredView(data, tool) }),
+      ...(!data.structuredViewDirty && { useStructuredView: defaultStructuredView(data, tool, listed) }),
     },
   };
 }
@@ -475,7 +500,10 @@ export function reducer(state: WizardState, action: Action): WizardState {
   if (next.data.sandboxRequired) {
     // An import can only run on the host. Its path goes too, so Launch cannot start a new session there instead.
     if (next.data.importAcpSessionId)
-      next = { ...next, data: setField(setField(next.data, "importAcpSessionId", ""), "path", "") };
+      next = {
+        ...next,
+        data: setField(setField(next.data, "importAcpSessionId", "", next.agents), "path", "", next.agents),
+      };
     if (!next.data.sandboxEnabled) next = { ...next, data: { ...next.data, sandboxEnabled: true } };
   }
   const { failure } = next;
@@ -489,9 +517,9 @@ function reduce(state: WizardState, action: Action): WizardState {
     case "SET_SANDBOX_REQUIRED":
       return { ...state, data: { ...state.data, sandboxRequired: action.required } };
     case "SET_FIELD":
-      return { ...state, data: setField(state.data, action.field, action.value), error: null };
+      return { ...state, data: setField(state.data, action.field, action.value, state.agents), error: null };
     case "KEEP_EDITS":
-      return { ...state, data: applyEdits(state.data, action.edits) };
+      return { ...state, data: applyEdits(state.data, action.edits, state.agents) };
     case "RESET_STRUCTURED_VIEW_DIRTY":
       return { ...state, data: { ...state.data, structuredViewDirty: false } };
     case "SET_SERVED_PROFILE":
@@ -541,7 +569,7 @@ function reduce(state: WizardState, action: Action): WizardState {
           // and its own default view is not the departing one's.
           ...(tool !== data.tool && { agentModel: "", agentEffort: "" }),
           ...(tool !== data.tool &&
-            !data.structuredViewDirty && { useStructuredView: defaultStructuredView(data, tool) }),
+            !data.structuredViewDirty && { useStructuredView: defaultStructuredView(data, tool, listed ?? []) }),
         },
       };
     }
@@ -609,8 +637,18 @@ function reduce(state: WizardState, action: Action): WizardState {
       const fallbackTool = action.tool || baseTool || (listed && launchableDefault(listed)) || "";
       const resolvedTool = keepTool ? state.data.tool : (state.data.projectToolOverride ?? fallbackTool);
       // The view follows the Agent the branch keeps, not whichever one the settings seeded.
+      const listedAgents = listFor(state, profileKey(state)) ?? [];
       const defaultViewFor = (tool: string) =>
-        defaultStructuredView({ structuredViewOffered, profileStructuredDefault, structuredViewAgents }, tool);
+        defaultStructuredView(
+          {
+            structuredViewOffered,
+            profileStructuredDefault,
+            structuredViewAgents,
+            commandOverride: state.data.commandOverride,
+          },
+          tool,
+          listedAgents,
+        );
       const useStructuredView = seededStructuredView(
         state.data,
         { useStructuredView: defaultViewFor(resolvedTool) },

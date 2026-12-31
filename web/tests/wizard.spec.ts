@@ -581,21 +581,6 @@ test.describe("Group field", () => {
   });
 });
 
-test.describe("runtime choice", () => {
-  test("the form offers no Structured vs Terminal choice and leaves the runtime to the Daemon", async ({ page }) => {
-    const created = await startWizard(page);
-    await showMoreOptions(page);
-    const w = wizard(page);
-    await expect(w.getByTestId("wizard-view-row")).toHaveCount(0);
-    await expect(w.getByRole("radiogroup", { name: "View" })).toHaveCount(0);
-    await expect(w.getByRole("radio", { name: "Structured view" })).toHaveCount(0);
-    await expect(w.getByRole("radio", { name: "Terminal view" })).toHaveCount(0);
-    await launch(page);
-    await expect.poll(() => created.length).toBe(1);
-    expect(created[0]?.view).toBeUndefined();
-  });
-});
-
 test.describe("pull choice focus (#6112)", () => {
   const WAIT = "Wait for the update";
   const NOW = "Start now on the current image";

@@ -1557,6 +1557,21 @@ export function SessionWizard({
         return;
       }
       case "launch_without_sandbox": {
+        const agent = agents.find((a) => a.name === state.data.tool);
+        const withoutSandbox = { ...state.data, sandboxEnabled: false };
+        if (
+          state.data.useStructuredView &&
+          state.data.initialPrompt.trim() !== "" &&
+          structuredAvailable(agent, state.data) &&
+          !structuredAvailable(agent, withoutSandbox)
+        ) {
+          dispatch({
+            type: "SUBMIT_ERROR",
+            error:
+              "Turning Sandbox off would start this Session in Terminal instead of Structured view and leave out First message. Keep Sandbox on and clear First message, or install Structured view's adapter, then try again.",
+          });
+          return;
+        }
         handleChange("sandboxEnabled", false);
         // A relaunch, not a retry: handleSubmit sends it under a new key.
         await handleSubmit({ sandboxEnabled: false });
