@@ -1014,7 +1014,9 @@ last_seen_version = "{}"
     }
 
     fn spawn_sized(&mut self, args: &[&str], cols: u16, rows: u16) {
-        self.input_barrier = args.first() != Some(&"add");
+        // Only debug builds acknowledge input, and a packaged binary is not one.
+        self.input_barrier =
+            args.first() != Some(&"add") && std::env::var_os("AOE_TEST_BINARY").is_none();
         let cols = cols.to_string();
         let rows = rows.to_string();
         let cmd_str = self.build_tmux_command(args, &cols, &rows);

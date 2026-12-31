@@ -124,11 +124,21 @@ fn test_cli_add_sandbox_on_create_hooks_run_in_container() {
         stdout,
         stderr
     );
-    cleanup.ids.push(crate::harness::parse_session_id(&stdout));
+    let id = crate::harness::parse_session_id(&stdout);
+    cleanup.ids.push(id.clone());
+    let ran_inside = Command::new("docker")
+        .args([
+            "exec",
+            &format!("aoe-sandbox-{}", &id[..8]),
+            "test",
+            "-f",
+            &marker,
+        ])
+        .status()
+        .expect("docker exec");
     assert!(
-        stdout.contains("on_create hooks completed"),
-        "expected 'on_create hooks completed' in stdout.\nstdout: {}",
-        stdout
+        ran_inside.success(),
+        "on_create hook did not run in the container"
     );
     // Regression guard: the marker must NOT exist on the host. Before the fix,
     // the CLI ran hooks via HookTarget::Local so the file would have appeared
@@ -414,7 +424,8 @@ async fn native_purge_never_starts_the_managed_container() {
             .env_remove("DOCKER_CONTEXT")
             .env_remove("DOCKER_TLS")
             .env_remove("DOCKER_TLS_VERIFY");
-        agent_of_empires::process::run_with_timeout(&mut command, Duration::from_secs(30))
+        // Sibling tests build images on the same daemon, which slows `create`.
+        agent_of_empires::process::run_with_timeout(&mut command, Duration::from_secs(120))
     }
     assert!(
         docker(&["image", "inspect", &image])
@@ -425,6 +436,7 @@ async fn native_purge_never_starts_the_managed_container() {
         "the selected Docker endpoint cannot inspect the sandbox image"
     );
     let mut h = TuiTestHarness::new_in_tmp("native_purge_entrypoint");
+    h.install_path_command("codex");
     for (key, value) in [
         ("DOCKER_HOST", HOST),
         ("DOCKER_CONTEXT", ""),
