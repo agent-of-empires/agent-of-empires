@@ -97,7 +97,7 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # Rebuilding an older version, or a prerelease, must not move a tag users follow.
+      # Rebuilding an older release, or a prerelease, must not move a tag users follow.
       - name: Choose the floating tags
         id: floating
         env:
@@ -107,15 +107,18 @@ jobs:
           set -euo pipefail
           latest=false minor=false raw=true
           # The semver rules publish a v-prefixed version without the v.
-          [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || raw=false
-          if [[ "$TAG" =~ ^v?([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
-            series="^${BASH_REMATCH[1]}\.${BASH_REMATCH[2]}\."
-            # Git tags, unlike releases, stay visible while a newer release is a draft.
-            tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" \
-              --jq '.[].ref | ltrimstr("refs/tags/")')"
-            versions="$(printf '%s\n' "$tags" "$TAG" | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V)"
+          number='(0|[1-9][0-9]*)'
+          identifier="($number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          version="^v$number\.$number\.$number(-$identifier(\.$identifier)*)?$"
+          [[ ! "$TAG" =~ $version ]] || raw=false
+          stable="^v?($number\.$number)\.$number$"
+          if [[ "$TAG" =~ $stable ]]; then
+            series="${BASH_REMATCH[1]}."
+            published="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')"
+            versions="$(printf '%s\n' "$published" "$TAG" | grep -E "$stable" | sed 's/^v//' | sort -V)"
             [ "$(tail -1 <<< "$versions")" != "${TAG#v}" ] || latest=true
-            [ "$(grep "$series" <<< "$versions" | tail -1)" != "${TAG#v}" ] || minor=true
+            [ "$(awk -v prefix="$series" 'index($0, prefix) == 1' <<< "$versions" | tail -1)" != "${TAG#v}" ] || minor=true
           fi
           printf 'latest=%s\nminor=%s\nraw=%s\n' "$latest" "$minor" "$raw" >> "$GITHUB_OUTPUT"
       - name: Extract metadata

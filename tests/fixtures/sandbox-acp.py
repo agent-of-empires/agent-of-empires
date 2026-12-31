@@ -41,11 +41,11 @@ for line in sys.stdin:
             "authMethods": [],
         }
     elif method in ("session/new", "session/load"):
-        cwd = pathlib.Path(params["cwd"])
-        loaded = method == "session/load"
-        if loaded and params["sessionId"] != CONVERSATION:
+        if method == "session/load" and params.get("sessionId") != CONVERSATION:
             send({"id": message["id"], "error": {"code": -32602, "message": "unknown session"}})
             continue
+        cwd = pathlib.Path(params["cwd"])
+        loaded = method == "session/load"
         result = {} if loaded else {"sessionId": CONVERSATION}
     elif method == "session/prompt":
         session = {"sessionId": params["sessionId"]}
