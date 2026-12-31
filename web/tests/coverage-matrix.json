@@ -1205,6 +1205,20 @@
       ]
     },
     {
+      "id": "settings.phone-app-row",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": [
+        "src/components/__tests__/SettingsView.navigation.test.tsx",
+        "src/components/__tests__/ServerSwitcher.test.tsx"
+      ],
+      "components": [
+        "web/src/components/settings/ThisApp.tsx",
+        "web/src/components/SettingsView.tsx",
+        "web/src/lib/phoneApp.ts"
+      ]
+    },
+    {
       "id": "settings.field-deep-link",
       "kind": "vitest",
       "risk": "medium",
