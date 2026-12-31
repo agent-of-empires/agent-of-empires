@@ -1181,6 +1181,28 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn rotation_writer_follows_another_writers_rotation_on_the_next_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("worker.log");
+        let rotated = path_with_suffix(&path, ".1");
+        let policy = RotationPolicy {
+            kind: RotationKind::Size,
+            max_size_bytes: 1 << 30,
+            keep_count: 2,
+        };
+        let mut writer = SizeRotatingWriter::new(path.clone(), policy).unwrap();
+        writer.write_all(b"before\n").unwrap();
+        std::fs::rename(&path, &rotated).unwrap();
+        writer.write_all(b"after\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap_or_default(),
+            "after\n"
+        );
+        assert_eq!(std::fs::read_to_string(&rotated).unwrap(), "before\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn log_file_is_owner_only_whether_fresh_or_pre_existing() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();

@@ -302,13 +302,12 @@ pub async fn run(args: AcpRunnerArgs) -> Result<()> {
         let label = args.session_id.clone();
         let per_session_log = worker_registry::log_path_for(&args.session_id).ok();
         tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                debug!(target: "acp.runner.agent.stderr", session = %label, "{line}");
-                if let Some(path) = per_session_log.as_ref() {
-                    append_log_line(path, &format!("agent.stderr: {line}"));
-                }
-            }
+            drain_stderr(
+                BufReader::new(stderr),
+                &label,
+                per_session_log.map(AppendLog),
+            )
+            .await;
         });
     }
 
@@ -803,6 +802,38 @@ fn init_runner_logging(session_id: &str) -> Result<()> {
     Ok(())
 }
 
+async fn drain_stderr(
+    reader: impl tokio::io::AsyncBufRead + Unpin,
+    session: &str,
+    mut log: Option<impl std::io::Write>,
+) {
+    let mut lines = reader.lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        debug!(target: "acp.runner.agent.stderr", session = %session, "{line}");
+        if let Some(log) = log.as_mut() {
+            let ts = crate::time::Timestamp::now()
+                .to_rfc3339_opts(crate::time::SecondsFormat::Millis, true);
+            let _ = writeln!(log, "[{ts}] agent.stderr: {line}");
+        }
+    }
+}
+
+struct AppendLog(PathBuf);
+
+impl std::io::Write for AppendLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.0)?
+            .write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn append_log_line(path: &Path, line: &str) {
     use std::io::Write;
     let Ok(mut f) = std::fs::OpenOptions::new()
@@ -844,6 +875,67 @@ mod tests {
         assert!(should_delete_record(&Ok(()), false));
         assert!(!should_delete_record(&failed, false));
         assert!(!should_delete_record(&Ok(()), true));
+    }
+
+    #[derive(Default)]
+    struct RecordingLog {
+        writes: Vec<Vec<u8>>,
+        broken: bool,
+    }
+
+    impl std::io::Write for RecordingLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.broken {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            self.writes.push(buf.to_vec());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn stderr_drain_logs_bounded_whole_lines_and_always_reaches_eof() {
+        let long = "x".repeat(200 * 1024);
+        let bad = b"bad \xff byte\ngood line\n".to_vec();
+        let cases: [(&str, Vec<u8>, bool, Vec<&str>); 3] = [
+            ("long line", long.clone().into(), false, vec![&long]),
+            (
+                "invalid utf-8",
+                bad,
+                false,
+                vec!["bad \u{FFFD} byte", "good line"],
+            ),
+            ("failing writer", b"one\ntwo\n".to_vec(), true, vec![]),
+        ];
+        for (name, input, broken, expected) in cases {
+            let mut reader = input.as_slice();
+            let mut log = RecordingLog {
+                broken,
+                ..Default::default()
+            };
+            drain_stderr(&mut reader, "session", Some(&mut log)).await;
+            assert!(reader.is_empty(), "{name}: {} bytes unread", reader.len());
+            let mut logged = Vec::new();
+            for write in &log.writes {
+                let len = write.len();
+                assert!(len <= 64 * 1024 + 128, "{name}: write of {len} bytes");
+                assert!(
+                    write.ends_with(b"\n"),
+                    "{name}: write of {len} bytes is not a line"
+                );
+                let line = std::str::from_utf8(write).unwrap().trim_end_matches('\n');
+                let (_, payload) = line.split_once("] agent.stderr: ").unwrap();
+                logged.push(payload.to_string());
+            }
+            if name == "long line" {
+                logged = vec![logged.concat()];
+            }
+            assert_eq!(logged, expected, "{name}");
+        }
     }
 
     #[tokio::test]
