@@ -809,16 +809,11 @@ async fn drain_stderr(
     mut log: Option<impl std::io::Write>,
 ) {
     let mut buf = Vec::new();
-    let mut split = false;
     loop {
         buf.clear();
         let mut piece = (&mut reader).take(STDERR_PIECE_BYTES);
         if matches!(piece.read_until(b'\n', &mut buf).await, Ok(0) | Err(_)) {
             break;
-        }
-        let ends_split_line = std::mem::replace(&mut split, !buf.ends_with(b"\n"));
-        if ends_split_line && matches!(buf.as_slice(), b"\n" | b"\r\n") {
-            continue;
         }
         let line = match buf.strip_suffix(b"\n") {
             Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
@@ -845,18 +840,11 @@ mod tests {
         assert!(!should_delete_record(&Ok(()), true));
     }
 
-    #[derive(Default)]
-    struct RecordingLog {
-        writes: Vec<Vec<u8>>,
-        broken: bool,
-    }
+    struct RecordingLog(Vec<String>);
 
     impl std::io::Write for RecordingLog {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if self.broken {
-                return Err(std::io::ErrorKind::StorageFull.into());
-            }
-            self.writes.push(buf.to_vec());
+            self.0.push(String::from_utf8(buf.to_vec()).unwrap());
             Ok(buf.len())
         }
 
@@ -867,43 +855,25 @@ mod tests {
 
     #[tokio::test]
     async fn stderr_drain_logs_bounded_whole_lines_and_always_reaches_eof() {
-        let long = "x".repeat(200 * 1024);
-        let bad = b"bad \xff byte\ngood line\n".to_vec();
-        let cases: [(&str, Vec<u8>, bool, Vec<&str>); 3] = [
-            ("long line", long.clone().into(), false, vec![&long]),
-            (
-                "invalid utf-8",
-                bad,
-                false,
-                vec!["bad \u{FFFD} byte", "good line"],
-            ),
-            ("failing writer", b"one\ntwo\n".to_vec(), true, vec![]),
-        ];
-        for (name, input, broken, expected) in cases {
-            let mut reader = input.as_slice();
-            let mut log = RecordingLog {
-                broken,
-                ..Default::default()
-            };
-            drain_stderr(&mut reader, "session", Some(&mut log)).await;
-            assert!(reader.is_empty(), "{name}: {} bytes unread", reader.len());
-            let mut logged = Vec::new();
-            for write in &log.writes {
-                let len = write.len();
-                assert!(len <= 64 * 1024 + 128, "{name}: write of {len} bytes");
-                assert!(
-                    write.ends_with(b"\n"),
-                    "{name}: write of {len} bytes is not a line"
-                );
-                let line = std::str::from_utf8(write).unwrap().trim_end_matches('\n');
-                let (_, payload) = line.split_once("] agent.stderr: ").unwrap();
-                logged.push(payload.to_string());
-            }
-            if name == "long line" {
-                logged = vec![logged.concat()];
-            }
-            assert_eq!(logged, expected, "{name}");
-        }
+        let piece = "x".repeat(64 * 1024);
+        let input = [piece.as_bytes(), b"tail\nbad \xff byte\r\ngood\nlast"].concat();
+        let mut reader = input.as_slice();
+        let mut log = RecordingLog(Vec::new());
+        drain_stderr(&mut reader, "session", Some(&mut log)).await;
+        let logged: Vec<_> = log
+            .0
+            .iter()
+            .map(|write| write.split_once("] agent.stderr: ").unwrap().1)
+            .collect();
+        let first = format!("{piece}\n");
+        assert_eq!(
+            logged,
+            [&first, "tail\n", "bad \u{FFFD} byte\n", "good\n", "last\n"]
+        );
+
+        let mut reader = input.as_slice();
+        drain_stderr(&mut reader, "session", Some(&mut [0u8; 0][..])).await;
+        assert!(reader.is_empty(), "a failed write stopped the drain");
     }
 
     #[tokio::test]

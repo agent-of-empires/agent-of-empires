@@ -66,7 +66,6 @@ impl SessionTeeLayer {
             entry.last_used = now;
             return Some(entry.writer.clone());
         }
-        let writer = crate::process::worker_registry::open_log(session).ok()?;
         // At capacity: evict the oldest entry whose writer is idle
         // (`strong_count == 1`, only the cache holds it).
         if cache.map.len() >= MAX_OPEN_SESSION_LOGS {
@@ -78,6 +77,7 @@ impl SessionTeeLayer {
                 .map(|(k, _)| k.clone())?;
             cache.map.remove(&evict);
         }
+        let writer = crate::process::worker_registry::open_log(session).ok()?;
         let writer = Arc::new(Mutex::new(writer));
         cache.map.insert(
             session.to_string(),

@@ -1470,14 +1470,15 @@ fn logs(session: Option<String>, follow: bool) -> Result<()> {
         return Ok(());
     }
     if follow {
-        std::process::Command::new("tail")
+        use std::os::unix::process::CommandExt as _;
+        let error = std::process::Command::new("tail")
             .args(["-n", "0", "-F"])
             .arg(&log_path)
-            .status()?;
-    } else {
-        let content = std::fs::read_to_string(&log_path)?;
-        print!("{content}");
+            .exec();
+        return Err(error).context("could not run `tail` to follow the log");
     }
+    let content = std::fs::read_to_string(&log_path)?;
+    print!("{content}");
     Ok(())
 }
 
