@@ -298,7 +298,7 @@ pub async fn connect(
         sign_in,
         model: request
             .model
-            .unwrap_or_else(|| "gpt-4o-realtime-preview".to_string()),
+            .unwrap_or_else(|| "gpt-realtime-2.1".to_string()),
         voice: request.voice.unwrap_or_else(|| "alloy".to_string()),
         backend: request.backend.unwrap_or_default(),
     };

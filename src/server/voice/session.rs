@@ -138,6 +138,14 @@ impl VoiceRegistry {
     pub fn get(&self, profile: &str) -> Option<Arc<VoiceSession>> {
         self.sessions.lock().get(profile).cloned()
     }
+
+    /// Move the active session to the profile's new name after a rename.
+    pub fn rename_profile(&self, old_name: &str, new_name: &str) {
+        let mut sessions = self.sessions.lock();
+        if let Some(session) = sessions.remove(old_name) {
+            sessions.insert(new_name.to_string(), session);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -148,7 +156,7 @@ mod tests {
     fn connection() -> Connection {
         Connection {
             provider: super::super::providers::Provider::GptLive,
-            model: "gpt-4o-realtime-preview".to_string(),
+            model: "gpt-realtime-2.1".to_string(),
             voice: "alloy".to_string(),
             backend: BackendConfig::default(),
             sign_in: SignIn::Key {
@@ -214,6 +222,17 @@ mod tests {
         registry
             .start("p", connection(), true, false, false)
             .unwrap();
+    }
+
+    #[test]
+    fn rename_preserves_the_active_session() {
+        let registry = VoiceRegistry::new();
+        let first = registry
+            .start("p", connection(), true, false, false)
+            .unwrap();
+        registry.rename_profile("p", "q");
+        assert!(registry.get("p").is_none());
+        assert_eq!(registry.get("q").unwrap().id, first.id);
     }
 
     #[test]
