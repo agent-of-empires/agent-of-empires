@@ -742,10 +742,9 @@ pub(super) fn replace_committed_profiles<const N: usize>(
     Ok(())
 }
 
-/// A refused preparation can release the launch reservation before its rollback
-/// runs. Preserve the *incoming* status if a canonical merge would copy that
-/// preparation's Starting across an identity change. Never infer ownership
-/// from the id alone, or undo an admitted launch or another operation's status.
+/// Preserve the incoming status if a canonical merge would carry a Retry's
+/// Starting across an identity change. Admission alone does not prove that a
+/// worker is installed: the durable launch check can still reject the old row.
 fn displaced_preparations<'a>(
     state: &AppState,
     current: &[Instance],
@@ -760,13 +759,13 @@ fn displaced_preparations<'a>(
     }
     let pending: std::collections::HashMap<_, _> = current
         .iter()
-        .filter(|prior| {
-            prior.status == Status::Starting
-                && owners.get(&prior.id).is_some_and(|owner| {
-                    owner.epoch.is_none() && !owner.rolled_back && owner.matches_resumed_row(prior)
-                })
+        .filter_map(|prior| {
+            let owner = owners.get(&prior.id)?;
+            (prior.status == Status::Starting
+                && !owner.rolled_back
+                && owner.matches_resumed_row(prior))
+            .then_some((prior.id.as_str(), (prior, owner.epoch)))
         })
-        .map(|row| (row.id.as_str(), row))
         .collect();
     drop(owners);
     if pending.is_empty() {
@@ -774,10 +773,12 @@ fn displaced_preparations<'a>(
     }
     incoming
         .filter_map(|(profile, row)| {
-            let prior = pending.get(row.id.as_str())?;
+            let &(prior, epoch) = pending.get(row.id.as_str())?;
             (row.is_structured()
                 && !matches!(row.status, Status::Starting | Status::Creating)
-                && (prior.source_profile != profile
+                // A profile move alone can retain a running worker. A new row or
+                // lifecycle generation cannot inherit the old launch's Starting.
+                && ((epoch.is_none() && prior.source_profile != profile)
                     || prior.created_at != row.created_at
                     || prior.lifecycle_generation != row.lifecycle_generation))
                 .then(|| row.clone())
@@ -1853,8 +1854,10 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn moving_a_preparing_retry_preserves_the_destination_status() {
         use crate::server::acp_events::{RetryOrigin, RetryStartingGuard};
+        let _home = crate::session::test_support::isolate_app_dir();
         for destination in [Status::Idle, Status::Starting, Status::Stopped] {
             let mut row = Instance::new("moving", "/tmp/moving");
             row.source_profile = "source".into();
@@ -1905,6 +1908,42 @@ mod tests {
             }
             assert!(changes.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn disk_reload_preserves_only_the_current_rows_admitted_retry() {
+        use crate::server::acp_events::{RetryOrigin, RetryStartingGuard};
+        use crate::server::test_support::{build_test_app_state, reload_disk_only_for_test};
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("admitted", "/tmp/admitted");
+        row.source_profile = "test".into();
+        row.runtime = crate::session::View::Structured;
+        row.status = Status::Idle;
+        let id = row.id.clone();
+        let state = build_test_app_state(vec![row.clone()]);
+        let mut guard = RetryStartingGuard::prepare(&state, &id, RetryOrigin::ResumedStop)
+            .await
+            .expect("resume owns Starting");
+        guard.admit(42).await;
+        let mut changes = state.status_tx.subscribe();
+
+        reload_disk_only_for_test(&state, vec![row.clone()], Vec::new()).await;
+        assert_eq!(state.instances.read().await[0].status, Status::Starting);
+        assert_eq!(state.retry_starting.lock().unwrap()[&id].epoch, Some(42));
+        assert!(changes.try_recv().is_err());
+
+        row.lifecycle_generation += 1;
+        reload_disk_only_for_test(&state, vec![row], Vec::new()).await;
+        assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
+        let change = changes.try_recv().expect("obsolete Starting retired");
+        assert_eq!((change.old, change.new), (Status::Starting, Status::Idle));
+        assert!(change.restores_prior);
+        drop(guard);
+        state.runtime.work.drain().await;
+        assert_eq!(state.instances.read().await[0].status, Status::Idle);
+        assert!(changes.try_recv().is_err());
     }
 
     #[test]
