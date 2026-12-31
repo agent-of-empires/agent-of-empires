@@ -150,9 +150,12 @@ export function useFileTree(sessionId: string) {
     [openNow, load, saveExpanded],
   );
 
-  const updates = useRef<TreeUpdates>({ load, relocate, refresh });
+  // A change reloads only the folders a tree listed: a typed path through a link to a folder would list that
+  // folder under the link's name, which no draft is keyed by.
+  const reload = (path: string) => (path === "" || folders.has(path)) && load(path);
+  const updates = useRef<TreeUpdates>({ load: reload, relocate, refresh });
   useEffect(() => {
-    updates.current = { load, relocate, refresh };
+    updates.current = { load: reload, relocate, refresh };
   });
   useEffect(() => {
     const trees = mountedTrees.get(sessionId) ?? new Set();
