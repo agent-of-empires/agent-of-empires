@@ -1619,8 +1619,8 @@ Read-only and CityHall Daemons refuse with `403`.
 ## POST /api/acp/prune/plan and /api/acp/prune/apply
 
 Deletes old structured view history on request, behind `aoe acp prune`. Both take
-`{"before_ms"}`, a time that is not in the future, require `aoe-runtime-epoch`,
-and are only for the Daemon's owner on its local Unix socket. CityHall Daemons
+`{"before_ms"}`, a required integer: milliseconds since the Unix epoch, not in the
+future. Both require `aoe-runtime-epoch` and are only for the Daemon's owner on its local Unix socket. CityHall Daemons
 refuse both. A read-only Daemon answers `plan` and refuses `apply`.
 
 `plan` returns `{events, sessions, store_bytes, unused_bytes}`. `events` is

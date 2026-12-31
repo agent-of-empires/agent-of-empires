@@ -347,7 +347,9 @@ at a time, got there first.
 
 `aoe acp prune` deletes old events only on request, then shrinks the file. Each
 session keeps its last 1,000 events, its last two turns, which the control fold
-needs, and the pinned rows. A session AoE never ran a turn in keeps everything. A
+needs, and the pinned rows, except those of finished approvals, questions and
+background work and all but the newest `TurnStarted`. A session AoE never ran a
+turn in keeps everything. A
 session that loses events also loses its rungs and grouping state, so neither
 summarises deleted rows.
 
