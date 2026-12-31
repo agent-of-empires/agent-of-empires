@@ -396,7 +396,11 @@ export function useTranscriptScroll({
         resample();
         return;
       }
-      const delta = toolAnchorDelta(vp, toolAnchorsRef.current);
+      // The viewport has no browser scroll anchoring, so content that grows above the reader, as a loaded image does, moves them.
+      const place = placeRef.current;
+      const delta = folding
+        ? toolAnchorDelta(vp, toolAnchorsRef.current)
+        : ((place && readingPlaceDelta(vp, place)) ?? 0);
       const beforeCorrection = vp.scrollTop;
       vp.scrollTop = beforeCorrection + delta;
       lastScrollTopRef.current = vp.scrollTop;

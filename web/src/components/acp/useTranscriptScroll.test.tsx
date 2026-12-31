@@ -166,6 +166,22 @@ describe("useTranscriptScroll fold corrections", () => {
   });
 });
 
+it("holds the reader's place when an image loads above it", () => {
+  const metrics: Metrics = { clientHeight: 100, scrollHeight: 1200, scrollTop: 1100, cardPageTop: 590 };
+  const harness = <Harness metrics={metrics} sessionId="image-above" folded={false} closed={false} streamed={false} />;
+  const view = render(harness);
+  const viewport = view.getByTestId("viewport") as HTMLDivElement;
+  act(() => {
+    viewport.scrollTop = 600;
+    viewport.dispatchEvent(new Event("scroll"));
+  });
+
+  metrics.scrollHeight += 73;
+  metrics.cardPageTop += 73;
+  act(() => contentObserver(view.getByTestId("content")).fire());
+  expect(viewport.scrollTop).toBe(673);
+});
+
 it("keeps the reader's place while an open file or a maximized dock hides the viewport", () => {
   const reading = { clientHeight: 100, scrollHeight: 1200, scrollTop: 240, cardPageTop: 1150 };
   const metrics: Metrics = { ...reading, scrollTop: 1100 };
