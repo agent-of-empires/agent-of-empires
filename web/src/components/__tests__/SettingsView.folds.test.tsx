@@ -52,6 +52,7 @@ const MOCK_SCHEMA = ROWS.map(([section, field, label, widget, advanced, elevated
 }));
 
 vi.mock("../../lib/api", () => ({
+  fetchSpeech: vi.fn(() => Promise.resolve(null)),
   fetchDockerStatus: vi.fn(() => Promise.resolve({ available: false, runtime: null, runtime_name: null })),
   fetchDevices: vi.fn(() => Promise.resolve(null)),
   fetchThemes: vi.fn(() => Promise.resolve([])),

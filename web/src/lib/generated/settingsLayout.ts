@@ -153,6 +153,21 @@ export const SETTINGS_GROUPS = [
         ]
       },
       {
+        "id": "voice",
+        "label": "Voice",
+        "blurb": "Realtime voice sessions. Calls are not available yet.",
+        "intro": "Turn on realtime voice sessions. Calls are not available yet.",
+        "keywords": [
+          "voice",
+          "realtime",
+          "talk",
+          "microphone"
+        ],
+        "sections": [
+          "voice"
+        ]
+      },
+      {
         "id": "suggestions",
         "label": "Suggestions",
         "blurb": "Sessions your suggestion plugins propose.",
@@ -233,13 +248,15 @@ export const SETTINGS_GROUPS = [
       {
         "id": "idle-and-sleep",
         "label": "Idle & sleep",
-        "blurb": "When idle Sessions stop, keeping the computer awake, and keeping Sessions running on Linux.",
-        "intro": "When Idle Sessions stop, and whether the computer stays awake while they work.",
+        "blurb": "When idle Sessions stop, what happens to unused ones, keeping the computer awake, and keeping Sessions running on Linux.",
+        "intro": "When Idle Sessions stop, what happens to unused ones, and whether the computer stays awake while they work.",
         "keywords": [
           "idle",
           "sleep",
           "awake",
-          "auto-stop"
+          "auto-stop",
+          "unused",
+          "archive"
         ],
         "replaces": [
           "systemd"

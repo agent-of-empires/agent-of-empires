@@ -31,6 +31,15 @@ test.describe("Sidebar", () => {
     await expect(sidebar).toBeHidden();
     await expect(outside).toBeFocused();
 
+    // Opening the sidebar takes the header's search away, so its focus goes to the toggle too.
+    await page.getByRole("button", { name: "Open command palette" }).press("Enter");
+    await page.getByRole("dialog").getByRole("combobox").fill("toggle sidebar");
+    await page.keyboard.press("Enter");
+    await expect(sidebar).toBeVisible();
+    await expect(page.getByRole("button", { name: "Toggle sidebar" })).toBeFocused();
+    await pressShortcut(page, "ControlOrMeta+b");
+    await expect(sidebar).toBeHidden();
+
     await page.setViewportSize({ width: 375, height: 812 });
     const phoneToggle = page.getByRole("button", { name: "Show sessions" });
     await phoneToggle.click();
@@ -145,5 +154,38 @@ test.describe("Phone session stack", () => {
     await expect(page).toHaveURL(/\/$/);
     await expect(drawer).toBeHidden();
     await expect(page.getByRole("button", { name: NEW_SESSION_PANE_NAME })).toBeVisible();
+  });
+
+  test("a phone turned upright starts with its drawer closed and gets its sidebar back sideways", async ({ page }) => {
+    const sideways = { width: 844, height: 390 };
+    const upright = { width: 390, height: 844 };
+    await page.setViewportSize(sideways);
+    await page.goto("/");
+    const drawer = page.getByRole("navigation", { name: "Sessions sidebar" });
+    const menu = page.getByTestId("topbar-menu");
+    await expect(drawer).toBeVisible();
+    await page.getByTestId("sidebar-session-row").first().focus();
+
+    await page.setViewportSize(upright);
+    await expect(drawer).toBeHidden();
+    await expect(page.locator("[aria-label='Sessions sidebar'] :focus")).toHaveCount(0);
+    // A real click: it fails while the drawer's scrim lies over the page.
+    await menu.click();
+    await expect(drawer).toBeVisible();
+    // The keyboard and a narrow resize leave a drawer the person opened alone.
+    await page.setViewportSize({ width: 390, height: 500 });
+    await page.setViewportSize({ width: 430, height: 844 });
+    await expect(drawer).toBeVisible();
+    await page.getByTestId("sidebar-drawer-scrim").click({ position: { x: 30, y: 400 } });
+    await expect(drawer).toBeHidden();
+
+    await page.setViewportSize(sideways);
+    await expect(drawer).toBeVisible();
+    await page.getByRole("button", { name: "Toggle sidebar" }).click();
+    await page.setViewportSize(upright);
+    await expect(menu).toBeVisible();
+    await page.setViewportSize(sideways);
+    await expect(menu).toBeHidden();
+    await expect(drawer).toBeHidden();
   });
 });

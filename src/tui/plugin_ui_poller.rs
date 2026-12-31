@@ -13,6 +13,9 @@ const INVOKE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 struct PluginUiUpdate {
     status: PluginUiFetch,
+    /// The browser origin to resolve relative plugin links against. Only a
+    /// successful snapshot replaces it; a failed fetch keeps the last origin.
+    dashboard_url: Option<String>,
 }
 
 #[derive(Default)]
@@ -48,22 +51,32 @@ impl PluginUiUpdate {
                 terminal_checked,
                 commands: commands.into(),
             },
+            dashboard_url: None,
         }
     }
     fn failed() -> Self {
         Self {
             status: PluginUiFetch::Failed,
+            dashboard_url: None,
         }
     }
     fn no_daemon() -> Self {
         Self {
             status: PluginUiFetch::NoDaemon,
+            dashboard_url: None,
         }
     }
     fn unauthorized() -> Self {
         Self {
             status: PluginUiFetch::Unauthorized,
+            dashboard_url: None,
         }
+    }
+    fn with_dashboard_url(mut self, dashboard_url: Option<String>) -> Self {
+        if matches!(self.status, PluginUiFetch::Snapshot { .. }) {
+            self.dashboard_url = dashboard_url;
+        }
+        self
     }
 }
 
@@ -86,6 +99,7 @@ async fn fetch_plugin_ui() -> PluginUiUpdate {
             return PluginUiUpdate::failed();
         }
     };
+    let dashboard_url = endpoint.dashboard_url().map(str::to_owned);
     let client = match HttpClient::new(endpoint) {
         Ok(client) => client,
         Err(HttpError::Unauthorized) => {
@@ -104,6 +118,7 @@ async fn fetch_plugin_ui() -> PluginUiUpdate {
         fetch_snapshot(&client).await,
         client.plugin_commands().await,
     )
+    .with_dashboard_url(dashboard_url)
 }
 
 /// The plugins' snapshot with the home terminal's row, and whether the Daemon listed its shells.
@@ -265,6 +280,9 @@ pub(crate) struct PluginUiState {
     /// The Daemon's last answer was that it has no home terminal; false before its first one.
     terminal_unavailable: bool,
     pub(crate) commands: Vec<PluginCommandView>,
+    /// Browser-reachable origin of the active daemon, for resolving relative
+    /// plugin links. Kept across transient fetch failures.
+    pub(crate) dashboard_url: Option<String>,
     poller: Option<PluginUiPoller>,
     pending: bool,
     stopped: bool,
@@ -293,6 +311,7 @@ impl PluginUiState {
         match poller.worker.try_recv() {
             Ok(update) => {
                 self.pending = false;
+                let dashboard_url = update.dashboard_url;
                 match update.status {
                     PluginUiFetch::Snapshot {
                         mut snapshot,
@@ -316,6 +335,7 @@ impl PluginUiState {
                             || self.snapshot.terminal_pages != snapshot.terminal_pages
                             || commands_changed;
                         self.snapshot = snapshot;
+                        self.dashboard_url = dashboard_url;
                         if let Some(commands) = commands {
                             self.commands = commands;
                         }
@@ -333,6 +353,7 @@ impl PluginUiState {
                         self.snapshot = UiSnapshot::default();
                         self.terminal_unavailable = false;
                         self.commands.clear();
+                        self.dashboard_url = None;
                         shown
                     }
                     // A rejected bearer token cannot recover here; stop instead
@@ -349,6 +370,7 @@ impl PluginUiState {
                 self.snapshot = UiSnapshot::default();
                 self.terminal_unavailable = false;
                 self.commands.clear();
+                self.dashboard_url = None;
                 self.poller = Some(PluginUiPoller::new());
                 self.stopped = false;
                 self.pending = false;
@@ -437,6 +459,7 @@ impl Default for PluginUiState {
             snapshot: UiSnapshot::default(),
             terminal_unavailable: false,
             commands: Vec::new(),
+            dashboard_url: None,
             poller: None,
             pending: false,
             stopped: false,
@@ -495,6 +518,7 @@ mod tests {
             snapshot: current,
             terminal_unavailable: false,
             commands: Vec::new(),
+            dashboard_url: None,
             poller: answering(update),
             pending: true,
             stopped: false,
@@ -577,6 +601,26 @@ mod tests {
         let mut ui_state = state(snapshot("current", 1), update);
         assert!(!ui_state.apply_pending());
         assert!(ui_state.stopped);
+    }
+
+    #[test]
+    fn dashboard_origin_follows_a_snapshot_and_clears_when_the_daemon_is_gone() {
+        let mut state = PluginUiState::default();
+        let origin = "http://127.0.0.1:8080/?token=secret";
+        state.poller = answering(
+            PluginUiUpdate::snapshot(snapshot("fresh", 1), true, Vec::new())
+                .with_dashboard_url(Some(origin.into())),
+        );
+        assert!(state.apply_pending());
+        assert_eq!(state.dashboard_url.as_deref(), Some(origin));
+
+        state.poller = answering(PluginUiUpdate::failed());
+        assert!(!state.apply_pending());
+        assert_eq!(state.dashboard_url.as_deref(), Some(origin));
+
+        state.poller = answering(PluginUiUpdate::no_daemon());
+        assert!(state.apply_pending());
+        assert_eq!(state.dashboard_url, None);
     }
 
     #[test]

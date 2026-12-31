@@ -816,7 +816,13 @@ fn render_active(
         }
         _ => None,
     };
-    let scannable = !withdrawn && device_lines.is_none();
+    // On another device a loopback address is that device itself.
+    let loopback = super::link_host(url).is_some_and(|host| {
+        let host = host.trim_matches(['[', ']']);
+        crate::server::classify_host(host) == crate::server::IpKind::Loopback
+    });
+    let link_shown = !withdrawn && device_lines.is_none();
+    let scannable = link_shown && !loopback;
     let (base_url, token) = split_url_and_token(url);
     // Beside a one-time code, the address to open must not carry the token.
     let hide_token = !withdrawn && (one_time.is_some() || device_lines.is_some());
@@ -833,11 +839,17 @@ fn render_active(
             None,
         ));
     }
-    if let Some((code, _)) = one_time {
+    if let Some((code, link)) = one_time {
         rows.push((
             1,
             labeled("Code: ", code.clone(), accent.bold()),
             Some(("Code: ", code.chars().count() as u16, code.clone())),
+        ));
+        const COPY: &str = "press C to copy";
+        rows.push((
+            1,
+            labeled("Link: ", COPY.to_owned(), accent),
+            Some(("Link: ", COPY.len() as u16, link.to_owned())),
         ));
     }
     let qr_at = rows.len();
@@ -862,9 +874,16 @@ fn render_active(
             qr_rows.push((height, note, None));
         }
     }
+    if link_shown && loopback {
+        let (height, note) = wrapped(Line::styled(
+            "This address works on this computer only.",
+            dimmed,
+        ));
+        rows.push((height, note, None));
+    }
     if one_time.is_some() {
         let (height, note) = wrapped(Line::styled(
-            "Works once, for two minutes. A new one follows.",
+            "Works once, for two minutes. Don't send it to anyone. A new one follows.",
             dimmed,
         ));
         rows.push((height, note, None));
@@ -1096,28 +1115,16 @@ fn render_help_overlay(
 ) {
     let is_tunnel = mode == ServeMode::Tunnel;
     let width = 72.min(area.width.saturating_sub(4));
-    let height = (if is_tunnel { 21 } else { 15 }).min(area.height.saturating_sub(4));
-    let dialog_area = centered_rect(area, width, height);
-
+    let inner_width = width.saturating_sub(2);
     let heading = Style::default()
         .fg(theme.accent)
         .add_modifier(Modifier::BOLD);
-    frame.render_widget(Clear, dialog_area);
-    let block = Block::default()
-        .style(Style::default().bg(theme.background))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border))
-        .title(format!(" {} help ", view_title()))
-        .title_style(heading);
-    let inner = block.inner(dialog_area);
-    frame.render_widget(block, dialog_area);
-
     let text = Style::default().fg(theme.text);
     let restart = restart_help(effect);
     let mut shortcuts = Vec::new();
     if is_tunnel {
         shortcuts.push(("A / N", "Allow or refuse a new device, when one asks"));
+        shortcuts.push(("C", "Copy the link, while a code for a new device shows"));
         shortcuts.push(("G", "New passphrase (signs every Device out)"));
     }
     shortcuts.extend([
@@ -1139,7 +1146,7 @@ fn render_help_overlay(
         let mut rows = Vec::new();
         crate::tui::markdown::wrap_line_into(
             Line::styled(desc.to_string(), text),
-            inner.width.saturating_sub(KEY_COL),
+            inner_width.saturating_sub(KEY_COL),
             &mut rows,
         );
         for (i, row) in rows.into_iter().enumerate() {
@@ -1166,7 +1173,24 @@ fn render_help_overlay(
         "  Press any key to close",
         Style::default().fg(theme.dimmed),
     ));
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+
+    let wrap = Wrap { trim: false };
+    let height: usize = lines
+        .iter()
+        .map(|line| crate::tui::components::text::wrapped_line_count_with(line, inner_width, wrap))
+        .sum();
+    let dialog_area = centered_rect(area, width, height as u16 + 2);
+    frame.render_widget(Clear, dialog_area);
+    let block = Block::default()
+        .style(Style::default().bg(theme.background))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .title(format!(" {} help ", view_title()))
+        .title_style(heading);
+    let inner = block.inner(dialog_area);
+    frame.render_widget(block, dialog_area);
+    frame.render_widget(Paragraph::new(lines).wrap(wrap), inner);
 }
 
 /// Split `https://host/?token=XYZ` into base URL and token for narrow screens.
@@ -1414,11 +1438,19 @@ mod tests {
         assert!(draws_qr(&buf));
         assert!(!screen.contains("token"), "{screen}");
         assert!(screen.contains("URL: https://host.tailnet.ts.net/ "));
+        let link = "https://host.tailnet.ts.net/login#code=BCDF-GHJK";
+        assert!(view
+            .mouse
+            .borrow()
+            .copies
+            .iter()
+            .any(|((_, copied), _)| copied == link));
         for width in [80, 40] {
             let screen = small(&view, width);
             for shown in [
                 "Open the address on any device and type the code, then choose Allow here.",
                 "Code: BCDF-GHJK",
+                "Link: press C to copy",
                 "Make the window larger to see a QR code.",
                 "A new one follows.",
                 "URL: https://host.tailnet.ts.net/ ",
@@ -1455,26 +1487,36 @@ mod tests {
 
     #[cfg(feature = "web")]
     #[test]
-    fn a_local_view_draws_a_whole_qr_code_or_says_why_not() {
-        let url = format!("http://192.0.2.7:8080/?token={}", "a".repeat(64));
-        let view = view(ServeViewState::Active {
-            mode: ServeMode::Local,
-            transport: None,
-            urls: vec![ServeUrl { label: None, url }],
-            url_index: 0,
-            passphrase: None,
-            funnel: crate::server::tunnel::FunnelReach::Ours,
-            opened_at: Instant::now(),
-            log_offset: 0,
-        });
-        for (height, whole) in [(40, true), (24, false)] {
+    fn a_local_view_draws_a_whole_qr_code_but_none_for_this_computer() {
+        for (host, height, whole, small) in [
+            ("192.0.2.7", 40, true, false),
+            ("192.0.2.7", 24, false, true),
+            ("localhost", 40, false, false),
+            ("[::1]", 40, false, false),
+        ] {
+            let url = format!("http://{host}:8080/?token={}", "a".repeat(64));
+            let view = view(ServeViewState::Active {
+                mode: ServeMode::Local,
+                transport: None,
+                urls: vec![ServeUrl { label: None, url }],
+                url_index: 0,
+                passphrase: None,
+                funnel: crate::server::tunnel::FunnelReach::Ours,
+                opened_at: Instant::now(),
+                log_offset: 0,
+            });
             let buf = crate::tui::dialogs::test_render::draw(80, height, |f, _| {
                 render(&view, f, f.area(), &Theme::default())
             });
             let screen = text_in(&buf, buf.area);
             assert_eq!(draws_qr(&buf), whole, "{screen}");
-            assert_eq!(screen.contains("Make the window larger"), !whole);
-            assert!(screen.contains("URL: http://192.0.2.7:8080/ "), "{screen}");
+            assert_eq!(screen.contains("Make the window larger"), small, "{screen}");
+            let here = screen.contains("This address works on this computer only.");
+            assert_eq!(here, !whole && !small, "{screen}");
+            assert!(
+                screen.contains(&format!("URL: http://{host}:8080/ ")),
+                "{screen}"
+            );
         }
     }
 

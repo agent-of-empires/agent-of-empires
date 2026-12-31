@@ -2171,6 +2171,37 @@ async fn redirect_mode_is_daemon_behind_the_passphrase_wall() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn a_dropped_completion_request_still_signals_the_running_workers() {
+    use agent_of_empires::server::test_support::{build_router_for_test, build_test_app_state};
+    let _home = crate::common::setup_temp_home();
+    let fake = FakeOAuth::start(FakeOAuthOptions {
+        hold_code_exchange: true,
+        ..Default::default()
+    })
+    .await;
+    serve_docs(&fake);
+    let state = build_test_app_state(Vec::new());
+    let app = build_router_for_test(state.clone());
+    let started = start_login(&app, serde_json::json!({ "server": "docs" })).await;
+    let attempt_id = started.json()["attempt_id"].as_str().unwrap().to_string();
+    let location = follow(&started.json()["authorization_url"]).await;
+    let completing = tokio::spawn(async move {
+        complete_login(&app, &attempt_id, location.as_str()).await;
+    });
+    fake.token_request_held().await;
+    completing.abort();
+    assert!(completing.await.unwrap_err().is_cancelled());
+    assert!(!state.acp_supervisor.take_mcp_changed());
+    fake.release_token_requests();
+
+    eventually("the workers are told", || {
+        state.acp_supervisor.take_mcp_changed()
+    })
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn wrong_answers_use_up_the_attempt() {
     let _home = crate::common::setup_temp_home();
     let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
@@ -2313,6 +2344,45 @@ async fn project_local_logins_are_per_project_root() {
             listed.body
         );
     }
+
+    // Adding a static Authorization header in one project's .mcp.json marks only that login unused.
+    std::fs::write(
+        roots[0].join(".mcp.json"),
+        serde_json::json!({
+            "mcpServers": {
+                "docs": {
+                    "type": "http",
+                    "url": fake.resource(),
+                    "headers": { "Authorization": "Bearer static" }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let after = call(
+        &app,
+        axum::http::Method::GET,
+        "/api/mcp/auth?check_usage=true",
+        None,
+    )
+    .await;
+    let by_id: std::collections::HashMap<_, _> = after.json()["logins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["id"].as_str().unwrap().to_string(), row.clone()))
+        .collect();
+    assert_eq!(
+        by_id[keys[0].id().as_str()]["unused_reason"],
+        "authorization_header"
+    );
+    assert!(by_id[keys[1].id().as_str()].get("unused_reason").is_none());
+    assert!(
+        !after.body.contains(roots[0].to_string_lossy().as_ref()),
+        "{}",
+        after.body
+    );
 }
 
 #[tokio::test]
@@ -2725,7 +2795,7 @@ async fn cli_login_logout_auth_round_trip() {
         login
             .output
             .stdout
-            .contains("Logged in. Running sessions need a respawn."),
+            .contains("Logged in. Structured sessions restart once idle."),
         "{}",
         login.output.stdout
     );
@@ -5278,7 +5348,7 @@ async fn cli_login_waits_for_the_daemon_callback_without_a_paste() {
         .unwrap();
     assert_eq!(status.code(), Some(0), "{printed}{rest} {stderr}");
     assert!(
-        rest.contains("Logged in. Running sessions need a respawn."),
+        rest.contains("Logged in. Structured sessions restart once idle."),
         "{rest}"
     );
     assert!(!stderr.contains("Paste"), "{stderr}");
@@ -5532,4 +5602,47 @@ async fn behind_a_proxy_only_a_direct_loopback_agent_reaches_the_proxy() {
             assert_eq!(fake.mcp_requests().len(), before, "{case}");
         }
     }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn cli_login_refusal_and_auth_status_expose_unused_login_and_source() {
+    let home = crate::common::setup_temp_home();
+    let fake = FakeOAuth::start(FakeOAuthOptions::default()).await;
+    serve_docs(&fake);
+    let address = serve_cli_daemon().await;
+    let login = cli_login_docs(&home, address).await;
+    assert_eq!(login.output.exit, 0, "{}", login.output.stderr);
+
+    write_global_servers(serde_json::json!({
+        "docs": {
+            "type": "http",
+            "url": fake.resource(),
+            "headers": { "Authorization": "Bearer static-secret" }
+        }
+    }));
+
+    let table = run_cli(&home, address, &["mcp", "auth"]).await;
+    assert_eq!(table.exit, 0, "{}", table.stderr);
+    assert!(
+        table.stdout.contains("unused (Authorization header)"),
+        "{}",
+        table.stdout
+    );
+    assert!(!table.stdout.contains("  ok  "), "{}", table.stdout);
+
+    let refusal = run_cli(&home, address, &["mcp", "login", "docs"]).await;
+    assert_ne!(refusal.exit, 0);
+    for want in [
+        "the global mcp.json",
+        "Authorization",
+        "aoe mcp edit docs --unset-header Authorization",
+    ] {
+        assert!(refusal.stderr.contains(want), "{}", refusal.stderr);
+    }
+    assert!(
+        !refusal.stderr.contains("static-secret"),
+        "{}",
+        refusal.stderr
+    );
 }

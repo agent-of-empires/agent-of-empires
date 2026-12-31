@@ -84,8 +84,6 @@ interface PageSound {
 let page: PageSound | null = null;
 /** While a recording runs the page makes no sound of its own. */
 let held = false;
-/** How many others record, which fails as "ambient". */
-let recorders = 0;
 const UNLOCK_EVENTS = ["pointerdown", "keydown", "touchend"] as const;
 
 function pageSound(): PageSound | null {
@@ -102,7 +100,7 @@ const TAIL_MS = 500;
 /** Runs the page's sound until `end`, and resolves whether it does. */
 async function start(sound: PageSound): Promise<boolean> {
   sound.uses++;
-  if (!recorders) setType("ambient");
+  setType("ambient");
   // Also when it runs: the last chime may be suspending it.
   const resumed = sound.context.resume().then(
     () => true,
@@ -137,13 +135,6 @@ export function holdSounds(on: boolean): void {
   void page?.context.close().catch(() => {});
   page = null;
   setType("auto");
-}
-
-/** Leaves the kind of sound alone while something else on the page records, until the returned call. */
-export function leaveSoundType(): () => void {
-  recorders++;
-  setType("auto");
-  return () => void recorders--;
 }
 
 if (typeof window !== "undefined") {

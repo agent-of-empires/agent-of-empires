@@ -100,6 +100,11 @@ mod v085_runtime_filter_core_target;
 mod v086_retire_bundled_acp_agent;
 mod v087_plugin_grant_run_files;
 mod v088_suggestion_link_displaced;
+mod v089_push_login_ids;
+mod v090_drop_event_sequence_index;
+mod v091_mcp_drift_stores;
+mod v092_reconcile_acp;
+mod v093_instance_runtime;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -134,7 +139,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 88;
+const CURRENT_VERSION: u32 = 93;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -417,6 +422,15 @@ const MIGRATIONS: &[Migration] = &[
         "suggestion_link_displaced",
         v088_suggestion_link_displaced::run,
     ),
+    (89, "push_login_ids", v089_push_login_ids::run),
+    (
+        90,
+        "drop_event_sequence_index",
+        v090_drop_event_sequence_index::run,
+    ),
+    (91, "mcp_drift_stores", v091_mcp_drift_stores::run),
+    (92, "reconcile_acp", v092_reconcile_acp::run),
+    (93, "instance_runtime", v093_instance_runtime::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
@@ -576,13 +590,13 @@ fn run_migrations_inner(
         let _lifetime = transaction
             .try_lifetime()?
             .ok_or(DaemonBlocksMigration("A daemon still owns its lifetime"))?;
-        if crate::daemon::status::daemon_status() != crate::daemon::status::DaemonStatus::Absent {
+        if !crate::daemon::status::daemon_status().is_absent_or_self(std::process::id()) {
             return Err(
                 DaemonBlocksMigration("Existing daemon identity is live or ambiguous").into(),
             );
         }
     }
-    debug!("Current schema version: {}", current);
+    debug!(target: "aoe_core::migrations::version", "Current schema version: {}", current);
     if current < CURRENT_VERSION {
         let pending: Vec<&Migration> = MIGRATIONS
             .iter()
@@ -620,7 +634,7 @@ fn run_migrations_inner(
     }
     // A run that just executed v002 already probed Docker.
     if current >= 2 {
-        retry_v002_import(announce, transaction, serve)?;
+        retry_unfinished(announce, transaction, serve)?;
     }
     if announce {
         run_explicit_recovery(transaction, serve)?;
@@ -641,11 +655,11 @@ pub(crate) fn profile_gone(app_dir: &std::path::Path, name: &str) {
     }
 }
 
-/// Retry v002's deferred import under the exclusion a migration needs:
-/// serve.lock, which also serializes its marker, and no live daemon. Ordinary
-/// TUI and CLI starts hold neither, so only daemon starts and `aoe migrate`
-/// retry.
-fn retry_v002_import(
+/// Rerun v089 and v093 on repaired files and retry v002's deferred import under
+/// the exclusion a migration needs: serve.lock, which also serializes v002's
+/// marker, and no live daemon. Ordinary TUI and CLI starts hold neither, so only
+/// daemon starts and `aoe migrate` retry.
+fn retry_unfinished(
     explicit: bool,
     transaction: Option<&crate::daemon::lifecycle::Transaction>,
     serve: Option<&crate::daemon::serve_lock::ServeLock>,
@@ -654,10 +668,12 @@ fn retry_v002_import(
         return Ok(());
     };
     if !matches!(transaction.try_lifetime(), Ok(Some(_)))
-        || crate::daemon::status::daemon_status() != crate::daemon::status::DaemonStatus::Absent
+        || !crate::daemon::status::daemon_status().is_absent_or_self(std::process::id())
     {
         return Ok(());
     }
+    v093_instance_runtime::run()?;
+    v089_push_login_ids::run()?;
     v002_seed_sandbox_from_volumes::retry(explicit)
 }
 
@@ -764,6 +780,7 @@ mod tests {
             assert!(*version > prev, "Migration {version} should be > {prev}");
             prev = *version;
         }
+        assert_eq!(prev, CURRENT_VERSION);
     }
 
     #[test]
@@ -1129,7 +1146,7 @@ mod tests {
         crate::tmux::tool_retirement::initialize(&app)?;
         let store = crate::session::Storage::new_unwatched("default")?;
         let mut row = crate::session::Instance::new("old", "/tmp/repo");
-        row.view = crate::session::View::Terminal;
+        row.runtime = crate::session::View::Terminal;
         row.terminal_scopes = None;
         store.update(|rows, _| {
             rows.push(row.clone());
@@ -1163,7 +1180,7 @@ mod tests {
             crate::tmux::tool_retirement::initialize(&app)?;
             let store = crate::session::Storage::new_unwatched("default")?;
             let mut row = crate::session::Instance::new("old", "/tmp/repo");
-            row.view = crate::session::View::Terminal;
+            row.runtime = crate::session::View::Terminal;
             row.terminal_scopes = None;
             // Already marked, so the newest migration leaves the row's bytes alone.
             row.default_instructions_sent = true;

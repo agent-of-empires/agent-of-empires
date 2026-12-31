@@ -46,8 +46,18 @@ pub fn required_capability(method: &str) -> Option<&'static str> {
         | "suggestions.preset.reset"
         | "suggestions.mapping.set"
         | "suggestions.mapping.delete"
-        | "suggestions.auto_start.set"
         | "suggestions.start" => Some(CAP_SUGGESTIONS_WRITE),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_start_set_is_not_a_handled_method() {
+        assert!(!handles("suggestions.auto_start.set"));
+        assert!(required_capability("suggestions.auto_start.set").is_none());
     }
 }

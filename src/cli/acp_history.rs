@@ -250,13 +250,18 @@ mod tests {
             output: Vec::new(),
             completed_at: crate::time::Timestamp::now(),
             async_subagent: false,
+            output_redacted: false,
         }
     }
 
     fn fold(events: &[Event]) -> Vec<Entry> {
         let mut model = TranscriptModel::new();
         for (i, event) in events.iter().enumerate() {
-            model.apply_event(i as u64 + 1, event);
+            model.apply_scoped_event(
+                i as u64 + 1,
+                event,
+                &crate::acp::event_sender::EventMetadata::history(),
+            );
         }
         entries(&model.into_retained())
     }
