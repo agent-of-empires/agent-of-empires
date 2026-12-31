@@ -87,24 +87,25 @@ describe("tree selection", () => {
     expect(movedAway({ path: "link/a.rs", external: true }, from, folderOf, "src/a.rs")).toBe(closed);
   });
 
-  it("opens a late New File only if no newer one is pending, nothing opened since, and still() holds", () => {
+  it("opens the newest late New File that succeeded, once no newer one is pending, and only with nothing opened since", () => {
     const opened: string[] = [];
     const open = (path: string) => opened.push(path);
     const gate = openingGate();
     gate.defer(() => true, open)("plain.rs");
-    const first = gate.defer(() => true, open);
-    const second = gate.defer(() => true, open);
-    first("first.rs");
-    second("second.rs");
-    // A newer create that failed opens nothing, so it does not hold back the one before it.
+    // In turn, as the queue settles them: the older one waits for the newer.
+    const older = gate.defer(() => true, open);
+    const newer = gate.defer(() => true, open);
+    older("older.rs");
+    newer("newer.rs");
     const kept = gate.defer(() => true, open);
-    gate.defer(() => true, open)(null);
+    const failed = gate.defer(() => true, open);
     kept("kept.rs");
+    failed(null);
     const beforeTab = gate.defer(() => true, open);
     gate.opened();
     beforeTab("tab.rs");
     gate.defer(() => false, open)("other-session.rs");
-    expect(opened).toEqual(["plain.rs", "second.rs", "kept.rs"]);
+    expect(opened).toEqual(["plain.rs", "newer.rs", "kept.rs"]);
   });
 
   it("counts what the person opened or showed, not the tree following a move or closing a deleted file", () => {

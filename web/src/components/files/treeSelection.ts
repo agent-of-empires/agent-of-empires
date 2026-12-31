@@ -115,22 +115,30 @@ export function reopenedSelection(
   return file.external ? "tree" : "diff";
 }
 
-/** Lets a New File that settles late open only if no newer one is pending, nothing was opened since, and `still()`. */
+/**
+ * Lets the newest late New File that succeeded open, once no newer one is pending, if nothing was opened since it
+ * started and `still()` holds. Creates settle one at a time, so an older one waits for the newer to land or fail.
+ */
 export function openingGate() {
   let openings = 0;
   let tickets = 0;
   const pending = new Set<number>();
+  let held: { ticket: number; path: string; at: number; still: () => boolean; open: (path: string) => void } | null =
+    null;
   return {
     opened: () => void (openings += 1),
-    /** Its result takes the created path, or null for a create that failed and so opens nothing. */
+    /** Its result takes the created path, or null for one that failed or opens nothing. */
     defer(still: () => boolean, open: (path: string) => void) {
       const at = openings;
       const ticket = ++tickets;
       pending.add(ticket);
       return (path: string | null) => {
         pending.delete(ticket);
-        const newer = [...pending].some((other) => other > ticket);
-        if (path !== null && openings === at && !newer && still()) open(path);
+        if (path !== null && (held === null || ticket > held.ticket)) held = { ticket, path, at, still, open };
+        if ([...pending].some((other) => other > (held?.ticket ?? ticket))) return;
+        const chosen = held;
+        held = null;
+        if (chosen && openings === chosen.at && chosen.still()) chosen.open(chosen.path);
       };
     },
   };
