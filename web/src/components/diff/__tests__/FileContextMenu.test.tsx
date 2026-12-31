@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { FileContextMenu, type PathMenuState } from "../FileContextMenu";
+import { closeOtherContextMenus, menuBus } from "../../../lib/menuBus";
 import { toastBus } from "../../../lib/toastBus";
 
 function stubClipboard(secure: boolean, execResult = true) {
@@ -97,5 +98,27 @@ describe("FileContextMenu", () => {
     expect(fetch).toHaveBeenCalledWith("/raw/logo.png");
     await vi.waitFor(() => expect(tab.location.href).toBe("blob:logo"));
     expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("closes the menu open before it, and closes when another one opens", () => {
+    const closeOther = vi.fn();
+    menuBus.addEventListener("close", closeOther);
+    const onClose = openMenu();
+    menuBus.removeEventListener("close", closeOther);
+    expect(closeOther).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    closeOtherContextMenus();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes on Escape and keeps the key from the app shortcuts", () => {
+    const onClose = openMenu();
+    const shortcut = vi.fn();
+    document.addEventListener("keydown", shortcut, true);
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    document.removeEventListener("keydown", shortcut, true);
+    fireEvent.keyUp(document.body, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(shortcut).not.toHaveBeenCalled();
   });
 });
