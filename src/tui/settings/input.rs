@@ -16,6 +16,7 @@ pub enum SettingsAction {
     Close,
     UnsavedChangesWarning,
     PreviewTheme(String),
+    ShowDismissed,
 }
 
 impl SettingsView {
@@ -35,7 +36,7 @@ impl SettingsView {
             && !self.show_help
             && self.suggestions.handle_key(key)
         {
-            return SettingsAction::Continue;
+            return self.suggestions_action();
         }
         if let Some(ref mut dialog) = self.custom_instruction_dialog {
             let result = dialog.handle_key(key);
@@ -819,7 +820,7 @@ impl SettingsView {
             && self.suggestions.handle_click(col, row)
         {
             self.focus = SettingsFocus::Fields;
-            return Some(SettingsAction::Continue);
+            return Some(self.suggestions_action());
         }
 
         if self.current_category() == SettingsCategory::PLUGINS

@@ -1,5 +1,6 @@
 //! The Profile's suggestion source switches. Each change saves through the Daemon at once.
 
+use std::future::Future;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
@@ -38,9 +39,87 @@ struct Request {
 struct Response {
     profile: String,
     saved: bool,
-    result: Result<Snapshot, String>,
-    /// Shown over the reloaded values when a change had no effect.
+    /// None when the mutation failed before a read could be attempted.
+    result: Option<Result<Snapshot, String>>,
+    /// The mutation outcome, independent of any subsequent read error.
     notice: Option<String>,
+}
+
+impl Response {
+    fn failed(request: &Request, error: String) -> Self {
+        let (result, notice) = if request.change.is_some() {
+            (None, Some(error))
+        } else {
+            (Some(Err(error)), None)
+        };
+        Self {
+            profile: request.profile.clone(),
+            saved: false,
+            result,
+            notice,
+        }
+    }
+}
+
+fn kind_key(provider: &str, criterion: &str) -> String {
+    json!(["kind", provider, criterion]).to_string()
+}
+
+/// Assemble the worker outcome without losing a mutation result to a later read failure.
+async fn execute_at(
+    request: &Request,
+    daemon: &str,
+    mutation: impl Future<Output = Result<bool, String>>,
+    read: impl Future<Output = Result<Snapshot, String>>,
+) -> Response {
+    let mut response = Response {
+        profile: request.profile.clone(),
+        saved: false,
+        result: None,
+        notice: None,
+    };
+    if let Some(change) = &request.change {
+        if request.daemon.as_deref() != Some(daemon) {
+            return Response::failed(
+                request,
+                "The Daemon changed. Nothing was saved. Press r to reload.".into(),
+            );
+        }
+        response.saved = match mutation.await {
+            Ok(applied) => applied,
+            Err(error) => return Response::failed(request, error),
+        };
+        response.notice = Some(match change {
+            Change::Fix(_) if !response.saved => {
+                "The fix did not start because the plugin was not running. Check it under Plugins."
+                    .into()
+            }
+            Change::Fix(_) => "The plugin was notified to run the fix.".into(),
+            _ => "The change was saved.".into(),
+        });
+    }
+    response.result = Some(read.await.and_then(|mut snapshot| {
+        if snapshot
+            .profile
+            .as_deref()
+            .is_some_and(|served| served != request.profile)
+        {
+            return Err(
+                "The Daemon serves another Profile's suggestions. Pick that Profile with { and }."
+                    .into(),
+            );
+        }
+        snapshot.daemon = Some(daemon.into());
+        Ok(snapshot)
+    }));
+    response
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Click {
+    Select,
+    Activate,
+    Kind(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,15 +133,15 @@ enum Item {
 }
 
 impl Item {
-    fn key(&self) -> String {
-        match self {
+    fn key(&self) -> Option<String> {
+        Some(match self {
             Item::Homepage => "homepage".into(),
             Item::Sidebar => "sidebar".into(),
             Item::Provider(id) => format!("provider:{id}"),
-            Item::Kinds(id) => format!("kinds:{id}"),
+            Item::Kinds(_) => return None,
             Item::Refresh => "refresh".into(),
             Item::Dismissed => "dismissed".into(),
-        }
+        })
     }
 }
 
@@ -92,62 +171,46 @@ fn failed(error: crate::daemon::DaemonClientError, writing: bool) -> String {
 }
 
 #[cfg(not(test))]
-async fn execute(
-    request: &Request,
-    saved: &mut bool,
-) -> Result<(Snapshot, Option<String>), String> {
+async fn execute(request: &Request) -> Response {
     let unreachable = |error: &dyn std::fmt::Display| {
         tracing::warn!(target: "tui.settings", error = %error, "no daemon for suggestion settings");
-        String::from("Could not reach the Daemon. Press r to try again.")
+        Response::failed(
+            request,
+            "Could not reach the Daemon. Press r to try again.".into(),
+        )
     };
-    let located = crate::acp::client::locate_daemon()
-        .await
-        .map_err(|e| unreachable(&e))?;
-    let client = located.daemon_client().map_err(|e| unreachable(&e))?;
-    let mut notice = None;
-    if let Some(change) = &request.change {
-        if request.daemon.as_deref() != Some(located.base_url.as_str()) {
-            return Err("The Daemon changed. Nothing was saved. Press r to reload.".into());
-        }
-        match change {
-            Change::Prefs(body) => client.set_suggestion_prefs(body).await,
-            Change::Source(body) => client.set_suggestion_source(body).await,
-            Change::Fix(provider) => client
-                .run_suggestion_fix(provider, &request.profile)
+    let located = match crate::acp::client::locate_daemon().await {
+        Ok(located) => located,
+        Err(error) => return unreachable(&error),
+    };
+    let client = match located.daemon_client() {
+        Ok(client) => client,
+        Err(error) => return unreachable(&error),
+    };
+    execute_at(
+        request,
+        &located.base_url,
+        async {
+            match &request.change {
+                Some(Change::Prefs(body)) => client.set_suggestion_prefs(body).await.map(|()| true),
+                Some(Change::Source(body)) => {
+                    client.set_suggestion_source(body).await.map(|()| true)
+                }
+                Some(Change::Fix(provider)) => {
+                    client.run_suggestion_fix(provider, &request.profile).await
+                }
+                None => Ok(false),
+            }
+            .map_err(|error| failed(error, true))
+        },
+        async {
+            client
+                .suggestions()
                 .await
-                .map(|reached| {
-                    if !reached {
-                        notice = Some(
-                            "The plugin is not running, so the fix did not start. \
-                             Check it under Plugins."
-                                .into(),
-                        );
-                    }
-                }),
-        }
-        .map_err(|e| failed(e, true))?;
-        *saved = true;
-    }
-    let mut snapshot = client.suggestions().await.map_err(|e| {
-        let error = failed(e, false);
-        if *saved {
-            format!("The request was accepted, but settings could not be reloaded. {error}")
-        } else {
-            error
-        }
-    })?;
-    if snapshot
-        .profile
-        .as_deref()
-        .is_some_and(|served| served != request.profile)
-    {
-        return Err(
-            "The Daemon serves another Profile's suggestions. Pick that Profile with { and }."
-                .into(),
-        );
-    }
-    snapshot.daemon = Some(located.base_url);
-    Ok((snapshot, notice))
+                .map_err(|error| failed(error, false))
+        },
+    )
+    .await
 }
 
 #[cfg(not(test))]
@@ -155,33 +218,20 @@ fn worker() -> Worker<Request, Response> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
-    Worker::spawn("aoe-suggestion-settings", move |request: Request| {
-        let mut saved = false;
-        let outcome = match &runtime {
-            Ok(runtime) => runtime.block_on(execute(&request, &mut saved)),
-            Err(error) => Err(error.to_string()),
-        };
-        let (result, notice) = match outcome {
-            Ok((snapshot, notice)) => (Ok(snapshot), notice),
-            Err(error) => (Err(error), None),
-        };
-        Response {
-            profile: request.profile,
-            saved,
-            result,
-            notice,
-        }
-    })
+    Worker::spawn(
+        "aoe-suggestion-settings",
+        move |request: Request| match &runtime {
+            Ok(runtime) => runtime.block_on(execute(&request)),
+            Err(error) => Response::failed(&request, error.to_string()),
+        },
+    )
 }
 
 /// Unit tests never reach a Daemon.
 #[cfg(test)]
 fn worker() -> Worker<Request, Response> {
-    Worker::spawn("aoe-suggestion-settings", |request: Request| Response {
-        profile: request.profile,
-        saved: false,
-        result: Err("No Daemon in unit tests".into()),
-        notice: None,
+    Worker::spawn("aoe-suggestion-settings", |request: Request| {
+        Response::failed(&request, "No Daemon in unit tests".into())
     })
 }
 
@@ -195,12 +245,18 @@ pub(super) struct SuggestionsSettings {
     mutated: bool,
     data: Option<Snapshot>,
     error: Option<String>,
+    notice: Option<String>,
+    /// Why the last change was not sent.
+    refusal: Option<String>,
+    /// A saved change not read back yet, so no shown value is safe to flip.
+    stale: bool,
     selected: Item,
     kind: Option<String>,
     /// First displayed content line, including wrapped kind rows.
     scroll: usize,
     /// Where the last frame drew each item, kinds before their row.
-    hits: Vec<(Rect, Item, Option<String>)>,
+    hits: Vec<(Rect, Item, Click)>,
+    /// Set by the dismissed row and taken by the same event.
     dismissed: bool,
 }
 
@@ -216,6 +272,9 @@ impl SuggestionsSettings {
             mutated: false,
             data: None,
             error: None,
+            notice: None,
+            refusal: None,
+            stale: false,
             selected: Item::Homepage,
             kind: None,
             scroll: 0,
@@ -231,6 +290,9 @@ impl SuggestionsSettings {
             self.profile = profile.into();
             self.data = None;
             self.error = None;
+            self.notice = None;
+            self.refusal = None;
+            self.stale = false;
             self.selected = Item::Homepage;
             self.kind = None;
             self.hits.clear();
@@ -249,16 +311,25 @@ impl SuggestionsSettings {
                 changed = true;
                 self.mutated |= response.saved;
                 if response.profile == self.profile {
+                    self.refusal = None;
+                    if self.writing {
+                        self.notice = response.notice;
+                    }
                     match response.result {
-                        Ok(snapshot) => {
+                        Some(Ok(snapshot)) => {
                             self.data = Some(snapshot);
-                            self.error = response.notice;
+                            self.stale = false;
+                            self.error = None;
                             if !self.items().contains(&self.selected) {
                                 self.selected = Item::Homepage;
                             }
                             self.normalize_kind();
                         }
-                        Err(error) => self.error = Some(error),
+                        Some(Err(error)) => {
+                            self.stale |= response.saved;
+                            self.error = Some(error);
+                        }
+                        None => {}
                     }
                 }
                 self.last_completed = Instant::now();
@@ -266,7 +337,13 @@ impl SuggestionsSettings {
                 self.writing = false;
             }
             Err(TryRecvError::Disconnected) if self.busy => {
-                self.error = Some("Suggestion settings stopped. Reopen Settings.".into());
+                let error = Some("Suggestion settings stopped. Reopen Settings.".into());
+                if self.writing {
+                    self.notice = error;
+                } else {
+                    self.error = error;
+                }
+                self.refusal = None;
                 self.last_completed = Instant::now();
                 self.busy = false;
                 self.writing = false;
@@ -301,8 +378,11 @@ impl SuggestionsSettings {
         });
     }
 
-    /// Whether a provider plugin is installed, as the Daemon last said.
+    /// Keep a mutation's owner and outcome reachable if the last provider disappears.
     pub(super) fn available(&self) -> bool {
+        if self.writing || self.notice.is_some() {
+            return true;
+        }
         match &self.data {
             Some(data) => data.providers.iter().any(|p| p.id != AGENT_PROVIDER_ID),
             None => crate::plugin::registry()
@@ -347,12 +427,17 @@ impl SuggestionsSettings {
                 on(data.prefs.sidebar)
             ),
             Item::Provider(id) => self.provider(id).map_or_else(String::new, |(i, p)| {
+                // Its own line, so a click on the fix text misses the switch.
+                let gap = match (&p.error, &p.fix) {
+                    (Some(_), Some(_)) => "\n    ",
+                    _ => "  ",
+                };
                 let status = match (&p.error, p.updated_at) {
                     (Some(error), _) => match &p.fix {
                         Some(fix) => format!(
-                            "{} · Enter: {}",
-                            plain_line(error),
-                            plain_line(&fix.label)
+                            "Enter: {} · {}",
+                            plain_line(&fix.label),
+                            plain_line(error)
                         ),
                         None => plain_line(error),
                     },
@@ -369,16 +454,13 @@ impl SuggestionsSettings {
                     ""
                 };
                 format!(
-                    "{}. {}  {}  {status}{usage}",
+                    "{}. {}  {}{gap}{status}{usage}",
                     i + 1,
                     plain_line(&p.name),
                     on(p.enabled)
                 )
             }),
-            Item::Kinds(id) => self.provider(id).map_or_else(String::new, |(_, p)| {
-                let kinds: Vec<_> = p.sources.iter().map(|s| plain_line(&s.label)).collect();
-                format!("{} shows {}", plain_line(&p.name), kinds.join(", "))
-            }),
+            Item::Kinds(_) => String::new(),
             Item::Refresh => format!(
                 "Refresh every (minutes): {}\n    Providers can refresh less often if they need to.",
                 data.prefs.refresh_minutes
@@ -452,10 +534,17 @@ impl SuggestionsSettings {
 
     fn change(&mut self, mut change: Change) {
         if self.busy {
-            self.error =
+            self.refusal =
                 Some("A request is still running. Wait for it to finish, then try again.".into());
             return;
         }
+        if self.stale {
+            self.refusal =
+                Some("These values are out of date. Press r to reload, then try again.".into());
+            return;
+        }
+        self.notice = None;
+        self.refusal = None;
         self.error = None;
         if let Change::Prefs(body) | Change::Source(body) = &mut change {
             body["expected_profile"] = self.profile.clone().into();
@@ -467,18 +556,14 @@ impl SuggestionsSettings {
         let (Some(data), Item::Provider(id)) = (&self.data, &self.selected) else {
             return;
         };
-        let mut order: Vec<&str> = data.providers.iter().map(|p| p.id.as_str()).collect();
-        let Some(at) = order.iter().position(|p| p == id) else {
+        let Some(at) = data.providers.iter().position(|p| p.id == *id) else {
             return;
         };
-        let to = if up {
-            at.checked_sub(1)
-        } else {
-            Some(at + 1).filter(|to| *to < order.len())
-        };
-        if let Some(to) = to {
-            order.swap(at, to);
-            let body = json!({ "provider_order": order });
+        let beside = if up { at.checked_sub(1) } else { Some(at + 1) };
+        if let Some(neighbor) = beside.and_then(|at| data.providers.get(at)) {
+            let body = json!({
+                "provider_move": { "id": id, "neighbor": neighbor.id, "after": !up }
+            });
             self.change(Change::Prefs(body));
         }
     }
@@ -557,8 +642,10 @@ impl SuggestionsSettings {
             KeyCode::Enter => self.activate(false),
             KeyCode::Char(' ') => self.activate(true),
             KeyCode::Char('r') => {
+                self.notice = None;
+                self.refusal = None;
                 self.error = None;
-                self.reload = true;
+                self.reload();
             }
             _ => return false,
         }
@@ -567,17 +654,17 @@ impl SuggestionsSettings {
 
     pub(super) fn handle_click(&mut self, col: u16, row: u16) -> bool {
         let at = Position::new(col, row);
-        let Some((_, item, kind)) = self.hits.iter().find(|h| h.0.contains(at)).cloned() else {
+        let Some((_, item, click)) = self.hits.iter().find(|h| h.0.contains(at)).cloned() else {
             return false;
         };
         self.select(item);
-        match kind {
-            Some(kind) => {
+        match click {
+            Click::Select => {}
+            Click::Activate => self.activate(true),
+            Click::Kind(kind) => {
                 self.kind = Some(kind);
                 self.activate(true);
             }
-            None if !matches!(self.selected, Item::Kinds(_) | Item::Refresh) => self.activate(true),
-            None => {}
         }
         true
     }
@@ -593,16 +680,52 @@ impl SuggestionsSettings {
 
     /// Each row as `(key, title, description)`, for the Settings search to score.
     pub(super) fn search_rows(&self) -> impl Iterator<Item = (String, String, String)> + '_ {
-        self.items().into_iter().map(|item| {
-            let label = self.label(&item);
-            let (title, detail) = label.split_once('\n').unwrap_or((&label, ""));
-            (item.key(), title.into(), detail.trim().into())
+        self.items().into_iter().flat_map(|item| {
+            let kinds = match &item {
+                Item::Kinds(id) => self.provider(id).map(|(_, provider)| provider),
+                _ => None,
+            };
+            let row = item.key().map(|key| {
+                let label = self.label(&item);
+                let (title, detail) = label.split_once('\n').unwrap_or((&label, ""));
+                (key, title.into(), detail.trim().into())
+            });
+            row.into_iter()
+                .chain(kinds.into_iter().flat_map(|provider| {
+                    provider.sources.iter().map(move |source| {
+                        (
+                            kind_key(&provider.id, &source.criterion),
+                            format!(
+                                "{} shows {}",
+                                plain_line(&provider.name),
+                                plain_line(&source.label)
+                            ),
+                            String::new(),
+                        )
+                    })
+                }))
         })
     }
 
     pub(super) fn jump(&mut self, key: &str) {
-        if let Some(item) = self.items().into_iter().find(|i| i.key() == key) {
-            self.select(item);
+        for item in self.items() {
+            if let Item::Kinds(id) = &item {
+                let kind = self.provider(id).and_then(|(_, provider)| {
+                    provider
+                        .sources
+                        .iter()
+                        .find(|source| kind_key(id, &source.criterion) == key)
+                        .map(|source| source.criterion.clone())
+                });
+                if let Some(kind) = kind {
+                    self.select(item);
+                    self.kind = Some(kind);
+                    return;
+                }
+            } else if item.key().as_deref() == Some(key) {
+                self.select(item);
+                return;
+            }
         }
     }
 
@@ -669,10 +792,21 @@ impl SuggestionsSettings {
         frame.render_widget(block, area);
         self.hits.clear();
 
-        let header = match &self.error {
-            Some(error) => error.as_str(),
-            None if self.data.is_none() => "Loading suggestion settings…",
-            None => "Changes save at once, for this Profile.",
+        let mut messages = [
+            self.notice.as_deref(),
+            self.error.as_deref(),
+            self.refusal.as_deref(),
+        ]
+        .into_iter()
+        .flatten();
+        let header = match messages.next() {
+            Some(first) => messages.fold(first.to_owned(), |mut text, message| {
+                text.push('\n');
+                text.push_str(message);
+                text
+            }),
+            None if self.data.is_none() => "Loading suggestion settings…".into(),
+            None => "Changes save at once, for this Profile.".into(),
         };
         let height = |text: &str| {
             text.lines()
@@ -689,15 +823,16 @@ impl SuggestionsSettings {
             );
         };
         let dimmed = Style::default().fg(theme.dimmed);
-        let header_rows = height(header).min(inner.height);
-        let header_style = if self.error.is_some() {
-            Style::default().fg(theme.error)
-        } else {
-            dimmed
-        };
+        let header_rows = height(&header).min(inner.height);
+        let header_style =
+            if self.notice.is_some() || self.error.is_some() || self.refusal.is_some() {
+                Style::default().fg(theme.error)
+            } else {
+                dimmed
+            };
         draw(
             frame,
-            header,
+            &header,
             header_style,
             Rect {
                 height: header_rows,
@@ -777,7 +912,8 @@ impl SuggestionsSettings {
             let y = top + (visible_start - self.scroll) as u16;
             let area = Rect::new(inner.x, y, inner.width, shown);
             let current = focused && item == self.selected;
-            if let Item::Kinds(id) = &item {
+            // Rows that flip on a click; the rest of the item only selects.
+            let switch = if let Item::Kinds(id) = &item {
                 if clipped == 0 {
                     draw(frame, "    Show:", dimmed, Rect { height: 1, ..area });
                 }
@@ -793,8 +929,9 @@ impl SuggestionsSettings {
                         Style::default().fg(theme.text)
                     };
                     frame.render_widget(Paragraph::new(text).style(style), chip);
-                    hits.push((chip, item.clone(), Some(criterion.to_owned())));
+                    hits.push((chip, item.clone(), Click::Kind(criterion.to_owned())));
                 }
+                0
             } else {
                 let errored = matches!(&item, Item::Provider(id)
                     if self.provider(id).is_some_and(|(_, p)| p.error.is_some()));
@@ -803,15 +940,34 @@ impl SuggestionsSettings {
                     style = style.bg(theme.selection);
                 }
                 let marker = if current { "› " } else { "  " };
+                let label = format!("{marker}{}", self.label(&item));
+                let switch = match &item {
+                    Item::Refresh => 0,
+                    Item::Provider(_) => height(label.lines().next().unwrap_or_default())
+                        .saturating_sub(clipped)
+                        .min(shown),
+                    _ => shown,
+                };
                 frame.render_widget(
-                    Paragraph::new(format!("{marker}{}", self.label(&item)))
+                    Paragraph::new(label)
                         .wrap(Wrap { trim: false })
                         .scroll((clipped, 0))
                         .style(style),
                     area,
                 );
+                switch
+            };
+            if switch > 0 {
+                let rows = Rect {
+                    height: switch,
+                    ..area
+                };
+                hits.push((rows, item.clone(), Click::Activate));
             }
-            hits.push((area, item, None));
+            if switch < shown {
+                let rows = Rect::new(area.x, y + switch, area.width, shown - switch);
+                hits.push((rows, item, Click::Select));
+            }
         }
         self.hits = hits;
     }
@@ -840,13 +996,9 @@ mod tests {
         let (tx, rx) = channel();
         let mut pane = SuggestionsSettings::new("work");
         pane.worker = Worker::spawn("test", move |request: Request| {
+            let response = Response::failed(&request, "Refused".into());
             tx.send((request.daemon, request.change)).unwrap();
-            Response {
-                profile: request.profile,
-                saved: false,
-                result: Err("Refused".into()),
-                notice: None,
-            }
+            response
         });
         (pane.busy, pane.writing, pane.data) = (false, false, Some(snapshot));
         (pane, rx)
@@ -863,13 +1015,9 @@ mod tests {
         let (sent_tx, sent_rx) = channel();
         let (release_tx, release_rx) = channel();
         pane.worker = Worker::spawn("gated-suggestion-settings", move |request: Request| {
+            let failed = Response::failed(&request, "Test worker closed".into());
             let _ = sent_tx.send((request.daemon, request.change));
-            release_rx.recv().unwrap_or_else(|_| Response {
-                profile: request.profile,
-                saved: false,
-                result: Err("Test worker closed".into()),
-                notice: None,
-            })
+            release_rx.recv().unwrap_or(failed)
         });
         (sent_rx, release_tx)
     }
@@ -888,7 +1036,7 @@ mod tests {
             Response {
                 profile: pane.profile.clone(),
                 saved: false,
-                result: Ok(snapshot),
+                result: Some(Ok(snapshot)),
                 notice: None,
             },
         );
@@ -914,7 +1062,8 @@ mod tests {
             (
                 Item::Provider("github".into()),
                 vec![(Down, KeyModifiers::CONTROL)],
-                Change::Prefs(json!({"provider_order": ["linear", "github"],
+                Change::Prefs(json!({"provider_move":
+                    {"id": "github", "neighbor": "linear", "after": true},
                     "expected_profile": "work"})),
             ),
             (
@@ -940,7 +1089,7 @@ mod tests {
         assert!(matches!(sent(&rx), Change::Prefs(_)));
         pane.select(Item::Sidebar);
         pane.activate(true);
-        assert!(pane.error.as_deref().unwrap().contains("still running"));
+        assert!(pane.refusal.as_deref().unwrap().contains("still running"));
         assert!(pane.hint().contains("wait"));
         assert!(rx.try_recv().is_err());
     }
@@ -952,10 +1101,10 @@ mod tests {
         terminal
             .draw(|frame| pane.render(frame, frame.area(), &Theme::default(), true))
             .unwrap();
-        let chip = |kind| {
+        let chip = |kind: &str| {
             pane.hits
                 .iter()
-                .find(|h| h.2.as_deref() == Some(kind))
+                .find(|h| h.2 == Click::Kind(kind.into()))
                 .unwrap()
                 .0
         };
@@ -966,7 +1115,7 @@ mod tests {
         assert!(matches!(sent(&rx), Change::Source(body) if body["criterion"] == "ci"));
 
         complete(&mut pane);
-        assert_eq!(pane.error.as_deref(), Some("Refused"));
+        assert_eq!(pane.notice.as_deref(), Some("Refused"));
         assert!(!pane.write_pending());
         assert!(!pane.data.unwrap().providers[0].sources[1].enabled);
     }
@@ -997,7 +1146,7 @@ mod tests {
                 .send(Response {
                     profile: pane.profile.clone(),
                     saved: false,
-                    result: Ok(snapshot),
+                    result: Some(Ok(snapshot)),
                     notice: None,
                 })
                 .unwrap();
@@ -1013,7 +1162,7 @@ mod tests {
                     .send(Response {
                         profile: pane.profile.clone(),
                         saved: false,
-                        result: Err("Refused".into()),
+                        result: Some(Err("Refused".into())),
                         notice: None,
                     })
                     .unwrap();
@@ -1030,8 +1179,8 @@ mod tests {
                 .send(Response {
                     profile: pane.profile.clone(),
                     saved: false,
-                    result: Err("Refused".into()),
-                    notice: None,
+                    result: None,
+                    notice: Some("Refused".into()),
                 })
                 .unwrap();
             complete(&mut pane);
@@ -1049,7 +1198,7 @@ mod tests {
     fn completed_writes_replace_busy_refusals_with_their_own_notice_or_clear_it() {
         for notice in [
             None,
-            Some("The plugin is not running, so the fix did not start."),
+            Some("The fix did not start because the plugin was not running."),
         ] {
             let (mut pane, _) = pane();
             let (requests, release) = gate(&mut pane);
@@ -1057,13 +1206,13 @@ mod tests {
             assert!(matches!(sent(&requests), Change::Fix(_)));
             assert!(pane.write_pending());
             pane.activate(true);
-            assert!(pane.error.as_deref().unwrap().contains("still running"));
+            assert!(pane.refusal.as_deref().unwrap().contains("still running"));
             let snapshot = pane.data.take().unwrap();
             release
                 .send(Response {
                     profile: pane.profile.clone(),
-                    saved: true,
-                    result: Ok(snapshot),
+                    saved: notice.is_none(),
+                    result: Some(Ok(snapshot)),
                     notice: notice.map(str::to_owned),
                 })
                 .unwrap();
@@ -1072,9 +1221,11 @@ mod tests {
                 "publication alone must not release the owner"
             );
             complete(&mut pane);
-            assert_eq!(pane.error.as_deref(), notice);
+            assert_eq!(pane.notice.as_deref(), notice);
+            assert!(pane.error.is_none());
+            assert!(pane.refusal.is_none());
             assert!(!pane.write_pending());
-            assert!(pane.take_mutated());
+            assert_eq!(pane.take_mutated(), notice.is_none());
             assert!(!pane.hint().contains("wait"));
         }
     }
@@ -1101,7 +1252,7 @@ mod tests {
             .send(Response {
                 profile: pane.profile.clone(),
                 saved: true,
-                result: Ok(snapshot),
+                result: Some(Ok(snapshot)),
                 notice: None,
             })
             .unwrap();
@@ -1115,7 +1266,7 @@ mod tests {
             .send(Response {
                 profile: pane.profile.clone(),
                 saved: true,
-                result: Ok(snapshot),
+                result: Some(Ok(snapshot)),
                 notice: None,
             })
             .unwrap();
@@ -1142,7 +1293,7 @@ mod tests {
         let chip = pane
             .hits
             .iter()
-            .find(|hit| hit.2.as_deref() == Some("kind-19"))
+            .find(|hit| hit.2 == Click::Kind("kind-19".into()))
             .unwrap()
             .0;
         assert_eq!(terminal.backend().buffer()[(chip.x, chip.y)].symbol(), "›");
@@ -1154,7 +1305,7 @@ mod tests {
         assert!(!pane
             .hits
             .iter()
-            .any(|hit| hit.2.as_deref() == Some("kind-0")));
+            .any(|hit| hit.2 == Click::Kind("kind-0".into())));
         assert!(pane.handle_click(chip.x, chip.y));
         assert!(matches!(sent(&rx), Change::Source(body) if body["criterion"] == "kind-19"));
         for _ in 1..20 {
@@ -1166,14 +1317,14 @@ mod tests {
         let chip = pane
             .hits
             .iter()
-            .find(|hit| hit.2.as_deref() == Some("kind-0"))
+            .find(|hit| hit.2 == Click::Kind("kind-0".into()))
             .unwrap()
             .0;
         assert_eq!(terminal.backend().buffer()[(chip.x, chip.y)].symbol(), "›");
         assert!(!pane
             .hits
             .iter()
-            .any(|hit| hit.2.as_deref() == Some("kind-19")));
+            .any(|hit| hit.2 == Click::Kind("kind-19".into())));
     }
 
     #[test]
@@ -1212,8 +1363,8 @@ mod tests {
             .send(Response {
                 profile,
                 saved: false,
-                result: Err("Refused".into()),
-                notice: None,
+                result: None,
+                notice: Some("Refused".into()),
             })
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1222,7 +1373,7 @@ mod tests {
             view.tick_status();
             std::thread::yield_now();
         }
-        assert_eq!(view.suggestions.error.as_deref(), Some("Refused"));
+        assert_eq!(view.suggestions.notice.as_deref(), Some("Refused"));
         assert!(
             view.error_message.is_none(),
             "the transient outer wait is cleared"
@@ -1231,6 +1382,433 @@ mod tests {
             view.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
             SettingsAction::Close
         ));
+    }
+
+    fn rendered(pane: &mut SuggestionsSettings, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| pane.render(frame, frame.area(), &Theme::default(), true))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    fn outcome(
+        pane: &SuggestionsSettings,
+        applied: Result<bool, String>,
+        read: Result<Snapshot, String>,
+    ) -> Response {
+        let request = Request {
+            profile: pane.profile.clone(),
+            daemon: Some("http://first".into()),
+            change: Some(Change::Fix("github".into())),
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(execute_at(
+                &request,
+                "http://first",
+                std::future::ready(applied),
+                std::future::ready(read),
+            ))
+    }
+
+    #[test]
+    fn mutation_outcomes_survive_failed_and_successful_automatic_reads() {
+        for applied in [Ok(false), Err("The Daemon refused the fix.".into())] {
+            let (mut pane, _) = pane();
+            let response = outcome(
+                &pane,
+                applied.clone(),
+                Err("Could not reload settings.".into()),
+            );
+            let notice = response.notice.clone().unwrap();
+            assert!(!response.saved);
+            assert_eq!(response.result.is_some(), applied.is_ok());
+            let (requests, release) = gate(&mut pane);
+            pane.change(Change::Fix("github".into()));
+            sent(&requests);
+            release.send(response).unwrap();
+            complete(&mut pane);
+            assert!(!pane.take_mutated());
+            assert_eq!(pane.notice.as_deref(), Some(notice.as_str()));
+            if applied.is_ok() {
+                assert!(notice.contains("fix did not start"));
+                assert_eq!(pane.error.as_deref(), Some("Could not reload settings."));
+                let frame = rendered(&mut pane, 80, 14);
+                assert!(frame.contains("fix did not start"));
+                assert!(frame.contains("Could not reload settings."));
+                assert!(!frame.contains("accepted"));
+            }
+            // Plugin lifecycle completions also request reloads; they are not acknowledgements.
+            pane.reload();
+            pane.tick();
+            assert!(requests
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .1
+                .is_none());
+            release
+                .send(Response {
+                    profile: pane.profile.clone(),
+                    saved: false,
+                    result: Some(Err("Automatic read failed.".into())),
+                    notice: None,
+                })
+                .unwrap();
+            complete(&mut pane);
+            assert_eq!(pane.notice.as_deref(), Some(notice.as_str()));
+            assert_eq!(pane.error.as_deref(), Some("Automatic read failed."));
+            for _ in 0..3 {
+                let snapshot = pane.data.as_ref().unwrap().clone();
+                pane.last_completed = Instant::now() - RELOAD_EVERY;
+                pane.tick();
+                assert!(requests
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .1
+                    .is_none());
+                release
+                    .send(Response {
+                        profile: pane.profile.clone(),
+                        saved: false,
+                        result: Some(Ok(snapshot)),
+                        notice: None,
+                    })
+                    .unwrap();
+                complete(&mut pane);
+                assert_eq!(pane.notice.as_deref(), Some(notice.as_str()));
+                assert!(pane.error.is_none());
+                assert!(rendered(&mut pane, 80, 14).contains(if applied.is_ok() {
+                    "fix did not start"
+                } else {
+                    "The Daemon refused the fix."
+                }));
+            }
+            pane.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+            assert!(pane.notice.is_none());
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn settings_keeps_the_outcome_accessible_when_the_last_provider_disappears() {
+        use crate::tui::settings::{test_util, SettingsCategory, SettingsFocus, SettingsScope};
+        let (_temp, _guard, mut view) = test_util::fresh_view();
+        let (mut pane, _) = pane();
+        pane.profile = view.profile.clone();
+        let response = outcome(
+            &pane,
+            Err("The Daemon refused the fix.".into()),
+            Err("No read after a refused fix".into()),
+        );
+        let (requests, release) = gate(&mut pane);
+        pane.change(Change::Fix("github".into()));
+        sent(&requests);
+        view.suggestions = pane;
+        view.scope = SettingsScope::Profile;
+        view.rebuild_categories_for_scope();
+        view.select_category(SettingsCategory::SUGGESTIONS);
+        view.focus = SettingsFocus::Fields;
+        release.send(response).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while view.suggestions.busy {
+            assert!(Instant::now() < deadline, "write did not return");
+            view.tick_status();
+            std::thread::yield_now();
+        }
+        let mut snapshot = view.suggestions.data.as_ref().unwrap().clone();
+        snapshot.providers.clear();
+        view.suggestions.last_completed = Instant::now() - RELOAD_EVERY;
+        view.tick_status();
+        assert!(requests
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .1
+            .is_none());
+        release
+            .send(Response {
+                profile: view.profile.clone(),
+                saved: false,
+                result: Some(Ok(snapshot)),
+                notice: None,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while view.suggestions.busy {
+            assert!(Instant::now() < deadline, "read did not return");
+            view.tick_status();
+            std::thread::yield_now();
+        }
+        assert!(view
+            .categories
+            .iter()
+            .any(|row| row.as_tab() == Some(SettingsCategory::SUGGESTIONS)));
+        assert!(rendered(&mut view.suggestions, 80, 14).contains("The Daemon refused the fix."));
+        view.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(matches!(sent(&requests), Change::Prefs(_)));
+        view.tick_status();
+        assert!(view.suggestions.write_pending());
+        assert_eq!(view.current_category(), SettingsCategory::SUGGESTIONS);
+        release
+            .send(outcome(
+                &view.suggestions,
+                Err("The retry was refused.".into()),
+                Err("No read after refusal".into()),
+            ))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while view.suggestions.write_pending() {
+            assert!(Instant::now() < deadline, "retry did not return");
+            view.tick_status();
+            std::thread::yield_now();
+        }
+        assert!(rendered(&mut view.suggestions, 80, 14).contains("The retry was refused."));
+        view.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        view.tick_status();
+        assert!(!view
+            .categories
+            .iter()
+            .any(|row| row.as_tab() == Some(SettingsCategory::SUGGESTIONS)));
+    }
+
+    #[test]
+    fn a_notified_fix_keeps_its_known_outcome_when_reload_fails() {
+        let (mut pane, _) = pane();
+        let response = outcome(&pane, Ok(true), Err("Could not reload settings.".into()));
+        assert!(response.saved);
+        let (requests, release) = gate(&mut pane);
+        pane.change(Change::Fix("github".into()));
+        sent(&requests);
+        release.send(response).unwrap();
+        complete(&mut pane);
+        assert!(pane.take_mutated());
+        let frame = rendered(&mut pane, 80, 14);
+        assert!(frame.contains("plugin was notified to run the fix"));
+        assert!(frame.contains("Could not reload settings."));
+    }
+
+    #[test]
+    fn a_click_on_the_fix_text_selects_the_provider_without_switching_it() {
+        let (mut pane, requests) = pane();
+        let provider = &mut pane.data.as_mut().unwrap().providers[0];
+        provider.error = Some("Sign in again.".into());
+        provider.fix = Some(serde_json::from_value(json!({"label": "Connect GitHub"})).unwrap());
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        terminal
+            .draw(|frame| pane.render(frame, frame.area(), &Theme::default(), true))
+            .unwrap();
+        let cells = terminal.backend().buffer().content.clone();
+        let rows: Vec<String> = cells
+            .chunks(80)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        let row_of = |text: &str| rows.iter().position(|row| row.contains(text)).unwrap() as u16;
+        assert!(pane.handle_click(10, row_of("Enter: Connect GitHub")));
+        assert_eq!(pane.selected, Item::Provider("github".into()));
+        assert!(!pane.write_pending());
+        assert!(requests.try_recv().is_err());
+        assert!(pane.handle_click(10, row_of("1. GitHub")));
+        assert!(matches!(sent(&requests), Change::Prefs(body)
+            if body["provider_enabled"]["github"] == false));
+    }
+
+    #[test]
+    fn a_saved_switch_that_was_not_read_back_is_not_flipped_again() {
+        let (mut pane, _) = pane();
+        let response = outcome(&pane, Ok(true), Err("Could not reload settings.".into()));
+        let (requests, release) = gate(&mut pane);
+        pane.activate(true);
+        sent(&requests);
+        release.send(response).unwrap();
+        complete(&mut pane);
+        pane.activate(true);
+        assert!(!pane.write_pending());
+        assert!(rendered(&mut pane, 80, 14).contains("out of date"));
+        pane.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        pane.tick();
+        let (_, change) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(change.is_none());
+        release
+            .send(Response {
+                profile: pane.profile.clone(),
+                saved: false,
+                result: Some(Ok(pane.data.clone().unwrap())),
+                notice: None,
+            })
+            .unwrap();
+        complete(&mut pane);
+        pane.activate(true);
+        assert!(matches!(sent(&requests), Change::Prefs(_)));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn losing_the_last_provider_leaves_the_category_being_edited_alone() {
+        use crate::tui::settings::{test_util, SettingsCategory, SettingsScope};
+        let (_temp, _guard, mut view) = test_util::fresh_view();
+        let (mut pane, _) = pane();
+        pane.profile = view.profile.clone();
+        view.suggestions = pane;
+        view.scope = SettingsScope::Profile;
+        view.rebuild_categories_for_scope();
+        let category = view.current_category();
+        assert_ne!(category, SettingsCategory::SUGGESTIONS);
+        view.fields_scroll_offset = 3;
+        let mut snapshot = view.suggestions.data.clone().unwrap();
+        snapshot.providers.clear();
+        ready_snapshot(&mut view.suggestions, snapshot);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while view.suggestions.busy {
+            assert!(Instant::now() < deadline, "read did not return");
+            view.tick_status();
+            std::thread::yield_now();
+        }
+        assert!(!view
+            .categories
+            .iter()
+            .any(|row| row.as_tab() == Some(SettingsCategory::SUGGESTIONS)));
+        assert_eq!(view.current_category(), category);
+        assert_eq!(view.fields_scroll_offset, 3);
+    }
+
+    #[test]
+    fn a_long_provider_error_keeps_the_actionable_fix_visible_and_enter_runs_it() {
+        let (mut pane, requests) = pane();
+        let provider = &mut pane.data.as_mut().unwrap().providers[0];
+        provider.error = Some("A very long provider error detail. ".repeat(2000));
+        provider.fix = Some(serde_json::from_value(json!({"label": "Connect GitHub"})).unwrap());
+        pane.select(Item::Provider("github".into()));
+        let frame = rendered(&mut pane, 80, 14);
+        assert!(frame.contains("Enter: Connect GitHub"));
+        assert!(pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert_eq!(sent(&requests), Change::Fix("github".into()));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn settings_search_jumps_to_the_matching_kind_before_and_after_reordering() {
+        use crate::tui::settings::{test_util, SettingsCategory, SettingsScope};
+        for reorder in [false, true] {
+            let (_temp, _guard, mut view) = test_util::fresh_view();
+            let (mut pane, _) = pane();
+            pane.profile = view.profile.clone();
+            let profile = pane.profile.clone();
+            let (requests, release) = gate(&mut pane);
+            view.suggestions = pane;
+            view.scope = SettingsScope::Profile;
+            view.rebuild_categories_for_scope();
+            view.open_search();
+            for letter in "CI failures".chars() {
+                view.handle_key(KeyEvent::new(KeyCode::Char(letter), KeyModifiers::NONE));
+            }
+            let selected = &view.search_hits[view.search_selected];
+            assert_eq!(selected.category, SettingsCategory::SUGGESTIONS);
+            assert_eq!(selected.field_ident, kind_key("github", "ci"));
+            assert!(!selected.field_label.contains("Review requests"));
+            if reorder {
+                let mut snapshot = view.suggestions.data.as_ref().unwrap().clone();
+                snapshot.providers[0].sources.swap(0, 1);
+                snapshot.providers.swap(0, 1);
+                view.suggestions.reload();
+                view.tick_status();
+                assert!(requests
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .1
+                    .is_none());
+                release
+                    .send(Response {
+                        profile: profile.clone(),
+                        saved: false,
+                        result: Some(Ok(snapshot)),
+                        notice: None,
+                    })
+                    .unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while view.suggestions.busy {
+                    assert!(Instant::now() < deadline, "read did not return");
+                    view.tick_status();
+                    std::thread::yield_now();
+                }
+            }
+            view.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(view.search_input.is_none());
+            assert_eq!(view.suggestions.selected, Item::Kinds("github".into()));
+            assert_eq!(view.suggestions.kind.as_deref(), Some("ci"));
+            view.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+            assert_eq!(
+                sent(&requests),
+                Change::Source(json!({
+                    "provider_id": "github", "criterion": "ci", "enabled": true,
+                    "expected_profile": profile,
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn kind_search_keys_are_unambiguous_with_delimited_ids() {
+        let (mut pane, requests) = pane();
+        let providers = &mut pane.data.as_mut().unwrap().providers;
+        providers[0].id = "source:one".into();
+        providers[0].sources.truncate(1);
+        providers[0].sources[0].criterion = "two:three".into();
+        providers[1].id = "source".into();
+        providers[1].sources = serde_json::from_value(json!([
+            {"criterion": "one:two:three", "label": "Other kind"}
+        ]))
+        .unwrap();
+        let first = kind_key("source:one", "two:three");
+        let second = kind_key("source", "one:two:three");
+        assert_ne!(first, second);
+        let rows: Vec<_> = pane.search_rows().collect();
+        assert!(rows
+            .iter()
+            .any(|row| row.0 == first && !row.1.contains("Other kind")));
+        assert!(rows
+            .iter()
+            .any(|row| row.0 == second && row.1.contains("Other kind")));
+        pane.jump(&first);
+        assert_eq!(pane.selected, Item::Kinds("source:one".into()));
+        assert_eq!(pane.kind.as_deref(), Some("two:three"));
+        pane.jump(&second);
+        pane.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(matches!(sent(&requests), Change::Source(body)
+            if body["provider_id"] == "source" && body["criterion"] == "one:two:three"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_dismissed_row_leaves_settings_only_on_the_event_that_activated_it() {
+        use crate::tui::settings::{
+            test_util, SettingsAction, SettingsCategory, SettingsFocus, SettingsScope,
+        };
+        let (_temp, _guard, mut view) = test_util::fresh_view();
+        let (mut pane, _) = pane();
+        pane.profile = view.profile.clone();
+        pane.select(Item::Dismissed);
+        view.suggestions = pane;
+        view.scope = SettingsScope::Profile;
+        view.rebuild_categories_for_scope();
+        view.select_category(SettingsCategory::SUGGESTIONS);
+        view.focus = SettingsFocus::Fields;
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            view.handle_key(enter),
+            SettingsAction::ShowDismissed
+        ));
+        view.has_changes = true;
+        assert!(matches!(view.handle_key(enter), SettingsAction::Continue));
+        assert!(view.error_message.is_some());
+        // The refused jump must not fire later, once the edits are saved.
+        assert!(!view.suggestions.take_dismissed());
     }
 
     #[test]

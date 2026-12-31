@@ -1,5 +1,7 @@
 //! Preferences, provider switches and the refresh interval.
 
+use std::borrow::Cow;
+
 use super::*;
 
 /// Refresh intervals the Settings select offers, in minutes.
@@ -17,7 +19,20 @@ pub struct PrefsPatch {
     pub show_source_ref: Option<bool>,
     /// Every provider id exactly once.
     pub provider_order: Option<Vec<String>>,
+    /// One move, instead of `provider_order`.
+    pub provider_move: Option<ProviderMove>,
     pub provider_enabled: Option<BTreeMap<String, bool>>,
+}
+
+/// Puts `id` beside `neighbor` in the order stored now, so a client holding an
+/// older list keeps the moves made since.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderMove {
+    pub id: String,
+    pub neighbor: String,
+    /// Just after `neighbor` rather than just before it.
+    pub after: bool,
 }
 
 /// `(enabled, sort_order)` per stored provider; absent means off, last.
@@ -50,19 +65,33 @@ pub fn enabled_providers(conn: &Connection, profile: &str) -> rusqlite::Result<H
     .collect()
 }
 
-/// Provider indexes in the saved order; unsaved providers follow, ties broken by id.
+/// Sort key in the saved order; unsaved providers follow, ties broken by id.
+fn rank<'a>(stored: &HashMap<String, (bool, i64)>, id: &'a str) -> (i64, &'a str) {
+    (stored.get(id).map_or(i64::from(i32::MAX), |p| p.1), id)
+}
+
+/// Provider indexes in the saved order.
 pub(super) fn ordered_indexes(
     providers: &[Provider],
     stored: &HashMap<String, (bool, i64)>,
 ) -> Vec<usize> {
-    let rank = |i: usize| {
-        stored
-            .get(&providers[i].id)
-            .map_or(i64::from(i32::MAX), |p| p.1)
-    };
     let mut order: Vec<usize> = (0..providers.len()).collect();
-    order.sort_by(|&a, &b| (rank(a), &providers[a].id).cmp(&(rank(b), &providers[b].id)));
+    order.sort_by_key(|&i| rank(stored, &providers[i].id));
     order
+}
+
+/// The saved order of `known` with `step` applied; both its ids are in `known`.
+fn moved(
+    known: &[String],
+    stored: &HashMap<String, (bool, i64)>,
+    step: &ProviderMove,
+) -> Vec<String> {
+    let mut order: Vec<&String> = known.iter().filter(|id| **id != step.id).collect();
+    order.sort_by_key(|id| rank(stored, id));
+    let beside = order.iter().position(|id| **id == step.neighbor);
+    let at = beside.map_or(order.len(), |at| at + usize::from(step.after));
+    order.insert(at, &step.id);
+    order.into_iter().cloned().collect()
 }
 
 pub(crate) const DEFAULT_REFRESH_MINUTES: u32 = 15;
@@ -124,6 +153,17 @@ pub fn apply_prefs(
             ));
         }
     }
+    if let Some(step) = &patch.provider_move {
+        if patch.provider_order.is_some()
+            || step.id == step.neighbor
+            || !known.contains(&step.id)
+            || !known.contains(&step.neighbor)
+        {
+            return Ok(Err(
+                "provider_move must name two different providers, without provider_order".into(),
+            ));
+        }
+    }
     if let Some(enabled) = &patch.provider_enabled {
         if let Some(id) = enabled.keys().find(|id| !known.contains(id)) {
             return Ok(Err(format!("unknown provider {id:?}")));
@@ -162,7 +202,15 @@ pub fn apply_prefs(
             params![profile, v],
         )?;
     }
-    for (position, id) in patch.provider_order.iter().flatten().enumerate() {
+    let order = match &patch.provider_move {
+        Some(step) => Some(Cow::Owned(moved(
+            known,
+            &provider_prefs(&tx, profile)?,
+            step,
+        ))),
+        None => patch.provider_order.as_deref().map(Cow::Borrowed),
+    };
+    for (position, id) in order.iter().flat_map(|order| order.iter()).enumerate() {
         tx.execute(
             "INSERT INTO suggestion_provider_prefs (profile, provider_id, enabled, sort_order) VALUES (?1, ?2, ?4, ?3)
              ON CONFLICT (profile, provider_id) DO UPDATE SET sort_order = ?3",

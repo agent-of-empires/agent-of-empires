@@ -2019,7 +2019,9 @@ impl HomeView {
             // Settings is a full-screen takeover, so every click inside the area is for
             // it, hit or miss; `handle_click` mutates focus on hits and returns None
             // otherwise, and the click is swallowed either way.
-            let _ = view.handle_click(col, row);
+            if let Some(SettingsAction::ShowDismissed) = view.handle_click(col, row) {
+                self.show_dismissed_from_settings();
+            }
             return true;
         }
         if self.handle_info_dialog_click(col, row) {
@@ -2688,6 +2690,10 @@ impl HomeView {
                 }
                 SettingsAction::PreviewTheme(name) => {
                     return Some(Action::SetTheme(name));
+                }
+                SettingsAction::ShowDismissed => {
+                    self.show_dismissed_from_settings();
+                    return None;
                 }
             }
         }

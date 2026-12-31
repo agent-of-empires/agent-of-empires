@@ -26,9 +26,18 @@ impl HomeView {
         if view.take_suggestions_change() {
             self.suggestions_feed.reload();
         }
-        let old_error = view.error_message.clone();
-        if !view.take_dismissed(self.active_profile.as_deref()) {
-            return changed || view.error_message != old_error;
+        changed
+    }
+
+    /// Leave Settings for the dismissed suggestions, if it shows the same Profile.
+    pub(super) fn show_dismissed_from_settings(&mut self) {
+        let profile = self.active_profile.as_deref();
+        if !self
+            .settings_view
+            .as_mut()
+            .is_some_and(|view| view.may_show_dismissed(profile))
+        {
+            return;
         }
         self.settings_view = None;
         self.drop_telemetry_ask_if_answered();
@@ -37,7 +46,6 @@ impl HomeView {
         if let Some(view) = &mut self.suggestions_view {
             view.show_dismissed(&self.suggestions_feed);
         }
-        true
     }
 
     /// Tick dialog animations/timers and drain hook progress.

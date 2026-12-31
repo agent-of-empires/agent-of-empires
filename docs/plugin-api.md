@@ -1162,7 +1162,7 @@ Suggestions are stored per profile. The routes below list and act on them; only 
 | `POST /api/suggestions/dismiss` | `{ provider_id, id, scope?: "item" \| "trigger", trigger? }` | `{ ok }`; an omitted `scope` is `"item"`. When `scope` is `"trigger"` and `trigger` is sent, a value that no longer matches the stored occurrence fails with 409 `stale_suggestion` and stores nothing |
 | `POST /api/suggestions/undismiss` | `{ provider_id, id }` | `{ ok }` |
 | `PATCH /api/suggestions/sources` | `{ provider_id, criterion, enabled }` | `{ provider_id, criterion, enabled }` |
-| `PATCH /api/suggestions/prefs` | any of `{ homepage, sidebar, refresh_minutes, show_source_ref, provider_order, provider_enabled }` | `{ ok }` |
+| `PATCH /api/suggestions/prefs` | any of `{ homepage, sidebar, refresh_minutes, show_source_ref, provider_order, provider_move, provider_enabled }` | `{ ok }`; `provider_order` replaces the whole order, `provider_move: { id, neighbor, after }` moves one provider just before or after another in the order stored now (send one of the two) |
 | `GET /api/suggestions/presets` | none | `{ presets: [{ provider_id, criterion, customized, preset, defaults }] }`, one per declared source |
 | `PUT /api/suggestions/presets` | `{ provider_id, criterion, preset }` | `{ provider_id, criterion, customized: true, preset, defaults }` |
 | `DELETE /api/suggestions/presets?provider_id=&criterion=` | none | 204 |
@@ -1229,7 +1229,7 @@ the served profile, as the HTTP routes do: a mismatch is refused with
 | `suggestions.dismiss` | `suggestions.write` | `{ provider_id, id, scope?, trigger? }` | `{ ok }`; `scope` is `item` (default) or `trigger` |
 | `suggestions.restore` | `suggestions.write` | `{ provider_id, id }` | `{ ok }` |
 | `suggestions.source.set` | `suggestions.write` | `{ provider_id, criterion, enabled }` | `{ provider_id, criterion, enabled }`; notifies the provider to refresh |
-| `suggestions.prefs.set` | `suggestions.write` | Any of `{ homepage, sidebar, refresh_minutes, show_source_ref, provider_order, provider_enabled }` | `{ ok }`; notifies providers when `refresh_minutes` changes |
+| `suggestions.prefs.set` | `suggestions.write` | Any of `{ homepage, sidebar, refresh_minutes, show_source_ref, provider_order, provider_move, provider_enabled }`, as in `PATCH /api/suggestions/prefs` | `{ ok }`; notifies providers when `refresh_minutes` changes |
 | `suggestions.preset.set` | `suggestions.write` (+ `session.prompt` for a non-null `preset.prompt`) | `{ provider_id, criterion, preset }` | `{ provider_id, criterion, customized: true, preset, defaults, project_overrides }` |
 | `suggestions.preset.reset` | `suggestions.write` | `{ provider_id, criterion }` | `{}` |
 | `suggestions.mapping.set` | `suggestions.write` | `{ provider_id, mapping_key, projects }` | `{ provider_id, mapping_key, projects }` |

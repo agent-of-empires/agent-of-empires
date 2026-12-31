@@ -1196,27 +1196,32 @@ impl SettingsView {
     /// toast was cleared so the caller can request a redraw. Errors are sticky
     /// (no expiry) and clear only on the next keypress.
     pub fn tick_status(&mut self) -> bool {
-        // Poll the embedded plugin manager's in-flight discovery / update /
-        // install / uninstall task so its results land without waiting for the
-        // next keypress. A completed lifecycle operation rewrote plugin config
-        // on disk; resync right away so this view's staged copy (and the dirty
-        // marker) never lags a keypress behind.
-        let available = self.suggestions.available();
+        let suggestions_visible = self
+            .categories
+            .contains(&CategoryRow::Tab(SettingsCategory::SUGGESTIONS));
         let suggestions_changed = self.suggestions.tick();
         if self.suggestions_waiting && !self.suggestions.write_pending() {
             self.suggestions_waiting = false;
             self.error_message = None;
         }
-        if available != self.suggestions.available() {
+        let visibility_changed = suggestions_visible
+            != (self.scope == SettingsScope::Profile && self.suggestions.available());
+        if visibility_changed {
+            let category = self.current_category();
             self.rebuild_categories_for_scope();
-            self.rebuild_fields();
+            // Rebuilding resets the field list under an open editor.
+            if self.current_category() != category {
+                self.rebuild_fields();
+            }
         }
         let plugin_changed = self.plugin_manager.tick();
         if plugin_changed && self.plugin_manager.take_mutated() {
             self.resync_after_plugin_mutation();
             self.suggestions.reload();
         }
-        if self.search_input.is_some() && (suggestions_changed || plugin_changed) {
+        if self.search_input.is_some()
+            && (suggestions_changed || plugin_changed || visibility_changed)
+        {
             self.refresh_search_hits();
         }
         let toast_changed = match self.success_message_expires_at {
@@ -1227,7 +1232,7 @@ impl SettingsView {
             }
             _ => false,
         };
-        plugin_changed || toast_changed || suggestions_changed
+        plugin_changed || toast_changed || suggestions_changed || visibility_changed
     }
 
     /// Keep the owner and selected Profile until the write's outcome is consumed.
@@ -1245,16 +1250,21 @@ impl SettingsView {
         self.suggestions.take_mutated()
     }
 
-    /// Whether to leave for the dismissed list, which shows the Profile Home does.
-    pub(in crate::tui) fn take_dismissed(&mut self, home_profile: Option<&str>) -> bool {
-        if self.suggestions.write_pending() || !self.suggestions.take_dismissed() {
-            return false;
+    /// What the input the Suggestions page just handled asks of the screen.
+    fn suggestions_action(&mut self) -> SettingsAction {
+        if !self.suggestions.take_dismissed() {
+            return SettingsAction::Continue;
         }
         if self.has_changes {
             self.error_message =
                 Some("Save your Settings changes before opening dismissed suggestions.".into());
-            return false;
+            return SettingsAction::Continue;
         }
+        SettingsAction::ShowDismissed
+    }
+
+    /// The dismissed list shows the Profile Home does.
+    pub(in crate::tui) fn may_show_dismissed(&mut self, home_profile: Option<&str>) -> bool {
         if home_profile.is_some_and(|shown| shown != self.profile) {
             self.error_message = Some(format!(
                 "The session list shows another Profile. Switch it to {} to see these.",

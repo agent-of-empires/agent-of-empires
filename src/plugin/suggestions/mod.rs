@@ -425,6 +425,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_provider_move_keeps_an_order_saved_since_the_caller_read_it() {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+        let known: Vec<String> = ["a", "b", "c"].map(String::from).into();
+        let apply = |patch: serde_json::Value| {
+            let patch: PrefsPatch = serde_json::from_value(patch).unwrap();
+            apply_prefs(&conn, "p", &known, &patch).unwrap().unwrap();
+            let stored = provider_prefs(&conn, "p").unwrap();
+            let mut order = known.clone();
+            order.sort_by_key(|id| stored.get(id).map(|p| p.1));
+            order
+        };
+        // Another client moved c to the front after the caller read a, b, c.
+        apply(serde_json::json!({"provider_order": ["c", "a", "b"]}));
+        let step = |after: bool| serde_json::json!({"provider_move": {"id": "a", "neighbor": "b", "after": after}});
+        assert_eq!(apply(step(true)), ["c", "b", "a"]);
+        assert_eq!(apply(step(false)), ["c", "a", "b"]);
+    }
+
+    #[test]
     fn init_and_forgetting_a_publication_keep_the_rows_only_the_user_can_recreate() {
         let conn = Connection::open_in_memory().unwrap();
         init(&conn).unwrap();
