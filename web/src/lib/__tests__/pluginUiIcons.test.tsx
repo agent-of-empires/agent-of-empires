@@ -38,9 +38,13 @@ it("keeps valid icon-only badges while pending, then forwards SVG props and refs
       />
     </>,
   );
-  expect(container.querySelector("svg")).toBeNull();
+  const checked = screen.getByRole("button", { name: "Checked" });
+  expect(checked.querySelector("svg.lucide-puzzle")).not.toBeNull();
+  const placeholder = container.querySelector("svg.lucide-puzzle.plugin-icon");
+  expect(placeholder?.getAttribute("width")).toBe("19");
+  expect(placeholder?.getAttribute("height")).toBe("19");
   expect(ref.current).toBeNull();
-  expect(screen.getByRole("button", { name: "Checked" }).title).toBe("Checked (1/2)");
+  expect(checked.title).toBe("Checked (1/2)");
   fireEvent.click(screen.getByRole("button", { name: "Checked" }));
   expect(screen.getByRole("button", { name: "Bell" }).title).toBe("Bell (2/2)");
   fireEvent.click(screen.getByRole("button", { name: "Bell" }));

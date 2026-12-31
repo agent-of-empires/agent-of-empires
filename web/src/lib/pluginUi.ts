@@ -1,6 +1,15 @@
 // Pure selectors over the plugin UI-state snapshot.
 
-import { createElement, forwardRef, lazy, Suspense, useState, type ComponentType, type CSSProperties } from "react";
+import {
+  createElement,
+  forwardRef,
+  lazy,
+  Suspense,
+  useState,
+  type ComponentType,
+  type CSSProperties,
+  type ReactElement,
+} from "react";
 import { Puzzle, type LucideIcon, type LucideProps } from "lucide-react";
 import type { PluginUiEntry, PluginUiSlot, PluginUiTone } from "./api";
 import { isAllowedHref } from "./pluginHref";
@@ -11,7 +20,7 @@ declare const __AOE_LUCIDE_ICON_NAMES__: readonly string[];
 const VALID = new Set<string>(__AOE_LUCIDE_ICON_NAMES__);
 const AnyIcon = lazy(() =>
   import("lucide-react/dynamic").then((m) => ({
-    default: m.DynamicIcon as ComponentType<LucideProps & { name: string }>,
+    default: m.DynamicIcon as ComponentType<LucideProps & { name: string; fallback: () => ReactElement }>,
   })),
 );
 const cache = new Map<string, LucideIcon>();
@@ -21,12 +30,17 @@ export function lucideIcon(name: string | undefined): LucideIcon | undefined {
   if (!name || !VALID.has(name)) return undefined;
   const hit = cache.get(name);
   if (hit) return hit;
-  const Icon = forwardRef<SVGSVGElement, LucideProps>((props, ref) =>
-    createElement(ErrorBoundary, {
+  const Icon = forwardRef<SVGSVGElement, LucideProps>((props, ref) => {
+    const placeholder = createElement(Puzzle, props);
+    return createElement(ErrorBoundary, {
       fallback: createElement(Puzzle, { ...props, ref }),
-      children: createElement(Suspense, { fallback: null }, createElement(AnyIcon, { ...props, name, ref })),
-    }),
-  ) as LucideIcon;
+      children: createElement(
+        Suspense,
+        { fallback: placeholder },
+        createElement(AnyIcon, { ...props, name, ref, fallback: () => placeholder }),
+      ),
+    });
+  });
   cache.set(name, Icon);
   return Icon;
 }

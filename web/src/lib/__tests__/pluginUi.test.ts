@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { createElement } from "react";
+import { createElement, createRef } from "react";
 import type { iconNames as installedIconNames } from "lucide-react/dynamic";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
@@ -42,15 +42,17 @@ describe("pluginUi selectors", () => {
     const Icon = lucideIcon("bell")!;
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
+      const ref = createRef<SVGSVGElement>();
       const control = (Glyph: typeof Icon, label: string) =>
-        createElement("button", { "aria-label": label }, createElement(Glyph));
+        createElement("button", { "aria-label": label }, createElement(Glyph, { ref }));
       const { rerender } = render(control(Icon, "Bell"));
       await waitFor(() => expect(rendererLoad).toHaveBeenCalledOnce());
       await act(async () => rendererChunk.reject(new Error("icon chunk failed")));
-      await waitFor(() => expect(screen.getByRole("button", { name: "Bell" }).querySelector("svg")).not.toBeNull());
+      await waitFor(() => expect(ref.current?.classList.contains("lucide-puzzle")).toBe(true));
 
       rerender(control(lucideIcon("alarm-check")!, "Checked"));
-      expect(screen.getByRole("button", { name: "Checked" }).querySelector("svg")).not.toBeNull();
+      expect(ref.current?.classList.contains("lucide-puzzle")).toBe(true);
+      expect(screen.getByRole("button", { name: "Checked" }).contains(ref.current)).toBe(true);
     } finally {
       error.mockRestore();
     }
