@@ -43,7 +43,7 @@ environment = ["ANTHROPIC_API_KEY"]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `enabled_by_default` | `false` | Auto-enable the sandbox for new sessions (except `aoe add --fork-from` and a Structured view fork of a sandboxed session, which inherit the source session's sandbox, and the TUI's Structured view fork of a host session, which asks to run on the host instead). Overridable per project. `aoe add --no-sandbox` skips it for one non-fork session. If the sandbox is on this way but no container runtime is available, `aoe add` and the MCP `create_session` tool create a host session without a warning, unless `required` is on. |
+| `enabled_by_default` | `false` | Auto-enable the sandbox for new sessions (except `aoe add --fork-from` and a Structured view fork of a sandboxed session, which inherit the source session's sandbox, the TUI's Terminal view fork of a sandboxed Claude session, which opens with the sandbox on, and the TUI's Structured view fork of a host session, which asks to run on the host instead). Overridable per project. `aoe add --no-sandbox` skips it for one non-fork session. If the sandbox is on this way but no container runtime is available, `aoe add` and the MCP `create_session` tool create a host session without a warning, unless `required` is on. |
 | `required` | `false` | Refuse to create or start a session outside a sandbox (see [Requiring a sandbox](#requiring-a-sandbox)). Global only, and the dashboard can't change it |
 | `default_image` | (unset) | Image to run. Unset runs the [`aoe-sandbox` image](#available-images) tagged with your AoE version |
 | `allow_image_pull` | `true` | Let the web dashboard and the TUI pull a newer sandbox image on the host through the Daemon, as the daemon user. Off, they show the pull command to run instead. Global only, and the dashboard can't turn it on; pulling is always blocked in read-only and CityHall mode |
@@ -66,7 +66,11 @@ environment = ["ANTHROPIC_API_KEY"]
 
 Docker and Podman honor every run-policy option. Apple Container honors `cap_add` / `cap_drop` and ignores `privileged` and `security_opt` with a warning; `extra_run_args` is passed through everywhere. Apple Container also ignores read-only mounts, including the `.git` overlays described in [Git config and hooks](#git-config-and-hooks), so an agent provider's credential files, such as the Vertex application default credentials, are mounted writable there.
 
-When the session's agent declares [model providers](../plugin-api.md#provider-routing-api-75), AoE compares the provider variables and files a container holds with what a new one would get, `extra_run_args` included, and replaces the container when they differ (Apple Container: [refused](#when-aoe-replaces-a-container)). The launch fails and the container stays when AoE cannot tell, and the error says what to change:
+A plugin Agent uses its declared configuration mounts and providers. A different
+stored command does not grant another Agent's configuration or credentials.
+Explicit custom Agent definitions and command overrides still take precedence.
+
+When the session's agent declares [model providers](../plugin-api.md#provider-routing-api-76), AoE compares the provider variables and files a container holds with what a new one would get, `extra_run_args` included, and replaces the container when they differ (Apple Container: [refused](#when-aoe-replaces-a-container)). The launch fails and the container stays when AoE cannot tell, and the error says what to change:
 
 - an `--env-file` that is missing, is not a regular file, or has a line the runtime refuses: fix the file or remove the argument;
 - a Podman `--secret` or `--env-merge` that sets a provider variable: pass that variable with `-e` or `environment` instead;
@@ -117,7 +121,7 @@ AoE creates containers with `--init`, so PID 1 is a small init that cleans up or
 required = true
 ```
 
-With `required` on in the global `config.toml`, the Daemon refuses to create or start a session outside a sandbox, whether the request comes from the CLI, the TUI, the web dashboard, MCP or a plugin. No profile, project or repository can turn it off. A new session that names no choice is sandboxed, and without a working container runtime it fails instead of falling back to the host. `POST /api/sessions` still has to ask for one with `"sandbox": true`, except for a Structured view fork of a sandboxed session. `aoe add --fork-from`, and Structured view Fork in the dashboard and the TUI, follow their source session, so forking a host session is refused. A plugin's `sessions.create` and a suggestion's Start are always sandboxed, including from a preset saved with the sandbox off.
+With `required` on in the global `config.toml`, the Daemon refuses to create or start a session outside a sandbox, whether the request comes from the CLI, the TUI, the web dashboard, MCP or a plugin. No profile, project or repository can turn it off. A new session that names no choice is sandboxed, and without a working container runtime it fails instead of falling back to the host. `POST /api/sessions` still has to ask for one with `"sandbox": true`, except for a Structured view fork of a sandboxed session. `aoe add --fork-from`, and Structured view Fork in the dashboard and the TUI, follow their source session, so forking a host session is refused. A Terminal view fork of a host Claude session is refused too, while one of a sandboxed Claude session works. A plugin's `sessions.create` and a suggestion's Start are always sandboxed, including from a preset saved with the sandbox off.
 
 Only `required` itself is read for this, so a mistake elsewhere in `config.toml` does not block host sessions. A `config.toml` that cannot be parsed, or a `required` that is not `true` or `false`, refuses them, since it may hold the requirement.
 

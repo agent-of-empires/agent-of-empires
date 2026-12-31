@@ -1024,8 +1024,12 @@ fn assignment_follows_startup_error(
         let page = store.replay_page_before(id, before, Some(128));
         for (_, event) in page.events.iter().rev() {
             match event {
-                // Stops leave integration loss latched until assignment.
-                Event::IntegrationLost { .. } => return true,
+                // Stops leave integration loss and a missing sign-in latched until assignment.
+                Event::IntegrationLost { .. }
+                | Event::AgentStartupError {
+                    cause: Some(crate::acp::state::StartupCause::AuthRequired),
+                    ..
+                } => return true,
                 Event::AgentStartupError { .. } | Event::IncompatibleAgent { .. } => {
                     return !stopped
                 }
@@ -2747,6 +2751,7 @@ mod tests {
                     &crate::acp::Event::Stopped {
                         reason: "prompt_complete".into(),
                         initiator: None,
+                        prompt_response: None,
                     },
                 )
                 .expect("record stopped");
@@ -2969,6 +2974,7 @@ mod tests {
         let stopped = crate::acp::Event::Stopped {
             reason: "prompt_complete".into(),
             initiator: None,
+            prompt_response: None,
         };
         state
             .acp_event_store
@@ -3078,6 +3084,7 @@ mod tests {
         let fresh_turn_end = Event::Stopped {
             reason: "end_turn".into(),
             initiator: None,
+            prompt_response: None,
         };
         // (new worker's first frame, the status it settles the row on)
         let cases = [
@@ -3109,6 +3116,7 @@ mod tests {
             let retired = Event::Stopped {
                 reason: "user_stopped".into(),
                 initiator: None,
+                prompt_response: None,
             };
             for frame in [
                 frame(5, retired, Some(Status::Stopped)),
@@ -3157,6 +3165,7 @@ mod tests {
         let turn_end = || Event::Stopped {
             reason: "end_turn".into(),
             initiator: None,
+            prompt_response: None,
         };
         // (the new worker's events after the retired worker's turn end at seq 1, errored pushes)
         let cases = [
@@ -3795,6 +3804,7 @@ mod tests {
         let stopped = crate::acp::Event::Stopped {
             reason: "prompt_complete".into(),
             initiator: None,
+            prompt_response: None,
         };
         store.record(&id, 1, &stopped).expect("record");
         let service = &state.session_service;
@@ -3832,6 +3842,7 @@ mod tests {
                 Event::Stopped {
                     reason: "prompt_complete".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
                 Status::Stopped,
             ),
@@ -4037,6 +4048,7 @@ mod tests {
             Live,
             StartupRecovery,
             IntegrationRecovery,
+            SignInRecovery,
             FailedPromptRecovery,
             LaggedFailedPromptRecovery,
             Lagged,
@@ -4053,6 +4065,7 @@ mod tests {
             (true, Status::Error, false, true, false, Live),
             (true, Status::Error, false, true, true, Live),
             (true, Status::Error, false, false, false, StartupRecovery),
+            (true, Status::Error, false, false, false, SignInRecovery),
             (
                 true,
                 Status::Error,
@@ -4140,7 +4153,10 @@ mod tests {
             let id = inst.id.clone();
             seed_profile_store(profile, vec![inst.clone()]);
             inst.status = cached_status;
-            let connection_recovery = matches!(delivery, StartupRecovery | IntegrationRecovery);
+            let connection_recovery = matches!(
+                delivery,
+                StartupRecovery | IntegrationRecovery | SignInRecovery
+            );
             if !connection_recovery {
                 inst.last_error.set("earlier operation diagnostic");
             }
@@ -4180,6 +4196,14 @@ mod tests {
             let startup_error = || Event::startup_error("runner lost connection");
             let prior = match delivery {
                 StartupRecovery => vec![startup_error()],
+                SignInRecovery => vec![
+                    Event::AgentStartupError {
+                        message: "Authentication required".into(),
+                        cause: Some(crate::acp::state::StartupCause::AuthRequired),
+                        scheduled_wake: false,
+                    },
+                    stopped("user_stopped"),
+                ],
                 IntegrationRecovery => vec![
                     Event::IntegrationLost {
                         reason: IntegrationLostReason::ProxyExited,
@@ -4672,6 +4696,7 @@ mod tests {
                 crate::acp::Event::Stopped {
                     reason: "prompt_complete".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
             ),
         ] {

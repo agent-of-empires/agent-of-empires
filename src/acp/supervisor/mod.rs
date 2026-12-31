@@ -4,6 +4,8 @@
 mod agents;
 mod drain;
 mod launch;
+mod provider_launches;
+mod provider_outcomes;
 mod publish;
 pub use publish::{NoticeFence, UserPrompt};
 mod requests;
@@ -42,7 +44,9 @@ pub use agents::{
 };
 pub use drain::container_remains;
 pub use launch::enabled_container;
-pub use launch::{declared_config_key, host_spawn_environment, with_durable_launch};
+pub use launch::{
+    apply_declared_config_dir, declared_config_key, host_spawn_environment, with_durable_launch,
+};
 pub use sink::{BroadcastSink, ChannelSink, DrainWriteQueue, Persisted};
 
 /// Post-startup respawns allowed within `RESTART_WINDOW` before the session is parked.
@@ -336,6 +340,14 @@ struct WorkerHandle {
     pinned: Option<Classified>,
 }
 
+/// A lifecycle snapshot enriched with the live worker's native session identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerSnapshot {
+    pub state: AcpWorkerState,
+    pub start: Option<AcpWorkerStart>,
+    pub native_session_id: Option<String>,
+}
+
 impl From<WorkerStart> for AcpWorkerStart {
     fn from(start: WorkerStart) -> Self {
         Self {
@@ -397,6 +409,9 @@ pub struct Supervisor<S: BroadcastSink> {
     agent_warmup_locks: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     /// Wakes `wait_for_worker` whenever the workers map or lifecycle table changes.
     worker_notify: Arc<tokio::sync::Notify>,
+    provider_switch_launches:
+        Arc<std::sync::Mutex<HashMap<String, provider_launches::ProviderSwitchLaunch>>>,
+    provider_switch_daemon_id: Arc<str>,
     #[cfg(any(test, debug_assertions))]
     worker_waits: tokio::sync::broadcast::Sender<String>,
     #[cfg(any(test, debug_assertions))]
@@ -748,6 +763,8 @@ impl<S: BroadcastSink> Supervisor<S> {
             warmed_up_agents: Arc::default(),
             agent_warmup_locks: Arc::default(),
             worker_notify: Arc::default(),
+            provider_switch_launches: Arc::default(),
+            provider_switch_daemon_id: uuid::Uuid::new_v4().to_string().into(),
             #[cfg(any(test, debug_assertions))]
             worker_waits: tokio::sync::broadcast::channel(64).0,
             #[cfg(any(test, debug_assertions))]
@@ -938,13 +955,24 @@ impl<S: BroadcastSink> Supervisor<S> {
         out
     }
 
-    pub async fn worker_states_snapshot(
-        &self,
-    ) -> HashMap<String, (AcpWorkerState, Option<AcpWorkerStart>)> {
+    pub async fn worker_states_snapshot(&self) -> HashMap<String, WorkerSnapshot> {
+        let workers = self.workers.lock().await;
         lock_recover(&self.lifecycle)
             .snapshot()
             .into_iter()
-            .map(|(id, (phase, start))| (id, (phase.into(), start.map(Into::into))))
+            .map(|(id, (phase, start))| {
+                let native_session_id = workers
+                    .get(&id)
+                    .and_then(|worker| worker.native_session_id.clone());
+                (
+                    id,
+                    WorkerSnapshot {
+                        state: phase.into(),
+                        start: start.map(Into::into),
+                        native_session_id,
+                    },
+                )
+            })
             .collect()
     }
 
@@ -1012,6 +1040,7 @@ impl<S: BroadcastSink> Supervisor<S> {
         lock_recover(&self.explicit_retries).remove(session_id);
         lock_recover(&self.respawned_in_place).remove(session_id);
         lock_recover(&self.retired_through).remove(session_id);
+        lock_recover(&self.provider_switch_launches).remove(session_id);
         lock_recover(&self.orphan_stops).remove(session_id);
         Ok(())
     }

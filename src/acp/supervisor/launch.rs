@@ -953,6 +953,10 @@ impl<S: BroadcastSink> Supervisor<S> {
     ) -> Result<Arc<AcpClient>, SupervisorError> {
         let (identity, context_reset, container, pinned) = installation;
         let lease = reservation.lease().clone();
+        if let Err(error) = self.bind_provider_launch(&lease, identity).await {
+            super::teardown::retire_client(&self.lifecycle, &lease, &client, identity).await;
+            return Err(error);
+        }
         let mut workers = self.workers.lock().await;
         if worker_registry::stop_requested(session_id) {
             lock_recover(&self.lifecycle).begin_stop(session_id, "user_stopped", false);
@@ -1333,6 +1337,14 @@ impl<S: BroadcastSink> Supervisor<S> {
             None
         };
 
+        let prompt_candidate = self
+            .recover_provider_attachment(
+                reservation.lease(),
+                identity,
+                &stored_acp_session_id,
+                in_flight_turn,
+            )
+            .await?;
         let client = await_resume(
             reservation.cancellation(),
             AcpClient::attach(
@@ -1352,6 +1364,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 record.degraded.is_some(),
                 record.adapter_compat.clone(),
                 Some(&pinned.execution),
+                prompt_candidate,
             ),
         )
         .await;
@@ -1478,7 +1491,10 @@ fn neutral_boot_proxy<'a>(
 /// After `launched` failed, give a newer declaration of its plugin row, which `readmission`
 /// moves `config` to, one start of its own before a neutral boot. `Some` names the proxy to
 /// boot neutral without; `None` leaves `launched` as the outcome. `Err` is a refusal.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Fallback reuses the active launch attempt, installer and cancellation state"
+)]
 pub(super) async fn fall_back_after_failure(
     lifecycle: &std::sync::Mutex<LifecycleTable>,
     process_control: &dyn ProcessControl,
@@ -1913,6 +1929,7 @@ pub(super) fn publish_rejection(err: &AcpError, mut publish: impl FnMut(Event)) 
             publish(Event::Stopped {
                 reason: "rate_limited".into(),
                 initiator: None,
+                prompt_response: None,
             });
         }
         _ => return false,
@@ -2194,7 +2211,7 @@ pub(super) fn overlay_env(env: &mut Vec<(String, String)>, minted: Vec<(String, 
 /// variable, as a terminal launch does. `target` is the selected backend's own key (a wrapper's
 /// name, not its base) and `native` the backend it resolves to. Returns the directory when the
 /// agent is Claude or Codex, for native MCP discovery.
-pub(super) fn apply_declared_config_dir(
+pub fn apply_declared_config_dir(
     environment: &mut Vec<(String, String)>,
     cfg: &crate::session::Config,
     tool: &str,

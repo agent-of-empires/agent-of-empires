@@ -155,7 +155,7 @@ export function SwitchToolDialog({
                 />
                 <span>{a.display_name}</span>
                 {a.lifecycle?.state === "deprecated" && (
-                  <span className="text-status-warning" data-testid={`switch-tool-deprecated-${a.name}`}>
+                  <span className="text-status-warning-text" data-testid={`switch-tool-deprecated-${a.name}`}>
                     (deprecated)
                   </span>
                 )}

@@ -14,13 +14,15 @@ use agent_client_protocol::v1::schema::{
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info};
 
 use crate::acp::acp_client::aoe_ingress::{AoeIngress, Ingested};
 use crate::acp::acp_client::between_prompt::BetweenPromptTracker;
+use crate::acp::acp_client::control::RunnerPromptCompletion;
 use crate::acp::acp_client::lifecycle::{
-    forward_lifecycle_signals, LifecycleEnvelope, LifecycleSignal, TerminalClaim,
+    forward_lifecycle_signals, BackgroundJobs, LifecycleEnvelope, LifecycleSignal, TerminalClaim,
 };
 use crate::acp::acp_client::pre_assignment::PreAssignment;
 use crate::acp::acp_client::rate_limit::{
@@ -42,8 +44,11 @@ use crate::acp::acp_client::update_events::{
 };
 use crate::acp::acp_client::watchdog::classify_watchdog_notification_signals;
 use crate::acp::acp_client::SessionState;
-use crate::acp::aoe_meta::{OverageStatus, Primitive, RateLimitStatus, TurnError, TurnErrorKind};
+use crate::acp::aoe_meta::{
+    OverageStatus, Primitive, RateLimitStatus, RunState, TurnError, TurnErrorKind,
+};
 use crate::acp::control_protocol::PromptOutcome;
+use crate::acp::provider_switch::{PromptCandidate, PromptResponseEvidence};
 
 /// Keyed, so repeated refusals replace the same notice.
 fn subagent_limit_notice() -> Event {
@@ -83,6 +88,8 @@ const MAX_WINDOW_TIMES: usize = 64;
 
 pub(super) struct Shared {
     pub(super) event_tx: mpsc::Sender<Event>,
+    pub(super) prompt_candidate: Arc<std::sync::Mutex<Option<PromptCandidate>>>,
+    pub(super) prompt_candidate_invalidated: Arc<AtomicBool>,
     /// Admits only the lifecycle-selected native session; everything the
     /// agent sends for another id is refused or buffered here (#3937).
     pub(super) ingress: Arc<SessionIngress>,
@@ -121,6 +128,7 @@ pub(super) struct Shared {
     pub(super) prompt_epoch: AtomicU64,
     lifecycle_tx: mpsc::Sender<LifecycleEnvelope>,
     pub(super) between_prompt: BetweenPromptTracker,
+    pub(super) background_jobs: BackgroundJobs,
     pub(super) turns: Arc<TurnTracker>,
     /// Rejected quota windows, each with its reset when one was reported (#3028, #3152).
     pub(super) rate_limit_rejections: Arc<CapturedWindows>,
@@ -138,7 +146,7 @@ pub(super) struct Shared {
     terminal_publication_waiting: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     pub(super) transport_settlement_waiting: Arc<tokio::sync::Notify>,
-    pub(super) adopted_completion_tx: watch::Sender<Option<PromptOutcome>>,
+    pub(super) adopted_completion_tx: watch::Sender<Option<RunnerPromptCompletion>>,
     /// A stored-session rejection already emitted its context reset.
     pub(super) context_reset_emitted: AtomicBool,
     /// Scoped to one turn; see `AgentMessageDedup` (#2281).
@@ -173,7 +181,10 @@ pub(super) struct Shared {
 }
 
 impl Shared {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The shared connection binds per-connection channels to existing session state"
+    )]
     pub(super) fn new(
         event_tx: mpsc::Sender<Event>,
         session_label: String,
@@ -196,6 +207,8 @@ impl Shared {
         };
         Self {
             event_tx,
+            prompt_candidate: state.prompt_candidate.clone(),
+            prompt_candidate_invalidated: state.prompt_candidate_invalidated.clone(),
             ingress,
             session_label,
             profile,
@@ -214,6 +227,7 @@ impl Shared {
             prompt_epoch: AtomicU64::new(0),
             lifecycle_tx,
             between_prompt: BetweenPromptTracker::default(),
+            background_jobs: Default::default(),
             turns: state.turns.clone(),
             rate_limit_rejections: state.rate_limit_rejections.clone(),
             unowned_windows: state.unowned_windows.clone(),
@@ -334,6 +348,64 @@ impl Shared {
             .observe(event);
     }
 
+    /// Only a canonical raw completion can witness access to the loaded conversation.
+    pub(super) fn prompt_response_evidence(
+        &self,
+        completion: &RunnerPromptCompletion,
+        cancelled: bool,
+    ) -> Option<PromptResponseEvidence> {
+        if cancelled
+            || self.prompt_candidate_invalidated.load(Ordering::Acquire)
+            || self
+                .turn_error
+                .lock()
+                .expect("turn error mutex poisoned")
+                .is_some()
+            || self.adopted_turn_signals_lost.load(Ordering::Relaxed)
+            || !matches!(&completion.outcome, PromptOutcome::Completed { stop_reason: Some(reason) } if reason == "end_turn")
+        {
+            return None;
+        }
+        let candidate = self
+            .prompt_candidate
+            .lock()
+            .expect("prompt candidate mutex poisoned");
+        let candidate = candidate.as_ref()?;
+        if candidate.request_id != completion.request_id
+            || !self
+                .ingress
+                .current()
+                .is_some_and(|id| id.0.as_ref() == candidate.native_session_id.as_str())
+        {
+            return None;
+        }
+        Some(PromptResponseEvidence {
+            request_id: completion.request_id,
+            native_session_id: candidate.native_session_id.clone(),
+            original_turn_identity: candidate.turn,
+            raw_stop_reason: "end_turn".into(),
+            origin: candidate.origin,
+        })
+    }
+
+    async fn invalidate_prompt_candidate(&self) {
+        let request_id = self
+            .prompt_candidate
+            .lock()
+            .expect("prompt candidate mutex poisoned")
+            .as_ref()
+            .map(|candidate| candidate.request_id);
+        if let Some(request_id) = request_id {
+            if !self
+                .prompt_candidate_invalidated
+                .swap(true, Ordering::AcqRel)
+            {
+                self.emit(Event::ProviderPromptInvalidated { request_id })
+                    .await;
+            }
+        }
+    }
+
     /// A claimed terminal must reach the drain even if SDK teardown cancels its caller.
     /// `owner` is the turn this terminal ends, read before a newer turn could begin.
     pub(super) async fn publish_terminal(
@@ -342,11 +414,23 @@ impl Shared {
         reason: String,
         preceding: Vec<Event>,
     ) {
+        self.publish_terminal_with_response(owner, reason, preceding, None)
+            .await;
+    }
+
+    pub(super) async fn publish_terminal_with_response(
+        &self,
+        owner: Option<TurnIdentity>,
+        reason: String,
+        preceding: Vec<Event>,
+        prompt_response: Option<PromptResponseEvidence>,
+    ) {
         // Ended before `Stopped` is visible, so no cancel can claim a finished turn.
         self.turns.end(owner);
         self.observe_turn_text(&Event::Stopped {
             reason: reason.clone(),
             initiator: None,
+            prompt_response: None,
         });
         let event_tx = self.event_tx.clone();
         #[cfg(test)]
@@ -373,6 +457,7 @@ impl Shared {
                 .send(Event::Stopped {
                     reason,
                     initiator: None,
+                    prompt_response,
                 })
                 .await;
         });
@@ -493,11 +578,12 @@ impl Shared {
                 && frame.epoch == self.prompt_epoch.load(Ordering::Relaxed)
             {
                 if let Some(lifecycle) = &frame.lifecycle {
-                    self.capture_limits(&lifecycle.envelope, meta, Some(frame.turn));
+                    self.capture_limits(&lifecycle.envelope, meta, Some(frame.turn))
+                        .await;
                 } else if let Some(envelope) =
                     self.adopted_backlog_envelope(&frame.admitted, frame.local_prompt_signals)
                 {
-                    self.capture_limits(&envelope, meta, None);
+                    self.capture_limits(&envelope, meta, None).await;
                 }
             }
             if frame.ephemeral {
@@ -514,10 +600,22 @@ impl Shared {
             for event in events {
                 self.emit(event).await;
             }
+            // A task or run renews its lease by sending `started` again on an empty
+            // update: that is not agent activity, so it must not open a turn.
+            let renewal = frame.lifecycle.as_ref().is_some_and(|l| {
+                let e = &l.envelope;
+                e.background_task.as_ref().map(|t| t.state) == Some(RunState::Started)
+                    || e.workflow_run.as_ref().map(|r| r.state) == Some(RunState::Started)
+            }) && matches!(
+                &frame.admitted.notification.update,
+                SessionUpdate::ToolCallUpdate(u) if u.fields == Default::default()
+            );
             self.handle_adapter_notification(
                 frame.admitted,
                 frame.local_prompt_signals,
+                frame.replayed_history,
                 frame.epoch,
+                renewal,
             )
             .await;
             for event in ends {
@@ -542,7 +640,9 @@ impl Shared {
         &self,
         admitted: Admitted,
         local_prompt_signals: bool,
+        replayed_history: bool,
         epoch: u64,
+        renewal: bool,
     ) {
         // Subagent traffic never feeds the root session's dedup or compaction
         // state; it only proves the parent's turn is still live.
@@ -678,10 +778,21 @@ impl Shared {
         if lifecycle.is_some() || wakeup.is_some() {
             self.first_event_after_attach.store(true, Ordering::Relaxed);
         }
+        // An imported history replays `running` calls without the ends of their jobs.
+        if self.profile.reports_background_jobs
+            && !handled.contains(Primitive::BackgroundTask)
+            && !suppressing
+            && !replayed_history
+        {
+            let age = u64::try_from(now_ms() - received_ms).unwrap_or(0);
+            self.background_jobs
+                .observe(&notification.update, Duration::from_millis(age));
+        }
         let prompt_active = self.prompt_in_flight.load(Ordering::Acquire);
         let failed_main_turn = !prompt_active && self.terminal_claim.failed();
         let adopted = self.adopted_turn_active.load(Ordering::Relaxed);
         if !prompt_active
+            && !renewal
             && self.between_prompt.observe(
                 lifecycle.as_ref(),
                 wakeup.as_ref(),
@@ -700,7 +811,7 @@ impl Shared {
                 self.start_turn(received_ms).await;
             }
         }
-        self.capture_rate_limit(&notification.update);
+        self.capture_rate_limit(&notification.update).await;
         let session_id = notification.session_id.0.to_string();
         let update_for_tool_context = notification.update.clone();
         // A chunk while an AoE prompt is in flight echoes it (#5224). Idle, it
@@ -919,14 +1030,19 @@ impl Shared {
         crate::acp::aoe_meta::from_update_value(&update).ok()?
     }
 
-    fn capture_limits(
+    async fn capture_limits(
         &self,
         envelope: &crate::acp::aoe_meta::Envelope,
         meta: &Option<agent_client_protocol::v1::schema::Meta>,
         turn: Option<u64>,
     ) {
+        let mut invalidates = false;
         if let Some(report) = &envelope.rate_limit {
             let retained = self.record_window(report, received_at(meta), now_ms(), turn);
+            // Expired quota cannot park the turn, but the rejection still
+            // rules out validation of this request.
+            invalidates = report.status == RateLimitStatus::Rejected
+                && report.overage != Some(OverageStatus::Allowed);
             debug!(
                 target: "acp.protocol",
                 session = %self.session_label,
@@ -937,6 +1053,10 @@ impl Shared {
         }
         if let Some(turn_error) = &envelope.turn_error {
             *self.turn_error.lock().expect("turn error mutex poisoned") = Some(turn_error.clone());
+            invalidates = true;
+        }
+        if invalidates {
+            self.invalidate_prompt_candidate().await;
         }
     }
 
@@ -1157,6 +1277,23 @@ impl Shared {
             )
     }
 
+    /// Whether the proxy sent a `turn_error` of kind `auth_required`; message text never counts.
+    pub(super) fn proxy_reported_sign_in(&self) -> bool {
+        self.turn_error
+            .lock()
+            .expect("turn error mutex poisoned")
+            .as_ref()
+            .is_some_and(|turn_error| turn_error.kind == TurnErrorKind::AuthRequired)
+    }
+
+    /// Whether a sign-in the proxy reported outlives its lost control channel; a completed
+    /// stored-session reset takes precedence.
+    pub(super) fn sign_in_survives_control_loss(&self) -> bool {
+        self.aoe.is_proxied()
+            && self.proxy_reported_sign_in()
+            && !self.context_reset_emitted.load(Ordering::Relaxed)
+    }
+
     /// Whether a failed prompt reports a missing login, naming it as one for text consumers.
     pub(super) fn mark_sign_in_failure(&self, error: &mut agent_client_protocol::Error) -> bool {
         let auth_required = self.prompt_needs_auth(error);
@@ -1168,7 +1305,7 @@ impl Shared {
 
     /// Only rejections are retained (#3152); every observation is logged as
     /// the breadcrumb for a wrong reset time.
-    fn capture_rate_limit(&self, update: &SessionUpdate) {
+    async fn capture_rate_limit(&self, update: &SessionUpdate) {
         let SessionUpdate::UsageUpdate(u) = update else {
             return;
         };
@@ -1179,6 +1316,9 @@ impl Shared {
             return;
         };
         let retained = record_rate_limit_report(&self.rate_limit_rejections, &u.meta);
+        if retained {
+            self.invalidate_prompt_candidate().await;
+        }
         debug!(
             target: "acp.protocol",
             session = %self.session_label,
@@ -1195,13 +1335,81 @@ mod tests {
     use crate::acp::aoe_meta::Handled;
     use agent_client_protocol::v1::schema::{ContentChunk, SessionNotification, TextContent};
 
+    #[test]
+    fn error_aborted_and_unknown_raw_completions_never_carry_validation_evidence() {
+        use crate::acp::provider_switch::{PromptValidationKind, PromptValidationOrigin};
+        let (shared, _events) = echo_shared(true);
+        *shared.prompt_candidate.lock().unwrap() = Some(PromptCandidate {
+            request_id: 7,
+            origin: PromptValidationOrigin {
+                seq: 42,
+                kind: PromptValidationKind::User,
+            },
+            native_session_id: "native".into(),
+            turn: TurnIdentity {
+                generation: 3,
+                ordinal: 1,
+            },
+        });
+        for outcome in [
+            PromptOutcome::Aborted,
+            PromptOutcome::Error {
+                code: -32603,
+                message: "rejected".into(),
+                data: None,
+            },
+            PromptOutcome::Completed { stop_reason: None },
+            PromptOutcome::Completed {
+                stop_reason: Some("not_a_stop_reason".into()),
+            },
+        ] {
+            let completion = RunnerPromptCompletion {
+                request_id: 7,
+                outcome,
+            };
+            assert!(shared
+                .prompt_response_evidence(&completion, false)
+                .is_none());
+        }
+        let mut completion = RunnerPromptCompletion {
+            request_id: 8,
+            outcome: PromptOutcome::Completed {
+                stop_reason: Some("end_turn".into()),
+            },
+        };
+        assert!(
+            shared
+                .prompt_response_evidence(&completion, false)
+                .is_none(),
+            "foreign canonical request"
+        );
+        completion.request_id = 7;
+        assert!(
+            shared.prompt_response_evidence(&completion, true).is_none(),
+            "cancelled prompt"
+        );
+        assert!(
+            shared
+                .prompt_response_evidence(&completion, false)
+                .is_some(),
+            "matching raw response control"
+        );
+    }
+
     fn echo_shared(prompt_in_flight: bool) -> (Shared, mpsc::Receiver<Event>) {
+        shared_for(&crate::acp::agent_profiles::CLAUDE, prompt_in_flight)
+    }
+
+    fn shared_for(
+        profile: &'static AgentProfile,
+        prompt_in_flight: bool,
+    ) -> (Shared, mpsc::Receiver<Event>) {
         let (event_tx, event_rx) = mpsc::channel(8);
         let (lifecycle_tx, _lifecycle_rx) = mpsc::channel(8);
         let shared = Shared::new(
             event_tx,
             "s-echo".to_string(),
-            &crate::acp::agent_profiles::CLAUDE,
+            profile,
             lifecycle_tx,
             Arc::new(SessionState::default()),
             Arc::new(AtomicBool::new(prompt_in_flight)),
@@ -1275,6 +1483,41 @@ mod tests {
             }
         }
         store.awaits_background_wake("s", 0)
+    }
+
+    /// An imported history's `running` report that the ordering gate holds past the load
+    /// installs no job hold.
+    #[tokio::test]
+    async fn a_report_held_past_a_load_installs_no_job_hold() {
+        use serde_json::json;
+        let (shared, _event_rx) = shared_for(&crate::acp::agent_profiles::OMP, false);
+        let report = |meta: serde_json::Value| {
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "_meta": meta,
+                "rawOutput": {"details": {"async": {"state": "running", "jobId": "j"}}}})
+        };
+        let send = |update: serde_json::Value| {
+            let admitted = Admitted {
+                notification: SessionNotification::new(
+                    "native",
+                    serde_json::from_value::<SessionUpdate>(update).unwrap(),
+                ),
+                from_child: false,
+                announced: false,
+                delegation: None,
+            };
+            shared.handle_notification(admitted, true)
+        };
+        shared.aoe.set_loading_history(true);
+        send(report(
+            json!({"aoe": {"v": 4, "key": "k", "after_adapter_sequence": 1}}),
+        ))
+        .await;
+        shared.aoe.set_loading_history(false);
+        // Adapter frame 1 releases the held report.
+        send(json!({"sessionUpdate": "usage_update", "used": 1, "size": 2})).await;
+        assert!(!shared.background_jobs.running());
+        send(report(json!(null))).await;
+        assert!(shared.background_jobs.running(), "a live report holds");
     }
 
     /// A proxy that claims `rate_limit` replaces core's Claude meta reading; either way the
@@ -1596,6 +1839,53 @@ mod tests {
         ));
     }
 
+    /// A reported sign-in survives a lost control channel unless a stored-session reset ran.
+    #[tokio::test]
+    async fn a_stored_session_reset_outranks_a_reported_sign_in_on_control_loss() {
+        let (shared, _event_rx) = echo_shared(false);
+        shared
+            .aoe
+            .begin_connection(true, Handled::from_iter([Primitive::TurnError]));
+        assert!(!shared.sign_in_survives_control_loss());
+        *shared.turn_error.lock().unwrap() = Some(TurnError {
+            kind: TurnErrorKind::AuthRequired,
+            message: None,
+        });
+        assert!(shared.sign_in_survives_control_loss());
+        shared.context_reset_emitted.store(true, Ordering::Relaxed);
+        assert!(!shared.sign_in_survives_control_loss());
+    }
+
+    /// A proxy that reported a sign-in and then exited ends as the sign-in error, not a lost
+    /// integration; an exit without that signal stays a lost integration.
+    #[tokio::test]
+    async fn a_proxy_exit_after_a_sign_in_report_is_a_sign_in_error() {
+        let (shared, mut event_rx) = echo_shared(false);
+        shared
+            .aoe
+            .begin_connection(true, Handled::from_iter([Primitive::TurnError]));
+        shared.transport_closed.store(true, Ordering::Relaxed);
+        let mut error = agent_client_protocol::Error::internal_error();
+        error.message = "Authentication required".into();
+        super::super::report_connection_error(&error, &shared, &Default::default(), false).await;
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            Event::IntegrationLost { .. }
+        ));
+        *shared.turn_error.lock().unwrap() = Some(TurnError {
+            kind: TurnErrorKind::AuthRequired,
+            message: None,
+        });
+        super::super::report_connection_error(&error, &shared, &Default::default(), false).await;
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            Event::AgentStartupError {
+                cause: Some(crate::acp::state::StartupCause::AuthRequired),
+                ..
+            }
+        ));
+    }
+
     /// A `turn_error` decides a missing login and a limit; without one, only a proxy that does
     /// not claim turn errors has core read the error itself.
     #[tokio::test]
@@ -1755,6 +2045,44 @@ mod tests {
             ends,
             [("b".to_string(), Some(BackgroundTaskStatus::Failed), Some(2))]
         );
+    }
+
+    /// A lease renewal rides on an empty `tool_call_update`; while idle it opens no turn
+    /// (#8468). A real tool update still does.
+    #[tokio::test]
+    async fn a_lease_renewal_opens_no_turn_between_prompts() {
+        use serde_json::json;
+        for (primitive, field) in [
+            (Primitive::BackgroundTask, "background_task"),
+            (Primitive::WorkflowRun, "workflow_run"),
+        ] {
+            let (shared, _event_rx) = echo_shared(false);
+            shared
+                .aoe
+                .begin_connection(true, Handled::from_iter([primitive]));
+            let frame = |key: &str, mut update: serde_json::Value| {
+                update["sessionUpdate"] = json!("tool_call_update");
+                update["toolCallId"] = json!("call");
+                update["_meta"] = json!({"aoe": {"v": 4, "key": key,
+                    field: {"id": "r", "state": "started", "ttl_ms": 60_000}}});
+                Admitted {
+                    notification: SessionNotification::new(
+                        "native",
+                        serde_json::from_value(update).unwrap(),
+                    ),
+                    from_child: false,
+                    announced: false,
+                    delegation: None,
+                }
+            };
+            let opened = || shared.turns_opened.load(Ordering::Relaxed);
+            let renewal = frame("k1", json!({}));
+            shared.handle_notification(renewal, true).await;
+            assert_eq!(opened(), 0, "{field} renewal");
+            let update = frame("k2", json!({"status": "in_progress"}));
+            shared.handle_notification(update, true).await;
+            assert_eq!(opened(), 1, "{field} tool update");
+        }
     }
 
     /// Claude's private results reach the Worker with and without a proxy. Behind one, the typed

@@ -212,6 +212,7 @@ struct Construction {
     switched_from: Mutex<Option<crate::process::worker_registry::SwitchedFrom>>,
     /// Shared with the respawns of this launch, which can still report the conversation.
     switch_start: Arc<Mutex<Option<tokio::sync::oneshot::Sender<SwitchStart>>>>,
+    retiring_for_switch: std::sync::atomic::AtomicBool,
 }
 
 impl Default for Construction {
@@ -242,6 +243,7 @@ impl Default for Construction {
             defers_rate_limit_rejection: std::sync::atomic::AtomicBool::new(false),
             switched_from: Mutex::default(),
             switch_start: Arc::default(),
+            retiring_for_switch: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -729,6 +731,18 @@ impl Lease {
 
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    pub(crate) fn mark_switch_predecessor(&self) {
+        self.construction
+            .retiring_for_switch
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn retiring_for_switch(&self) -> bool {
+        self.construction
+            .retiring_for_switch
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn producer_id(&self) -> uuid::Uuid {

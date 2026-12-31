@@ -8,13 +8,98 @@ import {
   type ActivityRow,
   type Approval,
   type Elicitation,
+  type FormElicitation,
   type StartupCause,
+  type ProviderSwitchOutcome,
 } from "../../lib/acpTypes";
 import type { ServerQueuedPrompt } from "../../lib/api";
 import { classifyResolveResponse, reducer, type Action } from "./reducer";
 
 const run = (state: AcpState, ...actions: Action[]) => actions.reduce(reducer, state);
 const empty = emptyAcpState;
+
+describe("provider switch outcome projection", () => {
+  const pending: ProviderSwitchOutcome = {
+    version: 1,
+    switch_id: "old",
+    session_id: "s-1",
+    provider: "vertex",
+    revision: 3,
+    state: "pending",
+    committed: true,
+    context_reset: null,
+    reason: "awaiting_prompt",
+    validation: null,
+    successor_switch_id: null,
+  };
+
+  it("keeps independent confirmation through capped transcript reset and ignores stale revisions", () => {
+    const initial = reducer(empty(), { kind: "provider_switch_outcome", outcome: pending });
+    const afterReset = run(initial, { kind: "reset" }, { kind: "drop_rows" });
+    expect(afterReset.providerSwitchOutcome).toBe(pending);
+    expect(afterReset.turnActive).toBe(false);
+    expect(afterReset.contextPrimerAvailable).toBeNull();
+    expect(reducer(afterReset, { kind: "provider_switch_outcome", outcome: { ...pending, revision: 2 } })).toBe(
+      afterReset,
+    );
+    const validated: ProviderSwitchOutcome = {
+      ...pending,
+      revision: 4,
+      state: "validated",
+      context_reset: false,
+      reason: null,
+      validation: { kind: "agent_prompt_completed", request_id: "4", stop_reason: "end_turn", evidence_seq: 80 },
+    };
+    const settled = reducer(afterReset, { kind: "provider_switch_outcome", outcome: validated });
+    expect(reducer(settled, { kind: "provider_switch_outcome", outcome: pending })).toBe(settled);
+  });
+
+  it("never lets a retired switch or an unavailable old id replace a newer switch", () => {
+    const newer = { ...pending, switch_id: "new", revision: 1 };
+    const current = run(
+      empty(),
+      { kind: "provider_switch_outcome", outcome: pending },
+      { kind: "provider_switch_outcome", outcome: newer },
+    );
+    expect(reducer(current, { kind: "provider_switch_outcome", outcome: { ...pending, revision: 100 } })).toBe(current);
+    expect(reducer(current, { kind: "provider_switch_unavailable", switchId: "old" })).toBe(current);
+    const gone = reducer(current, { kind: "provider_switch_unavailable", switchId: "new" });
+    expect(gone.providerSwitchOutcome).toBeNull();
+    expect(gone.providerSwitchUnavailable).toBe(true);
+    expect(reducer(gone, { kind: "provider_switch_outcome", outcome: newer })).toBe(gone);
+  });
+
+  it("recovers a temporary status-store failure at the same durable revision", () => {
+    const initial = reducer(empty(), { kind: "provider_switch_outcome", outcome: pending });
+    const unavailable = reducer(initial, { kind: "provider_switch_unavailable", switchId: "old", temporary: true });
+    expect(unavailable.providerSwitchOutcome).toBe(pending);
+    expect(unavailable.providerSwitchUnavailable).toBe(true);
+    const recovered = reducer(unavailable, { kind: "provider_switch_outcome", outcome: pending });
+    expect(recovered.providerSwitchUnavailable).toBeNull();
+    expect(recovered.providerSwitchOutcome).toBe(pending);
+  });
+
+  it("keeps pending confirmation on a bare terminal without inferring validation", () => {
+    const initial = reducer(empty(), { kind: "provider_switch_outcome", outcome: pending });
+    const terminal: AcpFrame = {
+      session_id: "s-1",
+      seq: 10,
+      event: { Stopped: { reason: "prompt_complete" } },
+    };
+    expect(reducer(initial, { kind: "frame", frame: terminal }).providerSwitchOutcome).toBe(pending);
+  });
+
+  it("does not manufacture a reset row or primer from outcome snapshots", () => {
+    const outcome: ProviderSwitchOutcome = { ...pending, state: "reset", context_reset: true };
+    const current = run(
+      empty(),
+      { kind: "provider_switch_outcome", outcome },
+      { kind: "provider_switch_outcome", outcome },
+    );
+    expect(current.activity).toEqual([]);
+    expect(current.contextPrimerAvailable).toBeNull();
+  });
+});
 
 describe("classifyResolveResponse", () => {
   it.each([
@@ -87,6 +172,25 @@ describe("locally resolved cards", () => {
     expect(row?.id).toBe("elicitation-e-1");
     expect(row?.elicitationAnswers).toEqual([{ question: "Proceed?", answer: "Yes" }]);
     expect(next.activity).toHaveLength(0);
+  });
+
+  it.each<[Record<string, string>, string]>([
+    [{ question_0: "yes_internal", question_0__other: " later " }, "Yes; Other: later"],
+    [{ question_0__other: "later" }, "later"],
+  ])("the optimistic row for %j reads %s", (answers, answer) => {
+    const card = elicitation("e-1", true) as FormElicitation;
+    card.questions.push({
+      field_key: "question_0__other",
+      required: false,
+      kind: "free_text",
+      options: [],
+      other_for: "question_0",
+    });
+    const next = reducer(
+      { ...empty(), pendingElicitations: [card] },
+      { kind: "elicitation_resolved_locally", nonce: "e-1", resolution: { action: "accept", answers } },
+    );
+    expect(next.optimisticRows[0]?.elicitationAnswers).toEqual([{ question: "Proceed?", answer }]);
   });
 
   it("keeps canonical typed and legacy failures through local and remote card resolution, including a failed HTTP retry", () => {

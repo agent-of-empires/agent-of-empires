@@ -16,15 +16,15 @@ mod tests;
 
 use crate::acp::agent_compat::ExpectedAgent;
 use crate::acp::agent_profiles::AgentProfile;
+use crate::acp::elicitations::ElicitationRequest;
 use crate::acp::state::{Event, IntegrationLostReason, StartupCause};
 use agent_client_protocol::v1::schema::{
-    CreateElicitationRequest, CreateElicitationResponse, CreateTerminalRequest,
-    CreateTerminalResponse, ElicitationAction, ElicitationScope, KillTerminalRequest,
-    KillTerminalResponse, McpServer, ReadTextFileRequest, ReadTextFileResponse,
-    ReleaseTerminalRequest, ReleaseTerminalResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SessionId, TerminalOutputRequest,
-    TerminalOutputResponse, WaitForTerminalExitRequest, WaitForTerminalExitResponse,
-    WriteTextFileRequest, WriteTextFileResponse,
+    CreateElicitationResponse, CreateTerminalRequest, CreateTerminalResponse, ElicitationAction,
+    ElicitationScope, KillTerminalRequest, KillTerminalResponse, McpServer, ReadTextFileRequest,
+    ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SessionId,
+    TerminalOutputRequest, TerminalOutputResponse, WaitForTerminalExitRequest,
+    WaitForTerminalExitResponse, WriteTextFileRequest, WriteTextFileResponse,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, ByteStreams, Client};
@@ -202,12 +202,17 @@ impl PromptTestSession {
             .unwrap()
             .shared
             .adopted_completion_tx
-            .send_replace(Some(outcome));
+            .send_replace(Some(
+                crate::acp::acp_client::control::RunnerPromptCompletion {
+                    request_id: 0,
+                    outcome,
+                },
+            ));
     }
 
     pub(super) async fn finish(
         &self,
-        outcome: crate::acp::control_protocol::PromptOutcome,
+        outcome: crate::acp::acp_client::control::RunnerPromptCompletion,
     ) -> bool {
         self.session
             .as_ref()
@@ -400,8 +405,28 @@ pub(super) async fn run_connection_task<W, R>(
                                 }
                                 return Ok(());
                             }
+                            SessionIngressNotification::PromptStarted(candidate) => {
+                                if control.is_some() {
+                                    *shared
+                                        .prompt_candidate
+                                        .lock()
+                                        .expect("prompt candidate mutex poisoned") =
+                                        Some(candidate.clone());
+                                    shared
+                                        .emit(Event::ProviderPromptStarted { candidate })
+                                        .await;
+                                }
+                                return Ok(());
+                            }
                             SessionIngressNotification::PromptCompleted(marker) => {
                                 if let Some(control) = control.as_ref() {
+                                    if let Some(request_id) =
+                                        control.ordered_prompt_completion_request_id()
+                                    {
+                                        shared
+                                            .emit(Event::ProviderPromptCompleted { request_id })
+                                            .await;
+                                    }
                                     if let Some(outcome) = control.deliver_prompt_completion(
                                         marker,
                                         |pending| {
@@ -414,7 +439,26 @@ pub(super) async fn run_connection_task<W, R>(
                                         },
                                         || shared.drop_kept_captures(),
                                     ) {
-                                        shared.adopted_completion_tx.send_replace(Some(outcome));
+                                        let matches_candidate = shared
+                                            .prompt_candidate
+                                            .lock()
+                                            .expect("prompt candidate mutex poisoned")
+                                            .as_ref()
+                                            .is_none_or(|candidate| {
+                                                candidate.request_id == outcome.request_id
+                                            });
+                                        if matches_candidate {
+                                            shared
+                                                .adopted_completion_tx
+                                                .send_replace(Some(outcome));
+                                        } else {
+                                            // Retained traffic for a different request cannot close the
+                                            // exact adopted turn (nor turn its error into a reset).
+                                            shared
+                                                .runner_completion_pending
+                                                .store(false, Ordering::Release);
+                                            shared.local_prompt_settled.notify_waiters();
+                                        }
                                     }
                                 }
                                 return Ok(());
@@ -515,7 +559,7 @@ pub(super) async fn run_connection_task<W, R>(
             {
                 let event_tx = event_tx.clone();
                 let ingress = ingress.clone();
-                move |request: CreateElicitationRequest,
+                move |request: ElicitationRequest,
                       responder: Responder<CreateElicitationResponse>,
                       conn: ConnectionTo<Agent>| {
                     let (event_tx, pending) = (event_tx.clone(), pending_responders.clone());
@@ -526,7 +570,7 @@ pub(super) async fn run_connection_task<W, R>(
                             // Only a session-scoped elicitation carries an identity
                             // to fence on.
                             let (session_id, guard) =
-                                if let ElicitationScope::Session(scope) = request.scope() {
+                                if let ElicitationScope::Session(scope) = request.request.scope() {
                                     match ingress
                                         .request(&scope.session_id, RequestPolicy::ParentOrChild)
                                         .await
@@ -654,6 +698,12 @@ pub(super) async fn run_connection_task<W, R>(
     let control_lost = control_for_report
         .as_ref()
         .is_some_and(|control| control.lost());
+    if let Some(control) = control_for_report
+        .as_ref()
+        .filter(|_| control_lost && shared.sign_in_survives_control_loss())
+    {
+        control.mark_sign_in_reported();
+    }
     // The drain retries a reattach attempt that never established, so the
     // shared prompts stay for it; once established, nothing else settles them.
     let reattach_retried = reattaching && shared.ingress.current().is_none();
@@ -669,6 +719,7 @@ pub(super) async fn run_connection_task<W, R>(
                 .send(Event::Stopped {
                     reason: "user_stopped".into(),
                     initiator: None,
+                    prompt_response: None,
                 })
                 .await;
         }
@@ -715,8 +766,12 @@ async fn report_connection_error(
     );
     let needs_auth = shared.connection_needs_auth(&message);
     // The hello already proved the proxy; losing it before ready is a lost
-    // integration, not a launch failure the supervisor would relaunch raw.
-    if shared.transport_closed.load(Ordering::Relaxed) && shared.aoe.is_proxied() {
+    // integration, not a launch failure the supervisor would relaunch raw. A
+    // sign-in the proxy already reported stays the startup error.
+    let proxy_exited = shared.transport_closed.load(Ordering::Relaxed)
+        && shared.aoe.is_proxied()
+        && !shared.proxy_reported_sign_in();
+    if proxy_exited {
         if let Some(tx) = pending_ready.take() {
             let _ = tx.send(Ok(()));
         }
@@ -751,6 +806,7 @@ async fn report_connection_error(
             .send(Event::Stopped {
                 reason: "rate_limited".into(),
                 initiator: None,
+                prompt_response: None,
             })
             .await;
     } else if shared.context_reset_emitted.load(Ordering::Relaxed) {
@@ -760,9 +816,10 @@ async fn report_connection_error(
             .send(Event::Stopped {
                 reason: "stored_session_rejected".into(),
                 initiator: None,
+                prompt_response: None,
             })
             .await;
-    } else if shared.transport_closed.load(Ordering::Relaxed) && shared.aoe.is_proxied() {
+    } else if proxy_exited {
         // A deliberate close ends the connection cleanly and never reaches here.
         let _ = event_tx
             .send(Event::IntegrationLost {

@@ -6,6 +6,7 @@ mod checkpoint;
 #[cfg(test)]
 mod corpus;
 pub(crate) mod identity;
+pub(crate) mod provider_switches;
 mod rate_limit;
 pub mod read_stats;
 mod replay;
@@ -31,6 +32,7 @@ use crate::events;
 pub use account_limits::{AccountState, WindowLimit};
 pub use attachments::AttachmentBlob;
 pub use checkpoint::{CheckpointHead, CheckpointWrite, StoredCheckpoint};
+pub use provider_switches::{ProviderSwitchIdConflict, ProviderSwitchInProgress};
 pub use rate_limit::{RateLimitPark, ResetProvenance};
 pub use replay::last_replay_gap_end;
 pub(super) use replay::ControlReplay;
@@ -262,6 +264,7 @@ impl EventStore {
         transcript_checkpoint::ensure_schema(&conn)
             .context("create transcript checkpoint table")?;
         ensure_provider_turns(&conn)?;
+        provider_switches::ensure_schema(&conn)?;
         wakeups::ensure_waits(&conn).context("create waits table")?;
         let private_database: bool = conn.query_row(
             "SELECT file = '' FROM pragma_database_list WHERE name = 'main'",
@@ -432,10 +435,16 @@ impl EventStore {
     #[cfg(any(test, debug_assertions))]
     pub fn test_set_writes_failing(&self, failing: bool) {
         let sql = if failing {
-            "CREATE TRIGGER fail_writes BEFORE INSERT ON acp_events \
+            "CREATE TRIGGER fail_writes BEFORE INSERT ON acp_events
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;
+             CREATE TRIGGER fail_switch_inserts BEFORE INSERT ON acp_provider_switch_outcomes
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;
+             CREATE TRIGGER fail_switch_updates BEFORE UPDATE ON acp_provider_switch_outcomes
              BEGIN SELECT RAISE(ABORT, 'injected'); END"
         } else {
-            "DROP TRIGGER fail_writes"
+            "DROP TRIGGER fail_writes;
+             DROP TRIGGER fail_switch_inserts;
+             DROP TRIGGER fail_switch_updates"
         };
         self.conn().execute_batch(sql).unwrap();
     }
@@ -608,6 +617,37 @@ impl EventStore {
         })
     }
 
+    /// Append the event and its outcome transition in the same transaction.
+    pub(crate) fn record_with_provider_context(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        fence: &super::provider_switch::ProviderSwitchFence,
+    ) -> Result<(
+        crate::time::Timestamp,
+        Option<super::provider_switch::ProviderSwitchOutcome>,
+    )> {
+        let json = serde_json::to_string(event)?;
+        self.record_json_with_provider_context(session_id, seq, event, json, Some(fence))
+    }
+
+    pub(crate) fn record_rate_limit_with_provider_context(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        inherited: Option<(i64, &str)>,
+        account: Option<&str>,
+        fence: &super::provider_switch::ProviderSwitchFence,
+    ) -> Result<(
+        crate::time::Timestamp,
+        Option<super::provider_switch::ProviderSwitchOutcome>,
+    )> {
+        let json = rate_limit_json(session_id, seq, event, inherited, account)?;
+        self.record_json_with_provider_context(session_id, seq, event, json, Some(fence))
+    }
+
     fn record_json(
         &self,
         session_id: &str,
@@ -615,6 +655,21 @@ impl EventStore {
         event: &Event,
         json: String,
     ) -> Result<crate::time::Timestamp> {
+        self.record_json_with_provider_context(session_id, seq, event, json, None)
+            .map(|(recorded_at, _)| recorded_at)
+    }
+
+    fn record_json_with_provider_context(
+        &self,
+        session_id: &str,
+        seq: u64,
+        event: &Event,
+        json: String,
+        fence: Option<&super::provider_switch::ProviderSwitchFence>,
+    ) -> Result<(
+        crate::time::Timestamp,
+        Option<super::provider_switch::ProviderSwitchOutcome>,
+    )> {
         // Millisecond precision, so a live fold matches what a replay reads back.
         let now_ms = crate::time::Timestamp::now().as_millis();
         let mut conn = self.conn();
@@ -633,6 +688,7 @@ impl EventStore {
                 |row| row.get(0),
             )?
         };
+        let mut provider_outcome = None;
         if inserted != 0 {
             rate_limit::update_rate_limit_budget(&tx, &self.schema, session_id, seq, event);
             wakeups::track_waits(&tx, session_id, seq, event, now_ms)?;
@@ -641,6 +697,9 @@ impl EventStore {
             }
             if self.max_events_per_session == 0 {
                 transcript_grouping::record(&tx, session_id, seq, event)?;
+            }
+            if let Some(fence) = fence {
+                provider_outcome = provider_switches::observe(&tx, session_id, seq, event, fence)?;
             }
         }
         tx.commit()?;
@@ -678,8 +737,11 @@ impl EventStore {
                 prune_superseded_turn_starts(&conn, &self.schema, session_id, cutoff);
             }
         }
-        Ok(crate::time::Timestamp::from_millis(stored_ms)
-            .unwrap_or_else(crate::time::Timestamp::now))
+        Ok((
+            crate::time::Timestamp::from_millis(stored_ms)
+                .unwrap_or_else(crate::time::Timestamp::now),
+            provider_outcome,
+        ))
     }
 
     /// Record with an explicit `created_at` (ms epoch) for recency-sensitive tests.
@@ -769,8 +831,13 @@ impl EventStore {
             .transpose()
     }
     pub fn delete_session_checked(&self, session_id: &str) -> Result<()> {
+        self.delete_session_rows(session_id).map(|_| ())
+    }
+
+    fn delete_session_rows(&self, session_id: &str) -> Result<usize> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        let mut deleted_events = 0;
         for table in [
             self.schema.events_table(),
             self.schema.attachments_table(),
@@ -780,15 +847,19 @@ impl EventStore {
             transcript_checkpoint::TABLE,
             PROVIDER_TURN_TABLE,
             wakeups::WAITS_TABLE,
+            provider_switches::TABLE,
         ] {
-            tx.execute(
+            let deleted = tx.execute(
                 &format!("DELETE FROM {table} WHERE session_id = ?1"),
                 rusqlite::params![session_id],
             )?;
+            if table == self.schema.events_table() {
+                deleted_events = deleted;
+            }
         }
         tx.commit()?;
         self.bump_revision();
-        Ok(())
+        Ok(deleted_events)
     }
 
     pub fn handoff_stopped_after(&self, session_id: &str, after: u64) -> Result<bool> {
@@ -812,27 +883,10 @@ impl EventStore {
     }
     /// Drop every event for a session, cascading to its attachment blobs.
     pub fn delete_session(&self, session_id: &str) {
-        let deleted = {
-            let mut conn = self.conn();
-            // One transaction, so no reader sees rungs of a deleted log.
-            let deleted = conn.transaction().and_then(|tx| {
-                checkpoint::delete(&tx, session_id);
-                transcript_checkpoint::delete(&tx, session_id)?;
-                for table in [PROVIDER_TURN_TABLE, wakeups::WAITS_TABLE] {
-                    tx.execute(
-                        &format!("DELETE FROM {table} WHERE session_id = ?1"),
-                        rusqlite::params![session_id],
-                    )?;
-                }
-                let deleted = events::delete_topic(&tx, &self.schema, session_id);
-                tx.commit().map(|()| deleted)
-            });
-            deleted.unwrap_or_else(|e| {
-                warn!(target: "acp.event_store", session = %session_id, "delete session: {e}");
-                0
-            })
-        };
-        self.bump_revision();
+        let deleted = self.delete_session_rows(session_id).unwrap_or_else(|e| {
+            warn!(target: "acp.event_store", session = %session_id, "delete session: {e}");
+            0
+        });
         debug!(
             target: "acp.event_store",
             session = %session_id,
@@ -1690,6 +1744,7 @@ mod tests {
                 &Event::Stopped {
                     reason: "prompt_complete".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
             )
             .unwrap();
@@ -1702,6 +1757,7 @@ mod tests {
                 Event::Stopped {
                     reason: "prompt_complete".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
             ]
         };
@@ -1757,6 +1813,7 @@ mod tests {
                 Event::Stopped {
                     reason: "prompt_complete".into(),
                     initiator: None,
+                    prompt_response: None,
                 },
             ]
         };

@@ -551,6 +551,8 @@ const PAGE_TERMINAL_API_VERSION: u32 = 61;
 const PAGE_FILES_API_VERSION: u32 = 63;
 /// The first schema with `web_images` on a page.
 const PAGE_WEB_IMAGES_API_VERSION: u32 = 64;
+/// The first schema with `search` on a page.
+const PAGE_SEARCH_API_VERSION: u32 = 75;
 
 const SCREENSHOT_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
@@ -689,6 +691,10 @@ pub struct UiContribution {
     /// `page` only: the dashboard hands the page the `?link=` value of its URL.
     #[serde(default, skip_serializing_if = "is_false")]
     pub deep_link: bool,
+    /// `page` only: the provider call that answers what the user types in the command palette. Its results open the
+    /// page with their deep-link value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
     /// `page` only: where the dashboard lists the page, and how the open page is framed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<PagePlacement>,
@@ -1411,7 +1417,8 @@ fn validate_agent_profile(
     use crate::agent_integration::{
         AGENT_FREE_TEXT_LABELS_MAX, AGENT_FREE_TEXT_SELECTED_MAX, AGENT_MCP_TITLE_SEPARATOR_MAX,
         AGENT_PROFILE_ALIASES_MAX, AGENT_PROFILE_ALIAS_MAX, AGENT_PROFILE_LIST_MAX,
-        AGENT_PROFILE_MODE_ID_MAX, AGENT_PROFILE_REGEX_MAX, AGENT_PROFILE_STRING_MAX,
+        AGENT_PROFILE_MODE_ID_MAX, AGENT_PROFILE_REGEX_MAX, AGENT_PROFILE_REGEX_SIZE_MAX,
+        AGENT_PROFILE_STRING_MAX,
     };
     const AGENT_PROFILE_REGEX_QUANTIFIER_MAX: usize = 2;
     let cards = &profile.card_aliases;
@@ -1522,7 +1529,7 @@ fn validate_agent_profile(
             && pattern.is_ascii()
             && pattern.chars().all(declaration_character_ok)
             && regex::RegexBuilder::new(pattern)
-                .size_limit(1 << 20)
+                .size_limit(AGENT_PROFILE_REGEX_SIZE_MAX)
                 .build()
                 .is_ok();
         check(
@@ -1564,6 +1571,52 @@ fn validate_agent_profile(
                      `\\u{{`), the Unicode-aware `\\d`, `\\s`, `\\w` and `\\b`, or a `]` first in a bracket class, which browsers do not read the same"
                 ),
             );
+        }
+    }
+    if let Some(banner) = &profile.startup_banner {
+        let pattern_ok = |pattern: &String| {
+            !pattern.is_empty()
+                && pattern.len() <= AGENT_PROFILE_REGEX_MAX
+                && pattern.chars().all(declaration_character_ok)
+        };
+        let lines_ok = (1..=AGENT_PROFILE_LIST_MAX).contains(&banner.lines.len())
+            && banner.lines.iter().all(pattern_ok);
+        let gate_ok = banner.gate.iter().all(pattern_ok);
+        check(
+            lines_ok,
+            format!(
+                "agent_integrations[{i}].profile.startup_banner.lines must hold \
+                 1..={AGENT_PROFILE_LIST_MAX} nonempty printable regexes of at most \
+                 {AGENT_PROFILE_REGEX_MAX} bytes"
+            ),
+        );
+        check(
+            gate_ok,
+            format!(
+                "agent_integrations[{i}].profile.startup_banner.gate must be a nonempty printable \
+                 regex of at most {AGENT_PROFILE_REGEX_MAX} bytes"
+            ),
+        );
+        if lines_ok && gate_ok {
+            if let Err(field) = banner.matcher() {
+                let invalid = banner
+                    .gate
+                    .iter()
+                    .chain(&banner.lines)
+                    .find_map(|pattern| Some((pattern, regex::Regex::new(pattern).err()?)));
+                let problem = match invalid {
+                    Some((pattern, error)) => {
+                        let error = error.to_string();
+                        let reason = error.lines().last().unwrap_or_default();
+                        format!("has an invalid pattern `{pattern}`: {reason}")
+                    }
+                    None => "must compile within 1 MiB".to_string(),
+                };
+                check(
+                    false,
+                    format!("agent_integrations[{i}].profile.startup_banner.{field} {problem}"),
+                );
+            }
         }
     }
     validate_agent_help(i, profile, check);
@@ -2370,6 +2423,7 @@ fn validate_agent_providers(
 fn validate_agent_declaration(
     i: usize,
     integration: &crate::agent_integration::AgentIntegrationContribution,
+    api_version: u32,
     status_integration: bool,
     worker_runtime: bool,
     check: &mut impl FnMut(bool, String),
@@ -2451,8 +2505,19 @@ fn validate_agent_declaration(
         for (j, alias) in launch.aliases.iter().enumerate() {
             check(!alias.is_empty() && alias.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_') && alias != &integration.tool && !launch.aliases[..j].contains(alias), format!("agent_integrations[{i}].launch.aliases[{j}] must be a unique lowercase agent id"));
         }
+        if let Some(flag) = &launch.oneshot_flag {
+            let ends_with_dash = flag.starts_with('-');
+            // Some CLIs spell one-shot mode as a subcommand, such as `opencode run`.
+            let bare_subcommand = declaration_word_ok(flag) && !ends_with_dash;
+            check(
+                declaration_flag_ok(flag)
+                    || (bare_subcommand && api_version >= 76),
+                format!(
+                    "agent_integrations[{i}].launch.oneshot_flag must be one shell-safe flag, or from api_version 76 a bare subcommand"
+                ),
+            );
+        }
         for (field, flag) in [
-            ("oneshot_flag", &launch.oneshot_flag),
             ("model_flag", &launch.model_flag),
             ("session_name_flag", &launch.session_name_flag),
         ] {
@@ -2477,17 +2542,38 @@ fn validate_agent_declaration(
                     .all(declaration_word_ok);
             check(valid, format!("agent_integrations[{i}].launch.instruction_flag must contain one whole shell-safe placeholder"));
         }
-        if let Some(yolo) = &launch.yolo {
-            let valid = match yolo {
+        fn yolo_valid(yolo: &AgentYoloDeclaration, nested: bool) -> bool {
+            match yolo {
                 AgentYoloDeclaration::Flag { flag } => declaration_flag_ok(flag),
                 AgentYoloDeclaration::Always => true,
                 AgentYoloDeclaration::Env { key, value } => {
                     declaration_env_name_ok(key) && declaration_value_ok(value)
                 }
-            };
+                AgentYoloDeclaration::EitherGeneration {
+                    legacy_help_flag,
+                    legacy,
+                    current,
+                } => {
+                    !nested
+                        && !matches!(**legacy, AgentYoloDeclaration::EitherGeneration { .. })
+                        && !matches!(**current, AgentYoloDeclaration::EitherGeneration { .. })
+                        && legacy_help_flag.as_deref().is_none_or(declaration_flag_ok)
+                        && yolo_valid(legacy, true)
+                        && yolo_valid(current, true)
+                }
+            }
+        }
+        if let Some(yolo) = &launch.yolo {
             check(
-                valid,
+                yolo_valid(yolo, false),
                 format!("agent_integrations[{i}].launch.yolo is invalid"),
+            );
+            check(
+                api_version >= 76
+                    || !matches!(yolo, AgentYoloDeclaration::EitherGeneration { .. }),
+                format!(
+                    "agent_integrations[{i}].launch.yolo either_generation requires api_version >= 76"
+                ),
             );
         }
         for (key, value) in &launch.container_env {
@@ -2823,6 +2909,13 @@ impl PluginManifest {
             .any(|u| u.slot == UiSlot::Page && u.id == id && u.deep_link)
     }
 
+    /// The provider call that answers a search for page `id`.
+    pub fn page_search(&self, id: &str) -> Option<&ProviderCall> {
+        let page = |u: &&UiContribution| u.slot == UiSlot::Page && u.id == id;
+        let name = self.ui.iter().find(page)?.search.as_deref()?;
+        self.provider_calls.iter().find(|call| call.name == name)
+    }
+
     /// Whether pane `id` is lazy: the host asks the worker for its content when it is opened.
     pub fn pane_lazy(&self, id: &str) -> bool {
         self.ui
@@ -3139,6 +3232,7 @@ impl PluginManifest {
             validate_agent_declaration(
                 i,
                 integration,
+                self.api_version,
                 status_integration,
                 worker_runtime,
                 &mut check,
@@ -3234,8 +3328,8 @@ impl PluginManifest {
                 format!("agent_integrations[{i}].store requires api_version >= 68"),
             );
             check(
-                self.api_version >= 75 || integration.providers.is_empty(),
-                format!("agent_integrations[{i}].providers requires api_version >= 75"),
+                self.api_version >= 76 || integration.providers.is_empty(),
+                format!("agent_integrations[{i}].providers requires api_version >= 76"),
             );
             check(
                 self.api_version >= 75
@@ -3286,6 +3380,12 @@ impl PluginManifest {
                          startup_error_hints require api_version >= 74"
                     ),
                 );
+                check(
+                    self.api_version >= 75 || profile.startup_banner.is_none(),
+                    format!(
+                        "agent_integrations[{i}].profile.startup_banner requires api_version >= 75"
+                    ),
+                );
                 if profile.declares_execution() {
                     check(
                         self.api_version >= 57,
@@ -3328,9 +3428,9 @@ impl PluginManifest {
                     ),
                 );
                 check(
-                    self.api_version >= 75 || acp.provider_switch_model.is_none(),
+                    self.api_version >= 76 || acp.provider_switch_model.is_none(),
                     format!(
-                        "agent_integrations[{i}].acp.provider_switch_model requires api_version >= 75"
+                        "agent_integrations[{i}].acp.provider_switch_model requires api_version >= 76"
                     ),
                 );
                 check(
@@ -3566,6 +3666,41 @@ impl PluginManifest {
                             }),
                         format!(
                             "agent_integrations[{i}].launch.managed_argv lists a selector, resume or fork flag as a switch or value option"
+                        ),
+                    );
+                }
+                if let Some(turns) = &launch.startup_turns {
+                    check(
+                        self.api_version >= 75,
+                        format!(
+                            "agent_integrations[{i}].launch.startup_turns requires api_version >= 75"
+                        ),
+                    );
+                    for (field, list) in [
+                        ("value_options", &turns.value_options),
+                        ("optional_value_options", &turns.optional_value_options),
+                        ("switches", &turns.switches),
+                    ] {
+                        check(
+                            managed_list_ok(list.iter(), managed_option_ok),
+                            format!(
+                                "agent_integrations[{i}].launch.startup_turns.{field} must hold at most 64 distinct entries of at most 64 bytes, each [A-Za-z0-9][-A-Za-z0-9_]* (options start with - or --)"
+                            ),
+                        );
+                    }
+                    let lists = [
+                        &turns.value_options,
+                        &turns.optional_value_options,
+                        &turns.switches,
+                    ];
+                    check(
+                        (0..lists.len()).all(|left| {
+                            (left + 1..lists.len()).all(|right| {
+                                !lists[left].iter().any(|flag| lists[right].contains(flag))
+                            })
+                        }),
+                        format!(
+                            "agent_integrations[{i}].launch.startup_turns declares an option in more than one list"
                         ),
                     );
                 }
@@ -4044,7 +4179,7 @@ impl PluginManifest {
                 "the speech.input capability requires api_version >= 74".into(),
             );
         }
-        for cap in ["suggestions.read", "suggestions.write"] {
+        for cap in ["suggestions.read", "suggestions.write", "search.provide"] {
             if self.capabilities.iter().any(|c| c.as_str() == cap) {
                 check(
                     self.api_version >= 75,
@@ -4079,12 +4214,13 @@ impl PluginManifest {
                         && u.files.is_none()
                         && !u.web_images
                         && !u.deep_link
+                        && u.search.is_none()
                         && u.placement.is_none()
                         && !u.split_view
                         && u.visible_when.is_none()
                         && u.terminal.is_empty(),
                     format!(
-                        "ui[{i}]: title, icon, entry, files, web_images, deep_link, placement, split_view, visible_when and terminal are only valid on a page slot"
+                        "ui[{i}]: title, icon, entry, files, web_images, deep_link, search, placement, split_view, visible_when and terminal are only valid on a page slot"
                     ),
                 );
                 continue;
@@ -4107,6 +4243,28 @@ impl PluginManifest {
                 !u.web_images || self.api_version >= PAGE_WEB_IMAGES_API_VERSION,
                 format!("ui[{i}].web_images requires api_version >= {PAGE_WEB_IMAGES_API_VERSION}"),
             );
+            if let Some(call) = &u.search {
+                check(
+                    self.api_version >= PAGE_SEARCH_API_VERSION,
+                    format!("ui[{i}].search requires api_version >= {PAGE_SEARCH_API_VERSION}"),
+                );
+                check(
+                    self.capabilities
+                        .iter()
+                        .any(|c| c.as_str() == "search.provide"),
+                    format!("ui[{i}].search requires the search.provide capability"),
+                );
+                check(
+                    u.deep_link,
+                    format!("ui[{i}].search requires deep_link = true, which opens its results"),
+                );
+                check(
+                    self.provider_calls.iter().any(|c| &c.name == call),
+                    format!(
+                        "ui[{i}].search {call:?} must name one of this plugin's provider_calls"
+                    ),
+                );
+            }
             if let Some(folder) = &u.files {
                 check(
                     self.api_version >= PAGE_FILES_API_VERSION,
@@ -4657,6 +4815,45 @@ mod tests {
                 "page fields on another slot",
                 format!("{HEAD}16\n\n[[ui]]\nslot = \"card\"\nid = \"c\"\nentry = \"x.html\"\n"),
                 "only valid on a page slot",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn page_search_needs_its_permission_a_deep_link_and_a_declared_call() {
+        let page = |version: u32, capabilities: &str, extra: &str| {
+            format!(
+                "{HEAD}{version}\ncapabilities = [\"runtime.worker\"{capabilities}]\n\n\
+                 [runtime]\nkind = \"command\"\ncommand = [\"bin/w\"]\n\n\
+                 [[provider_calls]]\nname = \"notes.find\"\n\n\
+                 [[ui]]\nslot = \"page\"\nid = \"b\"\ntitle = \"B\"\nentry = \"x.html\"\n{extra}"
+            )
+        };
+        let grant = ", \"search.provide\"";
+        let linked = "deep_link = true\nsearch = \"notes.find\"\n";
+        let m = PluginManifest::from_toml_str(&page(75, grant, linked)).expect("parses");
+        assert_eq!(m.page_search("b").unwrap().name, "notes.find");
+        assert!(m.page_search("other").is_none());
+        rejects(&[
+            (
+                "old version",
+                page(74, "", linked),
+                "requires api_version >= 75",
+            ),
+            (
+                "no permission",
+                page(75, "", linked),
+                "search.provide capability",
+            ),
+            (
+                "no deep link",
+                page(75, grant, "search = \"notes.find\"\n"),
+                "requires deep_link",
+            ),
+            (
+                "unknown call",
+                page(75, grant, "deep_link = true\nsearch = \"x\"\n"),
+                "must name one of",
             ),
         ]);
     }

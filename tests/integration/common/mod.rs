@@ -95,17 +95,23 @@ pub fn disable_systemd_scopes(app_dir: &Path) {
     writeln!(file, "\n{SYSTEMD_OFF}").expect("write config.toml");
 }
 
-/// Point `HOME` (and `XDG_CONFIG_HOME`) at a fresh temp dir; drop the guard to
-/// restore. `set_var` is not thread-safe, so callers must be `#[serial]`.
+/// A temp dir for a home that holds sockets.
 ///
-/// Rooted in `/tmp` on macOS because the Daemon socket lives under the home and
-/// `$TMPDIR` overflows the 104-byte `sun_path` limit. Elsewhere the default root
-/// is kept, since fixtures execute files under the home and `/tmp` may be noexec.
-pub fn setup_temp_home() -> TestHome {
+/// Rooted in `/tmp` on macOS because `$TMPDIR` overflows the 104-byte `sun_path`
+/// limit. Elsewhere the default root is kept, since fixtures execute files under
+/// the home and `/tmp` may be noexec.
+fn socket_temp_dir() -> TempDir {
     #[cfg(target_os = "macos")]
     let temp = TempDir::new_in("/tmp").unwrap();
     #[cfg(not(target_os = "macos"))]
     let temp = TempDir::new().unwrap();
+    temp
+}
+
+/// Point `HOME` (and `XDG_CONFIG_HOME`) at a fresh temp dir; drop the guard to
+/// restore. `set_var` is not thread-safe, so callers must be `#[serial]`.
+pub fn setup_temp_home() -> TestHome {
+    let temp = socket_temp_dir();
     let env = set_temp_home(temp.path());
     TestHome {
         env,
@@ -271,16 +277,34 @@ pub async fn spawn_runner(
     env: &[(&str, String)],
     agent_argv: &[String],
 ) -> (PathBuf, RunnerGuard) {
-    let temp = tempfile::tempdir().unwrap();
+    let (socket, guard, _) = spawn_runner_with(session_id, &[], env, agent_argv).await;
+    (socket, guard)
+}
+
+/// As [`spawn_runner`], with `runner_args` added before `--` (for example `--proxy`), the
+/// socket in the app directory under the returned guard's home, as the Supervisor looks
+/// it up, and the native session id the runner established.
+#[cfg(debug_assertions)]
+pub async fn spawn_runner_with(
+    session_id: &str,
+    runner_args: &[&str],
+    env: &[(&str, String)],
+    agent_argv: &[String],
+) -> (PathBuf, RunnerGuard, String) {
+    let temp = socket_temp_dir();
     let home = temp.path().join("home");
-    let xdg = temp.path().join("xdg");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::create_dir_all(&xdg).unwrap();
 
     // The daemon verifies the id the runner announces, so `session_id` must
     // match what the caller later attaches with.
-    let socket_path = temp.path().join(format!("{session_id}.sock"));
-    let control = temp.path().join(format!("{session_id}.control.sock"));
+    let workers = if cfg!(any(target_os = "linux", target_os = "macos")) {
+        home.join("agent-of-empires-dev")
+    } else {
+        home.join(".agent-of-empires-dev")
+    }
+    .join("acp-workers");
+    std::fs::create_dir_all(&workers).unwrap();
+    let socket_path = workers.join(format!("{session_id}.sock"));
+    let control = workers.join(format!("{session_id}.control.sock"));
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_aoe"));
     cmd.args([
@@ -293,11 +317,12 @@ pub async fn spawn_runner(
         "shim",
         "--cwd",
         home.to_str().unwrap(),
-        "--",
     ])
+    .args(runner_args)
+    .arg("--")
     .args(agent_argv)
     .env("HOME", &home)
-    .env("XDG_CONFIG_HOME", &xdg)
+    .env("XDG_CONFIG_HOME", &home)
     .kill_on_drop(true);
     for (k, v) in env {
         cmd.env(k, v);
@@ -331,16 +356,19 @@ pub async fn spawn_runner(
             .flatten()
             .map(|status| status.to_string())
     };
-    if let Err(error) = bootstrap_runner(&control, deadline, exited, method, request).await {
-        panic!("runner {session_id} didn't start: {error}");
-    }
+    let native = match bootstrap_runner(&control, deadline, exited, method, request).await {
+        Ok(native) => native,
+        Err(error) => panic!("runner {session_id} didn't start: {error}"),
+    };
 
     (
         socket_path,
         RunnerGuard {
             _child: child,
             _temp: temp,
+            home,
         },
+        native,
     )
 }
 
@@ -354,7 +382,7 @@ async fn bootstrap_runner(
     mut exited: impl FnMut() -> Option<String>,
     method: &str,
     request: serde_json::Value,
-) -> Result<(), String> {
+) -> Result<String, String> {
     use agent_of_empires::acp::control_protocol::{self, ControlBody};
     use std::io::ErrorKind;
 
@@ -438,6 +466,10 @@ async fn bootstrap_runner(
         |frame| matches!(frame, ControlBody::SessionReady { .. }),
     )
     .await
+    .map(|frame| match frame {
+        ControlBody::SessionReady { acp_session_id, .. } => acp_session_id,
+        _ => unreachable!("expect_frame returns the wanted frame"),
+    })
 }
 
 #[cfg(debug_assertions)]
@@ -464,14 +496,14 @@ async fn expect_frame(
     stage: &str,
     skip_notify: bool,
     wanted: impl Fn(&agent_of_empires::acp::control_protocol::ControlBody) -> bool,
-) -> Result<(), String> {
+) -> Result<agent_of_empires::acp::control_protocol::ControlBody, String> {
     use agent_of_empires::acp::control_protocol::{self, ControlBody};
     loop {
         let read = control_protocol::read_frame(stream);
         let frame = match tokio::time::timeout_at(deadline, read).await {
             Err(_) => return Err(format!("timed out waiting for {stage}")),
             Ok(Err(error)) => format!("{error:#}"),
-            Ok(Ok(Some(frame))) if wanted(&frame) => return Ok(()),
+            Ok(Ok(Some(frame))) if wanted(&frame) => return Ok(frame),
             Ok(Ok(Some(ControlBody::Notify { .. }))) if skip_notify => continue,
             Ok(Ok(frame)) => format!("{frame:?}"),
         };
@@ -485,6 +517,7 @@ async fn expect_frame(
 pub struct RunnerGuard {
     _child: tokio::process::Child,
     _temp: tempfile::TempDir,
+    pub home: PathBuf,
 }
 
 #[cfg(debug_assertions)]

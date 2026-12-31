@@ -7,7 +7,7 @@ AoE is the client of the [Agent Client Protocol](https://agentclientprotocol.com
 ![The structured view rendering an agent's plan, tool-call cards, and a pending approval](assets/structured-view/overview.png)
 
 - **[Quickstart](structured-view/quickstart.md)**: the default path, Pi through `pi-acp`, and the companion plugin.
-- **[Interface](structured-view/interface.md)**: surfaces, keybinds, composer (including voice mode), queued prompts, timeline grouping.
+- **[Interface](structured-view/interface.md)**: surfaces, keybinds, composer, queued prompts, timeline grouping.
 - **[Modes, approvals & model controls](structured-view/controls.md)**: permission modes, approval cards, notifications, model selectors.
 - **[Troubleshooting](structured-view/troubleshooting.md)**: the security model and a field guide to each failure mode.
 - Contributors: [Structured View Internals](development/internals/structured-view.md).
@@ -81,7 +81,7 @@ Prime 0.10.0 does not advertise ACP `session/load`: reattachment preserves a liv
 
 ### Switching provider
 
-A session whose agent declares [providers](plugin-api.md#provider-routing-api-75) can be moved between them without losing its transcript, from the provider picker next to the model picker or with `aoe acp switch-provider <session> <provider>`. Claude declares `api` (the direct API), `bedrock` and `vertex`; other built-in agents declare none.
+A session whose agent declares [providers](plugin-api.md#provider-routing-api-76) can be moved between them without losing its transcript, from the provider picker next to the model picker or with `aoe acp switch-provider <session> <provider>`. Claude declares `api` (the direct API), `bedrock` and `vertex`; other built-in agents declare none.
 
 For Claude the pick only sets `CLAUDE_CODE_USE_BEDROCK` and `CLAUDE_CODE_USE_VERTEX`, and it outranks both the host environment and the `environment` list. Credentials are not provisioned by it: the target provider's own variables (`ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION` for Vertex, the AWS credential chain for Bedrock) must already be present where `aoe serve` runs, or the next turn fails on authentication.
 
@@ -97,6 +97,20 @@ If the container is fine but the agent itself cannot start, for example because 
 While a switch of a sandboxed session is not finished, AoE opens no new sandbox terminal for it: the switch may still replace or remove the container. A sandbox terminal that is still running stays reachable.
 
 The switch is refused while a turn or a background agent is running, since it restarts the worker. Once idle, the worker restarts and resumes the same conversation.
+
+The CLI follows conversation access by default. Startup alone is not confirmation: an adapter can accept a load and refuse that conversation on its first real message. After startup, `aoe acp switch-provider` waits for a successful, genuine `end_turn` response to a user message on that same worker and loaded conversation, or a confirmed reset or interruption. It sends no probe and can wait indefinitely if nobody sends a message. You can send from another client while it waits; the composer and queue remain usable. Confirmation proves acceptance through that request, not semantic recall of all prior content or perpetual continuity.
+
+Use `--no-follow` to return after startup without claiming confirmed access. Before submitting, the CLI prints an operation id and a read-only recovery command:
+
+```sh
+aoe acp switch-provider SESSION vertex --no-follow
+aoe acp provider-switch-outcome SESSION SWITCH_ID
+aoe acp provider-switch-outcome SESSION SWITCH_ID --follow --json
+```
+
+`--json` emits complete outcome snapshots as NDJSON; diagnostics go to stderr. Validated observation exits 0. A reset warns about lost conversation context and exits 1; failed, interrupted or superseded operations also exit 1 without claiming rollback or context loss. Ctrl-C detaches only the observer (exit 130), without cancelling a real prompt or undoing the switch. On disconnect the CLI reads the same operation before reconnecting; it never resubmits the switch. If status cannot be recovered, use the printed inspection command rather than starting another mutation. An unknown or purged id does not prove that no switch ran.
+
+A stopped or replaced worker ends pending observation as unconfirmed. Cancelling just a prompt or receiving an inconclusive response can leave the same operation waiting for another real message. Dashboard and TUI notices are nonblocking and restore from the durable outcome after reconnect; transcript retention does not determine the result. An older Daemon without outcomes can still report startup, but default CLI following fails explicitly rather than treating `context_reset=false` as confirmation.
 
 ### Feature matrix
 
@@ -152,11 +166,11 @@ aoe acp doctor --fix --adapter codex-acp        # install one bundled adapter in
 aoe acp doctor --fix --all-adapters             # install every bundled adapter and every plugin-declared one
 ```
 
-`--adapter` also takes an agent id. `--fix` prints a manual-install hint for adapters that neither aoe bundles nor a plugin declares. The report lists each plugin-declared adapter with its plugin id and whether it is installed.
+`--adapter` also takes an agent id. Each agent's row in the report says how to get a missing command and whether the version a session on this host would run is too old. When your config, a plugin, an exported variable the agent gets, such as an API key, a relative folder on `PATH`, or a running Daemon with another `PATH`, `HOME` or `XDG_*` folder can make a session run another copy, the row only notes the version it found, and the session checks it at start. Doctor asks the Daemon which `PATH` and variables it would give the agent and which versions of its own adapters it runs, and reads your shell's when no Daemon runs. Such a row is marked `[-- ]` when that version is below the minimum, and doesn't change the exit code. An `agent_config_dir` counts only for Claude, Codex, OpenCode and Pi, and only when every name that starts the agent has one, `agent_detect_as` agents included. When your profile's `agent_command_override` replaces an adapter aoe installs for a plugin, the row notes that too. When your profile's `agent_acp_cmd` or `agent_detect_as` replaces every name of a plugin's agent (its id, its tool, its aliases, and `claude-code` for `claude`), doctor doesn't check that row's minimum version. Names that `acp.allowed_agents` refuses don't count for any agent. A version manager that picks a version per folder is read from the folder you run doctor in. The report lists each plugin-declared adapter with its plugin id as installed, not installed, or installed at the first session start.
 
 `--fix` installs a pinned adapter under the [app directory](guides/configuration.md#file-locations) at `acp-worker/adapter-versions/<adapter>/<version>/`, and a plugin-declared one under `acp-worker/plugin-adapters/<plugin_id>/<agent_id>/<binary>/<version>/`, the same install a Session start runs, without sudo or a global npm install.
 
-It exits 0 when Node and at least one agent are usable, 1 when neither is, and 2 for anything in between, including an outdated or unavailable agent. Pass `--json` for machine-readable output; it uses the same exit codes. Install the native CLIs (opencode / gemini / vibe / omp / kimi / prime-agent) through their own channels.
+It exits 0 when Node and at least one agent are usable, 1 when neither is, and 2 for anything in between, including an agent known to be outdated or unavailable. Pass `--json` for machine-readable output; it uses the same exit codes. Install the native CLIs (opencode / gemini / vibe / omp / kimi / prime-agent) through their own channels.
 
 ## Choosing the view per session
 
@@ -306,6 +320,8 @@ Every structured-view operation has a matching `aoe acp <verb>` against the same
 | `aoe acp set-option <id> <config_id> <value>` | Set a model, mode or effort option on a running session |
 | `aoe acp tail <id>` | Stream broadcast frames as JSON lines |
 | `aoe acp attach <id>` | Open the TUI structured view for this session |
+| `aoe acp switch-provider <id> <provider> [--no-follow] [--json]` | Start a provider switch and, by default, follow confirmation through a real message |
+| `aoe acp provider-switch-outcome <id> <switch_id> [--follow] [--json]` | Inspect or resume observation without submitting another switch |
 | `aoe acp stop` / `kill` / `restart` / `logs` / `switch-agent` | Worker management |
 | `aoe acp recover <id> --confirm-prime-stopped` | Retire an identifiable missing-route Prime record after operator-confirmed native shutdown |
 | `aoe acp recover <id> --confirm-worker-stopped` | Retire malformed or unattested legacy ownership after external shutdown confirmation |

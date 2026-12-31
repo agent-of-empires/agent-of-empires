@@ -319,6 +319,7 @@ fn finish_stop_completion<S: BroadcastSink>(sink: &S, seqs: &super::SeqMap, leas
                 &Event::Stopped {
                     reason,
                     initiator: debt.initiator.clone(),
+                    prompt_response: None,
                 },
             )
             .1
@@ -558,6 +559,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 &Event::Stopped {
                     reason: "user_stopped".to_owned(),
                     initiator: None,
+                    prompt_response: None,
                 },
             )
             .1
@@ -827,6 +829,18 @@ impl<S: BroadcastSink> Supervisor<S> {
             .await
     }
 
+    /// The switch owns this exact predecessor, not a worker it has yet to launch.
+    pub async fn shutdown_for_switch(
+        &self,
+        session_id: &str,
+        deadline: Duration,
+    ) -> Result<(), SupervisorError> {
+        if let Some(lease) = lock_recover(&self.lifecycle).current_lease(session_id) {
+            lease.mark_switch_predecessor();
+        }
+        self.shutdown_and_wait(session_id, deadline).await
+    }
+
     /// Wait for an in-flight launch and its teardown, not merely cancellation.
     pub async fn shutdown_and_wait(
         &self,
@@ -1094,6 +1108,7 @@ impl<S: BroadcastSink> Supervisor<S> {
                 &Event::Stopped {
                     reason: reason.into(),
                     initiator: initiator.clone(),
+                    prompt_response: None,
                 },
             )
             .1;
@@ -1423,6 +1438,7 @@ impl<S: BroadcastSink> Supervisor<S> {
             CompletionPublisher::JoinDrain,
         )
         .await;
+        self.interrupt_retired_provider_worker(lease);
     }
 
     /// Publishes a `Stopped` owed with no lease. Admission settles it before
@@ -2193,6 +2209,7 @@ pub(super) fn settle_orphan_entry<S: BroadcastSink + ?Sized>(
         &Event::Stopped {
             reason: reason.into(),
             initiator,
+            prompt_response: None,
         },
     )
     .1;
@@ -4344,7 +4361,7 @@ mod tests {
         assert!(
             events.iter().any(|(_, event)| matches!(
                 event,
-                Event::Stopped { reason, initiator }
+                Event::Stopped { reason, initiator, .. }
                     if reason == "user_stopped" && initiator.as_deref() == Some("cos-reaper")
             )),
             "expected Stopped with initiator=cos-reaper, got: {events:?}"

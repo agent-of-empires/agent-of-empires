@@ -125,6 +125,8 @@ pub struct BuildResult {
 pub struct InstancePlan {
     pub result: BuildResult,
     provisioning: Provisioning,
+    /// The image of the sandbox a host fork's conversation is copied out of.
+    fork_source_image: Option<String>,
     /// When the create was requested; a fetch that started earlier is not reused.
     pub requested: Option<std::time::Instant>,
 }
@@ -143,6 +145,12 @@ impl InstancePlan {
     pub fn provision(mut self) -> std::result::Result<BuildResult, Box<BuildFailure>> {
         let requested = self.requested;
         let outcome = (|| -> Result<()> {
+            if let Some(image) = &self.fork_source_image {
+                super::conversation_carry::copy_sandboxed_fork_parent(
+                    &mut self.result.instance,
+                    image,
+                )?;
+            }
             match self.provisioning {
                 Provisioning::None => {}
                 Provisioning::Scratch => {
@@ -1163,20 +1171,26 @@ pub fn plan_instance(
         });
     }
 
+    let mut fork_source_image = None;
     if let Some(seed) = params.fork_seed {
         match seed {
             crate::session::ForkSeed::Terminal {
                 parent,
                 child_session_id,
                 unattributed_parent_agent,
-            } => crate::session::fork::apply_terminal_fork_seed(
-                &mut instance,
-                &config.session,
-                profile,
-                *parent,
-                child_session_id,
-                unattributed_parent_agent.as_deref(),
-            )?,
+                source_image,
+            } => {
+                crate::session::fork::apply_terminal_fork_seed(
+                    &mut instance,
+                    &config.session,
+                    profile,
+                    *parent,
+                    child_session_id,
+                    unattributed_parent_agent.as_deref(),
+                    source_image.as_deref(),
+                )?;
+                fork_source_image = source_image.filter(|_| !instance.is_sandboxed());
+            }
             crate::session::ForkSeed::Structured {
                 parent_acp_session_id,
                 source_store,
@@ -1202,6 +1216,7 @@ pub fn plan_instance(
             warnings,
         },
         provisioning,
+        fork_source_image,
         requested: None,
     })
 }
@@ -2996,6 +3011,7 @@ mod tests {
                 parent: Box::new(parent.clone()),
                 child_session_id: "child-conversation".into(),
                 unattributed_parent_agent: None,
+                source_image: None,
             }),
             generated_name: false,
             no_submodules: false,
@@ -3122,6 +3138,7 @@ mod tests {
             parent: Box::new(parent),
             child_session_id: "child-conversation".into(),
             unattributed_parent_agent: None,
+            source_image: None,
         });
 
         let child = build_instance(params, &[], &[], "work").unwrap().instance;

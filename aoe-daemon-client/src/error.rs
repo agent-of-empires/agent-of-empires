@@ -32,6 +32,8 @@ pub enum ApiErrorCode {
     /// No installed plugin declares the page or its terminal view.
     PluginTerminalNotFound,
     PluginTerminalFailed,
+    /// The page takes no links, or not this one.
+    PluginLinkInvalid,
     /// No running worker for a plugin command's plugin.
     NoWorker,
     /// No active plugin command matches the requested id.
@@ -197,6 +199,8 @@ pub enum ApiErrorCode {
     ProviderMethodNotFound,
     ProviderRejected,
     ProviderQueueFull,
+    ProviderSwitchIdConflict,
+    ProviderSwitchOutcomeNotFound,
     /// Restore could not recreate the session's worktree.
     WorktreeRestoreFailed,
     /// The profile's default snooze duration is out of range.
@@ -261,6 +265,7 @@ impl ApiErrorCode {
             Self::PluginInactive => "plugin_inactive",
             Self::PluginTerminalNotFound => "plugin_terminal_not_found",
             Self::PluginTerminalFailed => "terminal_failed",
+            Self::PluginLinkInvalid => "invalid_link",
             Self::NoWorker => "no_worker",
             Self::UnknownCommand => "unknown_command",
             Self::PluginCliUnsupported => "plugin_cli_unsupported",
@@ -380,6 +385,8 @@ impl ApiErrorCode {
             Self::ProviderMethodNotFound => "provider_method_not_found",
             Self::ProviderRejected => "provider_rejected",
             Self::ProviderQueueFull => "provider_queue_full",
+            Self::ProviderSwitchIdConflict => "provider_switch_id_conflict",
+            Self::ProviderSwitchOutcomeNotFound => "provider_switch_outcome_not_found",
             Self::WorktreeRestoreFailed => "worktree_restore_failed",
             Self::InvalidSnoozeDuration => "invalid_snooze_duration",
             Self::SessionNotFound => "session_not_found",
@@ -516,7 +523,8 @@ impl ApiErrorCode {
             Self::PluginCliUnsupported | Self::PluginCliContext => StatusCode::BAD_REQUEST,
             Self::PluginCliArguments => StatusCode::PAYLOAD_TOO_LARGE,
             Self::PluginCliReply | Self::PluginCliWorkerGone => StatusCode::BAD_GATEWAY,
-            Self::ProviderSuperseded => StatusCode::CONFLICT,
+            Self::ProviderSuperseded | Self::ProviderSwitchIdConflict => StatusCode::CONFLICT,
+            Self::ProviderSwitchOutcomeNotFound => StatusCode::NOT_FOUND,
             Self::TlsRequired | Self::ProtocolMismatch => StatusCode::UPGRADE_REQUIRED,
             Self::CreateHookFailed
             | Self::ResumeTargetRefused
@@ -541,6 +549,7 @@ impl ApiErrorCode {
             | Self::McpServerNotOwned
             | Self::McpProjectRequired
             | Self::McpLoginInvalid
+            | Self::PluginLinkInvalid
             | Self::SpeechAddressRefused
             | Self::AmbiguousSession
             | Self::SurfaceUnavailable => StatusCode::BAD_REQUEST,
@@ -636,6 +645,7 @@ impl ApiErrorCode {
             b"plugin_inactive" => Self::PluginInactive,
             b"plugin_terminal_not_found" => Self::PluginTerminalNotFound,
             b"terminal_failed" => Self::PluginTerminalFailed,
+            b"invalid_link" => Self::PluginLinkInvalid,
             b"no_worker" => Self::NoWorker,
             b"unknown_command" => Self::UnknownCommand,
             b"plugin_cli_unsupported" => Self::PluginCliUnsupported,
@@ -755,6 +765,8 @@ impl ApiErrorCode {
             b"provider_method_not_found" => Self::ProviderMethodNotFound,
             b"provider_rejected" => Self::ProviderRejected,
             b"provider_queue_full" => Self::ProviderQueueFull,
+            b"provider_switch_id_conflict" => Self::ProviderSwitchIdConflict,
+            b"provider_switch_outcome_not_found" => Self::ProviderSwitchOutcomeNotFound,
             b"worktree_restore_failed" => Self::WorktreeRestoreFailed,
             b"invalid_snooze_duration" => Self::InvalidSnoozeDuration,
             b"session_not_found" => Self::SessionNotFound,
@@ -1210,6 +1222,7 @@ mod tests {
             PluginInactive,
             PluginTerminalNotFound,
             PluginTerminalFailed,
+            PluginLinkInvalid,
             NoWorker,
             UnknownCommand,
             PluginCliUnsupported,
@@ -1310,6 +1323,8 @@ mod tests {
             ProviderMethodNotFound,
             ProviderRejected,
             ProviderQueueFull,
+            ProviderSwitchIdConflict,
+            ProviderSwitchOutcomeNotFound,
             WorktreeRestoreFailed,
             SessionRunning,
             DuplicateSession,

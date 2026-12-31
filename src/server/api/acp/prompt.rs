@@ -880,7 +880,7 @@ pub async fn acp_prompt_diff_comments(
         }
         return resume_failed_response(&e);
     }
-    let journaled = state
+    let prompt_seq = state
         .acp_supervisor
         .publish_user_diff_comments_prompt(
             &id,
@@ -891,6 +891,12 @@ pub async fn acp_prompt_diff_comments(
             req.assembled_markdown.clone(),
         )
         .await;
+    let journaled = prompt_seq.is_some();
+    let validation_origin =
+        prompt_seq.map(|seq| crate::acp::provider_switch::PromptValidationOrigin {
+            seq,
+            kind: crate::acp::provider_switch::PromptValidationKind::DiffComments,
+        });
     let text = if journaled {
         let eligible = crate::server::session_service::takes_default_instructions(
             &req.assembled_markdown,
@@ -919,7 +925,7 @@ pub async fn acp_prompt_diff_comments(
     };
     match state
         .acp_supervisor
-        .send_prompt(&id, &text, &req.assembled_markdown, &[])
+        .send_prompt_observing(&id, &text, &req.assembled_markdown, &[], validation_origin)
         .await
     {
         Ok(()) => {

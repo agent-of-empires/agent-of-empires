@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { fetchAgents } from "./api";
+import { reportError } from "./logger";
 import type { AgentInfo } from "./types";
 
 const NONE: ReadonlyMap<string, string> = new Map();
@@ -19,11 +20,16 @@ let latest = 0;
 
 function fetchInto() {
   const seq = ++latest;
-  void fetchAgents().then((agents) => {
-    if (seq !== latest) return;
-    if (agents?.length) setAgentNames(agents);
-    requested = !!agents?.length;
-  });
+  void fetchAgents()
+    .then((agents) => {
+      if (seq !== latest) return;
+      if (agents?.length) setAgentNames(agents);
+      requested = !!agents?.length;
+    })
+    .catch((error: unknown) => {
+      if (seq === latest) requested = false;
+      reportError(error);
+    });
 }
 
 function load() {

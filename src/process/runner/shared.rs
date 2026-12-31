@@ -94,7 +94,7 @@ pub(super) enum QueuedKind {
     ReplayedCompletion,
 }
 
-/// Entries a prompt keeps for an adopting daemon: one per window, one for `turn_error`.
+/// Bound on retained windows plus `turn_error`; a window also keeps its latest rejection witness.
 const MAX_KEPT_TURN_SIGNALS: usize = 8;
 
 /// A turn primitive a daemon adopting the turn needs to classify its completion.
@@ -109,8 +109,9 @@ pub(super) enum TurnSignal {
 }
 
 impl TurnSignal {
-    /// A report replaces the older ones of its window, but an undated rejection replaces
-    /// only an undated one: the daemon chooses among the rest by when each was received.
+    /// A report replaces older state for its window, except that a later recovery must
+    /// retain a rejection witness for prompt validation. An undated rejection replaces
+    /// only an undated one: the daemon chooses quota state by receipt order.
     fn supersedes(&self, older: &Self) -> bool {
         match (self, older) {
             (
@@ -121,7 +122,11 @@ impl TurnSignal {
                 },
             ) => {
                 window == older_window
-                    && (*rejection != Some(false) || *older_rejection == Some(false))
+                    && match rejection {
+                        None => older_rejection.is_none(),
+                        Some(false) => *older_rejection == Some(false),
+                        Some(true) => true,
+                    }
             }
             _ => self == older,
         }
@@ -236,27 +241,31 @@ pub(super) struct KeptTurn {
     frames: Vec<QueuedControl>,
 }
 
-/// A kept frame's window, and whether it carries a `turn_error`.
-fn kept_entries(frame: &QueuedControl) -> (Option<&str>, bool) {
-    let mut entries = (None, false);
+/// A kept frame's window, `turn_error`, and rejected-quota witness.
+fn kept_entries(frame: &QueuedControl) -> (Option<&str>, bool, bool) {
+    let mut entries = (None, false, false);
     for signal in frame.turn_signals.iter().flat_map(|t| &t.signals) {
         match signal {
             TurnSignal::TurnError => entries.1 = true,
-            TurnSignal::RateLimit { window, .. } => entries.0 = Some(window.as_str()),
+            TurnSignal::RateLimit { window, rejection } => {
+                entries.0 = Some(window.as_str());
+                entries.2 |= rejection.is_some();
+            }
         }
     }
     entries
 }
 
 impl KeptTurn {
-    /// Past the bound the stalest window goes with all its frames, but not the one
-    /// beside the latest `turn_error`.
+    /// Evict the stalest unprotected window, preserving the latest error and rejection
+    /// witnesses even when later allowed windows would otherwise displace them.
     fn evict(&mut self) {
         loop {
             // Stalest first.
             let mut windows = Vec::new();
             let mut error = None;
-            for (window, failed) in self.frames.iter().map(kept_entries) {
+            let mut rejection = None;
+            for (window, failed, rejected) in self.frames.iter().map(kept_entries) {
                 if let Some(window) = window {
                     windows.retain(|kept| *kept != window);
                     windows.push(window);
@@ -264,12 +273,18 @@ impl KeptTurn {
                 if failed {
                     error = Some(window);
                 }
+                if rejected {
+                    rejection = window;
+                }
             }
             if windows.len() + usize::from(error.is_some()) <= MAX_KEPT_TURN_SIGNALS {
                 return;
             }
             let beside = error.flatten();
-            let Some(stale) = windows.into_iter().find(|&window| Some(window) != beside) else {
+            let Some(stale) = windows
+                .into_iter()
+                .find(|&window| Some(window) != beside && Some(window) != rejection)
+            else {
                 return;
             };
             let stale = stale.to_owned();
@@ -1872,8 +1887,8 @@ mod tests {
         }
     }
 
-    /// Each window keeps its latest dated and latest undated rejection, any other
-    /// report replaces both, and a replayed report carries the runner's receipt time.
+    /// Each window keeps its latest dated and undated rejection even after recovery,
+    /// with receipt ordering preserving the latest quota state during replay.
     #[tokio::test]
     async fn kept_rate_limits_keep_what_the_daemon_judges_by() {
         use serde_json::{json, Value};
@@ -1907,9 +1922,9 @@ mod tests {
             (vec![limit(&undated), limit(&named)], vec![&named]),
             (
                 vec![limit(&dated), limit(&undated), limit(&allowed)],
-                vec![&allowed],
+                vec![&dated, &undated, &allowed],
             ),
-            (vec![limit(&dated), limit(&overage)], vec![&overage]),
+            (vec![limit(&dated), limit(&overage)], vec![&dated, &overage]),
             (
                 vec![failed.clone(), limit(&allowed), limit(&undated)],
                 vec![&dated, &allowed, &undated],
@@ -1954,6 +1969,94 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(replayed, want, "ephemeral {ephemeral}: {sent:?}");
+            }
+        }
+    }
+
+    /// A failed daemon write cannot turn a rate-limited attempt into validation after
+    /// reattach, even when quota recovery and many unrelated windows follow the refusal.
+    #[tokio::test]
+    async fn adopting_attachment_keeps_rejection_before_completion_under_window_pressure() {
+        use serde_json::json;
+        for recovered in [false, true] {
+            for completion_delivered in [false, true] {
+                let (shared, stdin, _child) = shared_with_stdin().await;
+                let first = shared.begin_attachment().await;
+                shared.control.lock().await.session_announced = true;
+                let request_id = shared
+                    .agent_prompt(&stdin, first, json!({"sessionId": "s"}))
+                    .await
+                    .expect("real prompt dispatched");
+                let mut reports = vec![json!({"status": "rejected", "window": "limited"})];
+                if recovered {
+                    reports.push(json!({"status": "allowed", "window": "limited"}));
+                }
+                reports.extend(
+                    (0..MAX_KEPT_TURN_SIGNALS + 2).map(
+                        |index| json!({"status": "allowed", "window": format!("other-{index}")}),
+                    ),
+                );
+                for (index, report) in reports.into_iter().enumerate() {
+                    let update = json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                        "sessionId": "s", "update": {"sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": ""}, "_meta": {"aoe": {
+                                "v": 5, "key": format!("quota-{index}"), "ephemeral": true,
+                                "rate_limit": report}}}}});
+                    shared
+                        .deliver_line(update.to_string().as_bytes(), &stdin)
+                        .await;
+                    // Commit each signal as the old daemon would, exercising KeptTurn::evict.
+                    while let Some((entry, _)) = shared.next_outbound(first).await {
+                        shared.commit_outbound(first, entry).await;
+                    }
+                }
+                let reply = json!({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": "end_turn"}}).to_string();
+                if completion_delivered {
+                    shared.deliver_line(reply.as_bytes(), &stdin).await;
+                    while let Some((entry, _)) = shared.next_outbound(first).await {
+                        shared.commit_outbound(first, entry).await;
+                    }
+                }
+                {
+                    let control = shared.control.lock().await;
+                    let kept = control.kept_turn.as_ref().unwrap();
+                    let windows: std::collections::HashSet<_> = kept
+                        .frames
+                        .iter()
+                        .filter_map(|frame| kept_entries(frame).0)
+                        .collect();
+                    assert!(
+                        windows.len() <= MAX_KEPT_TURN_SIGNALS,
+                        "retention remains bounded"
+                    );
+                }
+                shared.disconnect_control(first, &stdin, "s").await;
+                shared.begin_attachment().await;
+                if !completion_delivered {
+                    shared.deliver_line(reply.as_bytes(), &stdin).await;
+                }
+                let frames = queued(&shared).await;
+                let rejection = frames.iter().position(|frame| matches!(frame,
+                    ControlBody::Notify { params, .. } if params["update"]["_meta"]["aoe"]["rate_limit"]["status"] == "rejected"))
+                    .expect("an adopting daemon must receive the rejection witness");
+                let completion = frames.iter().position(|frame| matches!(frame,
+                    ControlBody::PromptCompleted { prompt_req_id, outcome: control_protocol::PromptOutcome::Completed { stop_reason: Some(reason) } }
+                        if *prompt_req_id == request_id && reason == "end_turn"))
+                    .expect("canonical completion retained");
+                assert!(
+                    rejection < completion,
+                    "negative evidence precedes raw end_turn"
+                );
+                if recovered {
+                    let allowed = frames.iter().position(|frame| matches!(frame,
+                        ControlBody::Notify { params, .. } if params["update"]["_meta"]["aoe"]["rate_limit"]["window"] == "limited"
+                            && params["update"]["_meta"]["aoe"]["rate_limit"]["status"] == "allowed"))
+                        .expect("latest state of the protected window retained");
+                    assert!(
+                        rejection < allowed && allowed < completion,
+                        "recovery clears parking, never the negative witness"
+                    );
+                }
             }
         }
     }

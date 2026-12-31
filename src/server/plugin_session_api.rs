@@ -656,6 +656,7 @@ async fn admit_and_create(
         idempotency_key: None,
         profile: deps.profile.clone(),
         created_by_plugin: None,
+        created_from: Default::default(),
         plugin_create_idempotency: None,
         suggestion: None,
         pending_initial_turn: req.initial_turn.as_ref().map(|t| {
@@ -1380,6 +1381,7 @@ fn transcript_events(req: &TranscriptAppendRequest) -> Vec<Event> {
                     output: Vec::new(),
                     completed_at: now,
                     async_subagent: false,
+                    output_redacted: false,
                 });
             }
         }
@@ -1387,6 +1389,7 @@ fn transcript_events(req: &TranscriptAppendRequest) -> Vec<Event> {
     events.push(Event::Stopped {
         reason: "prompt_complete".to_string(),
         initiator: None,
+        prompt_response: None,
     });
     events
 }
@@ -3119,6 +3122,7 @@ mod tests {
                     Event::Stopped {
                         reason: "cancelled".into(),
                         initiator: None,
+                        prompt_response: None,
                     },
                     prompt(),
                     Event::ConversationCompactionStarted,
@@ -3837,6 +3841,7 @@ mod tests {
         let stopped = |reason: &str| Event::Stopped {
             reason: reason.into(),
             initiator: None,
+            prompt_response: None,
         };
         record_events(
             &deps,

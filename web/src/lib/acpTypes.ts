@@ -2,6 +2,71 @@
 
 import type { DiffComment } from "../components/diff/comments/types";
 
+/** Independent durable projection, not an ACP event or a control-fold field. */
+export interface ProviderSwitchOutcome {
+  version: 1;
+  switch_id: string;
+  session_id: string;
+  provider: string;
+  revision: number;
+  state: "switching" | "pending" | "validated" | "reset" | "interrupted" | "failed" | "superseded";
+  committed: boolean;
+  context_reset: boolean | null;
+  reason: string | null;
+  validation: {
+    kind: "agent_prompt_completed";
+    request_id: string;
+    stop_reason: "end_turn";
+    evidence_seq: number;
+  } | null;
+  successor_switch_id: string | null;
+}
+
+const PROVIDER_SWITCH_STATES: readonly string[] = [
+  "switching",
+  "pending",
+  "validated",
+  "reset",
+  "interrupted",
+  "failed",
+  "superseded",
+];
+
+/** Validate this optional projection once at the transport boundary. */
+export function isProviderSwitchOutcome(value: unknown): value is ProviderSwitchOutcome {
+  if (!value || typeof value !== "object") return false;
+  if (
+    !("version" in value && value.version === 1) ||
+    !("switch_id" in value && typeof value.switch_id === "string") ||
+    !("session_id" in value && typeof value.session_id === "string") ||
+    !("provider" in value && typeof value.provider === "string") ||
+    !("revision" in value && typeof value.revision === "number" && Number.isSafeInteger(value.revision)) ||
+    !("state" in value && typeof value.state === "string" && PROVIDER_SWITCH_STATES.includes(value.state)) ||
+    !("committed" in value && typeof value.committed === "boolean") ||
+    !("context_reset" in value && (value.context_reset === null || typeof value.context_reset === "boolean")) ||
+    !("reason" in value && (value.reason === null || typeof value.reason === "string")) ||
+    !(
+      "successor_switch_id" in value &&
+      (value.successor_switch_id === null || typeof value.successor_switch_id === "string")
+    ) ||
+    !("validation" in value)
+  )
+    return false;
+  const validation = value.validation;
+  return (
+    validation === null ||
+    (typeof validation === "object" &&
+      "kind" in validation &&
+      validation.kind === "agent_prompt_completed" &&
+      "request_id" in validation &&
+      typeof validation.request_id === "string" &&
+      "stop_reason" in validation &&
+      validation.stop_reason === "end_turn" &&
+      "evidence_seq" in validation &&
+      typeof validation.evidence_seq === "number")
+  );
+}
+
 export type ApprovalDecision = "Allow" | "AllowAlways" | "Deny" | "Cancelled";
 
 export type SessionMode = "Default" | "Plan" | "AcceptEdits" | "BypassPermissions";
@@ -205,6 +270,19 @@ export interface ElicitationQuestion {
   minimum?: number | null;
   maximum?: number | null;
   default?: AnswerValue | null;
+  /** Field key of the question this free-text box is the "Other" answer of. */
+  other_for?: string | null;
+}
+
+/** The non-blank text typed in `question`'s "Other" box. */
+export function otherText(
+  question: ElicitationQuestion,
+  questions: ElicitationQuestion[],
+  answerOf: (fieldKey: string) => AnswerValue | undefined,
+): string | undefined {
+  const other = questions.find((q) => q.other_for === question.field_key);
+  const text = other && answerOf(other.field_key);
+  return typeof text === "string" ? text.trim() || undefined : undefined;
 }
 
 /** Mirror of `Elicitation` in src/acp/elicitations.rs. */
@@ -291,12 +369,13 @@ export function summarizeAnswers(elicitation: Elicitation, answers: Record<strin
   if (elicitation.mode === "url") return [];
   const out: ElicitationAnswer[] = [];
   for (const question of elicitation.questions) {
+    if (question.other_for != null) continue;
     const value = answers[question.field_key];
-    if (value === undefined) continue;
-    out.push({
-      question: question.title || question.field_key,
-      answer: renderAnswerValue(question, value),
-    });
+    const picked = value === undefined ? undefined : renderAnswerValue(question, value);
+    const other = otherText(question, elicitation.questions, (key) => answers[key]);
+    const answer = other === undefined ? picked : picked ? `${picked}; Other: ${other}` : other;
+    if (answer === undefined) continue;
+    out.push({ question: question.title || question.field_key, answer });
   }
   return out;
 }
@@ -387,6 +466,7 @@ export type AcpEvent =
         completed_at?: string;
         /** Synchronous launch of an async sub-agent whose real work never reports back on this stream. */
         async_subagent?: boolean;
+        output_redacted?: boolean;
       };
     }
   | {
@@ -740,6 +820,10 @@ const STARTUP_CAUSE_KINDS: ReadonlyArray<string> = [
 export const SANDBOX_LOGIN_REQUIRED_CODE = "sandbox_login_required";
 
 export interface AcpState {
+  /** Memory-only snapshots; reload reads the independent durable status again. */
+  providerSwitchOutcome?: ProviderSwitchOutcome | null;
+  retiredProviderSwitchIds?: string[];
+  providerSwitchUnavailable?: boolean | null;
   agent: string | null;
   model: string | null;
   mode: SessionMode;
@@ -1131,6 +1215,8 @@ export interface ActivityRow {
   output?: ToolOutputBlock[];
   elicitationAnswers?: ElicitationAnswer[];
   asyncSubagent?: boolean;
+  /** The agent withheld this call's output; `text` says so. */
+  outputRedacted?: boolean;
   /** A `message` row that opens a new agent message, so its text starts a new paragraph. */
   messageStart?: boolean;
   /** On rows of a Turn no prompt opened: the seq that opened it. */
@@ -1141,6 +1227,9 @@ export interface ActivityRow {
 }
 
 export type PromptOrigin = "dashboard" | "tui" | "cli" | "mcp" | "plugin" | "aoe" | "history" | "unknown";
+
+/** Names the dashboard to the Daemon: the origin of a prompt, and whose theme a new session starts with. */
+export const PROMPT_ORIGIN_HEADERS = { "X-Aoe-Prompt-Origin": "dashboard" };
 
 /** Wire mirror of the Rust `TranscriptRow` (src/acp/transcript.rs). */
 export interface TranscriptRow {
@@ -1166,6 +1255,7 @@ export interface TranscriptRow {
   };
   elicitation_answers?: ElicitationAnswer[];
   async_subagent?: boolean;
+  output_redacted?: boolean;
   message_start?: boolean;
   unprompted_turn?: number;
   imported?: boolean;
@@ -1261,6 +1351,7 @@ export function transcriptRowToActivity(row: TranscriptRow, sessionId: string): 
       ? { elicitationAnswers: row.elicitation_answers }
       : {}),
     ...(row.async_subagent ? { asyncSubagent: true } : {}),
+    ...(row.output_redacted ? { outputRedacted: true } : {}),
     ...(row.message_start ? { messageStart: true } : {}),
     ...(row.unprompted_turn !== undefined ? { unpromptedTurn: row.unprompted_turn } : {}),
     ...(row.imported ? { imported: true } : {}),
@@ -1393,6 +1484,8 @@ export function patchServerRow(existing: ActivityRow[], row: ActivityRow): Activ
 
 export function emptyAcpState(): AcpState {
   return {
+    providerSwitchOutcome: null,
+    providerSwitchUnavailable: null,
     agent: null,
     model: null,
     mode: "Default",
@@ -2468,6 +2561,10 @@ export function normaliseTurnState(
       : 0;
   return {
     ...state,
+    // Independent outcome status is re-read from the daemon, never from browser storage.
+    providerSwitchOutcome: null,
+    providerSwitchUnavailable: null,
+    retiredProviderSwitchIds: undefined,
     // Pages read after a reload have these failures.
     failedHandoffs: [],
     oldestSeq,

@@ -1414,6 +1414,10 @@ async fn a_cityhall_daemon_answers_reads_from_its_local_owner() {
     );
     assert!(ready.local_owner && ready.cityhall_mode);
     assert!(!ready.epoch.is_empty());
+    let endpoint =
+        agent_of_empires::daemon::local_unix_endpoint(fixture.app.join("daemon/api.sock"), None);
+    let client = agent_of_empires::acp::client::HttpClient::new(endpoint).unwrap();
+    assert!(!client.acp_launches().await.unwrap().core_pins.is_empty());
     let pid = std::fs::read_to_string(fixture.app.join("serve.pid")).unwrap();
     assert_eq!(pid.trim().parse::<u32>().unwrap(), foreground.0.id());
     let output = fixture.run(&["list", "--json", "--no-autostart"]);

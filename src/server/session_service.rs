@@ -864,6 +864,8 @@ struct SendTurnContext<'a> {
     submission: Option<SubmissionHold>,
     scheduled_prompt_id: Option<&'a str>,
     reclassify_plugin_turn: bool,
+    /// Only actual user admission/queue dispatch, never initial-turn replay or plugin sends.
+    validation_eligible: bool,
 }
 
 impl SessionService {
@@ -1652,6 +1654,7 @@ impl SessionService {
             SendTurnContext {
                 observed_stop,
                 submission,
+                validation_eligible: true,
                 ..Default::default()
             },
         )
@@ -1673,6 +1676,7 @@ impl SessionService {
             turn,
             SendTurnContext {
                 classified_as,
+                validation_eligible: true,
                 ..Default::default()
             },
         )
@@ -1724,6 +1728,7 @@ impl SessionService {
             submission,
             scheduled_prompt_id,
             reclassify_plugin_turn,
+            validation_eligible,
         } = context;
         let SendTurnRequest {
             resume_authority,
@@ -2024,6 +2029,14 @@ impl SessionService {
             }
         }
         // Persist the transcript before forwarding it to the agent.
+        let validation_eligible = validation_eligible
+            && !synthesized
+            && matches!(caller, SessionCaller::User)
+            && origin_session.is_none()
+            && !matches!(
+                origin,
+                crate::daemon::PromptOrigin::Aoe | crate::daemon::PromptOrigin::History
+            );
         let published = self
             .acp_supervisor
             .publish_user_prompt_with_attachments(
@@ -2042,6 +2055,12 @@ impl SessionService {
             )
             .await;
         let journaled = published.seq.is_some();
+        let validation_origin = published.seq.filter(|_| validation_eligible).map(|seq| {
+            crate::acp::provider_switch::PromptValidationOrigin {
+                seq,
+                kind: crate::acp::provider_switch::PromptValidationKind::User,
+            }
+        });
         // Spawned before any await, so a dropped request cannot skip the claim.
         let claim = tokio::spawn({
             let service = Arc::clone(self);
@@ -2086,12 +2105,18 @@ impl SessionService {
             match published.disposition {
                 crate::acp::supervisor::PromptDisposition::Forward => match &receiver {
                     Some((client, _, _)) => client
-                        .send_prompt_as(forwarded, text, attachments)
+                        .send_prompt_observing(forwarded, text, attachments, validation_origin)
                         .await
                         .map_err(Into::into),
                     None => {
                         self.acp_supervisor
-                            .send_prompt(id, forwarded, text, attachments)
+                            .send_prompt_observing(
+                                id,
+                                forwarded,
+                                text,
+                                attachments,
+                                validation_origin,
+                            )
                             .await
                     }
                 },
@@ -5560,6 +5585,7 @@ mod tests {
             idempotency_key: None,
             profile: "default".to_string(),
             created_by_plugin: None,
+            created_from: Default::default(),
             plugin_create_idempotency: None,
             suggestion: None,
             pending_initial_turn: None,

@@ -98,6 +98,7 @@ async fn committed_purge_preserves_a_reused_rows_structured_projection() -> anyh
         let sentinel = crate::acp::Event::Stopped {
             reason: "replacement transcript sentinel".into(),
             initiator: None,
+            prompt_response: None,
         };
         state.acp_event_store.record(&row.id, 17, &sentinel)?;
         let replacement_commands = if recovered_with_replacement_worker {
@@ -640,48 +641,6 @@ async fn canonical_fork_refusals_do_not_create_sessions() -> anyhow::Result<()> 
             Some(crate::daemon::ApiErrorCode::CityhallMode)
         );
     }
-    Ok(())
-}
-
-#[cfg(unix)]
-#[tokio::test]
-#[serial_test::serial]
-async fn a_refused_sandboxed_claude_fork_says_why_and_leaves_no_session() -> anyhow::Result<()> {
-    let home = crate::session::test_support::isolate_app_dir();
-    let (_runtime, _calls) = crate::session::test_support::probing_container_runtime(home.path());
-    let project = tempfile::tempdir()?;
-    let mut parent = Instance::new("parent", project.path().to_str().unwrap());
-    parent.tool = "claude".into();
-    parent.agent_session_id = Some("parent-uuid".into());
-    parent.agent_session_binding = Some(qualified_parent_binding());
-    parent.sandbox_info = Some(serde_json::from_value(serde_json::json!({
-        "enabled": true, "image": "img", "container_name": "parent",
-    }))?);
-    let state = crate::server::test_support::build_test_app_state(vec![parent.clone()]);
-    let storage = Storage::new(&state.served_profile(), state.file_watch.clone())?;
-    storage.update(|rows, _| {
-        rows.push(parent);
-        Ok(())
-    })?;
-    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-
-    let (status, _, body) = post_create_raw(
-        &state,
-        serde_json::json!({
-            "path": project.path(), "tool": "claude", "view": "terminal",
-            "sandbox": true, "fork_from": "parent-uuid",
-        }),
-    )
-    .await;
-
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["error"], "fork_unsupported", "{body}");
-    assert!(
-        body["message"].as_str().unwrap().contains("sandbox"),
-        "{body}"
-    );
-    assert_eq!(state.instances.read().await.len(), 1);
-    assert_eq!(storage.load()?.len(), 1);
     Ok(())
 }
 
@@ -3953,6 +3912,7 @@ async fn permanent_purge_removes_a_pane_sessions_provided_turn() -> anyhow::Resu
         crate::acp::state::Event::Stopped {
             reason: "prompt_complete".into(),
             initiator: None,
+            prompt_response: None,
         },
     ];
     assert!(
@@ -4010,6 +3970,7 @@ async fn a_failed_pane_purge_keeps_the_provided_turn_of_the_surviving_session() 
         crate::acp::state::Event::Stopped {
             reason: "prompt_complete".into(),
             initiator: None,
+            prompt_response: None,
         },
     ];
     assert!(
@@ -5462,12 +5423,13 @@ fn fork_source(id: &str, acp: &str, sandboxed: bool) -> Instance {
     row
 }
 
-fn with_pending_reset(row: Instance) -> Instance {
+fn with_pending_reset(row: Instance, structured: bool) -> Instance {
     let pending = serde_json::json!({"pending": true, "generation": null});
     let mut value = serde_json::to_value(&row).unwrap();
     value["sandbox_content_resets"] = serde_json::json!([{
         "slot": "s", "transaction": "t", "tool": "claude", "agent": "claude",
-        "roots": [], "recovery": [], "terminal": pending, "structured": pending,
+        "roots": [], "recovery": [], "terminal": pending,
+        "structured": {"pending": structured, "generation": null},
         "retired_terminal": null, "retired_structured": [], "retired_import": false,
     }]);
     let mut reset: Instance = serde_json::from_value(value).unwrap();
@@ -5549,7 +5511,7 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
         fork_source("shared-boxed", &shared, true),
         fork_source("shared-host", &shared, false),
         not_moved,
-        with_pending_reset(fork_source("resetting", &resetting, true)),
+        with_pending_reset(fork_source("resetting", &resetting, true), true),
     ];
     crate::server::test_support::seed_instances_on_disk_for_test("test", rows.clone());
     let (launcher, _) = crate::server::test_support::counting_failing_launcher();
@@ -5726,6 +5688,212 @@ async fn a_structured_fork_follows_the_sources_sandbox() {
         .unwrap();
     assert_eq!(made.view, crate::session::View::Structured);
     assert_eq!(made.fork_pending, None);
+}
+
+/// [`fork_source`] as a Terminal view row whose conversation is recorded in its own sandbox's store.
+fn terminal_fork_source(
+    id: &str,
+    sid: &str,
+    sandboxed: bool,
+    project: &std::path::Path,
+) -> Instance {
+    let mut row = fork_source(id, sid, sandboxed);
+    row.view = crate::session::View::Terminal;
+    row.acp_session_id = None;
+    row.project_path = project.to_str().unwrap().into();
+    let home = dirs::home_dir().unwrap();
+    let store =
+        crate::session::config::container_config::sandbox_store_dir("claude", &home, None, id);
+    let mut binding = qualified_parent_binding();
+    binding.session_id = sid.into();
+    let execution = binding.execution.as_mut().unwrap();
+    execution.stores = vec![store.unwrap().unwrap()];
+    execution.cwd = project.into();
+    row.agent_session_id = Some(sid.into());
+    row.agent_session_binding = Some(binding);
+    row
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn a_terminal_fork_follows_the_sources_sandbox() {
+    use ForkOutcome::{Boxed, Host, Refused};
+    let home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
+    let (project, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let project = project.path().canonicalize().unwrap();
+    let [boxed, host, unmoved, resetting, remote, codex] =
+        ["1", "2", "3", "4", "5", "6"].map(|n| format!("{n}1111111-1111-4111-8111-111111111111"));
+    let source = |id: &str, sid: &str| terminal_fork_source(id, sid, true, &project);
+    let mut not_moved = source("unmoved", &unmoved);
+    not_moved.sandbox_store_generation = 0;
+    let mut far = source("remote", &remote);
+    let binding = far.agent_session_binding.as_mut().unwrap();
+    binding.execution.as_mut().unwrap().filesystem = "remote".into();
+    let mut other_agent = source("codex", &codex);
+    other_agent.tool = "codex".into();
+    let binding = other_agent.agent_session_binding.as_mut().unwrap();
+    binding.execution.as_mut().unwrap().agent = "codex".into();
+    let rows = vec![
+        source("boxed", &boxed),
+        terminal_fork_source("host", &host, false, &project),
+        not_moved,
+        with_pending_reset(source("resetting", &resetting), false),
+        far,
+        other_agent,
+    ];
+    let binding = rows[0].agent_session_binding.clone().unwrap();
+    crate::server::test_support::seed_instances_on_disk_for_test("test", rows.clone());
+    let state = crate::server::test_support::build_test_app_state(rows);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let storage = Storage::new("test", state.file_watch.clone()).unwrap();
+    // A launch that gets as far as its agent saves the rows and fails, before any tmux call.
+    let at_launch = home.path().join("at-launch.json");
+    let stored = crate::session::get_profile_dir("test").unwrap();
+    let save = format!(
+        "cp '{}' '{}'; exit 1",
+        stored.join("sessions.json").display(),
+        at_launch.display()
+    );
+    let _runtime = crate::session::test_support::install_login_shell_path_command(
+        home.path(),
+        "docker",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n'container inspect '*) echo 'Error: No such container' >&2; \
+             exit 1 ;;\n'run '*) {save} ;;\nesac\necho abc123\n"
+        ),
+    );
+    crate::session::config::update_config(|c| c.host_hooks.before_session = vec![save.clone()])
+        .unwrap();
+
+    let sandbox = || serde_json::json!({"sandbox": true});
+    let and = |key: &str, value: serde_json::Value| {
+        let mut extra = sandbox();
+        extra[key] = value;
+        extra
+    };
+    let other = serde_json::json!(elsewhere.path());
+    let cases = [
+        ("fork_from", &boxed, sandbox(), Boxed),
+        ("fork_session_id", &boxed, sandbox(), Boxed),
+        (
+            "fork_from",
+            &boxed,
+            and("sandbox_image", "own:1".into()),
+            Refused("sets a sandbox image"),
+        ),
+        (
+            "fork_from",
+            &boxed,
+            and("tool", "codex".into()),
+            Refused("another one was picked"),
+        ),
+        ("fork_from", &host, sandbox(), Refused("on the host")),
+        ("fork_from", &unmoved, sandbox(), Refused("aoe migrate")),
+        ("fork_from", &resetting, sandbox(), Refused("reset")),
+        ("fork_from", &remote, sandbox(), Refused("this machine")),
+        (
+            "fork_from",
+            &codex,
+            and("tool", "codex".into()),
+            Refused("codex"),
+        ),
+        ("fork_from", &boxed, and("path", other), Refused("folder")),
+        (
+            "fork_from",
+            &boxed,
+            and("worktree_branch", "forked".into()),
+            Refused("worktree"),
+        ),
+        ("fork_from", &boxed, serde_json::json!({}), Host),
+    ];
+    let mut problems = Vec::new();
+    for (field, parent, extra, want) in cases {
+        let mut request = extra.clone();
+        if request["path"].is_null() {
+            request["path"] = project.to_str().unwrap().into();
+        }
+        if request["tool"].is_null() {
+            request["tool"] = "claude".into();
+        }
+        request["view"] = "terminal".into();
+        request[field] = match (field, parent == &boxed) {
+            ("fork_session_id", true) => "boxed".into(),
+            _ => parent.as_str().into(),
+        };
+        let _ = std::fs::remove_file(&at_launch);
+        let before: Vec<String> = storage
+            .load()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        let (status, _, body) = post_create_raw(&state, request).await;
+        let launched: Vec<Instance> = std::fs::read(&at_launch)
+            .map(|rows| serde_json::from_slice(&rows).unwrap())
+            .unwrap_or_default();
+        let from = parent.clone();
+        let intent = crate::session::ResumeIntent::Fork { from };
+        let fork = launched
+            .iter()
+            .find(|row| !before.contains(&row.id) && row.resume_intent == intent);
+        let ok = match (want, fork) {
+            (Refused(says), None) => {
+                status == StatusCode::BAD_REQUEST
+                    && body["error"] == "fork_unsupported"
+                    && body["message"].as_str().is_some_and(|m| m.contains(says))
+                    && storage.load().unwrap().len() == before.len()
+            }
+            (Host, Some(fork)) => !fork.is_sandboxed(),
+            (Boxed, Some(fork)) => fork.sandbox_info.as_ref().is_some_and(|sandbox| {
+                sandbox.image == "source:1"
+                    && sandbox.extra_env == Some(vec!["FOO=bar".into()])
+                    && sandbox.before_start_hook_env == ["HOOK=1"]
+                    && sandbox.container_name
+                        == crate::containers::DockerContainer::generate_name(&fork.id)
+                    && fork.resume_binding.as_ref() == Some(&binding)
+            }),
+            _ => false,
+        };
+        if !ok {
+            problems.push(format!(
+                "{field} {parent} {extra}, want {want:?}: {status} {body}"
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+
+    let path = project.to_str().unwrap();
+    let request = serde_json::json!({
+        "path": path, "tool": "claude", "view": "terminal", "sandbox": true,
+        "fork_from": boxed, "profile": "ghost",
+    });
+    let (_, _, body) = post_create_raw(&state, request).await;
+    assert_eq!(body["error"], "profile_not_found", "{body}");
+    assert!(!crate::session::list_profiles()
+        .unwrap()
+        .contains(&"ghost".to_string()));
+
+    // `aoe add` sends the source's image and env itself, which isn't a request's own choice.
+    let _claude = crate::session::test_support::install_login_shell_path_command(
+        home.path(),
+        "claude",
+        "#!/bin/sh\nexit 0\n",
+    );
+    crate::server::test_support::accept_runtime_read_cache_for_test(&state).await;
+    let request = serde_json::json!({
+        "path": path, "tool": "", "view": "terminal", "profile": "test",
+        "cli": {"fork_source": "boxed"},
+    });
+    let (status, _, body) = post_create_raw(&state, request).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let rows = storage.load().unwrap();
+    let fork = rows.iter().find(|row| body["id"] == row.id.as_str());
+    assert_eq!(
+        fork.unwrap().sandbox_info.as_ref().unwrap().image,
+        "source:1"
+    );
 }
 
 #[tokio::test]
@@ -6783,6 +6951,17 @@ fn public_create_session_error_forwards_typed_causes_as_fixed_templates() {
                 "Nothing to fork: the new session would launch agent 'codex', but the parent \
                  session runs agent 'claude', and a fork can only carry a conversation from the \
                  agent that recorded it."
+                    .into(),
+            ),
+        ),
+        (
+            "fork whose conversation is gone",
+            anyhow::Error::from(crate::session::conversation_carry::ForkCopyRefusal::Missing)
+                .context("launch"),
+            (
+                "fork_unsupported",
+                "No session was created, because the source session's sandbox has no file for \
+                 this conversation. Fork a session that still has the conversation."
                     .into(),
             ),
         ),
@@ -15704,6 +15883,7 @@ async fn an_account_swap_out_of_a_rate_limit_park_continues_the_interrupted_prom
     let stopped = || Event::Stopped {
         reason: "rate_limited".into(),
         initiator: None,
+        prompt_response: None,
     };
     for id in ["parked", "superseded"] {
         for (seq, event) in [prompt(), limit(), stopped()].iter().enumerate() {
@@ -16057,6 +16237,7 @@ async fn a_failover_swap_refuses_once_the_park_moved_on() {
         Event::Stopped {
             reason: "rate_limited".into(),
             initiator: None,
+            prompt_response: None,
         },
     ]
     .iter()
@@ -16128,6 +16309,7 @@ async fn a_failed_failover_swap_leaves_the_row_on_its_account() {
         Event::Stopped {
             reason: "rate_limited".into(),
             initiator: None,
+            prompt_response: None,
         },
     ]
     .iter()
@@ -16235,6 +16417,7 @@ async fn failing_failover_swap_fixture(
         Event::Stopped {
             reason: "rate_limited".into(),
             initiator: None,
+            prompt_response: None,
         },
     ]
     .iter()
@@ -16442,6 +16625,7 @@ async fn failover_pool_fixture(
         Event::Stopped {
             reason: "rate_limited".into(),
             initiator: None,
+            prompt_response: None,
         },
     ]
     .iter()
@@ -16888,6 +17072,7 @@ async fn a_failover_over_a_leftover_runner_continues_the_interrupted_prompt() {
         Event::Stopped {
             reason: "rate_limited".into(),
             initiator: None,
+            prompt_response: None,
         },
     ];
     let mut head = state.acp_event_store.highest_seq(&row.id);
@@ -16940,6 +17125,75 @@ async fn a_failover_over_a_leftover_runner_continues_the_interrupted_prompt() {
 async fn project_current(state: &Arc<AppState>) -> Vec<SessionResponse> {
     let workers = state.acp_supervisor.worker_states_snapshot().await;
     project_sessions(state, &workers).await
+}
+
+#[tokio::test]
+async fn subagent_rows_use_the_live_root_when_assignment_storage_fails() {
+    use crate::acp::state::Event;
+
+    let home = crate::session::test_support::isolate_app_dir();
+    let project = crate::session::test_support::project_dir(home.as_ref());
+    for prior_root in [None, Some("old-root")] {
+        let mut row = Instance::new("Subagents", &project);
+        row.view = crate::session::View::Structured;
+        let id = row.id.clone();
+        let state = crate::server::test_support::build_test_app_state(vec![row]);
+        let assigned = |root: &str| Event::AcpSessionAssigned {
+            acp_session_id: root.into(),
+        };
+        if let Some(prior) = prior_root {
+            state
+                .acp_event_store
+                .record(&id, 1, &assigned(prior))
+                .unwrap();
+        }
+        state
+            .acp_supervisor
+            .test_insert_worker_with_native_handoff(&id, "live-root", None)
+            .await;
+        state.acp_event_store.test_set_writes_failing(true);
+        assert!(state
+            .acp_event_store
+            .record(&id, 2, &assigned("live-root"))
+            .is_err());
+        state.acp_event_store.test_set_writes_failing(false);
+        // The load announced this grandchild's parent without a state, so it has no row.
+        for (seq, child, parent) in [
+            (3, "direct", "live-root"),
+            (4, "grandchild", "unlogged-parent"),
+            (5, "old-child", "old-root"),
+        ] {
+            let event = Event::SubagentUpdated {
+                subagent: serde_json::from_value(serde_json::json!({
+                    "session_id": child, "parent_session_id": parent, "state": "running"
+                }))
+                .unwrap(),
+                at: crate::time::Timestamp::now(),
+            };
+            state.acp_event_store.record(&id, seq, &event).unwrap();
+        }
+        let rows = project_current(&state).await;
+        assert_eq!(rows[0].subagents_total, 1, "prior root: {prior_root:?}");
+        assert_eq!(
+            rows[0]
+                .subagents
+                .iter()
+                .map(|child| child.id.as_str())
+                .collect::<Vec<_>>(),
+            ["direct"]
+        );
+
+        // A running replacement with no assigned root must not revive the stored roster.
+        state
+            .acp_event_store
+            .record(&id, 6, &assigned("live-root"))
+            .unwrap();
+        state.acp_supervisor.test_remove_worker(&id).await;
+        state.acp_supervisor.test_insert_worker(&id).await;
+        let rows = project_current(&state).await;
+        assert_eq!(rows[0].subagents_total, 0);
+        assert!(rows[0].subagents.is_empty());
+    }
 }
 
 /// The list says how many messages each daemon queue holds and what it waits on, as a prompt
@@ -17059,6 +17313,7 @@ async fn the_list_projects_each_queues_count_and_what_it_waits_on() {
             let stopped = Event::Stopped {
                 reason: "rate_limited".into(),
                 initiator: None,
+                prompt_response: None,
             };
             state.acp_event_store.record(id, 2, &limit).unwrap();
             state.acp_event_store.record(id, 3, &stopped).unwrap();
@@ -17915,6 +18170,7 @@ async fn stop_session_if_highest_seq_and_initiator() {
             &crate::acp::Event::Stopped {
                 reason: "prompt_complete".into(),
                 initiator: None,
+                prompt_response: None,
             },
         )
         .expect("record 2");
@@ -17999,7 +18255,7 @@ async fn stop_session_if_highest_seq_and_initiator() {
     let events = state.acp_event_store.replay_from(&id, 2);
     assert!(
         events.iter().any(|(_, event)| {
-            matches!(event, crate::acp::Event::Stopped { reason, initiator }
+            matches!(event, crate::acp::Event::Stopped { reason, initiator, .. }
             if reason == "user_stopped" && initiator.as_deref() == Some("cos-reaper"))
         }),
         "{events:?}"

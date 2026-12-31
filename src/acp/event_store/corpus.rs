@@ -16,6 +16,9 @@ macro_rules! variant_names {
         fn variant_name(event: &Event) -> &'static str {
             match event {
                 $(Event::$name { .. } => stringify!($name),)*
+                Event::ProviderPromptStarted { .. }
+                | Event::ProviderPromptCompleted { .. }
+                | Event::ProviderPromptInvalidated { .. } => unreachable!("worker-only observation cannot be deserialized"),
             }
         }
     };
