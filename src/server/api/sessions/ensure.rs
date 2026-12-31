@@ -50,6 +50,15 @@ pub async fn stop_auxiliary(
     }
 }
 
+/// What `ensure_tool` hands on once the session locks are released.
+enum EnsuredTool {
+    /// A pane that was already there, sampled under the locks.
+    Existing(anyhow::Result<crate::session::LegacyToolObservation>),
+    /// A pane this request created: publishing waits until it is ready and
+    /// refuses any other pane that took its name meanwhile.
+    Created(crate::session::LegacyToolObservation),
+}
+
 pub async fn ensure_tool(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -109,18 +118,23 @@ pub async fn ensure_tool(
         let target = crate::session::AuxiliaryTarget::Tool {
             tool_name: body.tool_name,
         };
-        let receipt = (!created).then(|| {
+        let pane = if created {
+            EnsuredTool::Created(crate::server::pane::observe_created_pane_identity(
+                tool.session_name(),
+            )?)
+        } else {
             let name = tool.session_name();
             let only = body.only_if_running;
-            crate::server::pane::auxiliary_receipt(
+            EnsuredTool::Existing(crate::server::pane::auxiliary_receipt(
                 &native,
                 &mut instance,
                 target.clone(),
                 name,
                 only,
-            )
-        });
-        Ok((tool, receipt, instance, target))
+                None,
+            ))
+        };
+        Ok((tool, pane, instance, target))
     })
     .await
     .map_err(anyhow::Error::from)
@@ -128,10 +142,10 @@ pub async fn ensure_tool(
     drop(guard);
     drop(namespace);
     let result = match result {
-        Ok((tool, None, instance, target)) => {
+        Ok((tool, pane @ EnsuredTool::Created(_), instance, target)) => {
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 tool.wait_until_ready()?;
-                Ok((tool, None, instance, target))
+                Ok((tool, pane, instance, target))
             })
             .await
             .map_err(anyhow::Error::from)
@@ -141,18 +155,24 @@ pub async fn ensure_tool(
         Err(error) => Err(error),
     };
     let result = match result {
-        Ok((tool, receipt, instance, target)) => {
+        Ok((tool, pane, instance, target)) => {
             let identity = (
                 instance.lifecycle_generation,
                 instance.source_profile.clone(),
             );
-            let created = receipt.is_none();
-            match receipt {
-                Some(receipt) => crate::server::pane::publish_receipt(&state, &id, receipt).await,
-                None => {
+            let created = matches!(pane, EnsuredTool::Created(_));
+            match pane {
+                EnsuredTool::Existing(receipt) => {
+                    crate::server::pane::publish_receipt(&state, &id, receipt).await
+                }
+                EnsuredTool::Created(expected_identity) => {
                     let name = tool.session_name().to_owned();
                     crate::server::pane::publish_auxiliary_after_ensure(
-                        &state, instance, target, name,
+                        &state,
+                        instance,
+                        target,
+                        name,
+                        expected_identity,
                     )
                     .await
                 }
@@ -1007,12 +1027,16 @@ pub async fn ensure_terminal(
             None,
             body.only_if_running,
         )?;
+        let expected_identity = created
+            .then(|| crate::server::pane::observe_created_pane_identity(terminal.name()))
+            .transpose()?;
         let receipt = crate::server::pane::auxiliary_receipt(
             &native,
             &mut instance,
             crate::session::AuxiliaryTarget::Host { index },
             terminal.name(),
             body.only_if_running,
+            expected_identity.as_ref(),
         );
         Ok((terminal, created, instance, receipt))
     })

@@ -180,7 +180,16 @@ impl Runner {
         let generation = {
             let storage = crate::session::Storage::open_reference(&row.source_profile).unwrap();
             let _lifecycle = storage.acquire_instance_lifecycle_lock(&row.id).unwrap();
-            row.advance_auxiliary_generation_in(&storage).unwrap()
+            let generation = row
+                .acquire_lifecycle_reservation(
+                    &storage,
+                    crate::session::LifecycleOperation::Stop,
+                    None,
+                )
+                .unwrap();
+            row.release_lifecycle_reservation(&storage, crate::session::LifecycleOperation::Stop)
+                .unwrap();
+            generation
         };
         let mut rows = scope.state.instances.write().await;
         *rows

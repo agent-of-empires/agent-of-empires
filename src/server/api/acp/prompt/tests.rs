@@ -790,7 +790,19 @@ async fn first_message_stop_keeps_its_exact_prompt_after_a_pane_closes() {
                 let storage = crate::session::Storage::open_reference(&row.source_profile).unwrap();
                 let generation = {
                     let _guard = storage.acquire_instance_lifecycle_lock(&id).unwrap();
-                    row.advance_auxiliary_generation_in(&storage).unwrap()
+                    let generation = row
+                        .acquire_lifecycle_reservation(
+                            &storage,
+                            crate::session::LifecycleOperation::Stop,
+                            None,
+                        )
+                        .unwrap();
+                    row.release_lifecycle_reservation(
+                        &storage,
+                        crate::session::LifecycleOperation::Stop,
+                    )
+                    .unwrap();
+                    generation
                 };
                 *store_state.instances.write().await.iter_mut().find(|row| row.id == id).unwrap() = row;
                 generation

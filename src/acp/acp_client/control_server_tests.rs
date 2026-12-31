@@ -2640,7 +2640,17 @@ async fn managed_quota_hints_keep_physical_custody_and_normalize_unnamed_windows
                                         .unwrap();
                                 let _native =
                                     storage.acquire_instance_lifecycle_lock(&row.id).unwrap();
-                                row.advance_auxiliary_generation_in(&storage).unwrap();
+                                row.acquire_lifecycle_reservation(
+                                    &storage,
+                                    crate::session::LifecycleOperation::Stop,
+                                    None,
+                                )
+                                .unwrap();
+                                row.release_lifecycle_reservation(
+                                    &storage,
+                                    crate::session::LifecycleOperation::Stop,
+                                )
+                                .unwrap();
                                 assert!(row.lifecycle_generation > generation);
                             }
                             // Refresh only from the genuinely persisted lifecycle mutation.

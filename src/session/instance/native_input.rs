@@ -423,7 +423,12 @@ mod tests {
         let execution = row.active_execution.clone();
         let sid = row.agent_session_id.clone();
         let capture_started_at = row.capture_started_at;
-        row.advance_auxiliary_generation_in(&storage)?;
+        row.acquire_lifecycle_reservation(
+            &storage,
+            crate::session::LifecycleOperation::Stop,
+            None,
+        )?;
+        row.release_lifecycle_reservation(&storage, crate::session::LifecycleOperation::Stop)?;
         assert_eq!(row.active_execution, execution);
         assert_eq!(row.agent_session_id, sid);
         assert_eq!(row.capture_started_at, capture_started_at);

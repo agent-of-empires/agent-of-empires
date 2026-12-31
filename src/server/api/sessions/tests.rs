@@ -973,6 +973,7 @@ async fn auxiliary_ensure_returns_the_pane_it_prepared() -> anyhow::Result<()> {
                     target,
                     &name,
                     only_if_running,
+                    None,
                 )
             });
             let error = receipt.await?.unwrap_err();
