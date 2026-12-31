@@ -202,11 +202,20 @@ pub(super) async fn handle_permission_request(
         .title
         .clone()
         .unwrap_or_else(|| "tool call".into());
+    let tool_name = clean_tool_name(request.tool_call.fields.name.as_deref());
     // Gemini can omit raw input, and opencode can reuse a call id.
     let (enriched_raw_input, already_started, cached_title, cached_name) = {
-        let cache = tool_context_cache
+        let mut cache = tool_context_cache
             .as_ref()
             .map(|cache| cache.lock().expect("tool context cache mutex poisoned"));
+        if let Some(cache) = cache.as_mut() {
+            cache.record_presentation_keys(
+                presentations,
+                &tool_call_id,
+                request.tool_call.fields.title.as_deref(),
+                tool_name.as_deref(),
+            );
+        }
         (
             permission_raw_input_with_context(
                 request.tool_call.fields.raw_input.as_ref(),
@@ -218,17 +227,18 @@ pub(super) async fn handle_permission_request(
                     .is_some_and(|cache| cache.is_started(&tool_call_id)),
             cache
                 .as_ref()
+                .filter(|_| request.tool_call.fields.title.is_none())
                 .and_then(|c| c.presented_title(&tool_call_id)),
-            cache.as_ref().and_then(|c| c.presented_name(&tool_call_id)),
+            cache
+                .as_ref()
+                .filter(|_| tool_name.is_none())
+                .and_then(|c| c.presented_name(&tool_call_id)),
         )
     };
     let args_preview = preview_optional_args(enriched_raw_input.as_ref());
-    let tool_name = clean_tool_name(request.tool_call.fields.name.as_deref());
-    // Fill in missing header keys from the start. A declared title still wins.
-    let declared_title = cached_title.filter(|_| request.tool_call.fields.title.is_none());
     let tool_presentation = agent_profiles::tool_presentation(
         presentations,
-        declared_title.as_deref().unwrap_or(&title),
+        cached_title.as_deref().unwrap_or(&title),
         tool_name.as_deref().or(cached_name.as_deref()),
         enriched_raw_input.as_ref(),
     );

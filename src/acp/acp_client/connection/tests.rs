@@ -615,16 +615,26 @@ async fn permission_preserves_claimed_parent_and_only_restarts_unproxied_tools()
     };
     use serde_json::json;
 
-    for (proxied, claim, parent, counts) in [
+    for (proxied, claim, parent, counts, authored) in [
         (
             true,
             Some(Primitive::ParentToolCall),
             "proxy-parent",
             (1, 1),
+            None,
         ),
-        (true, Some(Primitive::Wakeup), "request-parent", (1, 1)),
-        (false, None, "request-parent", (2, 0)),
+        (
+            true,
+            Some(Primitive::Wakeup),
+            "request-parent",
+            (1, 1),
+            None,
+        ),
+        (false, None, "request-parent", (2, 0), None),
+        (true, None, "request-parent", (1, 2), None),
+        (true, None, "request-parent", (1, 2), Some("Custom")),
     ] {
+        let late_input = proxied && claim.is_none();
         let (shared, mut events) = proxy_update();
         let handled: Handled = claim.into_iter().collect();
         shared.aoe.begin_connection(proxied, handled);
@@ -634,6 +644,9 @@ async fn permission_preserves_claimed_parent_and_only_restarts_unproxied_tools()
             update["_meta"] = json!({"aoe":{"v":3,"key":"k1","parent_tool_call":"proxy-parent"}});
         } else if proxied {
             update["name"] = json!("CronDelete");
+        }
+        if let Some(label) = authored {
+            update["_meta"] = json!({"aoe":{"v":4,"key":"k1","tool_presentation":{"label":label}}});
         }
         apply_tool_update(&shared, update).await;
         let mut ask = json!({
@@ -645,6 +658,9 @@ async fn permission_preserves_claimed_parent_and_only_restarts_unproxied_tools()
             ask["toolCall"]["name"] = json!("CronDelete");
         } else if proxied {
             ask["toolCall"]["rawInput"]["id"] = json!("nightly");
+        }
+        if late_input {
+            ask["toolCall"]["title"] = json!("CronList");
         }
         let ask = serde_json::from_value(ask).unwrap();
         let request = tokio::spawn({
@@ -667,17 +683,29 @@ async fn permission_preserves_claimed_parent_and_only_restarts_unproxied_tools()
         let mut transcript = crate::acp::transcript::TranscriptModel::new();
         let (mut starts, mut updates) = (0, 0);
         tokio::time::timeout(Duration::from_secs(5), async {
+            let mut waiting_for_input = false;
             for seq in 1.. {
                 let Some(SdkEvent::Data(data)) = events.recv().await else {
                     panic!("expected a public event");
                 };
                 let event = data.event.as_ref();
-                let done = matches!(event, Event::ApprovalRequested { .. });
                 starts += usize::from(matches!(event, Event::ToolCallStarted { .. }));
                 updates += usize::from(matches!(event, Event::ToolCallUpdated { .. }));
                 transcript.apply_event(seq, event);
-                if done {
+                if waiting_for_input {
                     break;
+                }
+                if matches!(event, Event::ApprovalRequested { .. }) {
+                    if !late_input {
+                        break;
+                    }
+                    waiting_for_input = true;
+                    apply_tool_update(
+                        &shared,
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":"c1",
+                            "rawInput":{"command":"ls","id":"later"}}),
+                    )
+                    .await;
                 }
             }
         })
@@ -696,7 +724,10 @@ async fn permission_preserves_claimed_parent_and_only_restarts_unproxied_tools()
         if proxied {
             assert_eq!(tool.tool_name.as_deref(), Some("CronDelete"));
             let header = tool.tool_presentation.as_ref().expect("header");
-            if handled.contains(Primitive::ParentToolCall) {
+            if late_input {
+                assert!(tool.args_preview.contains("later"));
+                assert_eq!(header.label.as_deref(), authored.or(Some("cron schedules")));
+            } else if handled.contains(Primitive::ParentToolCall) {
                 // The start's title takes precedence over the request's name.
                 assert_eq!(header.label.as_deref(), Some("cron schedules"));
             } else {

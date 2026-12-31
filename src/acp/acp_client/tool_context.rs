@@ -81,6 +81,32 @@ impl ToolCallContextCache {
         }
     }
 
+    /// Sparse updates and permission requests share the same declared header keys.
+    pub(super) fn record_presentation_keys(
+        &mut self,
+        presentations: &crate::acp::agent_profiles::ToolPresentations,
+        id: &str,
+        title: Option<&str>,
+        name: Option<&str>,
+    ) {
+        if let Some(title) = title {
+            if presentations.by_title.contains_key(title) {
+                self.presented_titles
+                    .insert(id.to_string(), title.to_string());
+            } else {
+                self.presented_titles.remove(id);
+            }
+        }
+        if let Some(name) = name {
+            if presentations.by_name(name).is_some() {
+                self.presented_names
+                    .insert(id.to_string(), name.to_string());
+            } else {
+                self.presented_names.remove(id);
+            }
+        }
+    }
+
     /// The call's last title, when a card header is declared for it.
     pub(super) fn presented_title(&self, tool_call_id: &str) -> Option<String> {
         self.presented_titles.get(tool_call_id)
@@ -102,6 +128,8 @@ impl ToolCallContextCache {
     pub(super) fn remove(&mut self, tool_call_id: &str) {
         self.started.remove(tool_call_id);
         self.wake_titles.remove(tool_call_id);
+        self.presented_titles.remove(tool_call_id);
+        self.presented_names.remove(tool_call_id);
         self.raw_inputs.remove(tool_call_id);
         self.insertion_order.retain(|id| id != tool_call_id);
     }
@@ -227,40 +255,31 @@ pub(super) fn restore_presented_title(
     update: &SessionUpdate,
 ) -> Option<String> {
     let mut cache = cache.lock().expect("tool context cache mutex poisoned");
-    let declared_name = |name: Option<&str>| {
-        clean_tool_name(name).filter(|name| presentations.by_name(name).is_some())
-    };
     match update {
         SessionUpdate::ToolCall(tc) => {
-            let id = tc.tool_call_id.0.as_ref();
-            if let Some(name) = declared_name(tc.name.as_deref()) {
-                cache.presented_names.insert(id.to_string(), name);
-            }
-            if presentations.by_title.contains_key(&tc.title) {
-                cache
-                    .presented_titles
-                    .insert(id.to_string(), tc.title.clone());
-            }
+            cache.record_presentation_keys(
+                presentations,
+                &tc.tool_call_id.0,
+                Some(&tc.title),
+                clean_tool_name(tc.name.as_deref()).as_deref(),
+            );
             None
         }
         SessionUpdate::ToolCallUpdate(u) => {
             let id = u.tool_call_id.0.as_ref();
-            if let Some(name) = declared_name(u.fields.name.as_deref()) {
-                cache.presented_names.insert(id.to_string(), name);
-            }
-            let restored = match &u.fields.title {
+            let title = u.fields.title.as_deref();
+            cache.record_presentation_keys(
+                presentations,
+                id,
+                title,
+                clean_tool_name(u.fields.name.as_deref()).as_deref(),
+            );
+            let restored = match title {
                 None => cache
-                    .presented_titles
-                    .get(id)
-                    .or_else(|| cache.presented_names.get(id)),
-                Some(title) if presentations.by_title.contains_key(title) => {
-                    cache.presented_titles.insert(id.to_string(), title.clone());
-                    None
-                }
-                Some(_) => {
-                    cache.presented_titles.remove(id);
-                    cache.presented_names.get(id)
-                }
+                    .presented_title(id)
+                    .or_else(|| cache.presented_name(id)),
+                Some(title) if presentations.by_title.contains_key(title) => None,
+                Some(_) => cache.presented_name(id),
             };
             if matches!(
                 u.fields.status,

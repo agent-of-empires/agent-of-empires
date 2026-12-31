@@ -849,12 +849,12 @@ pub(super) fn map_update_to_events(
                     )
                 });
             let mut events: Vec<Event> = Vec::new();
-            if new_title.is_some()
-                || new_args_preview.is_some()
-                || in_progress
-                || new_diffs.is_some()
-                || new_tool_name.is_some()
-            {
+            // A stable name can accompany launch metadata without changing the call's body.
+            let metadata_only = new_title.is_none()
+                && new_args_preview.is_none()
+                && !in_progress
+                && new_diffs.is_none();
+            if !metadata_only || new_tool_name.is_some() {
                 events.push(Event::ToolCallUpdated {
                     tool_call_id: id.clone(),
                     title: new_title,
@@ -888,8 +888,7 @@ pub(super) fn map_update_to_events(
                     tool_call_id: id,
                     content: content_text,
                 });
-            } else if events.is_empty() {
-                // A metadata-only update may be an async sub-agent launch.
+            } else if metadata_only {
                 let cue = background_resource_from_parts(
                     Some(id.as_str()),
                     update.meta.as_ref().and_then(|meta| meta.get("claudeCode")),
@@ -898,6 +897,7 @@ pub(super) fn map_update_to_events(
                     Some(cue @ BackgroundResourceCue::Agent { .. }) => {
                         events.extend(cue.into_agent_event());
                     }
+                    None if !events.is_empty() => {}
                     other => {
                         let payload =
                             serde_json::to_value(&update).unwrap_or(serde_json::Value::Null);
@@ -1857,7 +1857,7 @@ mod tests {
             );
         }
 
-        // Launch metadata on an update becomes only a background-agent event.
+        // A name on the launch frame must not displace the background-agent event.
         let mut meta = serde_json::Map::new();
         meta.insert(
             "claudeCode".to_string(),
@@ -1874,16 +1874,26 @@ mod tests {
         );
         let mut update = ToolCallUpdate::new("toolu_01HzYCZK", ToolCallUpdateFields::new());
         update.meta = Some(meta);
+        let bare = claude(SessionUpdate::ToolCallUpdate(update.clone()));
+        assert!(matches!(
+            bare.as_slice(),
+            [Event::BackgroundAgentLaunched { .. }]
+        ));
+        update.fields.name = Some("Agent".into());
         let events = claude(SessionUpdate::ToolCallUpdate(update));
-        let [Event::BackgroundAgentLaunched {
+        let [Event::ToolCallUpdated {
+            tool_name: Some(name),
+            ..
+        }, Event::BackgroundAgentLaunched {
             agent_id,
             description,
             output_file,
             ..
         }] = events.as_slice()
         else {
-            panic!("expected only BackgroundAgentLaunched, got {events:?}");
+            panic!("expected a name and a launch, got {events:?}");
         };
+        assert_eq!(name, "Agent");
         assert_eq!(agent_id, "a6654829ea0a19032");
         assert_eq!(description, "grep tmux mentions repo-wide");
         assert!(output_file.ends_with(".output"));
