@@ -342,17 +342,26 @@ final class AppModel: ObservableObject {
             pairing = .failed("Could not find the aoe program. Reinstall Agent of Empires.")
             return
         }
-        if let previous = activePairCode {
-            closeCodeBestEffort(previous, controller: controller)
-        }
-        activePairCode = nil
         pairTask?.cancel()
         pairTask = nil
         pairGeneration += 1
         let generation = pairGeneration
-        pairing = .loading
         let client = PairingClient(binary: controller.binary)
+        let previous = activePairCode
+        pairing = .loading
         pairTask = Task { @MainActor [weak self] in
+            if let previous {
+                guard let self else { return }
+                self.pairing = .closing(previous, message: "Closing the previous code...")
+                let closeError = await Self.closeError(client: client, id: previous.id)
+                guard !Task.isCancelled, generation == self.pairGeneration else { return }
+                if let closeError {
+                    self.pairing = .failed("Could not close the previous code. \(closeError)")
+                    return
+                }
+                self.activePairCode = nil
+                self.pairing = .loading
+            }
             let result = await Task.detached(priority: .userInitiated) { () -> Result<PairCode, Error> in
                 do {
                     return .success(try client.create())
@@ -386,7 +395,15 @@ final class AppModel: ObservableObject {
             if Task.isCancelled || generation != pairGeneration { return }
             switch result {
             case .failure(let error):
-                // Stop polling but keep the code so Close can end it.
+                // The Daemon decides approval; a status error must not
+                // replace a decision or approval that is still in flight.
+                switch pairing {
+                case .deciding(let current) where current.id == code.id,
+                     .allowed(let current) where current.id == code.id:
+                    continue
+                default:
+                    break
+                }
                 pairTask = nil
                 pairing = .failed(error.localizedDescription)
                 return
@@ -405,9 +422,6 @@ final class AppModel: ObservableObject {
                         break
                     }
                 case .allowed:
-                    if case .deciding(let current) = pairing, current.id == code.id {
-                        break
-                    }
                     pairing = .allowed(code)
                 case .signedIn:
                     activePairCode = nil
@@ -448,72 +462,143 @@ final class AppModel: ObservableObject {
                 }
             }.value
             guard let self, generation == self.pairGeneration else { return }
+            guard case .deciding(let current) = self.pairing, current.id == code.id else {
+                return
+            }
             if let result {
-                self.pairTask?.cancel()
-                self.pairTask = nil
-                self.pairing = .failed(result.localizedDescription)
-            } else if case .deciding(let current) = self.pairing, current.id == code.id {
+                await self.reconcile(
+                    client: client,
+                    code: code,
+                    failureMessage: result.localizedDescription,
+                    generation: generation
+                )
+            } else {
                 self.pairing = .allowed(code)
             }
         }
     }
 
+    func recheckPairing() {
+        guard let controller, case .unconfirmed(let code, _) = pairing,
+              activePairCode?.id == code.id
+        else { return }
+        let generation = pairGeneration
+        let client = PairingClient(binary: controller.binary)
+        pairing = .deciding(code)
+        Task { @MainActor [weak self] in
+            await self?.reconcile(client: client, code: code, failureMessage: nil, generation: generation)
+        }
+    }
+
+    /// Asks the Daemon what happened to an Allow whose reply was lost or failed.
+    /// Only an unapproved code may be offered for closure.
+    private func reconcile(
+        client: PairingClient,
+        code: PairCode,
+        failureMessage: String?,
+        generation: Int
+    ) async {
+        pairTask?.cancel()
+        pairTask = nil
+        let outcome = await Task.detached(priority: .utility) { () -> Result<DeviceCodeState, Error> in
+            do {
+                return .success(try client.status(id: code.id))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+        guard generation == pairGeneration else { return }
+        switch outcome {
+        case .failure:
+            pairing = .unconfirmed(code, "Could not confirm whether the device was allowed.")
+        case .success(let state):
+            switch state {
+            case .allowed:
+                pairing = .allowed(code)
+                pairTask = Task { @MainActor [weak self] in
+                    await self?.pollPairing(client: client, code: code, generation: generation)
+                }
+            case .signedIn:
+                activePairCode = nil
+                pairing = .signedIn
+            case .ended:
+                activePairCode = nil
+                pairing = .ended("That code ended. Get a new code.")
+            case .tooManyGuesses:
+                activePairCode = nil
+                pairing = .ended("Too many wrong codes ended that code.")
+            case .open, .claimed:
+                pairing = .failed(failureMessage ?? "The device was not allowed. Try again or close the code.")
+            }
+        }
+    }
+
     func closePairing() {
-        finishPairing(message: "That code was closed. Get a new code.")
+        finishPairing(pending: "Closing the code...", done: "That code was closed. Get a new code.")
     }
 
     func denyPairing() {
-        finishPairing(message: "That device was refused. Get a new code.")
+        finishPairing(pending: "Refusing the device...", done: "That device was refused. Get a new code.")
     }
 
     func dismissPairing() {
         if activePairCode != nil {
             closePairing()
         } else {
-            pairingTask?.cancel()
-            pairingTask = nil
+            pairTask?.cancel()
+            pairTask = nil
+            pairGeneration += 1
             pairing = .idle
         }
     }
 
-    private func finishPairing(message: String) {
-        guard let controller, let code = activePairCode else {
+    private func finishPairing(pending: String, done: String) {
+        guard let controller else {
+            pairing = .failed("Could not find the aoe program. Reinstall Agent of Empires.")
+            return
+        }
+        guard let code = activePairCode else {
+            pairGeneration += 1
             pairTask?.cancel()
             pairTask = nil
-            pairGeneration += 1
-            pairing = .ended(message)
+            pairing = .ended(done)
             return
+        }
+        // An approved or unresolved login is not a cancelled one; only a
+        // confirmed unapproved code can be closed here.
+        switch pairing {
+        case .deciding, .allowed, .signedIn, .unconfirmed:
+            return
+        default:
+            break
         }
         pairGeneration += 1
         let generation = pairGeneration
         pairTask?.cancel()
         pairTask = nil
-        pairing = .closing(code, message: message)
+        pairing = .closing(code, message: pending)
         let client = PairingClient(binary: controller.binary)
         Task { @MainActor [weak self] in
-            let error = await Task.detached(priority: .utility) { () -> String? in
-                do {
-                    try client.close(id: code.id)
-                    return nil
-                } catch {
-                    return error.localizedDescription
-                }
-            }.value
+            let closeError = await Self.closeError(client: client, id: code.id)
             guard let self, generation == self.pairGeneration else { return }
-            if let error {
+            if let closeError {
                 // Keep the code so Close can try again.
-                self.pairing = .failed("Could not close the code. \(error)")
+                self.pairing = .failed("Could not close the code. \(closeError)")
             } else {
                 self.activePairCode = nil
-                self.pairing = .ended(message)
+                self.pairing = .ended(done)
             }
         }
     }
 
-    private func closeCodeBestEffort(_ code: PairCode, controller: DaemonController) {
-        let client = PairingClient(binary: controller.binary)
-        Task.detached(priority: .utility) {
-            try? client.close(id: code.id)
-        }
+    private static func closeError(client: PairingClient, id: String) async -> String? {
+        await Task.detached(priority: .utility) { () -> String? in
+            do {
+                try client.close(id: id)
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }.value
     }
 }

@@ -11,13 +11,14 @@ enum PairingPhase: Equatable {
     case allowed(PairCode)
     case signedIn
     case closing(PairCode, message: String)
+    case unconfirmed(PairCode, String)
     case ended(String)
     case failed(String)
 
     var codeID: String? {
         switch self {
         case .showing(let code), .claimed(let code, _, _, _), .deciding(let code),
-             .allowed(let code), .closing(let code, _):
+             .allowed(let code), .closing(let code, _), .unconfirmed(let code, _):
             return code.id
         default:
             return nil
