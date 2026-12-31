@@ -165,6 +165,36 @@ describe("SettingsView schema load", () => {
     await waitFor(() => expect(control.getAttribute("aria-checked")).toBe("true"));
   });
 
+  it("preserves an edited skill when a same-page settings search focuses Sharing", async () => {
+    vi.mocked(api.getSettingsSchema).mockResolvedValue(SKILLS_SCHEMA as never);
+    const skill: api.SkillSummary = {
+      directory: "mine",
+      name: "Mine",
+      description: "Managed instructions",
+      provenance: { kind: "aoe-managed" },
+      provenanceLabel: "aoe-managed",
+      writable: true,
+    };
+    vi.mocked(api.fetchSkills).mockResolvedValueOnce({ skills: [skill], roots: [] });
+    server.use(
+      http.get("/api/skills/aoe-managed/mine", () => HttpResponse.json({ ...skill, content: "Original instructions" })),
+    );
+    renderView("skills");
+    const editor = await screen.findByRole("textbox", { name: "SKILL.md content" });
+    fireEvent.change(editor, { target: { value: "Unsaved instructions" } });
+    fireEvent.change(screen.getByPlaceholderText("Search settings..."), { target: { value: "Give skills" } });
+    fireEvent.click(await screen.findByTestId("settings-search-hit-skills-auto_propagate"));
+    await waitFor(() =>
+      expect(document.querySelector(".animate-settings-highlight")?.getAttribute("data-settings-field")).toBe(
+        "skills.auto_propagate",
+      ),
+    );
+    expect((screen.getByRole("textbox", { name: "SKILL.md content" }) as HTMLTextAreaElement).value).toBe(
+      "Unsaved instructions",
+    );
+    expect(screen.getByRole("button", { name: "Save" }).hasAttribute("disabled")).toBe(false);
+  });
+
   it("keeps the Skills switch and manager read-only together", async () => {
     vi.mocked(api.getSettingsSchema).mockResolvedValue(SKILLS_SCHEMA as never);
     renderView("skills", undefined, true);

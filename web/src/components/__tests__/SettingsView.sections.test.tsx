@@ -50,7 +50,10 @@ describe("Settings sections", () => {
     const folds = titles.filter((t) => t === "Advanced" || t === "Terminal app");
     expect(folds).toEqual(["Advanced", "Terminal app"]);
     expect(titles.slice(-2)).toEqual(folds);
-    expect(page.querySelectorAll("[data-settings-section] input[type=checkbox]")).toHaveLength(0);
+    const checkboxes = [...page.querySelectorAll("input[type=checkbox]")].filter(
+      (input) => input.closest("label")?.textContent?.trim() !== "Hide external skills already managed",
+    );
+    expect(checkboxes).toHaveLength(0);
   });
 
   it("puts the Logs folds above its log output, which isn't a setting", async () => {

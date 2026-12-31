@@ -351,6 +351,32 @@ describe("settings store", () => {
     expect(vi.mocked(fetchSettings).mock.calls.length).toBeGreaterThan(before);
   });
 
+  it("keeps pending global skill sharing visible over another profile's stale GET, then reconciles", async () => {
+    const settings = (enabled: boolean) => ({ skills: { auto_propagate: enabled } });
+    for (const profile of ["A", "B"]) {
+      vi.mocked(fetchSettings).mockResolvedValueOnce(settings(false));
+      await act(async () => void (await loadSettings(profile)));
+    }
+    const b = renderHook(() => useProfileSettings("B"));
+    const held = deferred<SaveOutcome>();
+    let save!: Promise<boolean>;
+    act(() => {
+      save = saveField("A", "skills", "auto_propagate", true, () => held.promise);
+    });
+    vi.mocked(fetchSettings).mockResolvedValueOnce(settings(false));
+    await act(async () => void (await loadSettings("B")));
+    expect(b.result.current.settings).toEqual(settings(true));
+
+    vi.mocked(fetchSettings).mockResolvedValue(settings(true));
+    await act(async () => {
+      held.resolve("committed");
+      await save;
+    });
+    await waitFor(() => expect(b.result.current.settings).toEqual(settings(true)));
+    await act(async () => void (await loadSettings("B")));
+    expect(b.result.current.settings).toEqual(settings(true));
+  });
+
   it("shows a failed save's error while the refresh stalls", async () => {
     const a = await seed("A", ["a"]);
     act(() => void trackSave("A", async () => "Not removed"));
