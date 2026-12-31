@@ -742,20 +742,28 @@ pub(super) fn replace_committed_profiles<const N: usize>(
     Ok(())
 }
 
+#[derive(Default)]
+struct RetryAdoption {
+    restore: Vec<Instance>,
+    follow: Vec<(String, u64, crate::acp::startup_claim::RetryRowIdentity)>,
+}
+
 /// Preserve the incoming status if a canonical merge would carry a Retry's
 /// Starting across an identity change. Admission alone does not prove that a
 /// worker is installed: the durable launch check can still reject the old row.
-fn displaced_preparations<'a>(
+fn plan_retry_adoption<'a>(
     state: &AppState,
     current: &[Instance],
     incoming: impl Iterator<Item = (&'a str, &'a Instance)>,
-) -> Vec<Instance> {
+    confirmed_move: impl Fn(&Instance, &str) -> bool,
+) -> RetryAdoption {
+    let mut plan = RetryAdoption::default();
     let owners = state
         .retry_starting
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if owners.is_empty() {
-        return Vec::new();
+        return plan;
     }
     let pending: std::collections::HashMap<_, _> = current
         .iter()
@@ -764,36 +772,85 @@ fn displaced_preparations<'a>(
             (prior.status == Status::Starting
                 && !owner.rolled_back
                 && owner.matches_resumed_row(prior))
-            .then_some((prior.id.as_str(), (prior, owner.epoch)))
+            .then_some((prior.id.as_str(), (prior, owner.epoch, owner.attempt)))
         })
         .collect();
     drop(owners);
     if pending.is_empty() {
-        return Vec::new();
+        return plan;
     }
-    incoming
-        .filter_map(|(profile, row)| {
-            let &(prior, epoch) = pending.get(row.id.as_str())?;
-            (row.is_structured()
-                && !matches!(row.status, Status::Starting | Status::Creating)
-                // A profile move alone can retain a running worker. A new row or
-                // lifecycle generation cannot inherit the old launch's Starting.
-                && ((epoch.is_none() && prior.source_profile != profile)
-                    || prior.created_at != row.created_at
-                    || prior.lifecycle_generation != row.lifecycle_generation))
-                .then(|| row.clone())
-        })
-        .collect()
+    for (profile, row) in incoming {
+        let Some(&(prior, epoch, attempt)) = pending.get(row.id.as_str()) else {
+            continue;
+        };
+        if !row.is_structured() {
+            continue;
+        }
+        let same_lifecycle = prior.created_at == row.created_at
+            && prior.lifecycle_generation == row.lifecycle_generation;
+        if same_lifecycle && prior.source_profile == profile {
+            continue;
+        }
+        if same_lifecycle && epoch.is_some() && confirmed_move(prior, profile) {
+            // The same worker may be running. Preserve Starting and its owner
+            // together; a failed launch can still roll back in the new profile.
+            let mut destination = row.clone();
+            profile.clone_into(&mut destination.source_profile);
+            plan.follow.push((
+                row.id.clone(),
+                attempt,
+                crate::acp::startup_claim::RetryRowIdentity::of(&destination),
+            ));
+        } else if !matches!(row.status, Status::Starting | Status::Creating) {
+            // An unproven reload cannot transfer the owner. It must not
+            // roll back an installed worker's status either. No owner lock
+            // is held while looking up the current running lease.
+            if same_lifecycle
+                && epoch.is_some_and(|epoch| {
+                    state
+                        .acp_supervisor
+                        .running_lease(&row.id)
+                        .is_some_and(|lease| lease.epoch() == epoch)
+                })
+            {
+                continue;
+            }
+            plan.restore.push(row.clone());
+        }
+    }
+    plan
 }
 
 /// Only a successful merge may retire the old projection. The rows write
 /// lock still excludes any later takeover and the old rollback itself.
-fn settle_displaced_preparations(
-    state: &AppState,
-    current: &mut [Instance],
-    incoming: Vec<Instance>,
-) {
-    for old in incoming {
+fn apply_retry_adoption(state: &AppState, current: &mut [Instance], plan: RetryAdoption) {
+    if !plan.follow.is_empty() {
+        let mut owners = state
+            .retry_starting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (id, attempt, destination) in plan.follow {
+            let Some(owner) = owners.get_mut(&id).filter(|owner| {
+                owner.attempt == attempt && owner.epoch.is_some() && !owner.rolled_back
+            }) else {
+                continue;
+            };
+            let mut matching = current.iter().filter(|row| row.id == id);
+            let Some(row) = matching.next() else {
+                continue;
+            };
+            if matching.next().is_none()
+                && destination.matches(row)
+                && row.status == Status::Starting
+                && row.is_structured()
+                && !row.is_archived()
+                && !row.is_idle_dormant()
+            {
+                owner.resumed_row = Some(destination);
+            }
+        }
+    }
+    for old in plan.restore {
         let Some(row) = current.iter_mut().find(|row| row.id == old.id) else {
             continue;
         };
@@ -820,6 +877,25 @@ pub(crate) async fn adopt_committed_profiles<const N: usize>(
     state: &Arc<AppState>,
     committed: [(&str, Vec<Instance>, Vec<crate::session::Group>); N],
     committed_status: impl Fn(&str) -> Option<StatusCommit>,
+    reload: &tokio::sync::OwnedRwLockWriteGuard<()>,
+    publication: &tokio::sync::RwLockWriteGuard<'_, ()>,
+) -> Result<(), ReloadFailure> {
+    adopt_committed_profiles_with_moves(
+        state,
+        committed,
+        committed_status,
+        &[],
+        reload,
+        publication,
+    )
+    .await
+}
+
+pub(super) async fn adopt_committed_profiles_with_moves<const N: usize>(
+    state: &Arc<AppState>,
+    committed: [(&str, Vec<Instance>, Vec<crate::session::Group>); N],
+    committed_status: impl Fn(&str) -> Option<StatusCommit>,
+    moved: &[(Instance, Instance)],
     _reload: &tokio::sync::OwnedRwLockWriteGuard<()>,
     _publication: &tokio::sync::RwLockWriteGuard<'_, ()>,
 ) -> Result<(), ReloadFailure> {
@@ -830,16 +906,34 @@ pub(crate) async fn adopt_committed_profiles<const N: usize>(
         .filter(|row| committed_status(&row.id).is_some())
         .map(|row| (row.id.clone(), row.status))
         .collect();
-    let displaced = displaced_preparations(
+    let retries = plan_retry_adoption(
         state,
         &current,
         committed
             .iter()
             .flat_map(|(profile, rows, _)| rows.iter().map(move |row| (*profile, row)))
             .filter(|(_, row)| committed_status(&row.id).is_none()),
+        |prior, profile| {
+            let [(from, source, _), (to, target, _)] = committed.as_slice() else {
+                return false;
+            };
+            prior.source_profile == *from
+                && profile == *to
+                && !source.iter().any(|row| row.id == prior.id)
+                && target.iter().filter(|row| row.id == prior.id).count() == 1
+                && moved.iter().any(|(before, after)| {
+                    before.id == prior.id
+                        && after.id == prior.id
+                        && before.source_profile == *from
+                        && after.created_at == before.created_at
+                        && after.lifecycle_generation == before.lifecycle_generation
+                        && before.created_at == prior.created_at
+                        && before.lifecycle_generation == prior.lifecycle_generation
+                })
+        },
     );
     replace_committed_profiles(&mut current, &mut metadata, committed, committed_status)?;
-    settle_displaced_preparations(state, &mut current, displaced);
+    apply_retry_adoption(state, &mut current, retries);
     crate::server::acp_events::prune_superseded_resumed_retries(&state.retry_starting, &current);
     state.note_row_mutation();
     state.runtime.request_publish();
@@ -1545,16 +1639,17 @@ pub(super) async fn reload_state_instances_from_disk(
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
-    let displaced = displaced_preparations(
+    let retries = plan_retry_adoption(
         state,
         &current,
         fresh
             .iter()
             .filter(|row| !suppressed_ids.contains(&row.id))
             .map(|row| (row.source_profile.as_str(), row)),
+        |_, _| false,
     );
     let changes = merge_loaded_rows(&mut current, fresh, status_source, &suppressed_ids);
-    settle_displaced_preparations(state, &mut current, displaced);
+    apply_retry_adoption(state, &mut current, retries);
     crate::server::acp_events::prune_superseded_resumed_retries(&state.retry_starting, &current);
     let after = {
         let mut previous_cache = state
@@ -1850,69 +1945,139 @@ pub(super) fn apply_acp_overlay_inplace(prior_by_id: &PriorById, merged: &mut [I
 }
 
 #[cfg(test)]
+pub(super) async fn commit_retry_move_for_test(state: &Arc<AppState>, row: Instance) {
+    state.canonical_metadata.write().await.profiles = ["source", "target"]
+        .into_iter()
+        .map(|name| crate::daemon::ProfileSnapshot {
+            name: name.into(),
+            description: None,
+            groups: Vec::new(),
+            projects: Vec::new(),
+        })
+        .collect();
+    let reload = state.session_service.disk_reload_guard().await;
+    let publication = state.publication.write().await;
+    let changes = [(row.clone(), row.clone())];
+    adopt_committed_profiles_with_moves(
+        state,
+        [
+            ("source", Vec::new(), Vec::new()),
+            ("target", vec![row], Vec::new()),
+        ],
+        |_| None,
+        &changes,
+        &reload,
+        &publication,
+    )
+    .await
+    .unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
     #[serial_test::serial]
     async fn moving_a_preparing_retry_preserves_the_destination_status() {
-        use crate::server::acp_events::{RetryOrigin, RetryStartingGuard};
-        let _home = crate::session::test_support::isolate_app_dir();
         for destination in [Status::Idle, Status::Starting, Status::Stopped] {
-            let mut row = Instance::new("moving", "/tmp/moving");
-            row.source_profile = "source".into();
-            row.runtime = crate::session::View::Structured;
-            row.status = Status::Idle;
-            let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
-            let guard = RetryStartingGuard::prepare(&state, &row.id, RetryOrigin::ResumedStop)
-                .await
-                .expect("preparation owns Starting");
-            state.canonical_metadata.write().await.profiles = ["source", "target"]
-                .into_iter()
-                .map(|name| crate::daemon::ProfileSnapshot {
-                    name: name.into(),
-                    description: None,
-                    groups: Vec::new(),
-                    projects: Vec::new(),
-                })
-                .collect();
-            let mut changes = state.status_tx.subscribe();
-            row.status = destination;
-            let id = row.id.clone();
-            {
-                let reload = state.session_service.disk_reload_guard().await;
-                let publication = state.publication.write().await;
-                adopt_committed_profiles(
-                    &state,
-                    [
-                        ("source", Vec::new(), Vec::new()),
-                        ("target", vec![row], Vec::new()),
-                    ],
-                    |_| None,
-                    &reload,
-                    &publication,
-                )
-                .await
-                .unwrap();
-            }
-            assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
-            drop(guard);
-            state.runtime.work.drain().await;
-            let rows = state.instances.read().await;
-            assert_eq!(rows[0].source_profile, "target");
-            assert_eq!(rows[0].status, destination);
-            if destination != Status::Starting {
-                let change = changes.try_recv().expect("displaced retry cleared");
-                assert_eq!((change.old, change.new), (Status::Starting, destination));
-                assert_eq!(change.restores_prior, destination == Status::Idle);
-            }
-            assert!(changes.try_recv().is_err());
+            assert_moved_retry(destination, false).await;
         }
     }
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn moving_an_admitted_retry_keeps_its_pending_rollback() {
+        assert_moved_retry(Status::Idle, true).await;
+    }
+
+    async fn assert_moved_retry(destination: Status, admitted: bool) {
+        use crate::server::acp_events::{RetryOrigin, RetryStartingGuard};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("moving", "/tmp/moving");
+        row.source_profile = "source".into();
+        row.runtime = crate::session::View::Structured;
+        row.status = Status::Idle;
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        let mut guard = RetryStartingGuard::prepare(&state, &row.id, RetryOrigin::ResumedStop)
+            .await
+            .expect("preparation owns Starting");
+        if admitted {
+            guard.admit(42).await;
+        }
+        let mut changes = state.status_tx.subscribe();
+        row.status = destination;
+        let id = row.id.clone();
+        commit_retry_move_for_test(&state, row).await;
+        if admitted {
+            let rows = state.instances.read().await;
+            assert_eq!(rows[0].status, Status::Starting);
+            let owners = state.retry_starting.lock().unwrap();
+            assert_eq!(owners[&id].epoch, Some(42));
+            assert!(owners[&id].matches_resumed_row(&rows[0]));
+            assert!(changes.try_recv().is_err());
+        } else {
+            assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
+        }
+        drop(guard);
+        state.runtime.work.drain().await;
+        let rows = state.instances.read().await;
+        assert_eq!(rows[0].source_profile, "target");
+        assert_eq!(rows[0].status, destination);
+        if destination != Status::Starting {
+            let change = changes.try_recv().expect("displaced retry cleared");
+            assert_eq!((change.old, change.new), (Status::Starting, destination));
+            assert_eq!(change.restores_prior, destination == Status::Idle);
+        }
+        assert!(changes.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn disk_reload_preserves_only_the_current_rows_admitted_retry() {
+        assert_admitted_retry_replaced(false).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn unproven_disk_profile_change_cannot_borrow_an_admitted_retry() {
+        assert_admitted_retry_replaced(true).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn unproven_profile_change_does_not_roll_back_an_installed_worker() {
+        use crate::server::acp_events::{RetryOrigin, RetryStartingGuard};
+        use crate::server::test_support::{build_test_app_state, reload_disk_only_for_test};
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let mut row = Instance::new("installed", "/tmp/installed");
+        row.source_profile = "source".into();
+        row.runtime = crate::session::View::Structured;
+        row.status = Status::Idle;
+        let id = row.id.clone();
+        let state = build_test_app_state(vec![row.clone()]);
+        let mut guard = RetryStartingGuard::prepare(&state, &id, RetryOrigin::ResumedStop)
+            .await
+            .expect("resume owns Starting");
+        let epoch = state.acp_supervisor.test_insert_worker(&id).await;
+        guard.admit(epoch).await;
+        guard.disarm();
+        let mut changes = state.status_tx.subscribe();
+        row.source_profile = "target".into();
+        reload_disk_only_for_test(&state, vec![row], Vec::new()).await;
+        assert_eq!(state.instances.read().await[0].status, Status::Starting);
+        assert!(
+            state
+                .acp_supervisor
+                .is_current_worker_generation(&id, epoch)
+                .await
+        );
+        assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
+        assert!(changes.try_recv().is_err());
+    }
+
+    async fn assert_admitted_retry_replaced(profile_only: bool) {
         use crate::server::acp_events::{RetryOrigin, RetryStartingGuard};
         use crate::server::test_support::{build_test_app_state, reload_disk_only_for_test};
 
@@ -1934,7 +2099,11 @@ mod tests {
         assert_eq!(state.retry_starting.lock().unwrap()[&id].epoch, Some(42));
         assert!(changes.try_recv().is_err());
 
-        row.lifecycle_generation += 1;
+        if profile_only {
+            row.source_profile = "target".into();
+        } else {
+            row.lifecycle_generation += 1;
+        }
         reload_disk_only_for_test(&state, vec![row], Vec::new()).await;
         assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
         let change = changes.try_recv().expect("obsolete Starting retired");

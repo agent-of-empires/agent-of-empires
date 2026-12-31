@@ -2966,11 +2966,7 @@ async fn revert_retry_starting(
             exclusion: _exclusion,
         }) = failure
         {
-            let identity = (
-                inst.created_at,
-                inst.lifecycle_generation,
-                inst.source_profile.clone(),
-            );
+            let identity = (inst.created_at, inst.lifecycle_generation);
             tracing::info!(
                 target: "acp.retry_starting",
                 session = %id,
@@ -3010,18 +3006,18 @@ async fn revert_retry_starting(
                         .retry_starting
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if !owners
+                    let Some(owner) = owners
                         .get(id)
-                        .is_some_and(|owner| owner.attempt == attempt && !owner.rolled_back)
-                    {
+                        .filter(|owner| owner.attempt == attempt && !owner.rolled_back)
+                    else {
                         return Ok(false);
-                    }
+                    };
                     let Some(row) = rows.iter_mut().find(|row| {
                         row.id == id
                             && row.status == Status::Starting
                             && row.created_at == identity.0
                             && row.lifecycle_generation == identity.1
-                            && row.source_profile == identity.2
+                            && owner.matches_resumed_row(row)
                     }) else {
                         return Ok(false);
                     };
@@ -4936,6 +4932,12 @@ mod tests {
         assert_resumed_retry_startup_publication("summary-replacement").await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[serial_test::serial]
+    async fn admitted_retry_startup_follows_a_profile_move_before_receipt() {
+        assert_resumed_retry_startup_publication("profile-move").await;
+    }
+
     /// Retry startup publication is an attempt-owned diagnostic. A replacement
     /// after sequence allocation cannot receive it; after a valid old publication
     /// neither a delayed listener nor the delayed receipt may fail its replacement.
@@ -4949,6 +4951,10 @@ mod tests {
         let deadline = Duration::from_secs(10);
         let mut inst = stopped_structured_instance();
         inst.status = Status::Idle;
+        let moving = (case == "profile-move").then(|| {
+            inst.source_profile = "source".into();
+            inst.clone()
+        });
         let id = inst.id.clone();
         let mut sentinel = stopped_structured_instance();
         sentinel.id = "retry-startup-sentinel".into();
@@ -4999,6 +5005,12 @@ mod tests {
                 prune_superseded_resumed_retries(&state.retry_starting, &rows);
                 assert!(!state.retry_starting.lock().unwrap().contains_key(&id));
                 drop(rows);
+                gate.release();
+            }
+            "profile-move" => {
+                // Publication is already queued. Commit the move before the
+                // worker releases its receipt to the failed attempt.
+                crate::server::reload::commit_retry_move_for_test(&state, moving.unwrap()).await;
                 gate.release();
             }
             "delayed-listener" | "summary" | "summary-replacement" => {
@@ -5104,7 +5116,10 @@ mod tests {
             .unwrap()
             .clone();
         let cache = state.acp_control_cache.start_error(&id);
-        if matches!(case, "same-row" | "summary") {
+        if matches!(case, "same-row" | "summary" | "profile-move") {
+            if case == "profile-move" {
+                assert_eq!(row.source_profile, "target");
+            }
             assert_eq!(row.lifecycle_generation, original_generation);
             assert_eq!(row.status, Status::Error);
             assert_eq!(errors, 1, "{case}");
