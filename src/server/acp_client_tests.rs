@@ -15,6 +15,23 @@ fn endpoint(base: &str, token: Option<&str>) -> DaemonEndpoint {
     DaemonEndpoint::new(base.to_string(), token.map(str::to_string), Source::Env)
 }
 
+async fn serve(state: std::sync::Arc<AppState>) -> (HttpClient, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = test_support::build_router_for_test(state.clone());
+    let shutdown = state.shutdown.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown.cancelled_owned())
+        .await
+        .unwrap();
+    });
+    (HttpClient::new(endpoint(&base, None)).unwrap(), server)
+}
+
 #[tokio::test]
 async fn replay_streams_large_pages_and_individual_tool_rows() {
     use crate::acp::state::{Event, ToolOutputBlock};
@@ -37,6 +54,7 @@ async fn replay_streams_large_pages_and_individual_tool_rows() {
                     text: text.clone(),
                     message_id: None,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
     }
@@ -49,6 +67,7 @@ async fn replay_streams_large_pages_and_individual_tool_rows() {
                 reason: "prompt_complete".into(),
                 initiator: None,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     let content = format!("{}tool-tail-🦀", "y".repeat(17 * 1024 * 1024));
@@ -70,6 +89,7 @@ async fn replay_streams_large_pages_and_individual_tool_rows() {
                 async_subagent: false,
                 output_redacted: false,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
 
@@ -258,7 +278,12 @@ async fn retained_replay_preserves_reducer_state_across_pages() {
     for (index, event) in events.iter().enumerate() {
         state
             .acp_event_store
-            .record(&id, index as u64 + 1, event)
+            .record(
+                &id,
+                index as u64 + 1,
+                event,
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
             .unwrap();
     }
     let app = Router::new()
@@ -322,7 +347,12 @@ async fn retained_endpoint_returns_raw_conflict_for_stale_identity() {
     let state = test_support::build_test_app_state(vec![instance]);
     state
         .acp_event_store
-        .record(&id, 1, &Event::ThinkingStarted)
+        .record(
+            &id,
+            1,
+            &Event::ThinkingStarted,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
         .unwrap();
     let app = Router::new()
         .route("/api/sessions/{id}/acp/replay", get(acp_replay))
@@ -347,7 +377,12 @@ async fn retained_endpoint_returns_raw_conflict_for_stale_identity() {
         .unwrap();
     state
         .acp_event_store
-        .record(&id, 2, &Event::ThinkingEnded)
+        .record(
+            &id,
+            2,
+            &Event::ThinkingEnded,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
         .unwrap();
     let response = http
         .get(&url)
@@ -391,6 +426,7 @@ async fn retained_replay_rejects_content_changes_during_pagination() {
                     text: format!("retained-{seq}\n\n"),
                     message_id: None,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
     }
@@ -415,6 +451,7 @@ async fn retained_replay_rejects_content_changes_during_pagination() {
                                         text: "retained-4".into(),
                                         message_id: None,
                                     },
+                                    &crate::acp::event_sender::EventMetadata::history(),
                                 )
                                 .unwrap();
                         }
@@ -467,7 +504,12 @@ async fn retained_snapshot_tolerates_appends_and_stays_inside_the_first_high_wat
     for seq in 1..=3 {
         state
             .acp_event_store
-            .record(&id, seq, &chunk(format!("retained-{seq}\n\n")))
+            .record(
+                &id,
+                seq,
+                &chunk(format!("retained-{seq}\n\n")),
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
             .unwrap();
     }
     let appended = Arc::new(AtomicBool::new(false));
@@ -484,7 +526,12 @@ async fn retained_snapshot_tolerates_appends_and_stays_inside_the_first_high_wat
                         if q.since == 2 && !appended.swap(true, Ordering::SeqCst) {
                             state
                                 .acp_event_store
-                                .record(&id, 4, &chunk("retained-4".into()))
+                                .record(
+                                    &id,
+                                    4,
+                                    &chunk("retained-4".into()),
+                                    &crate::acp::event_sender::EventMetadata::history(),
+                                )
                                 .unwrap();
                         }
                         acp_replay(State(state), Path(id), Query(q)).await
@@ -524,7 +571,9 @@ async fn retained_replay_marks_pinned_sequence_gaps() {
     use crate::acp::{event_store::EventStore, state::Event};
     use axum::{routing::get, Router};
     let dir = tempfile::tempdir().unwrap();
-    let store = std::sync::Arc::new(EventStore::open(&dir.path().join("events.db"), 3).unwrap());
+    let store = std::sync::Arc::new(
+        EventStore::open(&dir.path().join("events.db"), 3, Default::default()).unwrap(),
+    );
     let inst = crate::session::Instance::new("pinned metadata", "/tmp");
     let id = inst.id.clone();
     store
@@ -534,6 +583,7 @@ async fn retained_replay_marks_pinned_sequence_gaps() {
             &Event::AvailableCommandsUpdated {
                 commands: Vec::new(),
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
     for seq in 2..=20 {
@@ -545,14 +595,16 @@ async fn retained_replay_marks_pinned_sequence_gaps() {
                     text: format!("message-{seq}"),
                     message_id: None,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
     }
     assert_eq!(
         store
             .replay_from(&id, 0)
+            .unwrap()
             .iter()
-            .map(|(seq, _)| *seq)
+            .map(|frame| frame.seq)
             .collect::<Vec<_>>(),
         [1, 18, 19, 20]
     );
@@ -694,23 +746,6 @@ async fn sandbox_image_status_pull_and_cancel_round_trip() {
         c.sandbox.default_image = Some(IMAGE.into());
     })
     .unwrap();
-    let serve = |state: std::sync::Arc<AppState>| async move {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = test_support::build_router_for_test(state.clone());
-        let shutdown = state.shutdown.clone();
-        let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown.cancelled_owned())
-            .await
-            .unwrap();
-        });
-        (HttpClient::new(endpoint(&base, None)).unwrap(), server)
-    };
-
     let state = test_support::build_test_app_state(Vec::new());
     let (client, server) = serve(state.clone()).await;
     let status = client.sandbox_image_status(false, "").await.unwrap();
@@ -810,4 +845,26 @@ async fn sandbox_image_status_pull_and_cancel_round_trip() {
     ));
     read_only.shutdown.cancel();
     server.await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn doctor_reads_what_the_daemon_launches_over_http() {
+    let _app = crate::session::test_support::isolate_app_dir();
+    let bin = tempfile::tempdir().unwrap();
+    let tool = bin.path().join("opencode");
+    crate::session::test_support::write_script(&tool, "");
+    let _env = crate::session::test_support::EnvGuard::set(&[("PATH", bin.path())]);
+    let state = test_support::build_test_app_state(Vec::new());
+    let (client, server) = serve(state).await;
+    let launches = client.acp_launches().await.unwrap();
+    server.abort();
+    assert_eq!(launches.core_pins, crate::acp::version_probe::core_pins());
+    let launches = launches.path_tools;
+    assert_eq!(launches["opencode"].path.as_deref(), tool.to_str());
+    assert_eq!(
+        launches["opencode"].search_path.as_deref(),
+        bin.path().to_str()
+    );
 }

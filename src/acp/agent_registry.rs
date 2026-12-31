@@ -7,6 +7,10 @@ use super::resolved_agent::{AcpAgentSource, Provenance, ResolvedAcpAgent};
 /// The bundled adapter retired in v086. Existing sessions and commands that
 /// name it get an explicit refusal instead of a silent fallback.
 pub const RETIRED_BUNDLED_AGENT: &str = "aoe-agent";
+
+/// A legacy agent name and the tool it stands for.
+pub(super) const LEGACY_AGENT: (&str, &str) = ("claude-code", "claude");
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -434,15 +438,15 @@ impl AgentRegistry {
     }
 
     /// The agent `name` addresses: by id, by alias, else the agent paired to the tool `name`
-    /// (`claude-code` is the legacy name of tool `claude`), so a takeover that removed the
-    /// built-in rows still answers to their persisted names.
+    /// (`LEGACY_AGENT` included), so a takeover that removed the built-in rows still
+    /// answers to their persisted names.
     pub fn resolved(&self, name: &str) -> Option<&ResolvedAcpAgent> {
         self.agents
             .get(name)
             .or_else(|| self.agents.values().find(|agent| agent.answers_to(name)))
             .or_else(|| {
-                self.paired_agent(if name == "claude-code" {
-                    "claude"
+                self.paired_agent(if name == LEGACY_AGENT.0 {
+                    LEGACY_AGENT.1
                 } else {
                     name
                 })
@@ -1030,8 +1034,18 @@ mod tests {
                 filesystem: "host".into(),
                 exported_default_store: None,
             };
+            let mut choice = row.conversation_state();
+            choice.establish_acp_identity(
+                "adapter",
+                Some(&observed),
+                false,
+                false,
+                Some(crate::agents::acp_transcript_cli_resumable(
+                    &registry, tool, tool,
+                )),
+            );
             assert_eq!(
-                row.record_observed_acp_store(&registry, "adapter", Some(&observed)),
+                choice.binding.is_some(),
                 want && tool == "claude",
                 "{plugin} {declared:?}"
             );

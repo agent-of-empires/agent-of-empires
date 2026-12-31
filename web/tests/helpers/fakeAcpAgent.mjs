@@ -453,6 +453,12 @@ async function handleRequest(msg) {
 
   switch (method) {
     case "initialize": {
+      if (script.holdInitialize === true) {
+        fakeDebug("initialize held");
+        while (!existsSync(`${process.env.FAKE_ACP_SCRIPT}.initialize-release`)) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      }
       // script.promptCapabilities overrides the all-false defaults.
       const result = script.promptCapabilities
         ? {
@@ -467,6 +473,9 @@ async function handleRequest(msg) {
             },
           }
         : { ...INITIALIZE_RESULT, agentInfo: resolveAgentInfo() };
+      if (script.mcpCapabilities) {
+        result.agentCapabilities = { ...result.agentCapabilities, mcpCapabilities: script.mcpCapabilities };
+      }
       if (STEERING_ENABLED) {
         result._meta = { steering: { supported: true } };
       }
@@ -519,6 +528,9 @@ async function handleRequest(msg) {
 
     case "session/new":
     case "session/load": {
+      if (method === "session/new" && script.exitBeforeNewReply === true) {
+        process.exit(0);
+      }
       if (method === "session/new" && ++newSessionRequests === 2) {
         if (process.env.FAKE_ACP_RESET_REPLY === "exit") {
           process.exit(0);
@@ -550,7 +562,27 @@ async function handleRequest(msg) {
         appendFileSync(stallMarker, `${process.pid}\n`);
         return;
       }
+      if (method === "session/new" && script.holdNew === true) {
+        fakeDebug("session/new held");
+        while (!existsSync(`${process.env.FAKE_ACP_SCRIPT}.new-release`)) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      }
       const sessionId = params?.sessionId ?? makeSessionId();
+      if (method === "session/load" && script.refuseFirstLoad === true) {
+        // Keep the marker across Native replacements in this isolated test home.
+        const marker = `${process.env.FAKE_ACP_SCRIPT}.load-refused`;
+        if (!existsSync(marker)) {
+          writeFileSync(marker, "");
+          fakeDebug(`session/load refused sessionId=${sessionId}`);
+          sendError(id, -32001, "adapter refused to open the saved conversation");
+          return;
+        }
+        fakeDebug(`session/load accepted sessionId=${sessionId}`);
+      }
+      if (method === "session/new") {
+        fakeDebug(`session/new sessionId=${sessionId} mcpServers=${JSON.stringify(params?.mcpServers ?? [])}`);
+      }
       // FAKE_ACP_COMMANDS: emit available_commands_update after session/new.
       const commandsJson = process.env.FAKE_ACP_COMMANDS;
       if (commandsJson) {
@@ -608,6 +640,13 @@ async function handleRequest(msg) {
       const replayBeforeResponse = process.env.FAKE_ACP_LOAD_REPLAY_BEFORE_RESPONSE === "1";
       if (method === "session/load" && loadReplay && replayBeforeResponse) {
         replayLoadHistory();
+      }
+      if (method === "session/load" && script.holdLoad === true) {
+        fakeDebug(`session/load held sessionId=${sessionId} pid=${process.pid}`);
+        while (!existsSync(`${process.env.FAKE_ACP_SCRIPT}.load-release`)) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        fakeDebug(`session/load released sessionId=${sessionId} pid=${process.pid}`);
       }
       sendResult(id, result);
       if (method === "session/load" && loadReplay && !replayBeforeResponse) {

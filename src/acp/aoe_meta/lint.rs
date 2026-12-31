@@ -210,6 +210,7 @@ pub fn lint(reader: impl BufRead, opts: LintOptions) -> Vec<Finding> {
                 &mut evicted,
                 Some(&root),
                 announcement,
+                None,
                 established,
             );
         }

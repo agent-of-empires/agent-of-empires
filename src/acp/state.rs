@@ -4,6 +4,8 @@ use crate::daemon::PromptAttachmentRef;
 use crate::session::Status;
 use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
 use thiserror::Error;
 
 use super::approvals::{Approval, ApprovalDecision, Nonce};
@@ -47,7 +49,7 @@ pub struct Todo {
 }
 
 /// Ends an `args_preview` that was cut at the ingest cap.
-pub(crate) const ARGS_CUT_MARKER: &str = "\u{2026}[truncated]";
+pub const ARGS_CUT_MARKER: &str = "\u{2026}[truncated]";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -531,12 +533,22 @@ impl StartupCause {
 }
 
 impl Event {
+    pub fn auth_required(message: impl Into<String>) -> Self {
+        Self::AgentStartupError {
+            message: format!("Authentication required: {}", message.into()),
+            cause: Some(StartupCause::AuthRequired),
+            scheduled_wake: false,
+            native_subject: None,
+        }
+    }
+
     /// An [`Event::AgentStartupError`] with no diagnosed cause.
     pub fn startup_error(message: impl Into<String>) -> Self {
         Self::AgentStartupError {
             message: message.into(),
             cause: None,
             scheduled_wake: false,
+            native_subject: None,
         }
     }
 
@@ -612,6 +624,775 @@ pub enum IntegrationLostReason {
     ProxyExited,
 }
 
+/// This daemon's local setup/initialize, assignment, and established-command phases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpConnectionPhase {
+    Initializing,
+    Establishing,
+    Established,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpConnectionSource {
+    Sdk,
+    Control,
+    Native,
+    RunnerRecord,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpConnectionCause {
+    IncomingEnded,
+    ReadFailed,
+    WriteFailed,
+    ProtocolEnded,
+    DispatchFailed,
+    ForwardPumpEnded,
+    StdoutEof,
+    ControlProtocolUnknown,
+    ControlProtocolIncompatible,
+    OwnershipUnconfirmed,
+}
+
+/// Why this daemon cannot use the connection; no process-death or recovery authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpConnectionUnavailability {
+    pub source: AcpConnectionSource,
+    pub cause: AcpConnectionCause,
+    pub phase: AcpConnectionPhase,
+}
+
+impl AcpConnectionSource {
+    /// Semantics of an already-qualified observation, not proof of process
+    /// death: refused management attachment does not end retained native work.
+    pub fn is_channel_loss(self) -> bool {
+        matches!(self, Self::Sdk | Self::Control | Self::Native)
+    }
+}
+
+/// Optional receipt metadata: missing and null both mean no affirmative receipt.
+fn deserialize_optional_receipt<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
+}
+
+/// Opaque incarnation equality, not permission to recover or create a conversation.
+/// A restored profile can carry a context from a different physical directory.
+/// That context cannot authorize effects in the restored profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeEventContext([u8; 32]);
+
+impl NativeEventContext {
+    pub fn capture(
+        row: &crate::session::Instance,
+        storage: &crate::session::Storage,
+    ) -> anyhow::Result<Self> {
+        Self::capture_identity(&row.id, row.created_at, row.lifecycle_generation, storage)
+    }
+
+    pub fn capture_identity(
+        id: &str,
+        created_at: Timestamp,
+        lifecycle_generation: u64,
+        storage: &crate::session::Storage,
+    ) -> anyhow::Result<Self> {
+        use sha2::{Digest, Sha256};
+        let (device, inode) = storage.bound_profile_identity()?;
+        let mut digest = Sha256::new();
+        digest.update(b"aoe-acp-native-context-v1\0");
+        for text in [storage.profile(), id] {
+            digest.update((text.len() as u64).to_le_bytes());
+            digest.update(text.as_bytes());
+        }
+        digest.update(device.to_le_bytes());
+        digest.update(inode.to_le_bytes());
+        digest.update(created_at.as_unix_secs().to_le_bytes());
+        digest.update(created_at.subsec_nanos().to_le_bytes());
+        digest.update(lifecycle_generation.to_le_bytes());
+        Ok(Self(digest.finalize().into()))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub enum AcpSessionChange {
+    Assigned(String),
+}
+
+impl AcpSessionChange {
+    pub fn from_event(event: &Event) -> Option<Self> {
+        match event {
+            Event::AcpSessionAssigned { acp_session_id, .. } => {
+                Some(Self::Assigned(acp_session_id.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Frozen host establishment identity, not permission or message authorship.
+/// Actual RPC correlation remains separate from transport-row provenance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeEventOrigin {
+    pub context: NativeEventContext,
+    pub generation: u64,
+    pub attempt_id: crate::acp::establishment::AttemptId,
+    pub producer: uuid::Uuid,
+    pub owner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
+}
+
+impl NativeEventOrigin {
+    pub fn owned_attempt(
+        attempt: &crate::acp::establishment::EstablishmentAttempt,
+        owner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
+    ) -> Option<Self> {
+        Some(Self {
+            context: attempt.context,
+            generation: attempt.generation,
+            attempt_id: attempt.id,
+            producer: attempt.producer?,
+            owner,
+        })
+    }
+
+    pub fn same_physical_row(
+        &self,
+        row: &crate::session::Instance,
+        storage: &crate::session::Storage,
+    ) -> anyhow::Result<bool> {
+        Ok(self.context
+            == NativeEventContext::capture_identity(
+                &row.id,
+                row.created_at,
+                self.generation,
+                storage,
+            )?)
+    }
+}
+
+/// Authenticated Native transport and physical row witness only.
+/// The witnessed attempt does not identify who authored a content message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativePhysicalSource {
+    pub witness: NativeEventOrigin,
+}
+
+impl NativePhysicalSource {
+    pub fn from_receipt(
+        receipt: &crate::acp::establishment::NativeEstablishmentReceipt,
+    ) -> Option<Self> {
+        receipt.owner.birth_fingerprint?;
+        Some(Self {
+            witness: NativeEventOrigin::owned_attempt(&receipt.attempt, Some(receipt.owner))?,
+        })
+    }
+}
+
+/// Exact metadata selection at a controller checkpoint. The general
+/// conversation equality intentionally omits ACP identity and route provenance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeBindingState {
+    pub choice: crate::session::ConversationState,
+    pub acp_session_id: Option<String>,
+    pub fork_pending: Option<String>,
+    pub import_pending: Option<bool>,
+    pub project_path: String,
+    pub agent_name: Option<String>,
+    pub agent_provider: Option<String>,
+    pub authority: Option<crate::acp::establishment::AuthorityKey>,
+    pub sandboxed: bool,
+}
+
+impl NativeBindingState {
+    pub fn capture(row: &crate::session::Instance) -> Self {
+        Self {
+            choice: row.conversation_state(),
+            acp_session_id: row.acp_session_id.clone(),
+            fork_pending: row.fork_pending.clone(),
+            import_pending: row.import_pending,
+            project_path: row.project_path.clone(),
+            agent_name: row.agent_name.clone(),
+            agent_provider: row.agent_provider.clone(),
+            authority: row.acp_establishment.as_ref().map(|state| state.key()),
+            sandboxed: row.is_sandboxed(),
+        }
+    }
+
+    pub fn matches(&self, row: &crate::session::Instance) -> bool {
+        self.selection_matches(row)
+            && self.authority == row.acp_establishment.as_ref().map(|state| state.key())
+    }
+
+    pub fn selection_matches(&self, row: &crate::session::Instance) -> bool {
+        self.choice.matches_checkpoint(row)
+            && self.acp_session_id == row.acp_session_id
+            && self.fork_pending == row.fork_pending
+            && self.import_pending == row.import_pending
+            && self.project_path == row.project_path
+            && self.agent_name == row.agent_name
+            && self.agent_provider == row.agent_provider
+            && self.sandboxed == row.is_sandboxed()
+    }
+
+    pub fn same_selection(&self, other: &Self) -> bool {
+        self.choice.same_checkpoint(&other.choice)
+            && self.acp_session_id == other.acp_session_id
+            && self.fork_pending == other.fork_pending
+            && self.import_pending == other.import_pending
+            && self.project_path == other.project_path
+            && self.agent_name == other.agent_name
+            && self.agent_provider == other.agent_provider
+            && self.sandboxed == other.sandboxed
+    }
+}
+
+impl PartialEq for NativeBindingState {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_selection(other) && self.authority == other.authority
+    }
+}
+
+impl Eq for NativeBindingState {}
+
+#[derive(Debug, Clone)]
+pub struct NativeObservationScope {
+    pub context: NativeEventContext,
+    pub choice: Option<std::sync::Arc<NativeBindingState>>,
+    pub fence: std::sync::Arc<crate::session::NativeInputFence>,
+}
+
+impl NativeObservationScope {
+    pub fn capture(
+        row: &crate::session::Instance,
+        storage: &crate::session::Storage,
+    ) -> anyhow::Result<Self> {
+        Self::capture_choice(
+            row,
+            storage,
+            std::sync::Arc::new(NativeBindingState::capture(row)),
+        )
+    }
+
+    pub fn retarget(
+        &self,
+        row: &crate::session::Instance,
+        storage: &crate::session::Storage,
+    ) -> anyhow::Result<Self> {
+        let choice = self
+            .choice
+            .as_ref()
+            .filter(|choice| choice.matches(row))
+            .cloned()
+            .unwrap_or_else(|| std::sync::Arc::new(NativeBindingState::capture(row)));
+        Self::capture_choice(row, storage, choice)
+    }
+
+    fn capture_choice(
+        row: &crate::session::Instance,
+        storage: &crate::session::Storage,
+        choice: std::sync::Arc<NativeBindingState>,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            context: NativeEventContext::capture(row, storage)?,
+            choice: Some(choice),
+            fence: crate::session::NativeInputFence::capture_route(
+                storage.profile(),
+                &row.id,
+                row.created_at,
+                row.lifecycle_generation,
+                false,
+                Some(storage.bound_profile_identity()?),
+            )?,
+        })
+    }
+}
+
+/// Kept only in the private journal and runtime fold, never public JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeEventSubject {
+    pub context: NativeEventContext,
+    pub owner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
+    pub kind: NativeSubjectEvent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NativeSubjectEvent {
+    ChannelReady,
+    BindingObserved,
+    RuntimeObservation,
+    StartupDiagnostic,
+    ChannelUnavailable(AcpConnectionUnavailability),
+    PromptDiagnostic,
+    TurnEnded,
+    AdmissionRefusal(crate::process::worker_registry::ControlAdmissionRefusal),
+}
+
+impl NativeEventSubject {
+    pub fn channel(
+        context: NativeEventContext,
+        owner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
+        event: &Event,
+    ) -> Self {
+        let kind = match event {
+            Event::AcpSessionAssigned {
+                connection_ready, ..
+            } => {
+                if *connection_ready {
+                    NativeSubjectEvent::ChannelReady
+                } else {
+                    NativeSubjectEvent::BindingObserved
+                }
+            }
+            Event::AcpConnectionUnavailable {
+                source,
+                cause,
+                phase,
+                ..
+            } => NativeSubjectEvent::ChannelUnavailable(AcpConnectionUnavailability {
+                source: *source,
+                cause: *cause,
+                phase: *phase,
+            }),
+            Event::PromptRuntimeError { .. } => NativeSubjectEvent::PromptDiagnostic,
+            Event::Stopped { .. } => NativeSubjectEvent::TurnEnded,
+            Event::AgentStartupError { .. } => NativeSubjectEvent::StartupDiagnostic,
+            _ => NativeSubjectEvent::RuntimeObservation,
+        };
+        Self {
+            context,
+            owner,
+            kind,
+        }
+    }
+
+    pub fn owner_is_current(&self, session_id: &str) -> bool {
+        if let NativeSubjectEvent::AdmissionRefusal(refusal) = self.kind {
+            return crate::process::worker_registry::refusal_still_applies(session_id, &refusal);
+        }
+        self.owner.is_some_and(|owner| {
+            crate::process::worker_registry::load_strict(session_id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| owner.owns_record(&record))
+                && crate::process::process_birth_identity(owner.pid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|birth| {
+                        Some(crate::process::process_birth_fingerprint(&birth))
+                            == owner.birth_fingerprint
+                    })
+        })
+    }
+
+    pub fn owner_not_replaced(&self, session_id: &str) -> bool {
+        let Some(owner) = self.owner.filter(|owner| owner.birth_fingerprint.is_some()) else {
+            return false;
+        };
+        match crate::process::worker_registry::load_strict(session_id) {
+            Ok(Some(record)) => owner.owns_record(&record),
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
+    pub fn unavailability_still_applies(&self, session_id: &str) -> bool {
+        match self.kind {
+            NativeSubjectEvent::AdmissionRefusal(refusal) => {
+                crate::process::worker_registry::refusal_still_applies(session_id, &refusal)
+            }
+            NativeSubjectEvent::ChannelUnavailable(_) => self.owner_not_replaced(session_id),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct CurrentNativeAvailability {
+    pub scope: NativeObservationScope,
+    pub owner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
+    pub unavailable: Option<AcpConnectionUnavailability>,
+    pub ready: bool,
+    pub client: std::sync::Arc<crate::acp::acp_client::AcpClient>,
+    pub lifecycle: std::sync::Arc<std::sync::Mutex<crate::acp::runner_lifecycle::LifecycleTable>>,
+    pub lease: crate::acp::runner_lifecycle::Lease,
+}
+
+impl CurrentNativeAvailability {
+    pub fn same_actor(&self, other: &Self) -> bool {
+        self.scope.context == other.scope.context
+            && self.scope.choice == other.scope.choice
+            && self.owner == other.owner
+            && self.lease == other.lease
+            && std::sync::Arc::ptr_eq(&self.client, &other.client)
+    }
+
+    /// Refresh lifecycle/client facts under the Native fence; owner proof is separate.
+    /// `selected` compares this frozen choice with the fenced row.
+    pub fn refresh(
+        &mut self,
+        session_id: &str,
+        selected: bool,
+    ) -> Result<bool, NativeObservationWait> {
+        let lifecycle = match self.lifecycle.try_lock() {
+            Ok(lifecycle) => lifecycle,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(NativeObservationWait {
+                    context: self.scope.context,
+                    lock: NativeObservationLock::Lifecycle(self.lifecycle.clone()),
+                });
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => return Ok(false),
+        };
+        if lifecycle.phase(session_id) != crate::acp::runner_lifecycle::WorkerPhase::Running
+            || lifecycle.current_lease(session_id).as_ref() != Some(&self.lease)
+            || self.owner != self.client.connected_runner()
+        {
+            return Ok(false);
+        }
+        self.ready = selected && self.client.connection_ready();
+        self.unavailable = self.client.connection_unavailable();
+        self.ready &= self.unavailable.is_none();
+        Ok(self.ready
+            || self.unavailable.is_some()
+            || self.client.initial_prompt_intent_available())
+    }
+
+    /// After refresh, qualify ownership under the Native fence without a registry guard.
+    pub fn qualify_owner(&self, session_id: &str) -> Result<bool, NativeObservationWait> {
+        let Some(owner) = self.owner.filter(|owner| owner.birth_fingerprint.is_some()) else {
+            return Ok(false);
+        };
+        let record = match crate::process::worker_registry::load_strict(session_id) {
+            Ok(record) => record,
+            Err(error) if error.is::<crate::process::worker_registry::RegistryBusy>() => {
+                return Err(NativeObservationWait {
+                    context: self.scope.context,
+                    lock: NativeObservationLock::Registry(session_id.to_owned()),
+                });
+            }
+            Err(_) => return Ok(false),
+        };
+        if self.unavailable.is_some() {
+            return Ok(record.is_none_or(|record| owner.owns_record(&record)));
+        }
+        Ok(record.is_some_and(|record| owner.owns_record(&record))
+            && crate::process::process_birth_identity(owner.pid)
+                .ok()
+                .flatten()
+                .is_some_and(|birth| {
+                    Some(crate::process::process_birth_fingerprint(&birth))
+                        == owner.birth_fingerprint
+                }))
+    }
+    pub fn initial_prompt_attempt(
+        &mut self,
+        row: &crate::session::Instance,
+        storage: &crate::session::Storage,
+    ) -> anyhow::Result<Option<Arc<crate::acp::establishment::EstablishmentAttempt>>> {
+        use crate::acp::establishment::{
+            AcpEstablishment, CreationStage, EstablishmentAttempt, EstablishmentOrigin,
+            EstablishmentRefusal,
+        };
+        if !row.is_structured()
+            || !row.launch_is_finalized()
+            || row.archived_at.is_some()
+            || row.trashed_at.is_some()
+            || row.terminal_handoff.is_some()
+            || row.status == crate::session::Status::Stopped
+            || row.is_idle_dormant()
+            || self.lease.cancellation().is_cancelled()
+        {
+            return Ok(None);
+        }
+        let Some(admission) = self.lease.admission() else {
+            return Ok(None);
+        };
+        let Some(expected) = admission.establishment else {
+            return Ok(None);
+        };
+        if !matches!(
+            expected.origin,
+            EstablishmentOrigin::Creation {
+                stage: CreationStage::Admitted
+            }
+        ) || expected.producer != Some(self.lease.producer_id())
+            || admission.generation != expected.generation
+        {
+            return Ok(None);
+        }
+        let Some(scope) = admission.native_scope else {
+            return Ok(None);
+        };
+        self.scope = scope;
+        let matches = match row.acp_establishment.as_ref() {
+            Some(AcpEstablishment::Pending { .. }) => {
+                self.scope.context == expected.context
+                    && self.scope.choice.as_deref() == Some(&expected.destination)
+                    && expected
+                        .matches_pending(row, storage)
+                        .map_err(|_| EstablishmentRefusal::Unconfirmed)?
+            }
+            Some(AcpEstablishment::Applied { attempt_id }) if *attempt_id == expected.id => {
+                expected.profile == row.source_profile
+                    && expected.profile == storage.profile()
+                    && expected.session_id == row.id
+                    && expected.created_at == row.created_at
+                    && expected.generation == row.lifecycle_generation
+                    && self
+                        .scope
+                        .choice
+                        .as_ref()
+                        .is_some_and(|choice| choice.matches(row))
+                    && NativeEventContext::capture(row, storage)
+                        .map_err(|_| EstablishmentRefusal::Unconfirmed)?
+                        == self.scope.context
+                    && self
+                        .client
+                        .establishment_projection()
+                        .is_some_and(|projection| {
+                            projection
+                                .applied()
+                                .is_some_and(|applied| applied.attempt_id == expected.id)
+                                && projection.receipt_snapshot().is_some_and(|receipt| {
+                                    EstablishmentAttempt::eq(&receipt.attempt, &expected)
+                                })
+                        })
+            }
+            _ => false,
+        };
+        if !matches
+            || !self.refresh(&row.id, matches)?
+            || self.unavailable.is_some()
+            || !self.qualify_owner(&row.id)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(expected))
+    }
+}
+
+#[derive(thiserror::Error)]
+#[error("native observation is contended")]
+pub struct NativeObservationWait {
+    pub context: NativeEventContext,
+    lock: NativeObservationLock,
+}
+
+impl std::fmt::Debug for NativeObservationWait {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NativeObservationWait")
+            .finish_non_exhaustive()
+    }
+}
+
+enum NativeObservationLock {
+    Native(std::sync::Arc<crate::session::NativeInputFence>),
+    Lifecycle(std::sync::Arc<std::sync::Mutex<crate::acp::runner_lifecycle::LifecycleTable>>),
+    Registry(String),
+}
+
+impl NativeObservationLock {
+    /// `Ok(false)` is contention; an error is terminal.
+    fn try_settle(&self) -> Result<bool, ()> {
+        match self {
+            Self::Native(fence) => fence
+                .try_lock_observation_matching(|_| true)
+                .map(|guard| guard.is_some())
+                .map_err(|_| ()),
+            Self::Lifecycle(lifecycle) => match lifecycle.try_lock() {
+                Ok(_) => Ok(true),
+                Err(std::sync::TryLockError::WouldBlock) => Ok(false),
+                Err(std::sync::TryLockError::Poisoned(_)) => Err(()),
+            },
+            Self::Registry(session_id) => {
+                crate::process::worker_registry::try_registry_lock(session_id)
+                    .map(|guard| guard.is_some())
+                    .map_err(|_| ())
+            }
+        }
+    }
+}
+
+impl NativeObservationWait {
+    pub fn native(scope: &NativeObservationScope) -> Self {
+        Self {
+            context: scope.context,
+            lock: NativeObservationLock::Native(scope.fence.clone()),
+        }
+    }
+
+    /// Only the contended lock survives into this wait, never a publication guard.
+    pub async fn settle(self) -> bool {
+        tokio::task::spawn_blocking(move || match self.lock {
+            NativeObservationLock::Native(fence) => fence.lock_observation().is_ok(),
+            NativeObservationLock::Lifecycle(lifecycle) => lifecycle.lock().is_ok(),
+            NativeObservationLock::Registry(session_id) => {
+                crate::process::worker_registry::acquire_registry_lock(&session_id).is_ok()
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    pub async fn settle_before(self, deadline: tokio::time::Instant) -> bool {
+        use std::time::Duration;
+        use tokio::time::{sleep_until, timeout_at, Instant};
+
+        let mut lock = self.lock;
+        while Instant::now() < deadline {
+            let settled = if matches!(&lock, NativeObservationLock::Lifecycle(_)) {
+                lock.try_settle()
+            } else {
+                // Keep filesystem reads off the executor, but never park a
+                // blocking task on a lock or use it for the retry delay.
+                let mut probe = tokio::task::spawn_blocking(move || {
+                    let settled = if Instant::now() < deadline {
+                        lock.try_settle()
+                    } else {
+                        Err(())
+                    };
+                    (lock, settled)
+                });
+                let Ok(Ok((next_lock, settled))) = timeout_at(deadline, &mut probe).await else {
+                    probe.abort();
+                    return false;
+                };
+                lock = next_lock;
+                settled
+            };
+            match settled {
+                Ok(true) => return Instant::now() < deadline,
+                Err(()) => return false,
+                Ok(false) => {
+                    sleep_until(deadline.min(Instant::now() + Duration::from_millis(2))).await;
+                }
+            }
+        }
+        false
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAvailabilityProjection {
+    pub ready: bool,
+    pub unavailable: Option<AcpConnectionUnavailability>,
+    pub control_failure: Option<(u64, NativeControlFailure)>,
+    pub prompt_wake_eligible: bool,
+    pub prepared_retry: bool,
+    pub retry_same: bool,
+    pub host_prompt_intent: Option<uuid::Uuid>,
+    context: Option<NativeEventContext>,
+    owner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeControlFailure {
+    Prompt,
+    Startup,
+}
+
+impl NativeAvailabilityProjection {
+    pub fn resolve(
+        historical: Option<(u64, NativeEventSubject)>,
+        context: Option<NativeEventContext>,
+        current: Option<&CurrentNativeAvailability>,
+        historical_owner_current: bool,
+        current_refusal: Option<crate::process::worker_registry::ControlAdmissionRefusal>,
+    ) -> Self {
+        let Some(context) = context else {
+            return Self::default();
+        };
+        if let Some(current) = current.filter(|current| current.scope.context == context) {
+            return Self {
+                ready: current.ready && current.unavailable.is_none(),
+                unavailable: current.unavailable,
+                control_failure: None,
+                prompt_wake_eligible: !current.ready
+                    && current.unavailable.is_none()
+                    && current.client.initial_prompt_intent_available(),
+                prepared_retry: false,
+                retry_same: false,
+                host_prompt_intent: current.client.initial_prompt_identity(),
+                context: Some(context),
+                owner: current.owner,
+            };
+        }
+        let unavailable = if let Some(refusal) = current_refusal {
+            Some(refusal.observation())
+        } else {
+            historical
+                .filter(|(_, subject)| subject.context == context && historical_owner_current)
+                .and_then(|(_, subject)| match subject.kind {
+                    NativeSubjectEvent::ChannelUnavailable(unavailable)
+                        if unavailable.source == AcpConnectionSource::Native =>
+                    {
+                        Some(unavailable)
+                    }
+                    NativeSubjectEvent::AdmissionRefusal(refusal) => Some(refusal.observation()),
+                    _ => None,
+                })
+        };
+        Self {
+            ready: false,
+            unavailable,
+            control_failure: None,
+            context: Some(context),
+            prompt_wake_eligible: false,
+            prepared_retry: false,
+            retry_same: false,
+            host_prompt_intent: None,
+            owner: current_refusal
+                .and_then(|refusal| refusal.owner)
+                .or_else(|| historical.and_then(|(_, subject)| subject.owner)),
+        }
+    }
+
+    pub fn with_prompt_wake_eligibility(mut self, eligible: bool) -> Self {
+        self.prompt_wake_eligible =
+            eligible && self.context.is_some() && !self.ready && self.unavailable.is_none();
+        self
+    }
+
+    pub fn context(&self) -> Option<NativeEventContext> {
+        self.context
+    }
+}
+
+impl Event {
+    /// Admission refusal describes management, not terminal native work.
+    pub fn is_channel_loss(&self) -> bool {
+        matches!(self, Self::AcpConnectionUnavailable { source, native_subject, .. }
+            if source.is_channel_loss()
+                && !native_subject.is_some_and(|subject| matches!(subject.kind, NativeSubjectEvent::AdmissionRefusal(_))))
+    }
+
+    pub fn native_subject(&self) -> Option<NativeEventSubject> {
+        match self {
+            Self::PromptRuntimeError { native_subject, .. }
+            | Self::AcpConnectionUnavailable { native_subject, .. }
+            | Self::AgentStartupError { native_subject, .. }
+            | Self::AcpSessionAssigned { native_subject, .. } => *native_subject,
+            _ => None,
+        }
+    }
+
+    pub fn set_native_subject(&mut self, subject: NativeEventSubject) {
+        match self {
+            Self::PromptRuntimeError { native_subject, .. }
+            | Self::AcpConnectionUnavailable { native_subject, .. }
+            | Self::AgentStartupError { native_subject, .. }
+            | Self::AcpSessionAssigned { native_subject, .. } => *native_subject = Some(subject),
+            _ => {}
+        }
+    }
+}
 /// Lifecycle status of an async background sub-agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -651,6 +1432,7 @@ pub struct BackgroundTaskLaunch {
     pub workflow_agents: WorkflowAgents,
     /// Set for a `Monitor`, which holds an idle worker but no turn.
     pub monitor: Option<MonitorTask>,
+    pub witness: Option<Arc<crate::acp::establishment::NativeResourceWitness>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -662,6 +1444,7 @@ pub struct MonitorTask {
 pub struct WorkflowAgents {
     pub launched: std::collections::HashSet<String>,
     pub completed: std::collections::HashSet<String>,
+    pub resources: HashMap<String, Arc<crate::acp::establishment::NativeResourceWitness>>,
 }
 
 /// A Claude `Workflow` run, from its launch result.
@@ -722,6 +1505,9 @@ pub struct LifecycleRunRecord {
     /// `None` on a finished run whose end reported no outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<BackgroundTaskStatus>,
+    /// The worker that reported the run. Persisted only in the checkpoint.
+    #[serde(skip)]
+    pub owner: Option<crate::acp::runner_lifecycle::RunnerIdentity>,
 }
 
 /// The latest `ScheduleWakeup`; a client hides it once `at` has passed.
@@ -760,6 +1546,8 @@ pub enum BackgroundTaskStatus {
 /// A Bash `run_in_background` task or a workflow run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundTaskRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_ref: Option<uuid::Uuid>,
     pub task_id: String,
     /// The Bash command, or the workflow's name.
     pub command: String,
@@ -818,6 +1606,8 @@ impl SubagentState {
 pub struct SubagentRecord {
     pub session_id: String,
     pub parent_session_id: String,
+    #[serde(skip)]
+    pub provenance: Option<Arc<crate::acp::event_sender::NativeChildProvenance>>,
     /// The card for the delegation message that launched it (its message id).
     /// Unset renders the child in a flat roster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -877,6 +1667,10 @@ pub struct BackgroundAgentTool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackgroundAgentRecord {
     pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_ref: Option<uuid::Uuid>,
+    #[serde(skip)]
+    pub resource_witness: Option<Arc<crate::acp::establishment::NativeResourceWitness>>,
     /// The parent `Task` tool call that launched this agent.
     pub tool_call_id: String,
     pub description: String,
@@ -942,17 +1736,28 @@ pub struct AcpState {
     pub mode: SessionMode,
 
     pub current_plan: Option<Plan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_plan_seq: Option<u64>,
     pub todos: Vec<Todo>,
     pub in_flight_tool: Option<ToolCall>,
     pub pending_approvals: Vec<Approval>,
     #[serde(default)]
     pub pending_elicitations: Vec<Elicitation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub original_decision_nonces: Vec<Nonce>,
     #[serde(default)]
     pub recent_diffs: Vec<DiffPreview>,
     pub thinking: Option<ThinkingSignal>,
     pub rate_limit: Option<RateLimitInfo>,
     #[serde(default)]
     pub usage: Option<SessionUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub historical_usage: Option<SessionUsage>,
+    #[serde(skip)]
+    pub operation_effects: crate::acp::operation_effect::OperationEffects,
+    /// Separately owned Native root activity; never a main input/callback grant.
+    #[serde(default)]
+    pub native_autonomous_active: bool,
     #[serde(default)]
     pub available_commands: Vec<AvailableCommand>,
     /// Modes the adapter advertised; adapter-scoped, so they survive `/clear`.
@@ -971,7 +1776,25 @@ pub struct AcpState {
     /// The diagnostic message stays in the event/transcript, independently of liveness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_error: Option<crate::session::OperationErrorEvidence>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Missing means no recorded unavailability, not affirmative native-channel health.
+    #[serde(default)]
+    pub connection_unavailable: Option<AcpConnectionUnavailability>,
+    /// Only a current, source-qualified channel observation makes this true.
+    #[serde(default, deserialize_with = "deserialize_optional_receipt")]
+    pub connection_ready: bool,
+    /// Live reduced-state envelope metadata for clients only. The server derives
+    /// its governor from NativeAvailabilityProjection, never this deserialized
+    /// field. Missing/null is unknown; history/cache serialization omits it.
+    #[serde(default, skip_serializing)]
+    pub prompt_wake_eligible: Option<bool>,
+    /// Exact host cancellation identity from the live envelope only; never Native authority.
+    #[serde(default, skip_serializing)]
+    pub host_prompt_intent: Option<uuid::Uuid>,
+    #[serde(skip)]
+    pub native_availability: Option<(u64, NativeEventSubject)>,
+    #[serde(skip)]
+    pub native_control_seq: u64,
+    #[serde(default)]
     pub integration_lost: Option<IntegrationLostReason>,
     /// A connection ended for want of a sign-in and no session was assigned since. Like
     /// `integration_lost`, it outlives stops and keeps prompts off the dead worker.
@@ -1014,6 +1837,11 @@ pub struct AcpState {
     /// Sidebar projection input. Off the wire; a checkpoint persists it.
     #[serde(skip)]
     pub sidebar_phase: SidebarPhase,
+    /// Derived lifecycle/resource observation; zero means the default phase is not evidence.
+    #[serde(skip)]
+    pub sidebar_observation_seq: u64,
+    #[serde(skip)]
+    pub sidebar_observation_origin: Option<NativeEventOrigin>,
     /// A mid-turn prompt is injected into the running turn rather than queued.
     #[serde(default)]
     pub steering: bool,
@@ -1039,11 +1867,11 @@ pub struct AcpState {
     pub updated_at: Timestamp,
 }
 
-/// Version of a persisted fold checkpoint. Bump it whenever `apply_event`
+/// Version of a persisted fold checkpoint. Bump it whenever `apply_scoped_event`
 /// semantics or `AcpState`'s fields change: a checkpoint from another version
 /// is discarded and the log replayed from the start. Bump it too when
 /// `AcpState::sidebar_status` changes, since boot trusts the stored status.
-pub const FOLD_VERSION: u32 = 8;
+pub const FOLD_VERSION: u32 = 9;
 
 /// A fold as persisted: `AcpState`'s wire form omits fields the fold needs.
 #[derive(Serialize)]
@@ -1051,6 +1879,14 @@ struct CheckpointRef<'a> {
     state: &'a AcpState,
     sidebar_phase: SidebarPhase,
     armed_monitor_worked: bool,
+    operation_effects: crate::acp::operation_effect::OperationEffects,
+    native_availability: Option<(u64, NativeEventSubject)>,
+    native_control_seq: u64,
+    sidebar_observation_origin: Option<NativeEventOrigin>,
+    sidebar_observation_seq: u64,
+    resources: Vec<Option<Arc<crate::acp::establishment::NativeResourceWitness>>>,
+    children: Vec<Option<Arc<crate::acp::event_sender::NativeChildProvenance>>>,
+    run_owners: Vec<Option<crate::acp::runner_lifecycle::RunnerIdentity>>,
 }
 
 #[derive(Deserialize)]
@@ -1058,6 +1894,14 @@ struct Checkpoint {
     state: AcpState,
     sidebar_phase: SidebarPhase,
     armed_monitor_worked: bool,
+    operation_effects: crate::acp::operation_effect::OperationEffects,
+    native_availability: Option<(u64, NativeEventSubject)>,
+    native_control_seq: u64,
+    sidebar_observation_origin: Option<NativeEventOrigin>,
+    sidebar_observation_seq: u64,
+    resources: Vec<Option<Arc<crate::acp::establishment::NativeResourceWitness>>>,
+    children: Vec<Option<Arc<crate::acp::event_sender::NativeChildProvenance>>>,
+    run_owners: Vec<Option<crate::acp::runner_lifecycle::RunnerIdentity>>,
 }
 
 impl AcpState {
@@ -1071,6 +1915,19 @@ impl AcpState {
             model: _,
             mode: _,
             current_plan: _,
+            operation_effects: _,
+            native_availability: _,
+            native_control_seq: _,
+            sidebar_observation_origin: _,
+            sidebar_observation_seq: _,
+            current_plan_seq: _,
+            original_decision_nonces: _,
+            historical_usage: _,
+            native_autonomous_active: _,
+            connection_unavailable: _,
+            connection_ready: _,
+            prompt_wake_eligible: _,
+            host_prompt_intent: _,
             todos: _,
             in_flight_tool: _,
             pending_approvals: _,
@@ -1111,6 +1968,22 @@ impl AcpState {
         } = self;
         serde_json::to_string(&CheckpointRef {
             state: self,
+            operation_effects: self.operation_effects,
+            native_availability: self.native_availability,
+            native_control_seq: self.native_control_seq,
+            sidebar_observation_origin: self.sidebar_observation_origin,
+            sidebar_observation_seq: self.sidebar_observation_seq,
+            resources: self
+                .background_agents
+                .iter()
+                .map(|a| a.resource_witness.clone())
+                .collect(),
+            children: self
+                .subagents
+                .iter()
+                .map(|s| s.provenance.clone())
+                .collect(),
+            run_owners: self.lifecycle_runs.iter().map(|r| r.owner).collect(),
             sidebar_phase: *sidebar_phase,
             armed_monitor_worked: armed_monitor.as_ref().is_some_and(|m| m.worked),
         })
@@ -1119,10 +1992,32 @@ impl AcpState {
     pub fn from_checkpoint(json: &str) -> serde_json::Result<Self> {
         let Checkpoint {
             mut state,
+            operation_effects,
+            native_availability,
+            native_control_seq,
+            sidebar_observation_origin,
+            sidebar_observation_seq,
+            resources,
+            children,
+            run_owners,
             sidebar_phase,
             armed_monitor_worked,
         } = serde_json::from_str(json)?;
+        for (run, owner) in state.lifecycle_runs.iter_mut().zip(run_owners) {
+            run.owner = owner;
+        }
         state.sidebar_phase = sidebar_phase;
+        state.operation_effects = operation_effects;
+        state.native_availability = native_availability;
+        state.native_control_seq = native_control_seq;
+        state.sidebar_observation_origin = sidebar_observation_origin;
+        state.sidebar_observation_seq = sidebar_observation_seq;
+        for (agent, witness) in state.background_agents.iter_mut().zip(resources) {
+            agent.resource_witness = witness;
+        }
+        for (child, provenance) in state.subagents.iter_mut().zip(children) {
+            child.provenance = provenance;
+        }
         if let Some(monitor) = state.armed_monitor.as_mut() {
             monitor.worked = armed_monitor_worked;
         }
@@ -1405,6 +2300,16 @@ pub enum Event {
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         evidence: Option<crate::session::OperationErrorEvidence>,
+        #[serde(default, skip_serializing)]
+        native_subject: Option<NativeEventSubject>,
+    },
+    /// The local owner can no longer use this ACP connection.
+    AcpConnectionUnavailable {
+        source: AcpConnectionSource,
+        cause: AcpConnectionCause,
+        phase: AcpConnectionPhase,
+        #[serde(default, skip_serializing)]
+        native_subject: Option<NativeEventSubject>,
     },
     AgentMessageChunk {
         text: String,
@@ -1431,6 +2336,8 @@ pub enum Event {
     /// The agent failed to spawn or never completed `initialize`.
     AgentStartupError {
         message: String,
+        #[serde(default, skip_serializing)]
+        native_subject: Option<NativeEventSubject>,
         /// Set when aoe knows why, so clients never match `message` text.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cause: Option<StartupCause>,
@@ -1519,8 +2426,17 @@ pub enum Event {
     /// the next spawn can `session/load`.
     AcpSessionAssigned {
         acp_session_id: String,
+        /// Qualified local admission, not registry identity or historical backfill.
+        #[serde(
+            default,
+            deserialize_with = "deserialize_optional_receipt",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        connection_ready: bool,
+        #[serde(default, skip_serializing)]
+        native_subject: Option<NativeEventSubject>,
     },
-    /// Native context continuity was lost or a fork could not be established.
+    /// A new native context boundary, without erasing transcript history.
     SessionContextReset {
         reason: String,
     },
@@ -1643,22 +2559,82 @@ impl AcpState {
         }
     }
 
+    /// Historical notices never grant current channel health or recovery authority.
+    pub fn apply_native_availability(&mut self, projection: NativeAvailabilityProjection) {
+        if projection.ready
+            && projection.unavailable.is_none()
+            && projection.owner.is_some()
+            && self.sidebar_phase == SidebarPhase::Error
+            && !self.sign_in_required
+            && self.operation_error.is_none()
+            && self.native_availability.is_some_and(|(_, subject)| {
+                Some(subject.context) == projection.context
+                    && subject.owner == projection.owner
+                    && matches!(
+                        subject.kind,
+                        NativeSubjectEvent::ChannelUnavailable(unavailable)
+                            if unavailable.source.is_channel_loss()
+                    )
+            })
+        {
+            // Only qualified current readiness can heal this same owner's loss.
+            self.heal_sidebar_phase();
+        }
+        self.connection_ready = projection.ready;
+        self.connection_unavailable = projection.unavailable;
+        if let Some((seq, failure)) = projection
+            .control_failure
+            .filter(|(seq, _)| *seq > self.native_control_seq)
+        {
+            self.native_control_seq = seq;
+            self.sidebar_observation_seq = seq;
+            self.sidebar_observation_origin = None;
+            self.end_turn("aborted");
+            if failure == NativeControlFailure::Startup {
+                self.sidebar_phase = SidebarPhase::Error;
+            }
+        }
+        if self
+            .connection_unavailable
+            .is_some_and(|unavailable| unavailable.source.is_channel_loss())
+        {
+            self.retire_unavailable_controls();
+        }
+    }
     /// Queue delivery ignores background work, but never overlaps a foreground turn.
     pub fn accepts_queue_drain(&self) -> bool {
-        !self.turn_active
-            && matches!(
+        (self.sidebar_phase == SidebarPhase::Idle
+            || (matches!(
                 self.sidebar_phase,
-                SidebarPhase::Idle | SidebarPhase::PromptFailed
-            )
+                SidebarPhase::Error | SidebarPhase::PromptFailed
+            ) && self.connection_ready))
+            && self.queue_control_idle()
+    }
+
+    /// An idle-dormant session can wake after a prompt failure without a live
+    /// channel. This does not authorize delivery or establish a conversation.
+    pub fn accepts_dormant_queue_wake(&self) -> bool {
+        matches!(
+            self.sidebar_phase,
+            SidebarPhase::Idle | SidebarPhase::PromptFailed
+        ) && self.queue_control_idle()
+    }
+
+    fn queue_control_idle(&self) -> bool {
+        !self.turn_active
+            && !self.sign_in_required
+            && !self.native_autonomous_active
+            && self.connection_unavailable.is_none()
             && !self.cancelling
             && !self.has_pending_request()
             && !self.compacting
     }
 
-    /// The sidebar status this state implies. A live background agent keeps
-    /// the row `Running` between main turns.
-    // A change to this fold's semantics needs a FOLD_VERSION bump.
+    /// Main-turn status plus background and child display state, without granting input authority.
     pub fn sidebar_status(&self) -> Status {
+        if self.connection_unavailable.is_some() {
+            return Status::Error;
+        }
         match self.sidebar_phase {
             SidebarPhase::Error
             | SidebarPhase::PromptFailed
@@ -1667,7 +2643,13 @@ impl AcpState {
             // Subagent and late parent events re-arm `Active` while a question is open.
             SidebarPhase::Active if self.has_pending_request() => Status::Waiting,
             SidebarPhase::Active => Status::Running,
-            SidebarPhase::Idle if self.has_active_background_agent() => Status::Running,
+            SidebarPhase::Idle
+                if self.has_qualified_background_work()
+                    || self.native_autonomous_active
+                    || self.subagents.iter().any(|child| child.state.is_active()) =>
+            {
+                Status::Running
+            }
             SidebarPhase::Idle => Status::Idle,
         }
     }
@@ -1683,35 +2665,289 @@ impl AcpState {
         !self.pending_approvals.is_empty() || !self.pending_elicitations.is_empty()
     }
 
-    // A change to this fold's semantics needs a FOLD_VERSION bump.
-    pub fn apply_event(&mut self, seq: u64, event: Event) -> Result<u64, StateError> {
+    fn has_qualified_background_work(&self) -> bool {
+        self.background_tasks
+            .iter()
+            .any(|task| task.resource_ref.is_some() && task.status == BackgroundTaskStatus::Running)
+            || self
+                .background_agents
+                .iter()
+                .any(|agent| agent.resource_ref.is_some() && agent.ended_at.is_none())
+    }
+
+    pub fn restore_autonomous(
+        &mut self,
+        identity: &crate::acp::event_sender::NativeAutonomousIdentity,
+        active: bool,
+    ) {
+        self.operation_effects.restore_autonomous(identity, active);
+        self.native_autonomous_active = active;
+    }
+
+    pub fn apply_scoped_event(
+        &mut self,
+        seq: u64,
+        event: &Event,
+        metadata: &crate::acp::event_sender::EventMetadata,
+    ) -> Result<u64, StateError> {
+        use crate::acp::operation_effect::ControlKind;
+        if let Event::SubagentUpdated { subagent, at } = event {
+            let mut record = subagent.clone();
+            record.provenance = metadata.child_provenance.clone();
+            self.apply_subagent(record, *at);
+            self.cap_finished_background_agents();
+            self.last_seq = seq;
+            self.updated_at = Timestamp::now();
+            return Ok(seq);
+        }
+        let previous = self.operation_effects.active();
+        let kind = ControlKind::from_event(event);
+        let effect = self.operation_effects.apply(kind, metadata);
+        self.native_autonomous_active = self.operation_effects.autonomous_open();
+        if metadata.native_autonomous.is_some() {
+            self.last_seq = seq;
+            self.updated_at = Timestamp::now();
+            return Ok(seq);
+        }
+        if effect.applies_state() {
+            if kind == ControlKind::TurnStart && metadata.observes_native_idle_boundary() {
+                // Publish busy state without admitting a prompt or clearing a park.
+                self.turn_active = true;
+                if !self.sidebar_phase.is_error() {
+                    self.sidebar_phase = SidebarPhase::Active;
+                }
+                self.sidebar_observation_seq = seq;
+                self.sidebar_observation_origin = metadata.native_origin;
+            }
+            if matches!(kind, ControlKind::Admission)
+                && self.operation_effects.active().is_some()
+                && self.operation_effects.active() != previous
+            {
+                self.open_turn();
+                self.native_control_seq = self.native_control_seq.max(seq);
+            }
+            return self.apply_current_event(
+                seq,
+                event,
+                kind,
+                metadata.native_origin,
+                metadata.clear_after_seq,
+            );
+        } else {
+            match event {
+                Event::PlanUpdated { .. }
+                | Event::PlanRemoved { .. }
+                | Event::TodoListUpdated { .. }
+                | Event::DiffEmitted { .. }
+                | Event::SessionNotice { .. }
+                | Event::WorkflowRunStarted { .. }
+                | Event::WorkflowRunProgress { .. }
+                | Event::WorkflowRunFinished { .. }
+                | Event::WakeupScheduled { .. }
+                | Event::MonitorArmed { .. } => {
+                    return self.apply_current_event(
+                        seq,
+                        event,
+                        kind,
+                        metadata.native_origin,
+                        metadata.clear_after_seq,
+                    );
+                }
+                Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. }
+                    if metadata.host_action =>
+                {
+                    self.armed_monitor = None;
+                }
+                Event::UsageUpdated { usage } => self.historical_usage = Some(usage.clone()),
+                // Pre-scope conversation boundaries still delimit display history.
+                // They cannot settle a turn, callback, park, or channel observation.
+                Event::SessionCleared
+                    if metadata.scope
+                        == crate::acp::event_sender::EventScope::LegacyUnqualified =>
+                {
+                    self.clear_automation_display();
+                    self.clear_conversation_display(None);
+                }
+                Event::AgentSwitched { from, to, reason }
+                    if metadata.scope
+                        == crate::acp::event_sender::EventScope::LegacyUnqualified =>
+                {
+                    self.clear_conversation_display(None);
+                    self.session_notices.clear();
+                    self.record_agent_switch(from.clone(), to.clone(), reason.clone());
+                }
+                Event::ApprovalResolved { nonce, .. } => self
+                    .pending_approvals
+                    .retain(|approval| approval.nonce != *nonce),
+                Event::ElicitationResolved { nonce, .. } => self
+                    .pending_elicitations
+                    .retain(|elicitation| elicitation.nonce != *nonce),
+                Event::BackgroundAgentLaunched { agent_id, .. } => {
+                    let existing = self
+                        .background_agents
+                        .iter()
+                        .find(|agent| agent.agent_id == *agent_id);
+                    if metadata.resource_ref.is_some()
+                        || existing.is_none_or(|agent| agent.resource_ref.is_none())
+                    {
+                        self.apply_current_event(
+                            seq,
+                            event,
+                            kind,
+                            metadata.native_origin,
+                            metadata.clear_after_seq,
+                        )?;
+                        if let Some(agent) = self
+                            .background_agents
+                            .iter_mut()
+                            .find(|agent| agent.agent_id == *agent_id)
+                        {
+                            agent.resource_ref = metadata.resource_ref;
+                            agent.resource_witness = metadata.resource_witness.clone();
+                            if let Some(child) = self
+                                .subagents
+                                .iter()
+                                .find(|child| agent.accepts_child(child))
+                            {
+                                agent.reconcile(child, agent.started_at);
+                            }
+                        }
+                        if metadata.resource_ref.is_some() {
+                            self.sidebar_observation_seq = seq;
+                            self.sidebar_observation_origin = metadata.native_origin;
+                        }
+                    }
+                }
+                Event::BackgroundAgentProgress { agent_id, .. }
+                | Event::BackgroundAgentCompleted { agent_id, .. } => {
+                    if self.background_agents.iter().any(|agent| {
+                        agent.agent_id == *agent_id && agent.resource_ref == metadata.resource_ref
+                    }) {
+                        self.apply_current_event(
+                            seq,
+                            event,
+                            kind,
+                            metadata.native_origin,
+                            metadata.clear_after_seq,
+                        )?;
+                        if metadata.resource_ref.is_some() {
+                            self.sidebar_observation_seq = seq;
+                            self.sidebar_observation_origin = metadata.native_origin;
+                        }
+                    }
+                }
+                Event::BackgroundTaskStarted { task_id, .. } => {
+                    let existing = self
+                        .background_tasks
+                        .iter()
+                        .find(|task| task.task_id == *task_id);
+                    if metadata.resource_ref.is_some()
+                        || existing.is_none_or(|task| task.resource_ref.is_none())
+                    {
+                        self.apply_current_event(
+                            seq,
+                            event,
+                            kind,
+                            metadata.native_origin,
+                            metadata.clear_after_seq,
+                        )?;
+                        if let Some(task) = self
+                            .background_tasks
+                            .iter_mut()
+                            .find(|task| task.task_id == *task_id)
+                        {
+                            task.resource_ref = metadata.resource_ref;
+                        }
+                        if metadata.resource_ref.is_some() {
+                            self.sidebar_observation_seq = seq;
+                            self.sidebar_observation_origin = metadata.native_origin;
+                        }
+                    }
+                }
+                Event::BackgroundTaskFinished { task_id, .. }
+                    if self.background_tasks.iter().any(|task| {
+                        task.task_id == *task_id && task.resource_ref == metadata.resource_ref
+                    }) =>
+                {
+                    self.apply_current_event(
+                        seq,
+                        event,
+                        kind,
+                        metadata.native_origin,
+                        metadata.clear_after_seq,
+                    )?;
+                    if metadata.resource_ref.is_some() {
+                        self.sidebar_observation_seq = seq;
+                        self.sidebar_observation_origin = metadata.native_origin;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.last_seq = seq;
+        self.updated_at = Timestamp::now();
+        Ok(seq)
+    }
+
+    fn apply_current_event(
+        &mut self,
+        seq: u64,
+        event: &Event,
+        kind: crate::acp::operation_effect::ControlKind<'_>,
+        origin: Option<NativeEventOrigin>,
+        clear_after_seq: Option<u64>,
+    ) -> Result<u64, StateError> {
+        let previous_sidebar_phase = self.sidebar_phase;
+        let closes_native = match &event {
+            Event::AcpConnectionUnavailable { .. } => event.is_channel_loss(),
+            Event::AgentStartupError {
+                native_subject: Some(subject),
+                ..
+            } => matches!(subject.kind, NativeSubjectEvent::ChannelUnavailable(_)),
+            _ => false,
+        };
+        if matches!(
+            &event,
+            Event::UserPromptSent { .. }
+                | Event::UserDiffCommentsPrompt { .. }
+                | Event::Stopped { .. }
+                | Event::PromptRuntimeError { .. }
+                | Event::SessionContextReset { .. }
+                | Event::SessionCleared
+                | Event::AgentSwitched { .. }
+        ) {
+            self.native_control_seq = seq;
+        }
         match event {
-            Event::PlanUpdated { plan } => self.current_plan = Some(plan),
+            Event::PlanUpdated { plan } => {
+                self.current_plan = Some(plan.clone());
+                self.current_plan_seq = Some(seq);
+            }
             Event::PlanRemoved { plan_id } => {
                 if self
                     .current_plan
                     .as_ref()
-                    .is_some_and(|plan| plan.plan_id == plan_id)
+                    .is_some_and(|plan| &plan.plan_id == plan_id)
                 {
                     self.current_plan = None;
                 }
             }
-            Event::TodoListUpdated { todos } => self.todos = todos,
+            Event::TodoListUpdated { todos } => self.todos = todos.clone(),
             Event::ToolCallStarted { tool_call } => {
                 if !self.sidebar_phase.is_error() {
                     self.sidebar_phase = SidebarPhase::Active;
                 }
-                self.start_tool_call(tool_call)
+                self.start_tool_call(tool_call.clone())
             }
             Event::ToolCallCompleted { tool_call_id, .. } => {
                 if self
                     .in_flight_tool
                     .as_ref()
-                    .is_some_and(|t| t.id == tool_call_id)
+                    .is_some_and(|t| t.id == *tool_call_id)
                 {
                     self.in_flight_tool = None;
                 }
-                if self.compaction_tool_id.as_ref() == Some(&tool_call_id) {
+                if self.compaction_tool_id.as_ref() == Some(tool_call_id) {
                     self.compaction_tool_id = None;
                     self.compacting = false;
                 }
@@ -1729,27 +2965,27 @@ impl AcpState {
                 if let Some(tool) = self
                     .in_flight_tool
                     .as_mut()
-                    .filter(|t| t.id == tool_call_id)
+                    .filter(|t| t.id == *tool_call_id)
                 {
                     if let Some(title) = title {
-                        tool.name = title;
+                        tool.name = title.clone();
                     }
                     if let Some(args_preview) = args_preview {
                         // An uncut preview means the prompt is no longer oversized; a cut
                         // one with no prompt is a deduplicated repeat of the stored prompt.
                         if prompt.is_some() || !args_preview.ends_with(ARGS_CUT_MARKER) {
-                            tool.prompt = prompt;
+                            tool.prompt.clone_from(prompt);
                         }
-                        tool.args_preview = args_preview;
+                        tool.args_preview = args_preview.clone();
                     }
                     if let Some(started_at) = started_at {
-                        tool.started_at = started_at;
+                        tool.started_at = *started_at;
                     }
                     if let Some(diffs) = diffs {
-                        tool.diffs = diffs;
+                        tool.diffs = diffs.clone();
                     }
                     if tool.parent_tool_call_id.is_none() {
-                        tool.parent_tool_call_id = parent_tool_call_id;
+                        tool.parent_tool_call_id.clone_from(parent_tool_call_id);
                     }
                     tool.tool_presentation = ToolPresentation::merged(
                         tool_presentation.as_ref(),
@@ -1761,16 +2997,16 @@ impl AcpState {
                 if !self.sidebar_phase.is_error() {
                     self.sidebar_phase = SidebarPhase::Waiting;
                 }
-                self.pending_approvals.push(approval)
+                self.pending_approvals.push(approval.clone())
             }
             Event::ApprovalResolved { nonce, .. } => {
                 let pos = self
                     .pending_approvals
                     .iter()
-                    .position(|a| a.nonce == nonce)
+                    .position(|a| a.nonce == *nonce)
                     .ok_or_else(|| StateError::UnknownApprovalNonce(nonce.clone()))?;
                 if self.pending_approvals.remove(pos).resolved.is_some() {
-                    return Err(StateError::ApprovalAlreadyResolved(nonce));
+                    return Err(StateError::ApprovalAlreadyResolved(nonce.clone()));
                 }
                 if !self.sidebar_phase.is_error() {
                     self.sidebar_phase = SidebarPhase::Active;
@@ -1787,16 +3023,16 @@ impl AcpState {
                 if !self.sidebar_phase.is_error() {
                     self.sidebar_phase = SidebarPhase::Waiting;
                 }
-                self.pending_elicitations.push(elicitation)
+                self.pending_elicitations.push(elicitation.clone())
             }
             Event::ElicitationResolved { nonce, .. } => {
-                self.pending_elicitations.retain(|e| e.nonce != nonce);
+                self.pending_elicitations.retain(|e| e.nonce != *nonce);
                 if !self.sidebar_phase.is_error() {
                     self.sidebar_phase = SidebarPhase::Active;
                 }
             }
             Event::DiffEmitted { diff } => {
-                self.recent_diffs.push(diff);
+                self.recent_diffs.push(diff.clone());
                 let excess = self
                     .recent_diffs
                     .len()
@@ -1813,7 +3049,7 @@ impl AcpState {
                 }
             }
             Event::ThinkingEnded => self.thinking = None,
-            Event::RateLimit { info } => self.rate_limit = Some(info),
+            Event::RateLimit { info } => self.rate_limit = Some(info.clone()),
             Event::SessionNotice {
                 severity,
                 title,
@@ -1822,9 +3058,9 @@ impl AcpState {
             } => {
                 let notice = SessionNotice {
                     id: notice_id(key.as_deref(), seq),
-                    severity,
-                    title,
-                    description,
+                    severity: severity.clone(),
+                    title: title.clone(),
+                    description: description.clone(),
                 };
                 match self.session_notices.iter_mut().find(|n| n.id == notice.id) {
                     Some(existing) => *existing = notice,
@@ -1840,20 +3076,22 @@ impl AcpState {
                     };
                 }
             }
-            Event::UsageUpdated { usage } => self.usage = Some(usage),
-            Event::ModeChanged { mode } => self.mode = mode,
+            Event::UsageUpdated { usage } => self.usage = Some(usage.clone()),
+            Event::ModeChanged { mode } => self.mode = *mode,
             Event::ModesAvailable {
                 current_mode_id,
                 modes,
             } => {
-                self.available_modes = modes;
-                self.current_mode_id = Some(current_mode_id);
+                self.available_modes = modes.clone();
+                self.current_mode_id = Some(current_mode_id.clone());
             }
             Event::CurrentModeChanged { current_mode_id } => {
-                self.current_mode_id = Some(current_mode_id)
+                self.current_mode_id = Some(current_mode_id.clone())
             }
-            Event::AuthStatusUpdated { status } => self.auth_status = status,
-            Event::AvailableCommandsUpdated { commands } => self.available_commands = commands,
+            Event::AuthStatusUpdated { status } => self.auth_status = status.clone(),
+            Event::AvailableCommandsUpdated { commands } => {
+                self.available_commands = commands.clone()
+            }
             Event::ConfigOptionsUpdated { options } => {
                 // The failed value is now current, so the notice is moot.
                 let confirmed = self.config_option_switch_failed.as_ref().is_some_and(|f| {
@@ -1865,7 +3103,7 @@ impl AcpState {
                 if confirmed {
                     self.config_option_switch_failed = None;
                 }
-                self.config_options = options;
+                self.config_options = options.clone();
             }
             Event::ConfigOptionSwitchFailed {
                 config_id,
@@ -1873,74 +3111,130 @@ impl AcpState {
                 reason,
             } => {
                 self.config_option_switch_failed = Some(ConfigOptionSwitchFailure {
-                    config_id,
-                    value,
-                    reason,
+                    config_id: config_id.clone(),
+                    value: value.clone(),
+                    reason: reason.clone(),
                 });
             }
             Event::PromptRuntimeError { evidence, .. } => {
-                self.operation_error = evidence;
-                self.turn_active = false;
-                self.cancelling = false;
-                self.sidebar_phase = SidebarPhase::Error;
+                self.operation_error = *evidence;
+                self.end_turn("prompt_failed");
+            }
+            Event::AcpConnectionUnavailable {
+                source,
+                cause,
+                phase,
+                native_subject,
+            } => {
+                let unavailable = AcpConnectionUnavailability {
+                    source: *source,
+                    cause: *cause,
+                    phase: *phase,
+                };
+                self.native_availability = native_subject.map(|subject| (seq, subject));
+                self.connection_unavailable = Some(unavailable);
+                self.connection_ready = false;
+            }
+            Event::AgentStartupError {
+                cause,
+                native_subject: Some(subject),
+                ..
+            } => {
+                match subject.kind {
+                    NativeSubjectEvent::ChannelUnavailable(unavailable) => {
+                        self.connection_unavailable = Some(unavailable);
+                        self.native_availability = Some((seq, *subject));
+                        self.sign_in_required |=
+                            cause.as_ref() == Some(&StartupCause::AuthRequired);
+                    }
+                    NativeSubjectEvent::AdmissionRefusal(refusal) => {
+                        let unavailable = refusal.observation();
+                        self.connection_unavailable = Some(unavailable);
+                        self.native_availability = Some((seq, *subject));
+                    }
+                    NativeSubjectEvent::ChannelReady => {
+                        self.native_availability = Some((seq, *subject));
+                    }
+                    NativeSubjectEvent::PromptDiagnostic => {
+                        self.turn_active = false;
+                        self.cancelling = false;
+                        self.sidebar_phase = SidebarPhase::PromptFailed;
+                    }
+                    NativeSubjectEvent::TurnEnded => {
+                        self.end_turn("aborted");
+                        self.native_control_seq = seq;
+                    }
+                    NativeSubjectEvent::StartupDiagnostic => {
+                        self.turn_active = false;
+                        self.cancelling = false;
+                        self.sidebar_phase = SidebarPhase::Error;
+                    }
+                    NativeSubjectEvent::BindingObserved
+                    | NativeSubjectEvent::RuntimeObservation => {}
+                }
+                self.connection_ready = false;
             }
             Event::AgentStartupError { cause, .. } => {
                 self.turn_active = false;
                 self.clear_turn_token();
                 self.cancelling = false;
                 self.mark_connection_error();
-                self.sign_in_required |= cause == Some(StartupCause::AuthRequired);
+                self.sign_in_required |= cause.as_ref() == Some(&StartupCause::AuthRequired);
             }
             Event::CancelRequested { .. } => self.cancelling = true,
-            Event::Stopped { reason, .. } => self.end_turn(&reason),
+            Event::Stopped { reason, .. } => self.end_turn(reason),
             Event::IncompatibleAgent { detail } => {
-                self.startup_error = Some(detail);
+                self.startup_error = Some(detail.clone());
                 self.mark_connection_error();
             }
             Event::IntegrationLost { reason } => {
-                self.integration_lost = Some(reason);
+                self.integration_lost = Some(reason.clone());
                 self.turn_active = false;
                 self.clear_turn_token();
                 self.cancelling = false;
                 self.mark_connection_error();
             }
             Event::UserPromptSent { .. } | Event::UserDiffCommentsPrompt { .. } => self.open_turn(),
-            Event::PromptCapabilities { steering, .. } => self.steering = steering,
-            Event::AcpSessionAssigned { .. } => {
-                self.startup_error = None;
-                self.integration_lost = None;
-                self.sign_in_required = false;
-                self.rate_limit = None;
-                // A degraded worker re-asserts the notice after assignment.
-                let degraded = notice_id(Some(PROXY_DEGRADED_NOTICE_KEY), 0);
-                // A failed install is stale once a start succeeds, even one another Session installed for.
-                let setup = notice_id(Some(ADAPTER_SETUP_NOTICE_KEY), 0);
-                self.session_notices
-                    .retain(|n| n.id != degraded && !(n.id == setup && n.severity == "error"));
-                if self.sidebar_phase == SidebarPhase::PromptFailedDisconnected {
-                    self.sidebar_phase = SidebarPhase::PromptFailed;
-                } else {
-                    self.heal_sidebar_phase();
+            Event::PromptCapabilities { steering, .. } => self.steering = *steering,
+            Event::AcpSessionAssigned {
+                connection_ready,
+                native_subject,
+                ..
+            } => {
+                if *connection_ready
+                    && native_subject
+                        .is_some_and(|subject| subject.kind == NativeSubjectEvent::ChannelReady)
+                {
+                    self.connection_unavailable = None;
+                    self.native_availability = native_subject.map(|subject| (seq, subject));
+                    self.startup_error = None;
+                    self.integration_lost = None;
+                    self.sign_in_required = false;
+                    self.rate_limit = None;
+                    // A degraded worker re-asserts the notice after assignment.
+                    let degraded = notice_id(Some(PROXY_DEGRADED_NOTICE_KEY), 0);
+                    let setup = notice_id(Some(ADAPTER_SETUP_NOTICE_KEY), 0);
+                    self.session_notices
+                        .retain(|n| n.id != degraded && !(n.id == setup && n.severity == "error"));
+                    if self.sidebar_phase == SidebarPhase::PromptFailedDisconnected {
+                        self.sidebar_phase = SidebarPhase::PromptFailed;
+                    } else {
+                        self.heal_sidebar_phase();
+                    }
                 }
             }
             Event::RateLimitAutoResumed { .. } => self.heal_sidebar_phase(),
             Event::SessionContextReset { .. } => {
-                self.lifecycle_runs.retain(|r| r.finished);
-                self.pending_wakeup = None;
-                self.armed_monitor = None;
+                self.clear_automation_display();
                 self.usage = None;
             }
             // Clears the conversation; adapter-scoped commands, modes and
             // selectors are never re-announced, so they stay.
             Event::SessionCleared => {
-                self.lifecycle_runs.retain(|r| r.finished);
-                self.pending_wakeup = None;
-                self.armed_monitor = None;
-                self.usage = None;
+                self.clear_automation_display();
                 self.operation_error = None;
                 self.clear_failed_prompt();
-                self.current_plan = None;
-                self.mode = SessionMode::Default;
+                self.clear_conversation_display(clear_after_seq);
                 self.pending_approvals = Vec::new();
                 self.pending_elicitations = Vec::new();
             }
@@ -1954,7 +3248,9 @@ impl AcpState {
                 self.compaction_tool_id = None;
             }
             Event::PromptRejected { .. } => self.turn_active = false,
-            Event::AgentSwitched { from, to, reason } => self.switch_agent(from, to, reason),
+            Event::AgentSwitched { from, to, reason } => {
+                self.switch_agent(from.clone(), to.clone(), reason.clone())
+            }
             Event::BackgroundAgentLaunched {
                 agent_id,
                 tool_call_id,
@@ -1965,15 +3261,17 @@ impl AcpState {
                 workflow,
                 started_at,
             } => {
-                let mut record = BackgroundAgentRecord {
-                    agent_id,
-                    tool_call_id,
-                    description,
-                    prompt,
-                    model,
-                    workflow,
+                let record = BackgroundAgentRecord {
+                    agent_id: agent_id.clone(),
+                    resource_ref: None,
+                    resource_witness: None,
+                    tool_call_id: tool_call_id.clone(),
+                    description: description.clone(),
+                    prompt: prompt.clone(),
+                    model: model.clone(),
+                    workflow: workflow.clone(),
                     status: BackgroundAgentStatus::Running,
-                    started_at,
+                    started_at: *started_at,
                     ended_at: None,
                     tool_count: 0,
                     tools: Vec::new(),
@@ -1982,12 +3280,6 @@ impl AcpState {
                     result: None,
                     warning: None,
                 };
-                // A child's snapshot may predate the launch event.
-                if let Some(child) = self.subagents.iter().find(|s| {
-                    s.parent_tool_call_id.as_deref() == Some(record.tool_call_id.as_str())
-                }) {
-                    record.reconcile(child, started_at);
-                }
                 self.launch_background_agent(record);
             }
             Event::BackgroundAgentProgress {
@@ -1999,19 +3291,17 @@ impl AcpState {
                 last_text,
                 ..
             } => {
-                // A terminal record never reopens. `ended_at` is part of the
-                // guard because the tailer's abort timeout closes a record
-                // with the non-terminal `Stalled` status.
+                // Stalled is non-terminal, but ended records must never reopen.
                 if let Some(a) = self
-                    .background_agent(&agent_id)
+                    .background_agent(agent_id)
                     .filter(|a| a.ended_at.is_none() && !a.status.is_terminal())
                 {
-                    a.status = status;
-                    a.tool_count = tool_count;
-                    replace_if_some(&mut a.last_tool, last_tool);
-                    replace_if_some(&mut a.last_text, last_text);
+                    a.status = *status;
+                    a.tool_count = *tool_count;
+                    replace_if_some(&mut a.last_tool, last_tool.clone());
+                    replace_if_some(&mut a.last_text, last_text.clone());
                     if !tools.is_empty() {
-                        a.tools = tools;
+                        a.tools = tools.clone();
                     }
                 }
             }
@@ -2023,21 +3313,18 @@ impl AcpState {
                 warning,
                 ended_at,
             } => {
-                if let Some(a) = self.background_agent(&agent_id) {
-                    a.status = status;
-                    a.ended_at = Some(ended_at);
-                    replace_if_some(&mut a.result, result);
-                    replace_if_some(&mut a.warning, warning);
+                if let Some(a) = self.background_agent(agent_id) {
+                    a.status = *status;
+                    a.ended_at = Some(*ended_at);
+                    replace_if_some(&mut a.result, result.clone());
+                    replace_if_some(&mut a.warning, warning.clone());
                     if !tools.is_empty() {
-                        a.tools = tools;
+                        a.tools = tools.clone();
                     }
                 }
                 self.cap_finished_background_agents();
             }
-            Event::SubagentUpdated { subagent, at } => {
-                self.apply_subagent(subagent, at);
-                self.cap_finished_background_agents();
-            }
+            Event::SubagentUpdated { subagent, at } => self.apply_subagent(subagent.clone(), *at),
             Event::BackgroundTaskStarted {
                 task_id,
                 tool_call_id,
@@ -2046,27 +3333,28 @@ impl AcpState {
                 started_at,
             } => {
                 // A reused task id replaces whatever run held it.
-                self.close_workflow_run(&task_id, None);
-                self.background_tasks.retain(|t| t.task_id != task_id);
+                self.close_workflow_run(task_id, None);
+                self.background_tasks.retain(|t| t.task_id != *task_id);
                 self.background_tasks.push(BackgroundTaskRecord {
+                    resource_ref: None,
                     task_id: task_id.clone(),
                     command: workflow
                         .as_ref()
-                        .map_or(description.unwrap_or_default(), |workflow| {
+                        .map_or(description.clone().unwrap_or_default(), |workflow| {
                             workflow.name.clone()
                         }),
                     status: BackgroundTaskStatus::Running,
                     exit_code: None,
-                    started_at,
+                    started_at: *started_at,
                     ended_at: None,
                     workflow: workflow.is_some(),
                 });
                 if let (Some(workflow), Some(tool_call_id)) = (workflow, tool_call_id) {
                     self.workflow_runs.push(WorkflowRunRecord {
-                        task_id,
-                        tool_call_id,
-                        name: workflow.name,
-                        summary: workflow.summary,
+                        task_id: task_id.clone(),
+                        tool_call_id: tool_call_id.clone(),
+                        name: workflow.name.clone(),
+                        summary: workflow.summary.clone(),
                         finished: false,
                         ended_at: None,
                     });
@@ -2078,17 +3366,17 @@ impl AcpState {
                 exit_code,
                 ended_at,
             } => {
-                self.close_workflow_run(&task_id, ended_at);
+                self.close_workflow_run(task_id, *ended_at);
                 if let Some(task) = self
                     .background_tasks
                     .iter_mut()
-                    .find(|t| t.task_id == task_id && t.status == BackgroundTaskStatus::Running)
+                    .find(|t| t.task_id == *task_id && t.status == BackgroundTaskStatus::Running)
                 {
                     task.status = status
                         .filter(|s| *s != BackgroundTaskStatus::Running)
                         .unwrap_or(BackgroundTaskStatus::Completed);
-                    task.exit_code = exit_code;
-                    task.ended_at = ended_at;
+                    task.exit_code = *exit_code;
+                    task.ended_at = *ended_at;
                 }
                 // Workflows are capped apart from shells so they cannot evict one.
                 for workflow in [false, true] {
@@ -2111,31 +3399,34 @@ impl AcpState {
                 }
             }
             Event::WorkflowRunStarted { run_id, started_at } => {
-                // A reused run id replaces its finished row.
+                let owner = origin.and_then(|origin| origin.owner);
+                // A reused run id replaces a finished row, or another worker's open one.
                 self.lifecycle_runs
-                    .retain(|r| !(r.finished && r.run_id == run_id));
-                if !self.lifecycle_runs.iter().any(|r| r.run_id == run_id) {
+                    .retain(|r| r.run_id != *run_id || (!r.finished && r.owner == owner));
+                if !self.lifecycle_runs.iter().any(|r| r.run_id == *run_id) {
                     self.lifecycle_runs.push(LifecycleRunRecord {
-                        run_id,
+                        run_id: run_id.clone(),
                         progress: None,
-                        started_at,
+                        started_at: *started_at,
                         finished: false,
                         inferred: false,
                         status: None,
+                        owner,
                     });
                 }
             }
             Event::WorkflowRunProgress { run_id, progress } => {
-                match self.lifecycle_runs.iter_mut().find(|r| r.run_id == run_id) {
+                match self.lifecycle_runs.iter_mut().find(|r| r.run_id == *run_id) {
                     Some(run) if run.finished => {}
-                    Some(run) => run.progress = Some(progress),
+                    Some(run) => run.progress = Some(progress.clone()),
                     None => self.lifecycle_runs.push(LifecycleRunRecord {
-                        run_id,
-                        progress: Some(progress),
+                        run_id: run_id.clone(),
+                        progress: Some(progress.clone()),
                         started_at: None,
                         finished: false,
                         inferred: false,
                         status: None,
+                        owner: origin.and_then(|origin| origin.owner),
                     }),
                 }
             }
@@ -2144,15 +3435,21 @@ impl AcpState {
                 inferred,
                 status,
             } => {
+                let owner = origin.and_then(|origin| origin.owner);
+                // A finish closes only its own worker's run; a host finish names no worker.
+                let own = |r: &LifecycleRunRecord| {
+                    r.run_id == *run_id
+                        && (owner.is_none() || r.owner.is_none() || r.owner == owner)
+                };
                 if let Some(index) = self
                     .lifecycle_runs
                     .iter()
-                    .position(|r| r.run_id == run_id && !r.finished)
+                    .position(|r| own(r) && !r.finished)
                 {
                     let mut run = self.lifecycle_runs.remove(index);
                     run.finished = true;
-                    run.inferred = inferred;
-                    run.status = status;
+                    run.inferred = *inferred;
+                    run.status = *status;
                     self.lifecycle_runs.push(run);
                     let finished = self.lifecycle_runs.iter().filter(|r| r.finished).count();
                     let mut excess = finished.saturating_sub(MAX_FINISHED_BACKGROUND_TASKS);
@@ -2166,19 +3463,22 @@ impl AcpState {
                     if let Some(run) = self
                         .lifecycle_runs
                         .iter_mut()
-                        .find(|r| r.run_id == run_id && r.finished && r.inferred)
+                        .find(|r| own(r) && r.finished && r.inferred)
                     {
                         run.inferred = false;
-                        run.status = status;
+                        run.status = *status;
                     }
                 }
             }
             Event::WakeupScheduled { at, reason, .. } => {
-                self.pending_wakeup = Some(PendingWakeup { at, reason });
+                self.pending_wakeup = Some(PendingWakeup {
+                    at: *at,
+                    reason: reason.clone(),
+                });
             }
             Event::MonitorArmed { description, .. } => {
                 self.armed_monitor = Some(ArmedMonitor {
-                    description,
+                    description: description.clone(),
                     worked: false,
                 });
             }
@@ -2201,14 +3501,58 @@ impl AcpState {
             } => {
                 self.turn_seq = Some(seq);
                 self.turn_identity = Some(TurnIdentity {
-                    generation,
-                    ordinal,
+                    generation: *generation,
+                    ordinal: *ordinal,
                 });
             }
+        }
+        if closes_native {
+            self.retire_unavailable_controls();
+            self.sidebar_phase = SidebarPhase::Error;
+        }
+        use crate::acp::operation_effect::ControlKind;
+        let passive_heal = matches!(
+            event,
+            Event::AcpSessionAssigned { .. } | Event::RateLimitAutoResumed { .. }
+        );
+        if matches!(
+            kind,
+            ControlKind::Cleared | ControlKind::ContextReset | ControlKind::Switched
+        ) || (passive_heal && self.sidebar_phase != previous_sidebar_phase)
+        {
+            if self.sidebar_phase == SidebarPhase::Idle && !self.has_qualified_background_work() {
+                self.sidebar_observation_seq = 0;
+                self.sidebar_observation_origin = None;
+            }
+        } else if matches!(
+            kind,
+            ControlKind::Admission
+                | ControlKind::Diagnostic
+                | ControlKind::Stopped(_)
+                | ControlKind::AgentWork
+                | ControlKind::Unavailable { .. }
+        ) || (self.sidebar_phase != previous_sidebar_phase && !passive_heal)
+        {
+            self.sidebar_observation_seq = seq;
+            self.sidebar_observation_origin = origin;
         }
         self.last_seq = seq;
         self.updated_at = Timestamp::now();
         Ok(self.last_seq)
+    }
+
+    /// These are actionable callback metadata, not transcript/history or a
+    /// fabricated permission decision. Ordinary request failure never calls this.
+    fn retire_unavailable_controls(&mut self) {
+        self.turn_active = false;
+        self.cancelling = false;
+        self.compacting = false;
+        self.compaction_tool_id = None;
+        self.in_flight_tool = None;
+        self.thinking = None;
+        self.pending_approvals.clear();
+        self.pending_elicitations.clear();
+        self.original_decision_nonces.clear();
     }
 
     fn start_tool_call(&mut self, tool_call: ToolCall) {
@@ -2278,7 +3622,7 @@ impl AcpState {
 
     /// A fresh worker attached: a startup error no longer holds the row.
     fn heal_sidebar_phase(&mut self) {
-        if self.sidebar_phase == SidebarPhase::Error {
+        if self.sidebar_phase == SidebarPhase::Error && self.operation_error.is_none() {
             self.sidebar_phase = SidebarPhase::Idle;
         }
     }
@@ -2291,7 +3635,7 @@ impl AcpState {
         }
         self.clear_turn_token();
         // Only a new turn or a context change clears a failed prompt.
-        if matches!(reason, "prompt_failed" | "prompt_rejected") {
+        if matches!(reason, "prompt_failed" | "prompt_rejected" | "aborted") {
             self.sidebar_phase = if self.integration_lost.is_some()
                 || self.sign_in_required
                 || self.sidebar_phase == SidebarPhase::PromptFailedDisconnected
@@ -2320,29 +3664,50 @@ impl AcpState {
         }
     }
 
+    fn clear_automation_display(&mut self) {
+        // Finished runs are history, so they stay in Recent.
+        self.lifecycle_runs.retain(|r| r.finished);
+        self.pending_wakeup = None;
+        self.armed_monitor = None;
+    }
+
+    fn clear_conversation_display(&mut self, clear_after_seq: Option<u64>) {
+        self.usage = None;
+        self.historical_usage = None;
+        if clear_after_seq.is_none_or(|cut| self.current_plan_seq.is_none_or(|seq| seq <= cut)) {
+            self.current_plan = None;
+            self.current_plan_seq = None;
+        }
+        self.mode = SessionMode::Default;
+    }
+
     /// The new backend knows nothing of the prior agent's session or capabilities.
     fn switch_agent(&mut self, from: String, to: String, reason: String) {
-        self.agent = AgentName(to.clone());
+        self.clear_conversation_display(None);
         self.rate_limit = None;
         self.operation_error = None;
         self.clear_failed_prompt();
         // The prior agent's advisories say nothing about the new one.
         self.session_notices.clear();
+        self.integration_lost = None;
         self.in_flight_tool = None;
         self.thinking = None;
         self.pending_approvals = Vec::new();
         self.pending_elicitations = Vec::new();
-        self.usage = None;
         self.available_commands = Vec::new();
         self.available_modes = Vec::new();
         self.current_mode_id = None;
-        self.current_plan = None;
-        self.mode = SessionMode::Default;
+        self.original_decision_nonces.clear();
         self.config_options = Vec::new();
         self.config_option_switch_failed = None;
         self.subagents = Vec::new();
         self.pending_wakeup = None;
         self.armed_monitor = None;
+        self.record_agent_switch(from, to, reason);
+    }
+
+    fn record_agent_switch(&mut self, from: String, to: String, reason: String) {
+        self.agent = AgentName(to.clone());
         self.last_agent_switch = Some(AgentSwitchInfo {
             from,
             to,
@@ -2368,7 +3733,7 @@ impl AcpState {
             if let Some(agent) = self
                 .background_agents
                 .iter_mut()
-                .find(|a| a.tool_call_id == tool_call_id)
+                .find(|a| a.tool_call_id == tool_call_id && a.accepts_child(&subagent))
             {
                 agent.reconcile(&subagent, at);
             }
@@ -2414,9 +3779,10 @@ impl AcpState {
     }
 }
 
-/// Whether `apply_event` can change a field a client reads from the control snapshot.
+/// Whether applying a scoped event can change a field a client reads from the control snapshot.
 pub fn projects_control_state(event: &Event) -> bool {
     match event {
+        Event::AcpConnectionUnavailable { .. } => event.is_channel_loss(),
         Event::AgentMessageChunk { .. }
         | Event::SessionTitleSuggested { .. }
         | Event::ToolCallContent { .. }
@@ -2484,6 +3850,22 @@ pub fn projects_control_state(event: &Event) -> bool {
 }
 
 impl BackgroundAgentRecord {
+    fn accepts_child(&self, child: &SubagentRecord) -> bool {
+        let (Some(resource), Some(provenance)) = (
+            self.resource_witness.as_deref(),
+            child.provenance.as_deref(),
+        ) else {
+            return false;
+        };
+        self.resource_ref == Some(resource.allocation)
+            && resource.origin == provenance.origin
+            && &resource.native_session_id == provenance.root()
+            && &resource.native_session_id == provenance.parent()
+            && child.session_id == provenance.child().0.as_ref()
+            && child.parent_session_id == provenance.parent().0.as_ref()
+            && child.parent_tool_call_id.as_deref() == Some(self.tool_call_id.as_str())
+    }
+
     /// Folds a child's RFD snapshot in; `at` stamps a newly ended agent.
     fn reconcile(&mut self, child: &SubagentRecord, at: Timestamp) {
         let (status, ended) = match child.state {
@@ -2552,7 +3934,7 @@ pub mod test_support {
     }
 
     #[cfg(test)]
-    pub(crate) fn tool_started(id: &str) -> Event {
+    pub fn tool_started(id: &str) -> Event {
         Event::ToolCallStarted {
             tool_call: super::ToolCall {
                 prompt: None,
@@ -2570,7 +3952,7 @@ pub mod test_support {
     }
 
     #[cfg(test)]
-    pub(crate) fn form_elicitation(tool_call_id: &str) -> Event {
+    pub fn form_elicitation(tool_call_id: &str) -> Event {
         Event::ElicitationRequested {
             elicitation: crate::acp::elicitations::Elicitation {
                 nonce: crate::acp::approvals::Nonce("e-1".into()),
@@ -2590,7 +3972,7 @@ pub mod test_support {
     /// Every field of a fold, with `updated_at` (the wall clock of the last
     /// apply) cleared.
     #[cfg(test)]
-    pub(crate) fn comparable(state: &super::AcpState) -> String {
+    pub fn comparable(state: &super::AcpState) -> String {
         let mut state = state.clone();
         state.updated_at = crate::time::Timestamp::default();
         format!("{state:?}")
@@ -2613,9 +3995,83 @@ mod tests {
     fn applied(events: impl IntoIterator<Item = Event>) -> AcpState {
         let mut s = fresh_state();
         for event in events {
-            s.apply_event(s.last_seq.saturating_add(1), event).unwrap();
+            push(&mut s, event);
         }
         s
+    }
+
+    fn push(s: &mut AcpState, event: Event) {
+        s.apply_scoped_event(
+            s.last_seq.saturating_add(1),
+            &event,
+            &crate::acp::event_sender::EventMetadata::history(),
+        )
+        .unwrap();
+    }
+
+    fn current_session_metadata() -> crate::acp::event_sender::EventMetadata {
+        crate::acp::event_sender::EventMetadata {
+            scope: crate::acp::event_sender::EventScope::SessionCurrent,
+            ..crate::acp::event_sender::EventMetadata::history()
+        }
+    }
+
+    // Model qualified current session events; background resources remain historical.
+    fn applied_current_session(events: impl IntoIterator<Item = Event>) -> AcpState {
+        let mut state = fresh_state();
+        for event in events {
+            let metadata = match &event {
+                Event::BackgroundAgentLaunched { .. }
+                | Event::BackgroundAgentProgress { .. }
+                | Event::BackgroundAgentCompleted { .. }
+                | Event::BackgroundTaskStarted { .. }
+                | Event::BackgroundTaskFinished { .. } => {
+                    crate::acp::event_sender::EventMetadata::history()
+                }
+                _ => current_session_metadata(),
+            };
+            state
+                .apply_scoped_event(state.last_seq + 1, &event, &metadata)
+                .unwrap();
+        }
+        state
+    }
+
+    #[test]
+    fn historical_session_reports_do_not_grant_current_control_state() {
+        let state = applied([
+            Event::AuthStatusUpdated {
+                status: Some(auth(AuthStatusKind::Account, "historical account")),
+            },
+            config_options("claude-sonnet-4-6"),
+            caps(true),
+            prompt("historical request"),
+            Event::ThinkingStarted,
+            Event::ToolCallStarted {
+                tool_call: tool_call("historical-tool"),
+            },
+            rate_limit(),
+            observed_channel_ready("historical-channel"),
+        ]);
+        assert!(state.auth_status.is_none());
+        assert!(state.config_options.is_empty());
+        assert!(!state.steering && !state.turn_active);
+        assert!(state.thinking.is_none() && state.in_flight_tool.is_none());
+        assert!(state.rate_limit.is_none());
+        assert!(!state.connection_ready && state.native_availability.is_none());
+        assert_eq!(state.sidebar_status(), Status::Idle);
+    }
+
+    fn observed_channel_ready(acp_session_id: &str) -> Event {
+        Event::AcpSessionAssigned {
+            acp_session_id: acp_session_id.into(),
+            connection_ready: true,
+            native_subject: Some(NativeEventSubject {
+                context: NativeEventContext([0xa5; 32]),
+                owner: None,
+                kind: NativeSubjectEvent::ChannelReady,
+            }),
+        }
     }
 
     #[test]
@@ -2628,6 +4084,37 @@ mod tests {
             ErrorOperation::Prompt,
         );
         let mut state = applied([prompt("work"), super::test_support::chunk("partial output")]);
+        let correlation = crate::acp::establishment::NativeOperationCorrelation::new(None);
+        let mut qualification = crate::acp::event_sender::EventMetadata::history();
+        qualification.operation = Some(crate::acp::protocol::AcpOperationMetadata {
+            correlation,
+            outcome: None,
+        });
+        let mut admission = qualification.clone();
+        admission.scope = crate::acp::event_sender::EventScope::OperationCurrent;
+        state
+            .apply_scoped_event(state.last_seq + 1, &Event::ThinkingStarted, &admission)
+            .unwrap();
+        state.cancelling = true;
+        state.compacting = true;
+        state.compaction_tool_id = Some("partial-tool".into());
+        state.in_flight_tool = Some(tool_call("partial-tool"));
+        let mut unrelated = qualification.clone();
+        unrelated.operation.as_mut().unwrap().correlation =
+            crate::acp::establishment::NativeOperationCorrelation::new(None);
+        state
+            .apply_scoped_event(
+                state.last_seq + 1,
+                &Event::PromptRuntimeError {
+                    message: "older request failed".into(),
+                    evidence: None,
+                    native_subject: None,
+                },
+                &unrelated,
+            )
+            .unwrap();
+        assert!(state.turn_active && state.thinking.is_some() && state.compacting);
+        assert_eq!(state.operation_effects.active(), Some(correlation));
         state.usage = Some(SessionUsage {
             used: 12,
             size: 100,
@@ -2640,7 +4127,7 @@ mod tests {
                 name: "shell".into(),
                 kind: "execute".into(),
                 args_preview: "{}".into(),
-                started_at: crate::time::Timestamp::now(),
+                started_at: Timestamp::now(),
                 parent_tool_call_id: None,
                 memory_recall: None,
                 tool_presentation: None,
@@ -2658,7 +4145,7 @@ mod tests {
             kind: crate::acp::elicitations::ElicitationKind::Form {
                 questions: Vec::new(),
             },
-            requested_at: crate::time::Timestamp::now(),
+            requested_at: Timestamp::now(),
             resolved: None,
         });
         for metadata in [Some(evidence), None] {
@@ -2666,32 +4153,50 @@ mod tests {
             let event = Event::PromptRuntimeError {
                 message: "request failed".into(),
                 evidence: metadata,
+                native_subject: None,
             };
             let decoded: Event =
                 serde_json::from_str(&serde_json::to_string(&event).unwrap()).unwrap();
-            replay.apply_event(replay.last_seq + 1, decoded).unwrap();
             replay
-                .apply_event(replay.last_seq + 1, stopped("prompt_failed"))
+                .apply_scoped_event(replay.last_seq + 1, &decoded, &qualification)
                 .unwrap();
+            assert!(replay.thinking.is_none() && replay.in_flight_tool.is_none());
+            assert!(!replay.cancelling && !replay.compacting);
+            assert!(
+                replay.compaction_tool_id.is_none() && replay.operation_effects.active().is_none()
+            );
             replay
-                .apply_event(replay.last_seq + 1, Event::ThinkingStarted)
-                .unwrap();
-            replay
-                .apply_event(
+                .apply_scoped_event(
                     replay.last_seq + 1,
-                    super::test_support::chunk("late native output"),
+                    &stopped("prompt_failed"),
+                    &qualification,
                 )
                 .unwrap();
             replay
-                .apply_event(
+                .apply_scoped_event(
                     replay.last_seq + 1,
-                    Event::BackgroundTaskStarted {
+                    &Event::ThinkingStarted,
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
+                .unwrap();
+            replay
+                .apply_scoped_event(
+                    replay.last_seq + 1,
+                    &super::test_support::chunk("late native output"),
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
+                .unwrap();
+            replay
+                .apply_scoped_event(
+                    replay.last_seq + 1,
+                    &Event::BackgroundTaskStarted {
                         task_id: "owned-background-work".into(),
                         tool_call_id: Some("background-tool".into()),
                         description: Some("background activity remains observed".into()),
                         workflow: None,
                         started_at: None,
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 )
                 .unwrap();
             assert!(
@@ -2713,11 +4218,14 @@ mod tests {
                 assert_eq!(evidence.retryable, None);
             }
             replay
-                .apply_event(
+                .apply_scoped_event(
                     replay.last_seq + 1,
-                    Event::AcpSessionAssigned {
+                    &Event::AcpSessionAssigned {
                         acp_session_id: "same-native-history".into(),
+                        connection_ready: false,
+                        native_subject: None,
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 )
                 .unwrap();
             assert_eq!(
@@ -2727,10 +4235,103 @@ mod tests {
             );
             assert_eq!(replay.operation_error, metadata);
             replay
-                .apply_event(replay.last_seq + 1, prompt("next explicit request"))
+                .apply_scoped_event(
+                    replay.last_seq + 1,
+                    &prompt("next explicit request"),
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
                 .unwrap();
-            assert!(replay.turn_active && replay.operation_error.is_none());
+            assert!(
+                !replay.turn_active,
+                "host history is not another admitted operation"
+            );
+            let stale_failure_seq = replay.last_seq;
+            let mut history_only = replay.clone();
+            history_only.apply_native_availability(NativeAvailabilityProjection {
+                control_failure: Some((stale_failure_seq, NativeControlFailure::Prompt)),
+                ..NativeAvailabilityProjection::default()
+            });
+            assert!(
+                !history_only.turn_active && !history_only.connection_ready,
+                "host history cannot retire the failure or establish channel readiness"
+            );
+            let mut next = admission.clone();
+            let next_correlation = crate::acp::establishment::NativeOperationCorrelation::new(None);
+            next.operation.as_mut().unwrap().correlation = next_correlation;
+            replay
+                .apply_scoped_event(replay.last_seq + 1, &Event::ThinkingStarted, &next)
+                .unwrap();
+            replay.apply_native_availability(NativeAvailabilityProjection {
+                control_failure: Some((stale_failure_seq, NativeControlFailure::Prompt)),
+                ..NativeAvailabilityProjection::default()
+            });
+            assert!(
+                replay.turn_active && replay.thinking.is_some(),
+                "a newer admitted operation supersedes an older failed-append hint"
+            );
+            replay
+                .apply_scoped_event(replay.last_seq + 1, &decoded, &qualification)
+                .unwrap();
+            replay
+                .apply_scoped_event(
+                    replay.last_seq + 1,
+                    &stopped("prompt_failed"),
+                    &qualification,
+                )
+                .unwrap();
+            assert!(
+                replay.turn_active && replay.thinking.is_some() && replay.operation_error.is_none()
+            );
+            assert_eq!(replay.operation_effects.active(), Some(next_correlation));
         }
+        let mut refused = state.clone();
+        let management = AcpConnectionUnavailability {
+            source: AcpConnectionSource::RunnerRecord,
+            cause: AcpConnectionCause::ControlProtocolUnknown,
+            phase: AcpConnectionPhase::Establishing,
+        };
+        refused
+            .apply_scoped_event(
+                refused.last_seq + 1,
+                &Event::AcpConnectionUnavailable {
+                    source: management.source,
+                    cause: management.cause,
+                    phase: management.phase,
+                    native_subject: None,
+                },
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
+        refused.apply_native_availability(NativeAvailabilityProjection {
+            unavailable: Some(management),
+            ..NativeAvailabilityProjection::default()
+        });
+        assert!(
+            refused.turn_active,
+            "management refusal does not finish retained native work"
+        );
+        assert!(!refused.connection_ready);
+        assert_eq!(refused.sidebar_status(), Status::Error);
+        assert_eq!(refused.pending_approvals.len(), 1);
+        assert_eq!(refused.pending_elicitations.len(), 1);
+        let mut unavailable = crate::acp::event_sender::EventMetadata::history();
+        unavailable.scope = crate::acp::event_sender::EventScope::SessionCurrent;
+        unavailable.availability_denial = true;
+        refused
+            .apply_scoped_event(
+                refused.last_seq + 1,
+                &Event::AcpConnectionUnavailable {
+                    source: AcpConnectionSource::Native,
+                    cause: AcpConnectionCause::StdoutEof,
+                    phase: AcpConnectionPhase::Established,
+                    native_subject: None,
+                },
+                &unavailable,
+            )
+            .unwrap();
+        assert!(!refused.turn_active);
+        assert!(refused.pending_approvals.is_empty());
+        assert!(refused.pending_elicitations.is_empty());
         for json in [
             r#"{"PromptRuntimeError":{"message":"old failure"}}"#,
             r#"{"PromptRuntimeError":{"message":"old failure","evidence":null}}"#,
@@ -2756,14 +4357,14 @@ mod tests {
             ordinal,
         };
 
-        let s = applied([prompt("hi"), turn_started(1)]);
+        let s = applied_current_session([prompt("hi"), turn_started(1)]);
         assert_eq!((s.turn_seq, s.turn_identity), (Some(2), Some(identity(1))));
 
         // A steered prompt joins the running turn, so the token stays.
-        let s = applied([caps(true), turn_started(1), prompt("steered")]);
+        let s = applied_current_session([caps(true), turn_started(1), prompt("steered")]);
         assert_eq!((s.turn_seq, s.turn_identity), (Some(2), Some(identity(1))));
 
-        let s = applied([turn_started(1), prompt("hi"), turn_started(2)]);
+        let s = applied_current_session([turn_started(1), prompt("hi"), turn_started(2)]);
         assert_eq!((s.turn_seq, s.turn_identity), (Some(3), Some(identity(2))));
 
         for end in [
@@ -2773,13 +4374,16 @@ mod tests {
                 reason: IntegrationLostReason::HoldOverflow,
             },
         ] {
-            let s = applied([turn_started(1), end.clone()]);
+            let mut s = applied_current_session([turn_started(1)]);
+            assert_eq!(s.turn_seq, Some(1));
+            s.apply_scoped_event(2, &end, &current_session_metadata())
+                .unwrap();
             assert_eq!((s.turn_seq, s.turn_identity), (None, None), "{end:?}");
         }
     }
 
     #[test]
-    fn projects_control_state_matches_what_apply_event_changes() {
+    fn projects_control_state_matches_scoped_event_changes() {
         let snapshot = |s: &AcpState| {
             let mut v = serde_json::to_value(s).unwrap();
             let obj = v.as_object_mut().unwrap();
@@ -2873,11 +4477,226 @@ mod tests {
             assert_eq!(projects_control_state(&event), projects, "{event:?}");
             let mut s = fresh_state();
             let before = snapshot(&s);
-            s.apply_event(1, event.clone()).unwrap();
+            s.apply_scoped_event(1, &event, &current_session_metadata())
+                .unwrap();
             if !projects {
                 assert_eq!(snapshot(&s), before, "{event:?} changed the snapshot");
             }
         }
+    }
+
+    #[test]
+    fn optional_native_receipts_and_private_subjects_do_not_create_replay_authority() {
+        for json in [
+            r#"{"AcpSessionAssigned":{"acp_session_id":"legacy"}}"#,
+            r#"{"AcpSessionAssigned":{"acp_session_id":"legacy","connection_ready":null}}"#,
+        ] {
+            assert!(matches!(
+                serde_json::from_str::<Event>(json).unwrap(),
+                Event::AcpSessionAssigned {
+                    connection_ready: false,
+                    native_subject: None,
+                    ..
+                }
+            ));
+        }
+        for absent in [true, false] {
+            let mut json = serde_json::to_value(fresh_state()).unwrap();
+            if absent {
+                json.as_object_mut().unwrap().remove("connection_ready");
+            } else {
+                json["connection_ready"] = serde_json::Value::Null;
+            }
+            let decoded: AcpState = serde_json::from_value(json).unwrap();
+            assert!(!decoded.connection_ready);
+            assert!(decoded.native_availability.is_none());
+        }
+        let context = NativeEventContext([0xa5; 32]);
+        let subject = NativeEventSubject {
+            context,
+            owner: None,
+            kind: NativeSubjectEvent::ChannelReady,
+        };
+        let event = Event::AcpSessionAssigned {
+            acp_session_id: "retained-conversation".into(),
+            connection_ready: true,
+            native_subject: Some(subject),
+        };
+        let mut folded = fresh_state();
+        folded
+            .apply_scoped_event(
+                7,
+                &event.clone(),
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
+        let frame = crate::acp::protocol::AcpBroadcastFrame::from_qualified(
+            "s-1".into(),
+            7,
+            std::sync::Arc::new(event.clone()),
+            &crate::acp::event_sender::EventMetadata::history(),
+            Some(99),
+            Some(subject),
+            Some(Status::Idle),
+        );
+        let public = serde_json::to_string(&serde_json::json!({
+            "frames": [frame], "state": folded, "event": event,
+        }))
+        .unwrap();
+        for private in [
+            "native_subject",
+            "native_availability",
+            "native_control_seq",
+            "sidebar_observation_seq",
+            "sidebar_observation_origin",
+            "birth_fingerprint",
+            "worker_generation",
+        ] {
+            assert!(
+                !public.contains(private),
+                "{private} escaped into public JSON"
+            );
+        }
+        let replayed: Event =
+            serde_json::from_str(&serde_json::to_string(&event).unwrap()).unwrap();
+        assert!(replayed.native_subject().is_none());
+        let historical = NativeAvailabilityProjection::resolve(
+            Some((7, subject)),
+            Some(context),
+            None,
+            true,
+            None,
+        );
+        assert!(
+            !historical.ready,
+            "a recorded assignment is not a current usable channel"
+        );
+    }
+
+    #[test]
+    fn native_loss_and_explicit_wake_eligibility_need_current_qualified_context() {
+        let context = NativeEventContext([1; 32]);
+        let unavailable = AcpConnectionUnavailability {
+            source: AcpConnectionSource::Native,
+            cause: AcpConnectionCause::StdoutEof,
+            phase: AcpConnectionPhase::Established,
+        };
+        let subject = NativeEventSubject {
+            context,
+            owner: None,
+            kind: NativeSubjectEvent::ChannelUnavailable(unavailable),
+        };
+        let current_loss = NativeAvailabilityProjection::resolve(
+            Some((9, subject)),
+            Some(context),
+            None,
+            true,
+            None,
+        )
+        .with_prompt_wake_eligibility(true);
+        assert_eq!(current_loss.unavailable, Some(unavailable));
+        assert!(!current_loss.ready && !current_loss.prompt_wake_eligible);
+        for (qualified, owner_current) in [
+            (None, true),
+            (Some(NativeEventContext([2; 32])), true),
+            (Some(context), false),
+        ] {
+            let unknown = NativeAvailabilityProjection::resolve(
+                Some((9, subject)),
+                qualified,
+                None,
+                owner_current,
+                None,
+            );
+            assert!(!unknown.ready && unknown.unavailable.is_none());
+        }
+        let mut sdk_subject = subject;
+        if let NativeSubjectEvent::ChannelUnavailable(loss) = &mut sdk_subject.kind {
+            loss.source = AcpConnectionSource::Sdk;
+        }
+        let old_sdk = NativeAvailabilityProjection::resolve(
+            Some((9, sdk_subject)),
+            Some(context),
+            None,
+            true,
+            None,
+        );
+        assert!(
+            old_sdk.unavailable.is_none(),
+            "a previous SDK socket is not current native loss"
+        );
+        assert!(
+            !NativeAvailabilityProjection::default()
+                .with_prompt_wake_eligibility(true)
+                .prompt_wake_eligible
+        );
+        let known_dormant =
+            NativeAvailabilityProjection::resolve(None, Some(context), None, false, None)
+                .with_prompt_wake_eligibility(true);
+        assert!(known_dormant.prompt_wake_eligible && !known_dormant.ready);
+        assert!(
+            !NativeAvailabilityProjection::resolve(None, Some(context), None, false, None)
+                .prompt_wake_eligible,
+            "a coherent context alone does not admit a prompt intent"
+        );
+    }
+
+    #[test]
+    fn carried_native_receipts_recheck_loss_and_the_original_lifecycle_after_await() {
+        use crate::acp::runner_lifecycle::{LifecycleTable, ResumeKind};
+        use std::sync::{Arc, Mutex};
+        let _home = crate::session::test_support::isolate_app_dir();
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let mut row = crate::session::Instance::new("receipt", "/tmp");
+        row.id = "receipt".into();
+        storage
+            .update(|rows, _| {
+                rows.push(row.clone());
+                Ok(())
+            })
+            .unwrap();
+        let scope = NativeObservationScope::capture(&row, &storage).unwrap();
+        let (client, _events) =
+            crate::acp::acp_client::AcpClient::fake_for_test(AcpSessionId("receipt".into()));
+        client.test_observe_native_ready();
+        let client = Arc::new(client);
+        let mut table = LifecycleTable::new(1);
+        let lease = table.admit("receipt", ResumeKind::Spawn).unwrap();
+        table.install(&lease, None).unwrap();
+        let lifecycle = Arc::new(Mutex::new(table));
+        let mut carried = CurrentNativeAvailability {
+            scope,
+            owner: None,
+            ready: true,
+            unavailable: None,
+            client: Arc::clone(&client),
+            lifecycle: Arc::clone(&lifecycle),
+            lease: lease.clone(),
+        };
+        assert!(!carried.refresh("receipt", false).unwrap() && !carried.ready);
+        assert!(carried.refresh("receipt", true).unwrap() && carried.ready);
+        let held = lifecycle.lock().unwrap();
+        assert!(
+            carried.refresh("receipt", true).is_err(),
+            "identified lifecycle contention is distinguishable from stable Unknown"
+        );
+        drop(held);
+        client.test_observe_native_loss();
+        assert!(carried.refresh("receipt", true).unwrap());
+        assert!(!carried.ready);
+        assert_eq!(
+            carried.unavailable.unwrap().cause,
+            AcpConnectionCause::StdoutEof
+        );
+        let mut table = lifecycle.lock().unwrap();
+        assert!(table.release_running(&lease));
+        let replacement = table.admit("receipt", ResumeKind::Spawn).unwrap();
+        table.install(&replacement, None).unwrap();
+        drop(table);
+        assert!(
+            !carried.refresh("receipt", true).unwrap(),
+            "a replacement cannot reuse the captured client's receipt"
+        );
     }
 
     #[test]
@@ -2930,17 +4749,22 @@ mod tests {
                 Event::PromptRuntimeError {
                     message: "first failed".into(),
                     evidence: None,
+                    native_subject: None,
                 },
                 stopped("prompt_failed"),
             ]
             .into_iter()
             .chain(recovery)
-            .chain([Event::AcpSessionAssigned {
-                acp_session_id: "native-id".into(),
-            }]);
+            .chain([observed_channel_ready("native-id")]);
             for (index, event) in events.enumerate() {
-                state.apply_event(index as u64 + 1, event).unwrap();
+                state
+                    .apply_scoped_event(index as u64 + 1, &event, &current_session_metadata())
+                    .unwrap();
                 if index >= 2 {
+                    state.apply_native_availability(NativeAvailabilityProjection {
+                        ready: index == 2 || index == assignment_index,
+                        ..Default::default()
+                    });
                     assert!(state.prompt_failed());
                     assert_eq!(state.sidebar_status(), Status::Error);
                     assert!(!state.turn_active);
@@ -2953,16 +4777,42 @@ mod tests {
             let mut state = AcpState::from_checkpoint(&state.to_checkpoint().unwrap()).unwrap();
             assert_eq!(state.sidebar_phase, SidebarPhase::PromptFailed);
             state
-                .apply_event(state.last_seq + 1, prompt("explicit retry"))
+                .apply_scoped_event(
+                    state.last_seq + 1,
+                    &prompt("explicit retry"),
+                    &current_session_metadata(),
+                )
                 .unwrap();
             assert_eq!(state.sidebar_status(), Status::Running);
         }
+    }
+
+    #[test]
+    fn idle_stop_after_prompt_failure_allows_wake_but_not_delivery() {
+        let mut state = applied_current_session([
+            prompt("first"),
+            stopped("prompt_failed"),
+            stopped("idle_auto_stop"),
+        ]);
+        assert_eq!(state.sidebar_phase, SidebarPhase::PromptFailed);
+        assert!(state.accepts_dormant_queue_wake());
+        assert!(!state.accepts_queue_drain());
+
+        let loss = Event::IntegrationLost {
+            reason: IntegrationLostReason::ProxyExited,
+        };
+        state
+            .apply_scoped_event(state.last_seq + 1, &loss, &current_session_metadata())
+            .unwrap();
+        assert_eq!(state.sidebar_phase, SidebarPhase::PromptFailedDisconnected);
+        assert!(!state.accepts_dormant_queue_wake());
     }
 
     /// The sidebar projection over event sequences, including the ones the old
     /// per-event table got right only by reading outside activity flags.
     #[test]
     fn sidebar_status_projects_the_folded_events() {
+        use self::applied_current_session as applied;
         use super::test_support::chunk;
         use crate::acp::permissions::build_approval;
         let tool = || ToolCall {
@@ -3010,9 +4860,7 @@ mod tests {
             ended_at: Timestamp::now(),
         };
         let startup_error = || Event::startup_error("boom");
-        let assigned = || Event::AcpSessionAssigned {
-            acp_session_id: "a-1".into(),
-        };
+        let assigned = || observed_channel_ready("a-1");
         let cases: Vec<(&str, Vec<Event>, Status)> = vec![
             ("nothing yet", vec![], Status::Idle),
             ("open turn", vec![prompt("go")], Status::Running),
@@ -3129,11 +4977,6 @@ mod tests {
                 ],
                 Status::Idle,
             ),
-            (
-                "background agent outlives the turn",
-                vec![prompt("go"), launched(), stopped("end_turn")],
-                Status::Running,
-            ),
             // #4001: a detach closes the record like any terminal status.
             (
                 "detached agent then stopped",
@@ -3155,9 +4998,10 @@ mod tests {
                 Status::Running,
             ),
             (
-                "background task outlives the turn",
+                "historical backgrounds cannot reopen a completed main turn",
                 vec![
                     prompt("go"),
+                    launched(),
                     Event::BackgroundTaskStarted {
                         task_id: "task-1".into(),
                         tool_call_id: None,
@@ -3166,8 +5010,9 @@ mod tests {
                         started_at: None,
                     },
                     stopped("end_turn"),
+                    launched(),
                 ],
-                Status::Running,
+                Status::Idle,
             ),
             (
                 "startup error",
@@ -3183,6 +5028,30 @@ mod tests {
                 "worker reattached",
                 vec![startup_error(), assigned()],
                 Status::Idle,
+            ),
+            (
+                "binding-only observation does not heal a startup error",
+                vec![
+                    startup_error(),
+                    Event::AcpSessionAssigned {
+                        acp_session_id: "binding-only".into(),
+                        connection_ready: false,
+                        native_subject: None,
+                    },
+                ],
+                Status::Error,
+            ),
+            (
+                "bare ready flag does not heal a startup error",
+                vec![
+                    startup_error(),
+                    Event::AcpSessionAssigned {
+                        acp_session_id: "unqualified".into(),
+                        connection_ready: true,
+                        native_subject: None,
+                    },
+                ],
+                Status::Error,
             ),
             (
                 "assignment mid-turn",
@@ -3203,7 +5072,24 @@ mod tests {
             ),
         ];
         for (name, events, want) in cases {
-            assert_eq!(applied(events).sidebar_status(), want, "{name}");
+            let state = applied(events);
+            assert_eq!(state.sidebar_status(), want, "{name}");
+            if name == "historical backgrounds cannot reopen a completed main turn" {
+                assert!(!state.turn_active);
+                assert!(state.has_active_background_agent());
+                assert_eq!(state.background_agents.len(), 1);
+                assert_eq!(state.background_tasks.len(), 1);
+                assert!(state.operation_effects.active().is_none());
+            }
+        }
+    }
+
+    fn auth(kind: AuthStatusKind, label: &str) -> AuthStatus {
+        AuthStatus {
+            kind,
+            label: label.into(),
+            detail: None,
+            account: None,
         }
     }
 
@@ -3319,6 +5205,7 @@ mod tests {
                     message: "x".into(),
                     cause: Some(StartupCause::ContainerMissing),
                     scheduled_wake: false,
+                    native_subject: None,
                 },
                 serde_json::json!({ "AgentStartupError": {
                     "message": "x", "cause": { "kind": "container_missing" }
@@ -3333,6 +5220,7 @@ mod tests {
                         profile: Some("work".into()),
                     }),
                     scheduled_wake: false,
+                    native_subject: None,
                 },
                 serde_json::json!({ "AgentStartupError": {
                     "message": "x",
@@ -3348,6 +5236,7 @@ mod tests {
                         profile: None,
                     }),
                     scheduled_wake: false,
+                    native_subject: None,
                 },
                 serde_json::json!({ "AgentStartupError": {
                     "message": "x", "cause": { "kind": "sandbox_login_required" }
@@ -3358,6 +5247,7 @@ mod tests {
                     message: "x".into(),
                     cause: Some(StartupCause::SandboxLoginUnsupported),
                     scheduled_wake: false,
+                    native_subject: None,
                 },
                 serde_json::json!({ "AgentStartupError": {
                     "message": "x", "cause": { "kind": "sandbox_login_unsupported" }
@@ -3403,15 +5293,28 @@ mod tests {
 
     #[test]
     fn turn_flags_and_rate_limit_park_follow_their_edges() {
+        use self::applied_current_session as applied;
         let mut s = fresh_state();
         assert!(!s.turn_active);
-        s.apply_event(s.last_seq.saturating_add(1), prompt("hi"))
-            .unwrap();
-        s.apply_event(s.last_seq.saturating_add(1), Event::ThinkingStarted)
-            .unwrap();
+        s.apply_scoped_event(
+            s.last_seq.saturating_add(1),
+            &prompt("hi"),
+            &current_session_metadata(),
+        )
+        .unwrap();
+        s.apply_scoped_event(
+            s.last_seq.saturating_add(1),
+            &Event::ThinkingStarted,
+            &current_session_metadata(),
+        )
+        .unwrap();
         assert!(s.turn_active && s.thinking.is_some());
-        s.apply_event(s.last_seq.saturating_add(1), stopped("end_turn"))
-            .unwrap();
+        s.apply_scoped_event(
+            s.last_seq.saturating_add(1),
+            &stopped("end_turn"),
+            &current_session_metadata(),
+        )
+        .unwrap();
         assert!(!s.turn_active && s.thinking.is_none());
 
         for terminal in [
@@ -3419,6 +5322,7 @@ mod tests {
             Event::PromptRuntimeError {
                 message: "boom".into(),
                 evidence: None,
+                native_subject: None,
             },
             Event::PromptRejected {
                 reason: "agent_busy".into(),
@@ -3511,12 +5415,13 @@ mod tests {
         let mut s = fresh_state();
         let before = s.updated_at;
         let seq = s
-            .apply_event(
+            .apply_scoped_event(
                 s.last_seq.saturating_add(1),
-                Event::ModeSwitchFailed {
+                &Event::ModeSwitchFailed {
                     mode_id: "bypassPermissions".into(),
                     reason: "Mode bypassPermissions is not available.".into(),
                 },
+                &current_session_metadata(),
             )
             .unwrap();
         assert_eq!(seq, 1);
@@ -3526,12 +5431,13 @@ mod tests {
             "a failed switch changes nothing"
         );
         assert!(s.updated_at >= before);
-        let result = s.apply_event(
+        let result = s.apply_scoped_event(
             s.last_seq.saturating_add(1),
-            Event::ApprovalResolved {
+            &Event::ApprovalResolved {
                 nonce: Nonce::new(),
                 decision: ApprovalDecision::Allow,
             },
+            &current_session_metadata(),
         );
         assert!(matches!(result, Err(StateError::UnknownApprovalNonce(_))));
 
@@ -3548,9 +5454,33 @@ mod tests {
         assert!(applied([rate_limit(), stopped("rate_limited")])
             .rate_limit
             .is_some());
-        let assigned = Event::AcpSessionAssigned {
-            acp_session_id: "acp-2".into(),
-        };
+        assert!(
+            applied([
+                rate_limit(),
+                Event::AcpSessionAssigned {
+                    acp_session_id: "binding-only".into(),
+                    connection_ready: false,
+                    native_subject: None,
+                }
+            ])
+            .rate_limit
+            .is_some(),
+            "an identity hint is not a live-channel declaration"
+        );
+        assert!(
+            applied([
+                rate_limit(),
+                Event::AcpSessionAssigned {
+                    acp_session_id: "unqualified".into(),
+                    connection_ready: true,
+                    native_subject: None,
+                }
+            ])
+            .rate_limit
+            .is_some(),
+            "a bare ready flag does not end a native park"
+        );
+        let assigned = observed_channel_ready("acp-2");
         for end in [
             prompt("go"),
             assigned,
@@ -3577,11 +5507,12 @@ mod tests {
         }
     }
 
-    fn subagent(state: SubagentState, stop_reason: Option<&str>) -> Event {
+    fn subagent(state: SubagentState, stop_reason: Option<&str>, parent: &str) -> Event {
         Event::SubagentUpdated {
             subagent: SubagentRecord {
                 session_id: "child".into(),
-                parent_session_id: "root".into(),
+                parent_session_id: parent.into(),
+                provenance: None,
                 parent_tool_call_id: Some("tc1".into()),
                 title: Some("map backend".into()),
                 description: None,
@@ -3595,59 +5526,6 @@ mod tests {
             },
             at: Timestamp::now(),
         }
-    }
-
-    /// The RFD snapshot replaces the tailer's heuristics, and an idle child that
-    /// is messaged again runs again, which no tailer status could express.
-    #[test]
-    fn subagent_state_drives_the_async_agent_it_belongs_to() {
-        let mut s = applied([launched()]);
-        let steps = [
-            (
-                SubagentState::Running,
-                None,
-                BackgroundAgentStatus::Running,
-                true,
-            ),
-            (
-                SubagentState::RequiresAction,
-                None,
-                BackgroundAgentStatus::RequiresAction,
-                true,
-            ),
-            (
-                SubagentState::Unknown,
-                None,
-                BackgroundAgentStatus::Unknown,
-                true,
-            ),
-            (
-                SubagentState::Idle,
-                Some("end_turn"),
-                BackgroundAgentStatus::Completed,
-                false,
-            ),
-            (
-                SubagentState::Running,
-                None,
-                BackgroundAgentStatus::Running,
-                true,
-            ),
-            (
-                SubagentState::Idle,
-                Some("error"),
-                BackgroundAgentStatus::Error,
-                false,
-            ),
-        ];
-        for (state, reason, status, active) in steps {
-            s.apply_event(s.last_seq + 1, subagent(state, reason))
-                .unwrap();
-            assert_eq!(s.background_agents[0].status, status, "{state:?}");
-            assert_eq!(s.has_active_background_agent(), active, "{state:?}");
-        }
-        assert_eq!(s.subagents.len(), 1, "snapshots upsert by session id");
-        assert_eq!(s.subagents[0].stop_reason.as_deref(), Some("error"));
     }
 
     fn bg_progress(status: BackgroundAgentStatus, tool_count: u32) -> Event {
@@ -3688,11 +5566,16 @@ mod tests {
             let mut s = applied([launched()]);
             assert!(s.has_active_background_agent(), "{status:?}");
 
-            s.apply_event(s.last_seq.saturating_add(1), bg_completed(status))
-                .unwrap();
-            s.apply_event(
+            s.apply_scoped_event(
                 s.last_seq.saturating_add(1),
-                bg_progress(BackgroundAgentStatus::Running, 9),
+                &bg_completed(status),
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
+            s.apply_scoped_event(
+                s.last_seq.saturating_add(1),
+                &bg_progress(BackgroundAgentStatus::Running, 9),
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
             let agent = &s.background_agents[0];
@@ -3710,7 +5593,7 @@ mod tests {
             timeout_ms: None,
             tool_call_id: None,
         };
-        let s = applied([
+        let s = applied_current_session([
             Event::WakeupScheduled {
                 at,
                 reason: Some("check".into()),
@@ -3727,7 +5610,7 @@ mod tests {
         );
 
         let worked = |tail| {
-            applied([
+            applied_current_session([
                 armed(),
                 Event::ToolCallStarted {
                     tool_call: tool_call("t"),
@@ -3737,7 +5620,20 @@ mod tests {
         };
         assert!(worked(stopped("end")).armed_monitor.is_none());
         assert!(worked(prompt("hi")).armed_monitor.is_none());
-        assert!(applied([armed(), prompt("hi")]).armed_monitor.is_none());
+        let mut taken_over = applied([armed()]);
+        let takeover = prompt("hi");
+        taken_over
+            .apply_scoped_event(
+                2,
+                &takeover,
+                &crate::acp::event_sender::EventMetadata::host(&takeover),
+            )
+            .unwrap();
+        assert!(taken_over.armed_monitor.is_none());
+        assert!(
+            !taken_over.turn_active,
+            "a host prompt does not grant turn ownership"
+        );
     }
 
     #[test]
@@ -3769,19 +5665,15 @@ mod tests {
         ] {
             let mut s = applied(scheduled());
             assert!(s.pending_wakeup.is_some() && s.armed_monitor.is_some());
-            s.apply_event(s.last_seq + 1, end).unwrap();
+            s.apply_scoped_event(s.last_seq + 1, &end, &current_session_metadata())
+                .unwrap();
             assert!(s.pending_wakeup.is_none() && s.armed_monitor.is_none());
         }
-        let mut bare = applied([]);
-        bare.apply_event(
-            bare.last_seq + 1,
-            Event::AgentSwitched {
-                from: "claude".into(),
-                to: "codex".into(),
-                reason: "user".into(),
-            },
-        )
-        .unwrap();
+        let bare = applied_current_session([Event::AgentSwitched {
+            from: "claude".into(),
+            to: "codex".into(),
+            reason: "user".into(),
+        }]);
         assert!(bare.pending_wakeup.is_none() && bare.armed_monitor.is_none());
     }
 
@@ -3803,27 +5695,27 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let mut s = applied([started("a"), finished("a", false), Event::SessionCleared]);
+        let mut s = applied([started("a"), finished("a", false)]);
+        s.apply_scoped_event(3, &Event::SessionCleared, &current_session_metadata())
+            .unwrap();
         assert_eq!(
             view(&s),
             [("a".into(), true, Some(BackgroundTaskStatus::Failed))]
         );
         assert!(!s.has_active_background_agent());
-        s.apply_event(s.last_seq + 1, started("a")).unwrap();
+        push(&mut s, started("a"));
         assert_eq!(view(&s), [("a".into(), false, None)], "a reused id");
 
-        s.apply_event(s.last_seq + 1, started("open-first"))
-            .unwrap();
+        push(&mut s, started("open-first"));
         for i in 1..=MAX_FINISHED_BACKGROUND_TASKS {
             let id = format!("b{i}");
             // Inferred and reported finishes share the cap.
             for event in [started(&id), finished(&id, i % 2 == 1)] {
-                s.apply_event(s.last_seq + 1, event).unwrap();
+                push(&mut s, event);
             }
         }
-        s.apply_event(s.last_seq + 1, started("open-second"))
-            .unwrap();
-        s.apply_event(s.last_seq + 1, finished("a", true)).unwrap();
+        push(&mut s, started("open-second"));
+        push(&mut s, finished("a", true));
         assert_eq!(s.lifecycle_runs.len(), MAX_FINISHED_BACKGROUND_TASKS + 2);
         assert_eq!(s.lifecycle_runs[1].run_id, "b2", "b1 finished first");
         let open: Vec<_> = s
@@ -3847,13 +5739,48 @@ mod tests {
                 status: Some(BackgroundTaskStatus::Completed),
             },
         ] {
-            s.apply_event(s.last_seq + 1, event).unwrap();
+            push(&mut s, event);
         }
         assert_eq!(
             view(&s),
             before,
             "unknown and duplicate finishes do nothing"
         );
+    }
+
+    #[test]
+    fn a_reused_run_id_pairs_within_its_worker() {
+        let started = Event::WorkflowRunStarted {
+            run_id: "w".into(),
+            started_at: None,
+        };
+        let finished = Event::WorkflowRunFinished {
+            run_id: "w".into(),
+            inferred: false,
+            status: Some(BackgroundTaskStatus::Failed),
+        };
+        let by = |pid| {
+            let mut metadata = current_session_metadata();
+            metadata.native_origin = Some(NativeEventOrigin {
+                context: serde_json::from_value(serde_json::to_value([31u8; 32]).unwrap()).unwrap(),
+                generation: 1,
+                attempt_id: serde_json::from_value(serde_json::json!(uuid::Uuid::nil())).unwrap(),
+                producer: uuid::Uuid::nil(),
+                owner: Some(crate::acp::runner_lifecycle::RunnerIdentity::unattested(
+                    pid, 1,
+                )),
+            });
+            metadata
+        };
+        let mut s = fresh_state();
+        s.apply_scoped_event(1, &started, &by(1)).unwrap();
+        s.apply_scoped_event(2, &started, &by(2)).unwrap();
+        // The checkpoint keeps who owns the open run.
+        let mut s = AcpState::from_checkpoint(&s.to_checkpoint().unwrap()).unwrap();
+        s.apply_scoped_event(3, &finished, &by(1)).unwrap();
+        assert!(!s.lifecycle_runs[0].finished, "another worker's finish");
+        s.apply_scoped_event(4, &finished, &by(2)).unwrap();
+        assert!(s.lifecycle_runs[0].finished);
     }
 
     #[test]
@@ -3882,8 +5809,7 @@ mod tests {
                     finish(Some(Stopped), inferred),
                     start("c"),
                 ]);
-                s.apply_event(s.last_seq + 1, finish(status, false))
-                    .unwrap();
+                push(&mut s, finish(status, false));
                 let runs = &s.lifecycle_runs;
                 assert_eq!(
                     runs.iter().map(|r| r.run_id.as_str()).collect::<Vec<_>>(),
@@ -3896,7 +5822,7 @@ mod tests {
                 assert!(runs[1].finished && !runs[1].inferred);
                 let before = runs.clone();
                 for event in [finish(Some(Failed), false), finish(Some(Stopped), true)] {
-                    s.apply_event(s.last_seq + 1, event).unwrap();
+                    push(&mut s, event);
                 }
                 assert_eq!(
                     s.lifecycle_runs, before,
@@ -3934,9 +5860,7 @@ mod tests {
             let head = applied(events[..cut].iter().cloned());
             let mut resumed = AcpState::from_checkpoint(&head.to_checkpoint().unwrap()).unwrap();
             for event in &events[cut..] {
-                resumed
-                    .apply_event(resumed.last_seq + 1, event.clone())
-                    .unwrap();
+                push(&mut resumed, event.clone());
             }
             assert_eq!(comparable(&resumed), comparable(&full), "cut at {cut}");
         }
@@ -4001,16 +5925,29 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert_eq!(flags(&s), [false, true], "{label}");
-            s.apply_event(s.last_seq + 1, started("wf", None)).unwrap();
+            s.apply_scoped_event(
+                s.last_seq + 1,
+                &started("wf", None),
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
             assert_eq!(
                 flags(&s),
                 [false, false],
                 "{label}: a reused id sheds the flag"
             );
-            s.apply_event(s.last_seq + 1, started("wf", Some(wf.clone())))
-                .unwrap();
-            s.apply_event(s.last_seq + 1, finished("a", status, code))
-                .unwrap();
+            s.apply_scoped_event(
+                s.last_seq + 1,
+                &started("wf", Some(wf.clone())),
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
+            s.apply_scoped_event(
+                s.last_seq + 1,
+                &finished("a", status, code),
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
             assert_eq!(
                 view(&s)[0],
                 ("a".into(), "cmd a".into(), want, want_code),
@@ -4022,8 +5959,12 @@ mod tests {
             );
 
             // A duplicate finish does not rewrite a terminal record.
-            s.apply_event(s.last_seq + 1, finished("a", Some(Killed), Some(1)))
-                .unwrap();
+            s.apply_scoped_event(
+                s.last_seq + 1,
+                &finished("a", Some(Killed), Some(1)),
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
             assert_eq!(view(&s)[0].2, want, "{label}");
         }
 
@@ -4041,9 +5982,18 @@ mod tests {
         s = applied([started("run", None)]);
         for i in 0..MAX_FINISHED_BACKGROUND_TASKS + 3 {
             let id = format!("t{i}");
-            s.apply_event(s.last_seq + 1, started(&id, None)).unwrap();
-            s.apply_event(s.last_seq + 1, finished(&id, None, None))
-                .unwrap();
+            s.apply_scoped_event(
+                s.last_seq + 1,
+                &started(&id, None),
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
+            s.apply_scoped_event(
+                s.last_seq + 1,
+                &finished(&id, None, None),
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
         }
         assert_eq!(s.background_tasks.len(), MAX_FINISHED_BACKGROUND_TASKS + 1);
         assert_eq!(
@@ -4113,7 +6063,12 @@ mod tests {
                 ended_at,
             },
         ] {
-            s.apply_event(s.last_seq.saturating_add(1), event).unwrap();
+            s.apply_scoped_event(
+                s.last_seq.saturating_add(1),
+                &event,
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
         }
         assert_eq!(
             runs(&s),
@@ -4133,12 +6088,14 @@ mod tests {
     /// spawned runs on. The busy display signal is the pair of flags.
     #[test]
     fn turn_active_tracks_only_the_main_turn() {
+        use self::applied_current_session as applied;
         let mut s = applied([prompt("go"), launched()]);
         assert!(s.turn_active && s.has_active_background_agent());
 
-        s.apply_event(
+        s.apply_scoped_event(
             s.last_seq.saturating_add(1),
-            bg_completed(BackgroundAgentStatus::Completed),
+            &bg_completed(BackgroundAgentStatus::Completed),
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
         assert!(
@@ -4157,9 +6114,10 @@ mod tests {
             "the display signal stays busy"
         );
 
-        s.apply_event(
+        s.apply_scoped_event(
             s.last_seq.saturating_add(1),
-            bg_completed(BackgroundAgentStatus::Completed),
+            &bg_completed(BackgroundAgentStatus::Completed),
+            &crate::acp::event_sender::EventMetadata::history(),
         )
         .unwrap();
         assert!(!s.turn_active && !s.has_active_background_agent());
@@ -4195,6 +6153,7 @@ mod tests {
 
     #[test]
     fn config_option_failure_notice_clears_only_when_the_value_lands() {
+        use self::applied_current_session as applied;
         let failed = || Event::ConfigOptionSwitchFailed {
             config_id: "model".into(),
             value: "claude-sonnet-4-6".into(),
@@ -4229,8 +6188,177 @@ mod tests {
         assert_eq!(s.config_options[0].current_value, "claude-sonnet-4-6");
     }
 
-    /// Restoring a checkpoint taken at any seq and folding the rest of the log
-    /// must give the fold the whole log gives.
+    #[test]
+    fn legacy_conversation_boundaries_reset_display_without_settling_live_control() {
+        use crate::acp::event_sender::{EventMetadata, EventScope};
+
+        for event in [Event::SessionCleared, switch_agent()] {
+            let mut state = applied([
+                Event::PlanUpdated {
+                    plan: Plan {
+                        plan_id: "old".into(),
+                        version: 1,
+                        steps: Vec::new(),
+                    },
+                },
+                Event::UsageUpdated {
+                    usage: SessionUsage {
+                        used: 1,
+                        size: 2,
+                        cost: None,
+                    },
+                },
+            ]);
+            state.turn_active = true;
+            state.connection_ready = true;
+            state.native_control_seq = 2;
+            state.rate_limit = Some(RateLimitInfo::undated());
+            state.sidebar_phase = SidebarPhase::PromptFailed;
+            state
+                .apply_scoped_event(
+                    3,
+                    &event,
+                    &EventMetadata {
+                        scope: EventScope::LegacyUnqualified,
+                        ..EventMetadata::history()
+                    },
+                )
+                .unwrap();
+
+            assert!(state.current_plan.is_none() && state.historical_usage.is_none());
+            assert!(state.turn_active && state.connection_ready && state.rate_limit.is_some());
+            assert_eq!(state.native_control_seq, 2);
+            assert!(state.prompt_failed());
+            if let Event::AgentSwitched { to, .. } = event {
+                assert_eq!(state.agent.0, to);
+                assert_eq!(state.last_agent_switch.unwrap().to, to);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_clear_drops_automation_badges_but_history_only_clear_does_not() {
+        use crate::acp::event_sender::{EventMetadata, EventScope};
+
+        for scope in [EventScope::LegacyUnqualified, EventScope::HistoryOnly] {
+            let mut state = applied([
+                Event::MonitorArmed {
+                    description: Some("watch CI".into()),
+                    timeout_ms: None,
+                    tool_call_id: None,
+                },
+                Event::WakeupScheduled {
+                    at: Timestamp::now(),
+                    reason: Some("check CI".into()),
+                    tool_call_id: None,
+                },
+                Event::WorkflowRunStarted {
+                    run_id: "ci".into(),
+                    started_at: None,
+                },
+            ]);
+            assert!(state.armed_monitor.is_some());
+            assert!(state.pending_wakeup.is_some());
+            assert_eq!(state.lifecycle_runs.len(), 1);
+            state
+                .apply_scoped_event(
+                    state.last_seq + 1,
+                    &Event::SessionCleared,
+                    &EventMetadata {
+                        scope,
+                        ..EventMetadata::history()
+                    },
+                )
+                .unwrap();
+
+            let retains_badges = scope == EventScope::HistoryOnly;
+            assert_eq!(state.armed_monitor.is_some(), retains_badges);
+            assert_eq!(state.pending_wakeup.is_some(), retains_badges);
+            assert_eq!(!state.lifecycle_runs.is_empty(), retains_badges);
+        }
+    }
+
+    #[test]
+    fn certified_clear_retains_only_new_plan_across_cold_state() {
+        let plan = |title: &str| Event::PlanUpdated {
+            plan: Plan {
+                plan_id: title.into(),
+                version: 1,
+                steps: vec![PlanStep {
+                    id: title.into(),
+                    title: title.into(),
+                    detail: None,
+                    status: PlanStepStatus::Pending,
+                }],
+            },
+        };
+        for (case, cut, new_seq, retained) in [
+            ("old plan", Some(5), None, false),
+            ("new prefix plan", Some(5), Some(7), true),
+            ("plan on old boundary", Some(7), Some(7), false),
+            ("legacy clear", None, Some(7), false),
+        ] {
+            let mut state = fresh_state();
+            state
+                .apply_current_event(
+                    1,
+                    &plan("old"),
+                    crate::acp::operation_effect::ControlKind::Other,
+                    None,
+                    None,
+                )
+                .unwrap();
+            if let Some(seq) = new_seq {
+                state
+                    .apply_current_event(
+                        seq,
+                        &plan("new"),
+                        crate::acp::operation_effect::ControlKind::Other,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+            }
+            let mut state: AcpState =
+                serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+            state
+                .apply_current_event(
+                    9,
+                    &Event::SessionCleared,
+                    crate::acp::operation_effect::ControlKind::Cleared,
+                    None,
+                    cut,
+                )
+                .unwrap();
+            assert_eq!(
+                state.sidebar_observation_seq, 0,
+                "a display clear is not a terminal observation"
+            );
+            assert_eq!(
+                state
+                    .current_plan
+                    .as_ref()
+                    .map(|plan| plan.steps[0].title.as_str()),
+                retained.then_some("new"),
+                "{case}"
+            );
+            state
+                .apply_current_event(
+                    10,
+                    &Event::SessionCleared,
+                    crate::acp::operation_effect::ControlKind::Cleared,
+                    None,
+                    Some(9),
+                )
+                .unwrap();
+            assert!(
+                state.current_plan.is_none(),
+                "{case}: later clear removes prior plan"
+            );
+        }
+    }
+    /// The turn that ends after an integration loss must not heal the Error
+    /// phase; a new connection (`AcpSessionAssigned`) does.
     #[test]
     fn a_checkpoint_plus_its_tail_folds_like_the_whole_log() {
         let start = |id: &str| Event::ToolCallStarted {
@@ -4271,7 +6399,7 @@ mod tests {
             stopped("cancelled"),
             prompt("again"),
             Event::ConversationCompacted,
-            subagent(SubagentState::Running, None),
+            subagent(SubagentState::Running, None, "parent"),
             stopped("end_turn"),
             // Ends mid-turn, with a monitor that has seen work and a question open.
             prompt("third"),
@@ -4281,7 +6409,8 @@ mod tests {
         ];
         let fold = |state: &mut AcpState, events: &[Event], first: u64| {
             for (i, event) in events.iter().enumerate() {
-                let _ = state.apply_event(first + i as u64, event.clone());
+                let _ =
+                    state.apply_scoped_event(first + i as u64, event, &current_session_metadata());
             }
         };
         let mut full = fresh_state();
