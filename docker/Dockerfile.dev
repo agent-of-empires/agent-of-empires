@@ -4,7 +4,8 @@
 # Antigravity CLI, Cursor CLI, Copilot CLI, Pi, OMP, Kiro CLI, Qwen Code,
 # Kimi Code, and Prime Agent are inherited from the base image
 
-ARG BASE_IMAGE=ghcr.io/agent-of-empires/aoe-sandbox:latest
+# Required: docker.yml supplies the matching base build's immutable digest.
+ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 
 USER root
@@ -21,18 +22,18 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
 # Continue as root (base image sets IS_SANDBOX=1)
 WORKDIR /root
 
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.101.0
 ENV PATH="/root/.cargo/bin:${PATH}"
 
-RUN curl -LsSf https://astral.sh/uv/install.sh | sh
+RUN curl -LsSf https://astral.sh/uv/0.14.0/install.sh | sh
 ENV PATH="/root/.local/bin:${PATH}"
 
 ENV NVM_DIR="/root/.nvm"
 RUN curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash \
     && . "$NVM_DIR/nvm.sh" \
-    && nvm install --lts \
-    && nvm alias default node \
-    && npm install -g pnpm \
+    && nvm install 22.24.0 \
+    && nvm alias default 22.24.0 \
+    && npm install -g pnpm@12.31.0 \
     && ln -s "$(which node)" /root/.local/bin/node \
     && ln -s "$(which npm)" /root/.local/bin/npm \
     && ln -s "$(which npx)" /root/.local/bin/npx \
@@ -40,7 +41,7 @@ RUN curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | b
 
 # Install Bun (requires unzip)
 RUN apt-get update && apt-get install -y unzip && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL https://bun.sh/install | bash
+    && curl -fsSL https://bun.sh/install | bash -s -- bun-v1.5.0
 ENV PATH="/root/.bun/bin:${PATH}"
 
 # Add dev tool paths to profile.d so they're available in all shells (login and non-login)

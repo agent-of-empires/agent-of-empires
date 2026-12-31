@@ -2069,6 +2069,7 @@ mod tests {
                     "case \"$1\" in\n\
                      info) {} ;;\n\
                      inspect) {} ;;\n\
+                     rm|stop) if [ -f \"${{0%/*}}/failure\" ]; then cat \"${{0%/*}}/failure\" >&2; exit 1; fi ;;\n\
                      run) if [ \"$2\" = --help ]; then echo '  --cgroups string  (default \"{}\")'; else {refuse_init}echo fake-id; fi ;;\n\
                      esac",
                     reply(self.info),
@@ -2110,6 +2111,36 @@ mod tests {
 
         fn ran(&self, prefix: &str) -> bool {
             self.log().iter().any(|line| line.starts_with(prefix))
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel]
+    fn removal_and_stop_preserve_exact_argv_and_missing_errors() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        for missing in [false, true] {
+            let fake = Spec {
+                docker: true,
+                label: None,
+                scopes: false,
+                ..spec()
+            }
+            .build();
+            if missing {
+                std::fs::write(fake.dir.path().join("failure"), DOCKER_MISSING).unwrap();
+            }
+            let removed = fake.runtime.remove("c1", true);
+            let stopped = fake.runtime.stop_container("c1");
+            if missing {
+                assert!(matches!(removed, Err(DockerError::ContainerNotFound(_))));
+                assert!(matches!(stopped, Err(DockerError::ContainerNotFound(_))));
+            } else {
+                removed.unwrap();
+                stopped.unwrap();
+            }
+            assert!(fake.ran("docker rm -f -v c1 AOE_X="));
+            assert_eq!(fake.log().last().unwrap(), "docker stop c1 AOE_X=");
         }
     }
 
@@ -2428,12 +2459,67 @@ mod tests {
         }
     }
 
+    fn real_docker_available() -> bool {
+        let available = DOCKER.is_available() && DOCKER.is_daemon_running();
+        assert!(
+            available || std::env::var("AOE_REQUIRE_CONTAINER_RUNTIME_TESTS").as_deref() != Ok("1"),
+            "AOE_REQUIRE_CONTAINER_RUNTIME_TESTS=1 requires a working Docker daemon"
+        );
+        available
+    }
+
+    #[test]
+    #[serial_test::parallel]
+    fn docker_missing_container_and_inspect_templates() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        if !real_docker_available() {
+            return;
+        }
+        let runtime = crate::containers::ContainerRuntime::docker();
+        let name = format!("aoe-runtime-test-{}", uuid::Uuid::new_v4());
+        assert!(!runtime.does_container_exist(&name).unwrap());
+        assert!(!runtime.is_container_running(&name).unwrap());
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = DOCKER.remove(&self.0, true);
+            }
+        }
+        let _cleanup = Cleanup(name.clone());
+        let image =
+            std::env::var("AOE_SANDBOX_TEST_IMAGE").unwrap_or_else(|_| "alpine:latest".into());
+        let output = DOCKER
+            .command()
+            .args(["create", "--name", &name, &image, "sleep", "60"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "Docker create: {output:?}");
+        for query in [
+            STOP_SETTINGS_FORMAT,
+            "{{.State.Running}}",
+            "{{index .Config.Labels \"com.agent-of-empires.cgroup-parent\"}}",
+        ] {
+            let output = DOCKER
+                .command()
+                .args(["inspect", "--format", query, &name])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{query}: {output:?}");
+        }
+        assert!(runtime.does_container_exist(&name).unwrap());
+        assert!(!runtime.is_container_running(&name).unwrap());
+    }
+
     /// Against a real daemon, when one is running; skipped otherwise.
     #[test]
     #[serial_test::parallel]
     fn cgroup_probe_template_is_accepted_by_a_real_runtime() {
         let _env = crate::session::test_support::EnvGuard::read_lock();
+        let docker_available = real_docker_available();
         for base in [&DOCKER, &PODMAN] {
+            if base.binary == "docker" && !docker_available {
+                continue;
+            }
             let Some((query, _)) = base.cgroup_probe else {
                 continue;
             };

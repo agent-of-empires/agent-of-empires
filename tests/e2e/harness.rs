@@ -30,18 +30,24 @@ pub const PROFILE: &str = "default";
 pub const SYSTEMD_OFF: &str = "[systemd]\nenabled = false\n";
 
 // ---------------------------------------------------------------------------
-// App dir name (mirrors `agent_of_empires::session::APP_DIR_NAME_*`).
-// Debug builds use the `-dev` suffix; tests run in debug, so this resolves
-// to `agent-of-empires-dev` for the binary under test.
+// A packaged binary uses the release namespace even when the harness is debug-built.
 // ---------------------------------------------------------------------------
 
 /// Return the app dir under the given test home, matching `get_app_dir_path`.
 pub fn app_dir_in(home: &Path) -> PathBuf {
+    let packaged = std::env::var_os("AOE_TEST_BINARY").is_some();
     if cfg!(any(target_os = "linux", target_os = "macos")) {
-        home.join(".config")
-            .join(agent_of_empires::session::APP_DIR_NAME_XDG)
+        home.join(".config").join(if packaged {
+            "agent-of-empires"
+        } else {
+            agent_of_empires::session::APP_DIR_NAME_XDG
+        })
     } else {
-        home.join(agent_of_empires::session::APP_DIR_NAME_OTHER)
+        home.join(if packaged {
+            ".agent-of-empires"
+        } else {
+            agent_of_empires::session::APP_DIR_NAME_OTHER
+        })
     }
 }
 
@@ -533,7 +539,9 @@ last_seen_version = "{}"
         std::fs::create_dir_all(config_dir.join("profiles").join("default"))
             .expect("create default profile dir");
 
-        let binary_path = PathBuf::from(env!("CARGO_BIN_EXE_aoe"));
+        let binary_path = std::env::var_os("AOE_TEST_BINARY")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_aoe")));
 
         let recording = recording_enabled() && asciinema_available();
         if recording_enabled() && !asciinema_available() {

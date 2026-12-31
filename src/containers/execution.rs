@@ -53,6 +53,24 @@ const RUNTIME_ROUTING_KEYS: &[&str] = &[
     "SSH_AUTH_SOCK",
 ];
 
+const CANONICAL_PATH_SCRIPT: &str = r#"PATH=/usr/bin:/bin; export PATH
+if [ -e "$1" ] || [ -L "$1" ]; then exec readlink -f -- "$1"; fi
+p=$1; suffix=
+while [ ! -d "$p" ]; do
+  [ ! -L "$p" ] || exit 1
+  suffix=/${p##*/}$suffix
+  p=${p%/*}; [ -n "$p" ] || p=/
+done
+cd -P -- "$p" || exit 1
+printf '%s%s\n' "$PWD" "$suffix""#;
+
+const PATH_EXISTS_SCRIPT: &str = r#"PATH=/usr/bin:/bin; export PATH
+p=$1
+while [ ! -e "$p" ] && [ ! -L "$p" ]; do p=${p%/*}; [ -n "$p" ] || p=/; done
+[ "$p" = "$1" ] && exit 0
+if [ -d "$p" ] && [ ! -x "$p" ]; then exit 4; fi
+exit 3"#;
+
 impl RuntimeExecutionSnapshot {
     fn runtime(&self) -> ContainerRuntime {
         match self.kind {
@@ -481,17 +499,7 @@ impl RuntimeExecutionSnapshot {
         let path = path
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("container path is not UTF-8"))?;
-        let script = r#"PATH=/usr/bin:/bin; export PATH
-if [ -e "$1" ] || [ -L "$1" ]; then exec readlink -f -- "$1"; fi
-p=$1; suffix=
-while [ ! -d "$p" ]; do
-  [ ! -L "$p" ] || exit 1
-  suffix=/${p##*/}$suffix
-  p=${p%/*}; [ -n "$p" ] || p=/
-done
-cd -P -- "$p" || exit 1
-printf '%s%s\n' "$PWD" "$suffix""#;
-        let args = ["/bin/sh", "-c", script, "aoe-path", path].map(str::to_owned);
+        let args = ["/bin/sh", "-c", CANONICAL_PATH_SCRIPT, "aoe-path", path].map(str::to_owned);
         let output = self
             .runtime()
             .base
@@ -516,13 +524,7 @@ printf '%s%s\n' "$PWD" "$suffix""#;
         let path = path
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("container path is not UTF-8"))?;
-        let script = r#"PATH=/usr/bin:/bin; export PATH
-p=$1
-while [ ! -e "$p" ] && [ ! -L "$p" ]; do p=${p%/*}; [ -n "$p" ] || p=/; done
-[ "$p" = "$1" ] && exit 0
-if [ -d "$p" ] && [ ! -x "$p" ]; then exit 4; fi
-exit 3"#;
-        let args = ["/bin/sh", "-c", script, "aoe-path", path].map(str::to_owned);
+        let args = ["/bin/sh", "-c", PATH_EXISTS_SCRIPT, "aoe-path", path].map(str::to_owned);
         let output = self
             .runtime()
             .base
@@ -687,6 +689,106 @@ mod tests {
     use super::*;
     use crate::session::ContainerRuntimeName;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn path_scripts_cover_files_symlinks_and_permissions() -> anyhow::Result<()> {
+        const CHILD: &str = "AOE_PATH_SCRIPT_PERMISSION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "containers::execution::tests::path_scripts_cover_files_symlinks_and_permissions",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()?;
+            assert!(
+                output.status.success(),
+                "permission test child failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        // Only this isolated test process loses privileges. Root otherwise
+        // bypasses the 000 directory's search permission on Linux builders.
+        if nix::unistd::Uid::effective().is_root() {
+            nix::unistd::setgroups(&[])?;
+            nix::unistd::setgid(nix::unistd::Gid::from_raw(65534))?;
+            nix::unistd::setuid(nix::unistd::Uid::from_raw(65534))?;
+        }
+        let root = tempfile::tempdir_in("/tmp")?;
+        let root_path = root.path().canonicalize()?;
+        let stub = root_path.join("exec-stub");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != /bin/sh ]; do shift; done\n[ \"$#\" -gt 0 ] || exit 99\nexec \"$@\"\n",
+        )?;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))?;
+        let mut runtime = snapshot(true).runtime;
+        runtime.program = stub;
+        runtime.cwd = root_path.clone();
+
+        let existing = root_path.join("existing ' $` ; file");
+        let missing = root_path.join("missing");
+        let link = root_path.join("link");
+        let dangling = root_path.join("dangling");
+        let locked = root_path.join("locked");
+        std::fs::write(&existing, b"fixture")?;
+        std::os::unix::fs::symlink(&existing, &link)?;
+        std::os::unix::fs::symlink(&missing, &dangling)?;
+        std::fs::create_dir(&locked)?;
+        // Restore permissions even when an assertion unwinds, so TempDir can
+        // remove the fixture as the unprivileged user.
+        struct RestoreSearch(std::path::PathBuf);
+        impl Drop for RestoreSearch {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _restore = RestoreSearch(locked.clone());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
+        for (case, path, canonical, exists_code) in [
+            ("existing", existing.clone(), Some(existing.clone()), 0),
+            ("missing leaf", missing.clone(), Some(missing.clone()), 3),
+            ("symlink", link, Some(existing), 0),
+            ("dangling symlink", dangling, Some(missing), 0),
+            ("unsearchable directory", locked.join("child"), None, 4),
+        ] {
+            for (script, code, stdout) in [
+                (
+                    CANONICAL_PATH_SCRIPT,
+                    if canonical.is_some() { 0 } else { 1 },
+                    canonical
+                        .as_ref()
+                        .map(|path| format!("{}\n", path.display()))
+                        .unwrap_or_default(),
+                ),
+                (PATH_EXISTS_SCRIPT, exists_code, String::new()),
+            ] {
+                let args = ["/bin/sh", "-c", script, "aoe-path", path.to_str().unwrap()]
+                    .map(str::to_owned);
+                let output = runtime.exec("fixture", "/", &args).output()?;
+                assert_eq!(output.status.code(), Some(code), "{case}: {script}");
+                assert_eq!(output.stdout, stdout.as_bytes(), "{case}: {script}");
+            }
+            let resolved = runtime.canonical_path("fixture", &path);
+            if let Some(expected) = canonical {
+                assert_eq!(resolved?, expected, "{case}");
+            } else {
+                assert!(resolved.is_err(), "{case}");
+            }
+            let exists = runtime.path_exists("fixture", &path);
+            match exists_code {
+                0 => assert!(exists?, "{case}"),
+                3 => assert!(!exists?, "{case}"),
+                4 => assert!(exists.is_err(), "{case}"),
+                _ => unreachable!(),
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn release_stopped_slot_accepts_deleted_apple_container() -> anyhow::Result<()> {

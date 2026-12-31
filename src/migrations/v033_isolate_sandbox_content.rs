@@ -3341,7 +3341,44 @@ mod tests {
             terminal.agent_session_id = Some("old-native-context".into());
             terminal.agent_session_binding = Some(binding.clone());
             terminal.sandbox_content_resets.push(notice.clone());
-            claim_context_reset(&mut terminal, Some("codex"), NativeContextView::Terminal, 8);
+            terminal.source_profile = "default".into();
+            terminal.lifecycle_generation = 8;
+            terminal.sandbox_info = Some(crate::session::SandboxInfo {
+                provider: None,
+                enabled: true,
+                container_id: None,
+                image: "test:latest".into(),
+                container_name: "aoe-sandbox-context".into(),
+                extra_env: None,
+                custom_instruction: None,
+                before_start_env: Vec::new(),
+                before_start_hook_env: Vec::new(),
+                container_workdir: None,
+                workspace_root_identity: None,
+            });
+            let storage = crate::session::Storage::new_unwatched("default").unwrap();
+            storage
+                .update(|rows, _| {
+                    *rows = vec![terminal.clone()];
+                    Ok(())
+                })
+                .unwrap();
+            let (context, slots) = prepare_terminal_launch_context(&mut terminal, "codex")
+                .unwrap()
+                .expect("the saved reset supplies the terminal launch context");
+            assert_eq!(slots, vec![notice.slot.clone()]);
+            assert!(
+                context.contains(if must_clear {
+                    "starts a fresh codex conversation"
+                } else {
+                    "continues its own isolated codex conversation"
+                }),
+                "{context}"
+            );
+            let saved = storage.update(|rows, _| Ok(rows[0].clone())).unwrap();
+            assert_eq!(saved.agent_session_id, terminal.agent_session_id);
+            assert_eq!(saved.agent_session_binding, terminal.agent_session_binding);
+            assert_eq!(saved.sandbox_content_resets[0].terminal.generation, Some(8));
             if must_clear {
                 assert!(terminal.agent_session_id.is_none());
                 assert!(terminal.agent_session_binding.is_none());

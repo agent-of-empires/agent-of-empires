@@ -5858,6 +5858,7 @@ mod tests {
             std::path::PathBuf,
             std::path::PathBuf,
             Instance,
+            crate::session::test_support::EnvGuard,
         ) {
             let tmp = tempfile::TempDir::new().unwrap();
             let main_repo = tmp.path().join("main");
@@ -5910,7 +5911,17 @@ mod tests {
                 workspace_root_identity: None,
             });
 
-            (tmp, main_repo, worktree_path, instance)
+            crate::session::test_support::write_script(
+                &tmp.path().join("docker"),
+                "echo 'No such container' >&2; exit 1",
+            );
+            let path = format!(
+                "{}:{}",
+                tmp.path().display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let runtime = crate::session::test_support::EnvGuard::set(&[("PATH", path.as_str())]);
+            (tmp, main_repo, worktree_path, instance, runtime)
         }
 
         /// Regression for the silent-data-destruction bug introduced by
@@ -5926,7 +5937,7 @@ mod tests {
             let _app_guard = crate::session::test_support::isolate_app_dir();
             crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
                 .unwrap();
-            let (_tmp, main_repo, worktree_path, instance) =
+            let (_tmp, main_repo, worktree_path, instance, _runtime) =
                 build_sandboxed_worktree("feature/dirty-no-force");
 
             std::fs::write(worktree_path.join("uncommitted.txt"), "important").unwrap();
@@ -5998,7 +6009,7 @@ mod tests {
             let _app_guard = crate::session::test_support::isolate_app_dir();
             crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
                 .unwrap();
-            let (_tmp, _main_repo, worktree_path, mut instance) =
+            let (_tmp, _main_repo, worktree_path, mut instance, _runtime) =
                 build_sandboxed_worktree("feature/plain-sandbox");
             instance.worktree_info = None;
             std::fs::write(worktree_path.join("sentinel"), "keep").unwrap();

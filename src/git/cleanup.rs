@@ -726,10 +726,89 @@ mod tests {
         assert!(path.exists());
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn cleanup_sandbox_worktree_retains_root_and_checks_runtime_outcomes() {
+        use crate::session::test_support::{write_script, EnvGuard};
+        let _app = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = EnvGuard::set(&[("PATH", path.as_str())]);
+        let instance = Instance::new("cleanup", dir.path().to_str().unwrap());
+        for (case, inspect, exec, expected) in [
+            (
+                "absent",
+                "echo 'No such container' >&2; exit 1",
+                0,
+                "absent",
+            ),
+            (
+                "inspect error",
+                "echo 'internal server error' >&2; exit 1",
+                0,
+                "blocked",
+            ),
+            ("stopped", "echo false", 0, "blocked"),
+            ("running", "echo true", 0, "cleaned"),
+            ("exec error", "echo true", 1, "blocked"),
+        ] {
+            let _ = std::fs::remove_file(&calls);
+            write_script(&dir.path().join("docker"), &format!(
+                "printf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\ninspect|container) {inspect};;\nexec) exit {exec};;\n*) exit 1;;\nesac", calls.display()
+            ));
+            let outcome = cleanup_sandbox_worktree(&instance);
+            assert!(
+                matches!(
+                    (&outcome, expected),
+                    (SandboxCleanup::Absent, "absent")
+                        | (SandboxCleanup::Cleaned, "cleaned")
+                        | (SandboxCleanup::Blocked(_), "blocked")
+                ),
+                "{case}: {outcome:?}"
+            );
+            let log = std::fs::read_to_string(&calls).unwrap();
+            let execs: Vec<_> = log
+                .lines()
+                .filter(|line| line.starts_with("exec "))
+                .collect();
+            if expected == "cleaned" || case == "exec error" {
+                assert_eq!(
+                    execs,
+                    [format!(
+                        "exec {} find . -mindepth 1 -delete",
+                        DockerContainer::generate_name(&instance.id)
+                    )
+                    .as_str()],
+                    "{case}"
+                );
+            } else {
+                assert!(execs.is_empty(), "{case}: {log}");
+            }
+        }
+    }
+
     // Missing `.git` permits recursive sandbox cleanup only for an unshared root.
     #[test]
+    #[serial_test::serial]
     fn test_remove_managed_worktree_sandboxed_clears_only_unshared_root_cruft() {
         use crate::session::{Instance, SandboxInfo};
+        let _app = crate::session::test_support::isolate_app_dir();
+        let bin = tempfile::tempdir().unwrap();
+        crate::session::test_support::write_script(
+            &bin.path().join("docker"),
+            "echo 'No such container' >&2; exit 1",
+        );
+        let path = format!(
+            "{}:{}",
+            bin.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = crate::session::test_support::EnvGuard::set(&[("PATH", path.as_str())]);
 
         for allow_root_cleanup in [false, true] {
             let tmp = tempfile::TempDir::new().unwrap();

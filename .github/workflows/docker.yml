@@ -1,19 +1,25 @@
 name: Docker Images
 
+# Stable tags are published only by release.yml, not by a competing tag run.
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag for the image (e.g., v0.1.0 or latest)'
+        description: 'Image tag (e.g., v1.2.3, nightly or latest)'
         required: false
         default: 'latest'
+      ref:
+        description: 'Source ref; empty uses the selected workflow ref'
+        required: false
+        default: ''
   workflow_call:
     inputs:
       tag:
-        description: 'Tag for the image (e.g., nightly)'
+        description: 'Image tag (e.g., v1.2.3 or nightly)'
+        required: true
+        type: string
+      ref:
+        description: 'Exact source ref to build'
         required: true
         type: string
 
@@ -21,7 +27,7 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
-  # A nightly has already passed this gate when it calls this workflow.
+  # Nightly already checks green CI; dispatch retains the advisory escape hatch.
   require-green:
     name: Require Green CI
     if: github.event_name == 'push'
@@ -30,64 +36,86 @@ jobs:
       contents: read
       actions: read
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
+          ref: ${{ inputs.ref || github.ref }}
           persist-credentials: false
-
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .workflow-tools
+          sparse-checkout: .github/scripts
+          persist-credentials: false
       - name: Require green tests and CI on the tagged commit
         env:
           GH_TOKEN: ${{ github.token }}
           WAIT_TIMEOUT_SECONDS: 5400
-        run: bash .github/scripts/require-green-workflows.sh "$(git rev-parse HEAD)"
+        run: bash .workflow-tools/.github/scripts/require-green-workflows.sh "$(git rev-parse HEAD)"
 
   deny-advisories:
     name: Deny Advisories
-    # Dispatch is the way out for a tag held by a new advisory, as in release.yml.
     if: github.event_name != 'workflow_dispatch'
     permissions:
       contents: read
     uses: ./.github/workflows/deny-advisories.yml
+    with:
+      ref: ${{ inputs.ref || github.ref }}
 
   build-base:
     name: Build and Push Base Sandbox
     needs: [require-green, deny-advisories]
-    # A skipped gate is fine; a failed or cancelled one is not.
+    # Only deliberately skipped gates are allowed. Failure/cancellation cannot
+    # turn into a successful image publication through skipped ancestors.
     if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7.0.1
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4.4.0
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4.4.1
-
-      - name: Log in to Container Registry
-        uses: docker/login-action@v4.8.0
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .workflow-tools
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v4.4.0
+      - uses: docker/setup-buildx-action@v4.4.1
+      - uses: docker/login-action@v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v6.2.0
         with:
           images: ${{ env.REGISTRY }}/agent-of-empires/aoe-sandbox
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{version}},value=${{ inputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag }}
             type=raw,value=latest,enable=${{ inputs.tag != 'nightly' && github.ref == 'refs/heads/main' }}
-            type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }}
-
-      - name: Build and push
+            type=raw,value=${{ inputs.tag }}
+      - name: Build and load amd64 before publication
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: ./docker
+          build-contexts: adapters=./acp-worker/adapters
+          file: ./docker/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: aoe-base-smoke:local
+          cache-from: type=gha,scope=sandbox-base
+          cache-to: type=gha,mode=max,scope=sandbox-base
+      - name: Smoke every shipped agent
+        run: docker run --rm -i --network none --entrypoint bash aoe-base-smoke:local -s < .workflow-tools/.github/scripts/smoke-image-agents.sh
+      - name: Build and push multiarch image
+        id: push
         uses: docker/build-push-action@v7.4.0
         with:
           context: ./docker
@@ -97,56 +125,67 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=sandbox-base
+          cache-to: type=gha,mode=max,scope=sandbox-base
 
   build-dev:
     name: Build and Push Dev Sandbox
     runs-on: ubuntu-latest
     needs: build-base
-    # success() is false when any ancestor was skipped.
     if: ${{ !cancelled() && needs.build-base.result == 'success' }}
     permissions:
       contents: read
       packages: write
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7.0.1
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4.4.0
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4.4.1
-
-      - name: Log in to Container Registry
-        uses: docker/login-action@v4.8.0
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .workflow-tools
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v4.4.0
+      - uses: docker/setup-buildx-action@v4.4.1
+      - uses: docker/login-action@v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v6.2.0
         with:
           images: ${{ env.REGISTRY }}/agent-of-empires/aoe-dev-sandbox
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{version}},value=${{ inputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag }}
             type=raw,value=latest,enable=${{ inputs.tag != 'nightly' && github.ref == 'refs/heads/main' }}
-            type=raw,value=${{ inputs.tag }},enable=${{ inputs.tag != '' }}
-
-      - name: Build and push
+            type=raw,value=${{ inputs.tag }}
+      - name: Build and load amd64 before publication
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: ./docker
+          file: ./docker/Dockerfile.dev
+          platforms: linux/amd64
+          build-args: BASE_IMAGE=${{ env.REGISTRY }}/agent-of-empires/aoe-sandbox@${{ needs.build-base.outputs.digest }}
+          load: true
+          tags: aoe-dev-smoke:local
+          cache-from: type=gha,scope=sandbox-dev
+          cache-to: type=gha,mode=max,scope=sandbox-dev
+      - name: Smoke every shipped agent and dev tool
+        run: docker run --rm -i --network none --entrypoint bash aoe-dev-smoke:local -s -- dev < .workflow-tools/.github/scripts/smoke-image-agents.sh
+      - name: Build and push multiarch image
         uses: docker/build-push-action@v7.4.0
         with:
           context: ./docker
           file: ./docker/Dockerfile.dev
           platforms: linux/amd64,linux/arm64
-          build-args: BASE_IMAGE=${{ env.REGISTRY }}/agent-of-empires/aoe-sandbox:${{ inputs.tag == 'nightly' && 'nightly' || 'latest' }}
+          build-args: BASE_IMAGE=${{ env.REGISTRY }}/agent-of-empires/aoe-sandbox@${{ needs.build-base.outputs.digest }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=sandbox-dev
+          cache-to: type=gha,mode=max,scope=sandbox-dev

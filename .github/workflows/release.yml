@@ -45,12 +45,11 @@ jobs:
           persist-credentials: false
 
       - name: Validate version matches tag
+        env:
+          TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-          else
-            TAG="${GITHUB_REF#refs/tags/}"
-          fi
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo '::error::Expected a stable vX.Y.Z tag'; exit 1; }
           TAG_VERSION="${TAG#v}"
           CARGO_VERSION=$(grep '^version = ' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/')
           echo "Tag version: $TAG_VERSION"
@@ -100,10 +99,32 @@ jobs:
       # RELEASE_REF; `env` is not available to a reusable workflow call.
       ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
 
+  docker:
+    name: Publish sandbox images
+    needs: validate
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      tag: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
+      ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
+
+  docker-smoke:
+    name: Smoke packaged binary with Docker
+    needs: build
+    permissions:
+      contents: read
+    uses: ./.github/workflows/docker-smoke.yml
+    with:
+      ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
+      binary-artifact: aoe-linux-amd64
+
   release:
     name: Create Release
     needs: [build, deny-advisories]
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.deny-advisories.result != 'failure' }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.deny-advisories.result == 'success' || needs.deny-advisories.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -128,12 +149,9 @@ jobs:
 
       - name: Get version
         id: version
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "version=${{ github.event.inputs.tag }}" >> $GITHUB_OUTPUT
-          else
-            echo "version=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-          fi
+        env:
+          TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
+        run: echo "version=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Extract release notes
         env:
@@ -191,9 +209,10 @@ jobs:
 
   promote:
     name: Publish Release
-    needs: release
-    # Dispatch skips deny-advisories, and success() is false when any ancestor was skipped.
-    if: ${{ success() || (github.event_name == 'workflow_dispatch' && !cancelled() && needs.release.result == 'success') }}
+    needs: [release, docker, docker-smoke]
+    # Dispatch skips advisory ancestors. Require every publication gate itself
+    # to succeed explicitly; neither failure, cancellation nor skip can undraft.
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.docker.result == 'success' && needs.docker-smoke.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -235,6 +254,14 @@ jobs:
             shasum -a 256 -c "$f"
           done
 
+      - name: Require versioned sandbox manifests
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          for name in aoe-sandbox aoe-dev-sandbox; do
+            docker manifest inspect "ghcr.io/agent-of-empires/$name:${TAG#v}" > /dev/null
+          done
+
       # A newer tag may have been published while this run was in flight; do not
       # move /releases/latest back to an older one.
       - name: Publish release
@@ -256,38 +283,6 @@ jobs:
             fi
           fi
           gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -f make_latest="$make_latest"
-
-      # docker.yml has its own gate, so a release can ship before its images, or without them.
-      - name: Warn when a sandbox image is missing
-        continue-on-error: true
-        timeout-minutes: 2
-        run: |
-          set -euo pipefail
-          version="${TAG#v}"
-          exit_if_none_missing() {
-            missing=()
-            for name in aoe-sandbox aoe-dev-sandbox; do
-              image="ghcr.io/agent-of-empires/$name:$version"
-              docker manifest inspect "$image" > /dev/null || missing+=("$image")
-            done
-            [ "${#missing[@]}" -gt 0 ] || exit 0
-          }
-          exit_if_none_missing
-          run="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/docker.yml/runs?branch=$TAG&per_page=1" \
-            --jq '.workflow_runs[] | "\(.conclusion // .status) \(.id) \(.html_url)"')" || run=unknown
-          read -r state id url <<< "$run"
-          fix="gh workflow run docker.yml --ref $TAG -f tag=$version"
-          case "$state" in
-            queued | in_progress | requested | waiting | pending)
-              echo "::notice::docker.yml is still running for $TAG ($url). If it fails, missing: ${missing[*]}."
-              ;;
-            *)
-              # A run that is green by now may have pushed them since the first look.
-              if [ "$state" = success ]; then exit_if_none_missing; id=""; fi
-              [ -z "$id" ] || fix="gh run rerun $id --failed (once tests.yml and ci.yml are green), or if an advisory holds it: $fix"
-              echo "::warning::Found no ${missing[*]}; docker.yml: ${state:-no run} $url. To build it: $fix. This moves latest to $TAG, so do it only for the newest release."
-              ;;
-          esac
 
   publish-clawhub:
     name: Publish to ClawHub

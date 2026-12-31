@@ -90,6 +90,16 @@ jobs:
           WAIT_TIMEOUT_SECONDS: 5400
         run: bash .github/scripts/require-green-workflows.sh "$SHA"
 
+  # Independent of prepare: run daily even when publication is disabled,
+  # main has not moved, or today's nightly tag already exists.
+  docker-smoke:
+    if: github.repository == 'agent-of-empires/agent-of-empires'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/docker-smoke.yml
+    with:
+      ref: ${{ github.sha }}
+
   # CI tests debug builds; the shipped binary is a release-profile build, where
   # debug_assertions is off and code under `cfg(debug_assertions)` differs.
   release-profile-tests:
@@ -126,7 +136,7 @@ jobs:
 
   publish:
     name: Publish
-    needs: [prepare, build, release-profile-tests]
+    needs: [prepare, build, release-profile-tests, docker-smoke]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -197,7 +207,7 @@ jobs:
               done
 
   docker:
-    needs: [prepare, build, release-profile-tests]
+    needs: [prepare, build, release-profile-tests, docker-smoke]
     permissions:
       # docker.yml's tag-only gate asks for it, and a call may not ask for more than this.
       actions: read
@@ -206,6 +216,7 @@ jobs:
     uses: ./.github/workflows/docker.yml
     with:
       tag: nightly
+      ref: ${{ needs.prepare.outputs.sha }}
 
   # Test legs for platforms and tmux versions the per-PR suite does not cover.
   # They publish nothing and gate nothing here.

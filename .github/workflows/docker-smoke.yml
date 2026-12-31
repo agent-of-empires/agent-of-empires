@@ -1,0 +1,107 @@
+name: Docker Smoke
+
+# Shared daily/release coverage, deliberately not a per-PR job.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Exact source ref for the sandbox image'
+        required: true
+        type: string
+      binary-artifact:
+        description: 'Packaged binary artifact to exercise; empty builds the test binary'
+        default: ''
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  docker-smoke:
+    name: Real Docker sandbox and runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      AOE_REQUIRE_DOCKER_TESTS: '1'
+      AOE_REQUIRE_CONTAINER_RUNTIME_TESTS: '1'
+      AOE_REQUIRE_TOOLS: '1'
+      AOE_SANDBOX_TEST_IMAGE: aoe-runtime-smoke:${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      # Keep the harness at the workflow revision, including when rebuilding an
+      # old tag that predates the required-Docker guards or packaged-binary hook.
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          path: .smoke-source
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '22'
+      - name: Install runtime prerequisites
+        run: sudo apt-get update && sudo apt-get install -y tmux jq python3 curl perl
+      - name: Install ACP shim dependencies
+        working-directory: acp-worker/test-shim
+        run: npm ci
+      # Match tests.yml: the root lib test binary can exhaust hosted-runner RAM.
+      - name: Add swap
+        run: |
+          sudo fallocate -l 8G /mnt/aoe-swapfile
+          sudo chmod 600 /mnt/aoe-swapfile
+          sudo mkswap /mnt/aoe-swapfile
+          sudo swapon /mnt/aoe-swapfile
+      - name: Require real Docker
+        run: |
+          set -euo pipefail
+          command -v docker
+          docker info
+          if docker version --format '{{json .}}' | grep -qi podman; then
+            echo '::error::This leg requires Docker, not Podman'
+            exit 1
+          fi
+      - uses: docker/setup-buildx-action@v4.4.1
+      - name: Build and load exact-ref sandbox
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: ./.smoke-source/docker
+          build-contexts: adapters=./.smoke-source/acp-worker/adapters
+          file: ./.smoke-source/docker/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.AOE_SANDBOX_TEST_IMAGE }}
+          cache-from: type=gha,scope=docker-smoke
+          cache-to: type=gha,mode=max,scope=docker-smoke
+      - name: Download packaged Linux binary
+        if: inputs.binary-artifact != ''
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: ${{ inputs.binary-artifact }}
+          path: ${{ runner.temp }}/docker-smoke-package
+      - name: Unpack and require packaged Linux binary
+        if: inputs.binary-artifact != ''
+        working-directory: ${{ runner.temp }}/docker-smoke-package
+        run: |
+          set -euo pipefail
+          sha256sum -c aoe-linux-amd64.tar.gz.sha256
+          mkdir unpacked
+          tar -xzf aoe-linux-amd64.tar.gz -C unpacked
+          binary="$PWD/unpacked/aoe-linux-amd64"
+          test -x "$binary"
+          "$binary" --version
+          echo "AOE_TEST_BINARY=$binary" >> "$GITHUB_ENV"
+      - name: Sandbox e2e including ignored Docker cases
+        run: |
+          cargo test --test e2e sandbox:: -- --include-ignored
+      - name: Real runtime inspect and cgroup templates
+        run: |
+          set -euo pipefail
+          for test in cgroup_probe_template_is_accepted_by_a_real_runtime docker_missing_container_and_inspect_templates; do
+            name="containers::runtime_base::tests::$test"
+            cargo test --lib "$name" -- --list --exact | grep -Fx "$name: test"
+            cargo test --lib "$name" -- --exact
+          done

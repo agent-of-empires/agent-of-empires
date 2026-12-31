@@ -4,7 +4,24 @@ use std::time::{Duration, Instant};
 
 use serial_test::parallel;
 
-use crate::harness::{agent_session_id_of, require_tmux, TuiTestHarness};
+use crate::harness::{agent_session_id_of, require_tmux, wait_until, TuiTestHarness};
+
+fn docker_test_image() -> Option<String> {
+    let image = std::env::var("AOE_SANDBOX_TEST_IMAGE")
+        .unwrap_or_else(|_| "ghcr.io/agent-of-empires/aoe-sandbox:latest".into());
+    let available = Command::new("docker")
+        .args(["image", "inspect", &image])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    assert!(
+        available || std::env::var("AOE_REQUIRE_DOCKER_TESTS").as_deref() != Ok("1"),
+        "Docker or the sandbox image {image} is unavailable (AOE_REQUIRE_DOCKER_TESTS=1)"
+    );
+    if !available {
+        eprintln!("Skipping Docker test: Docker or cached image {image} is unavailable");
+    }
+    available.then_some(image)
+}
 
 /// Exercises `aoe add --sandbox` which builds the full container config.
 /// This would have caught the duplicate mount points bug (commit 92d2e53).
@@ -14,7 +31,13 @@ use crate::harness::{agent_session_id_of, require_tmux, TuiTestHarness};
 #[parallel]
 #[ignore = "requires Docker daemon"]
 fn test_cli_add_with_sandbox() {
-    let h = TuiTestHarness::new("cli_sandbox");
+    require_tmux!();
+    let image = docker_test_image().expect("ignored Docker test requires a cached sandbox image");
+    let mut h = TuiTestHarness::new_in_tmp("cli_sandbox");
+    h.use_codex_agent();
+    h.append_config("[sandbox]\ncontainer_runtime = \"docker\"");
+    h.stop_daemon_on_drop();
+    let mut cleanup = SandboxCleanup::default();
     let project = h.project_path();
 
     let output = h.run_cli(&[
@@ -22,7 +45,8 @@ fn test_cli_add_with_sandbox() {
         project.to_str().unwrap(),
         "-t",
         "Sandbox E2E",
-        "--sandbox",
+        "--sandbox-image",
+        &image,
     ]);
     assert!(
         output.status.success(),
@@ -30,6 +54,11 @@ fn test_cli_add_with_sandbox() {
         String::from_utf8_lossy(&output.stderr)
     );
 
+    cleanup
+        .ids
+        .push(crate::harness::parse_session_id(&String::from_utf8_lossy(
+            &output.stdout,
+        )));
     let list_output = h.run_cli(&["list", "--json"]);
     assert!(list_output.status.success());
 
@@ -53,7 +82,13 @@ fn test_cli_add_with_sandbox() {
 #[parallel]
 #[ignore = "requires Docker daemon"]
 fn test_cli_add_sandbox_on_create_hooks_run_in_container() {
-    let h = TuiTestHarness::new("cli_sandbox_hooks");
+    require_tmux!();
+    let image = docker_test_image().expect("ignored Docker test requires a cached sandbox image");
+    let mut h = TuiTestHarness::new_in_tmp("cli_sandbox_hooks");
+    h.use_codex_agent();
+    h.append_config("[sandbox]\ncontainer_runtime = \"docker\"");
+    h.stop_daemon_on_drop();
+    let mut cleanup = SandboxCleanup::default();
     let project = h.project_path();
 
     // A path in /tmp that both host and container own as separate namespaces.
@@ -75,7 +110,8 @@ fn test_cli_add_sandbox_on_create_hooks_run_in_container() {
     let output = h.run_cli(&[
         "add",
         project.to_str().unwrap(),
-        "--sandbox",
+        "--sandbox-image",
+        &image,
         "--trust-hooks",
         "-t",
         "SandboxHookTest",
@@ -88,6 +124,7 @@ fn test_cli_add_sandbox_on_create_hooks_run_in_container() {
         stdout,
         stderr
     );
+    cleanup.ids.push(crate::harness::parse_session_id(&stdout));
     assert!(
         stdout.contains("on_create hooks completed"),
         "expected 'on_create hooks completed' in stdout.\nstdout: {}",
@@ -202,8 +239,7 @@ const CAPTURE_DEADLINE: Duration = Duration::from_secs(60);
 /// Stands in for Codex inside the container. It publishes a rollout under the
 /// per-session store mounted at `$CODEX_HOME`, which is what the poller reads,
 /// and records the id it chose, via rename so the host never reads a partial value.
-const CODEX_SHIM_DOCKERFILE: &str = r#"FROM alpine:3
-RUN printf '%s\n' '#!/bin/sh' \
+const CODEX_SHIM_DOCKERFILE: &str = r#"RUN printf '%s\n' '#!/bin/sh' \
   'id=$(cat /proc/sys/kernel/random/uuid)' \
   'dir="${CODEX_HOME:?}/sessions/2026/01/01"' \
   'mkdir -p "$dir"' \
@@ -216,8 +252,9 @@ RUN printf '%s\n' '#!/bin/sh' \
 
 /// Removes the sessions' containers and this invocation's image on every exit
 /// path. Create it before building so a failed build is also torn down.
+#[derive(Default)]
 struct SandboxCleanup {
-    image: String,
+    image: Option<String>,
     ids: Vec<String>,
 }
 
@@ -229,7 +266,7 @@ impl SandboxCleanup {
             .expect("system clock before epoch")
             .as_nanos();
         Self {
-            image: format!("aoe-e2e-codex-shim-{}-{nanos}", std::process::id()),
+            image: Some(format!("aoe-e2e-codex-shim-{}-{nanos}", std::process::id())),
             ids: Vec::new(),
         }
     }
@@ -242,13 +279,13 @@ impl Drop for SandboxCleanup {
                 .args(["rm", "-f", &format!("aoe-sandbox-{}", &id[..8])])
                 .output();
         }
-        let _ = Command::new("docker")
-            .args(["rmi", "-f", &self.image])
-            .output();
+        if let Some(image) = &self.image {
+            let _ = Command::new("docker").args(["rmi", "-f", image]).output();
+        }
     }
 }
 
-fn build_codex_shim_image(image: &str) {
+fn build_codex_shim_image(image: &str, base: &str) {
     let mut build = Command::new("docker")
         .args(["build", "-q", "-t", image, "-"])
         .stdin(Stdio::piped())
@@ -260,7 +297,7 @@ fn build_codex_shim_image(image: &str) {
         .stdin
         .take()
         .expect("docker build stdin")
-        .write_all(CODEX_SHIM_DOCKERFILE.as_bytes())
+        .write_all(format!("FROM {base}\n{CODEX_SHIM_DOCKERFILE}").as_bytes())
         .expect("write Dockerfile");
     let out = build.wait_with_output().expect("docker build");
     assert!(
@@ -281,9 +318,13 @@ fn build_codex_shim_image(image: &str) {
 fn two_sandboxed_codex_sessions_capture_their_own_ids() {
     require_tmux!();
 
+    let base = docker_test_image().expect("ignored Docker test requires a cached sandbox image");
     let mut h = TuiTestHarness::new_in_tmp("sandbox_codex_capture");
+    h.use_codex_agent();
+    h.append_config("[sandbox]\ncontainer_runtime = \"docker\"");
+    h.stop_daemon_on_drop();
     let mut cleanup = SandboxCleanup::new();
-    build_codex_shim_image(&cleanup.image);
+    build_codex_shim_image(cleanup.image.as_deref().unwrap(), &base);
 
     let mut ids = Vec::new();
     for name in ["codex-A", "codex-B"] {
@@ -297,7 +338,7 @@ fn two_sandboxed_codex_sessions_capture_their_own_ids() {
             "codex",
             "--sandbox",
             "--sandbox-image",
-            &cleanup.image,
+            cleanup.image.as_deref().unwrap(),
         ]);
         cleanup.ids.push(id.clone());
         ids.push(id);
@@ -361,7 +402,9 @@ async fn native_purge_never_starts_the_managed_container() {
     use agent_of_empires::session::Instance;
     use std::{fs, path::PathBuf, process::Command, time::Duration};
     crate::harness::require_tmux!();
-    const IMAGE: &str = "ghcr.io/agent-of-empires/aoe-sandbox:latest";
+    let Some(image) = docker_test_image() else {
+        return;
+    };
     const HOST: &str = "unix:///var/run/docker.sock";
     fn docker(args: &[&str]) -> std::io::Result<Option<std::process::Output>> {
         let mut command = Command::new("docker");
@@ -373,16 +416,14 @@ async fn native_purge_never_starts_the_managed_container() {
             .env_remove("DOCKER_TLS_VERIFY");
         agent_of_empires::process::run_with_timeout(&mut command, Duration::from_secs(30))
     }
-    if !docker(&["image", "inspect", IMAGE])
-        .ok()
-        .flatten()
-        .is_some_and(|out| out.status.success())
-    {
-        eprintln!(
-            "Skipping container purge: local Docker or the cached sandbox image is unavailable"
-        );
-        return;
-    }
+    assert!(
+        docker(&["image", "inspect", &image])
+            .unwrap()
+            .unwrap()
+            .status
+            .success(),
+        "the selected Docker endpoint cannot inspect the sandbox image"
+    );
     let mut h = TuiTestHarness::new_in_tmp("native_purge_entrypoint");
     for (key, value) in [
         ("DOCKER_HOST", HOST),
@@ -418,7 +459,7 @@ async fn native_purge_never_starts_the_managed_container() {
         "--tool",
         "codex",
         "--sandbox-image",
-        IMAGE,
+        &image,
     ]);
     assert!(
         added.status.success(),
@@ -489,7 +530,7 @@ async fn native_purge_never_starts_the_managed_container() {
         &control_mount,
         "--workdir",
         "/work",
-        IMAGE,
+        &image,
         "-c",
         "printf 'started\\n' >> /control/starts; exec sleep infinity",
     ])
@@ -563,4 +604,120 @@ async fn native_purge_never_starts_the_managed_container() {
         remaining.stdout.is_empty(),
         "purge retained its managed container"
     );
+}
+
+#[test]
+#[parallel]
+#[ignore = "requires Docker daemon"]
+fn structured_container_callbacks_survive_stop_restart_and_resume() {
+    require_tmux!();
+    let base = docker_test_image().expect("ignored Docker test requires a cached sandbox image");
+    let mut h = TuiTestHarness::new_in_tmp("sandbox_acp_callbacks");
+    h.install_path_command("sandbox-probe");
+    h.append_config(
+        "[session]\ncustom_agents = { sandbox-probe = \"sandbox-probe\" }\n\
+         agent_acp_cmd = { sandbox-probe = \"sandbox-probe\" }\n\
+         [sandbox]\ncontainer_runtime = \"docker\"",
+    );
+    h.stop_daemon_on_drop();
+    let mut cleanup = SandboxCleanup::new();
+    let image = cleanup.image.as_deref().unwrap();
+    let context = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sandbox-acp.py"),
+        context.path().join("sandbox-probe"),
+    )
+    .unwrap();
+    std::fs::write(
+        context.path().join("Dockerfile"),
+        format!("FROM {base}\nCOPY sandbox-probe /usr/local/bin/sandbox-probe\nRUN chmod +x /usr/local/bin/sandbox-probe\n"),
+    )
+    .unwrap();
+    let built = Command::new("docker")
+        .args(["build", "-q", "-t", image])
+        .arg(context.path())
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let project = h.project_path();
+    crate::harness::init_git_repo(&project);
+    h.start_daemon();
+    let id = h.add_session(&[
+        project.to_str().unwrap(),
+        "-t",
+        "Docker ACP",
+        "-c",
+        "sandbox-probe",
+        "--structured-view",
+        "--sandbox-image",
+        image,
+    ]);
+    cleanup.ids.push(id.clone());
+    let container = format!("aoe-sandbox-{}", &id[..8]);
+    let inspect = || {
+        let output = Command::new("docker")
+            .args([
+                "inspect",
+                "--format",
+                "{{.Id}} {{.State.Running}}",
+                &container,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    for (prompt, loaded) in [("before-stop", false), ("after-restart", true)] {
+        h.prompt_until_accepted(&id, prompt, Duration::from_secs(60));
+        let expected = format!(
+            "fs={prompt};terminal={prompt};exit=0;loaded={}",
+            if loaded { "True" } else { "False" }
+        );
+        wait_until(Duration::from_secs(30), Duration::from_millis(100), || {
+            let history = h.run_cli(&["acp", "history", &id, "--json"]);
+            let body = String::from_utf8_lossy(&history.stdout);
+            if body.contains(&expected) {
+                Ok(())
+            } else {
+                Err(body.into_owned())
+            }
+        });
+        assert_eq!(
+            std::fs::read_to_string(project.join("sandbox-probe.txt")).unwrap(),
+            prompt
+        );
+        assert!(inspect().ends_with(" true"));
+        if !loaded {
+            let before = inspect();
+            h.run_cli_ok(&["acp", "stop", &id]);
+            let stopped = Command::new("docker")
+                .args(["stop", &container])
+                .output()
+                .unwrap();
+            assert!(
+                stopped.status.success(),
+                "{}",
+                String::from_utf8_lossy(&stopped.stderr)
+            );
+            assert_eq!(inspect(), before.replace(" true", " false"));
+            h.run_cli_ok(&["acp", "restart", &id]);
+            wait_until(Duration::from_secs(30), Duration::from_millis(100), || {
+                let after = inspect();
+                if after == before {
+                    Ok(())
+                } else {
+                    Err(after)
+                }
+            });
+        }
+    }
+    h.run_cli_ok(&["acp", "stop", &id]);
 }
