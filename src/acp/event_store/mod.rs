@@ -136,6 +136,7 @@ const RETENTION_PINNED_EVENT_DISCRIMINANTS: &[&str] = &[
     "BackgroundAgentCompleted",
     "BackgroundTaskStarted",
     "BackgroundTaskFinished",
+    "MonitorTaskStarted",
     "WorkflowRunStarted",
     "WorkflowRunFinished",
     "WorkflowRunProgress",
@@ -1309,6 +1310,22 @@ fn prune_completed_pairs(
             deleted += conn.execute(&sql, rusqlite::params![session_id, cutoff])?;
         }
     }
+    deleted += conn
+        .execute(
+            &format!(
+                "DELETE FROM {events} AS started
+                 WHERE started.session_id = ?1 AND started.seq <= ?2
+                   AND started.discriminant = 'MonitorTaskStarted'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM {waits} AS wait
+                       WHERE wait.session_id = ?1
+                         AND wait.owner =
+                             json_extract(started.event_json, '$.MonitorTaskStarted.task_id'))",
+                waits = wakeups::WAITS_TABLE
+            ),
+            rusqlite::params![session_id, cutoff],
+        )
+        .context("prune ended monitors")?;
     match prune_background_tasks(conn, schema, session_id, cutoff) {
         Ok(tasks) => deleted += tasks,
         Err(e) if e.is::<rusqlite::Error>() => return Err(e.context("prune background tasks")),
@@ -2365,6 +2382,11 @@ mod tests {
             "TurnStarted" => Event::TurnStarted {
                 generation: 1,
                 ordinal: 1,
+            },
+            "MonitorTaskStarted" => Event::MonitorTaskStarted {
+                tool_call_id: "tc".into(),
+                task_id: "t".into(),
+                timeout_ms: None,
             },
             other => panic!("no factory for pinned discriminant {other}"),
         }

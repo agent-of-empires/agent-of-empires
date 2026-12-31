@@ -267,7 +267,7 @@ mod tests {
     use super::super::test_support::*;
     use super::*;
     use crate::acp::event_store::AttachmentBlob;
-    use crate::acp::state::Event;
+    use crate::acp::state::{BackgroundTaskStatus, Event};
     use crate::daemon::PromptAttachmentKind;
 
     const BEFORE: i64 = 5_000;
@@ -381,16 +381,34 @@ mod tests {
             },
             agent_chunk("old"),
         ];
+        for task in ["armed", "ended"] {
+            log.push(Event::MonitorArmed {
+                description: None,
+                timeout_ms: None,
+                tool_call_id: Some(task.into()),
+            });
+            log.push(Event::MonitorTaskStarted {
+                tool_call_id: task.into(),
+                task_id: task.into(),
+                timeout_ms: None,
+            });
+        }
+        log.push(Event::BackgroundTaskFinished {
+            task_id: "ended".into(),
+            status: Some(BackgroundTaskStatus::Stopped),
+            exit_code: None,
+            ended_at: None,
+        });
         log.extend(vec![agent_chunk("x"); 999]);
         log.push(Event::ThinkingStarted);
         let store = EventStore::temporary_for_test(0).unwrap();
-        store.test_record_all("s-1", &log);
-        stamp(&store, "s-1", 1..=1_010, OLD);
+        record_projection(&store, "s-1", 1, log);
+        stamp(&store, "s-1", 1..=1_015, OLD);
         prune(&store, "s-1");
         let kept = seqs(&store.replay_from("s-1", 0).unwrap());
-        let outside_the_floor: Vec<u64> = kept.iter().copied().filter(|seq| *seq <= 10).collect();
-        assert_eq!(outside_the_floor, [1, 2, 6, 7, 8, 9]);
-        assert_eq!(kept.len(), 1_006);
+        let outside_the_floor: Vec<u64> = kept.iter().copied().filter(|seq| *seq <= 15).collect();
+        assert_eq!(outside_the_floor, [1, 2, 6, 7, 8, 9, 12]);
+        assert_eq!(kept.len(), 1_007);
     }
 
     #[test]
