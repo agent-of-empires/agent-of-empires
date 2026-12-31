@@ -23,6 +23,22 @@ export interface Notifier {
   info?: (message: string) => void;
 }
 
+/** One notice for what emptying the trash left on disk, from each entry's messages. */
+export function keptFilesNotice(entries: string[][]): string | null {
+  const kept = entries.flatMap((messages) => {
+    // A branch name can hold any of these words.
+    const first = messages.find(
+      (message) =>
+        /\b(kept|preserved|retained)\b/.test(message) &&
+        !/^Branch '.*deleted$/.test(message) &&
+        !message.endsWith(" worktree removed"),
+    );
+    return first ? [first] : [];
+  });
+  if (kept.length === 0) return null;
+  return kept.length === 1 ? kept[0]! : `Files or branches were kept for ${kept.length} trash entries. One: ${kept[0]}`;
+}
+
 export interface TrashRecoveryTarget extends TrashRetryConsent {
   id: string;
   title: string;
@@ -228,20 +244,17 @@ export async function restoreSessions(
   ids: string[],
   deps: { applySessionMutation: (mutation: SessionMutation) => void; notify: Notifier | null },
 ): Promise<boolean> {
-  let anyFailed = false;
+  const errors = new Set<string>();
   for (const id of ids) {
     const res = await restoreSession(id);
-    if (res) {
-      deps.applySessionMutation(res);
-      res.session.warnings?.forEach((warning) => deps.notify?.info?.(warning));
+    if (res.ok) {
+      deps.applySessionMutation(res.mutation);
+      res.mutation.session.warnings?.forEach((warning) => deps.notify?.info?.(warning));
     } else {
-      anyFailed = true;
+      errors.add(res.message || "Failed to restore session");
     }
   }
-  if (anyFailed) {
-    deps.notify?.error?.("Failed to restore session");
-  } else {
-    deps.notify?.info?.("Session restored");
-  }
-  return !anyFailed;
+  for (const error of errors) deps.notify?.error?.(error);
+  if (errors.size === 0) deps.notify?.info?.("Session restored");
+  return errors.size === 0;
 }

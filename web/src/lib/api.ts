@@ -3992,14 +3992,20 @@ export const archiveUnusedSessions = (ids: string[]) =>
     jsonInit("POST", { ids }),
   );
 
+function trashRelocationMessage(outcome: Payload): string | undefined {
+  const relocation = outcome.relocation as Payload | undefined;
+  return stringField(relocation, "reason") ?? stringField(relocation, "warning");
+}
+
 /** Move a session to the trash (#2489): stops the live session (ACP
  *  shutdown, which preserves the transcript, plus optional tmux teardown)
  *  and hides it from the normal list while keeping every durable artifact so
  *  it can be restored. NOT a permanent delete; use `deleteWorkspace` for that. */
 export async function trashSession(id: string, killPane = true): Promise<SessionResponse | null> {
   try {
-    return withMoveWarning(await sessionUpdate(id, "trash", jsonInit("POST", { kill_pane: killPane })), (o) =>
-      stringField(o.relocation as Payload | undefined, "warning"),
+    return withMoveWarning(
+      await sessionUpdate(id, "trash", jsonInit("POST", { kill_pane: killPane })),
+      trashRelocationMessage,
     );
   } catch {
     return null;
@@ -4040,21 +4046,8 @@ export async function retryTrashSession(
     if (result.outcome !== "committed") {
       return { ...result, message: "Trash retry was not confirmed. Refresh before retrying." };
     }
-    const session = result.mutation.session;
-    let message: string | undefined;
-    if (
-      "outcome" in session &&
-      session.outcome &&
-      typeof session.outcome === "object" &&
-      "relocation" in session.outcome
-    ) {
-      const relocation = session.outcome.relocation;
-      if (relocation && typeof relocation === "object") {
-        if ("reason" in relocation && typeof relocation.reason === "string") message = relocation.reason;
-        else if ("warning" in relocation && typeof relocation.warning === "string") message = relocation.warning;
-      }
-    }
-    return { ...result, message };
+    const { outcome } = result.mutation.session as SessionResponse & { outcome?: Payload };
+    return { ...result, message: outcome ? trashRelocationMessage(outcome) : undefined };
   } catch (error) {
     return { outcome: "uncertain", message: networkError(error) };
   }
@@ -4062,17 +4055,26 @@ export async function retryTrashSession(
 
 /** Restore a trashed session (#2489): clears `trashed_at`, returning it to
  *  its prior bucket with its transcript and metadata intact. */
-export async function restoreSession(id: string): Promise<SessionMutation | null> {
+export async function restoreSession(
+  id: string,
+): Promise<{ ok: true; mutation: SessionMutation } | { ok: false; message?: string }> {
   try {
     const response = await fetch(`/api/sessions/${encodeURIComponent(id)}/restore`, jsonInit("POST"));
+    if (response.status === 409 && response.headers.get("AoE-Error-Code") === "worktree_restore_failed") {
+      const payload = (await response.json()) as Payload | null;
+      return { ok: false, message: stringField(payload, "message") };
+    }
     const mutation = await sessionMutation(response);
-    if (!mutation) return null;
+    if (!mutation) return { ok: false };
     return {
-      ...mutation,
-      session: withMoveWarning(mutation.session, (outcome) => stringField(outcome, "warning"))!,
+      ok: true,
+      mutation: {
+        ...mutation,
+        session: withMoveWarning(mutation.session, (outcome) => stringField(outcome, "warning"))!,
+      },
     };
   } catch {
-    return null;
+    return { ok: false };
   }
 }
 

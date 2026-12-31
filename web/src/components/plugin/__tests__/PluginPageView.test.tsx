@@ -716,11 +716,15 @@ describe("PluginPageView", () => {
     expect(await frameNow()).not.toBe(open.frame);
   });
 
-  it("archives and trashes the target session, replying null or failed", async () => {
+  it("archives and trashes the target session, showing Trash warnings to the user", async () => {
+    const info = vi.fn();
+    toastBus.handler = { info } as unknown as ToastApi;
+    onTestFinished(() => void (toastBus.handler = null));
     h.pages = [{ ...board, capabilities: ["session.read", "session.write"] }];
     h.sessions.mockResolvedValue({ sessions: [{ id: "s" }] });
     h.archive.mockResolvedValue({ id: "s" });
-    h.trash.mockResolvedValueOnce({ id: "s" }).mockResolvedValueOnce(null);
+    const warnings = ["Trash destination is occupied; move those files before retrying", "Worktree kept at /tmp/s"];
+    h.trash.mockResolvedValueOnce({ id: "s" }).mockResolvedValueOnce(null).mockResolvedValueOnce({ id: "s", warnings });
     const { send, nonce } = await openFrame();
     const { port, request } = fakePort();
     await send({ aoeBridge: 1, id: "r", method: "ready", params: { nonce } }, [port]);
@@ -733,9 +737,12 @@ describe("PluginPageView", () => {
         expect.objectContaining({ id: 4, error: expect.objectContaining({ code: "failed" }) }),
       ),
     );
+    await request({ aoeBridge: 1, id: 5, method: "session.trash", params: { id: "s" } });
+    await waitFor(() => expect(port.postMessage).toHaveBeenCalledWith({ aoeBridge: 1, id: 5, result: null }));
+    expect(info.mock.calls.map(([warning]) => warning)).toEqual(warnings);
     expect(port.postMessage).toHaveBeenCalledWith({ aoeBridge: 1, id: 2, result: null });
     expect(h.archive.mock.calls).toEqual([["s", true]]);
-    expect(h.trash.mock.calls).toEqual([["s"], ["s"]]);
+    expect(h.trash.mock.calls).toEqual([["s"], ["s"], ["s"]]);
   });
 
   it.each(["other", "../plugins/victim/uninstall#", "..", "%2e%2e", "s/../x"])(

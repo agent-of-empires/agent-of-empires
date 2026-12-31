@@ -132,6 +132,7 @@ import { SuggestionsView } from "./components/SuggestionsView";
 import { PluginSessionMenu, type SessionMenuRequest } from "./components/plugin/PluginSessionMenu";
 import {
   deleteWorkspaceSessions,
+  keptFilesNotice,
   restoreSessions,
   trashedWorkspaceRestoreIds,
   trashSessions,
@@ -1844,6 +1845,7 @@ function AppContent({
       let anyFailed = false;
       let anyBusy = false;
       let anyKept = false;
+      const messages: string[][] = [];
       try {
         for (const ws of confirmed) {
           const result = await deleteWorkspaceSessions(
@@ -1871,6 +1873,7 @@ function AppContent({
           anyBusy ||= busy;
           anyFailed ||= (!result.ok && !busy) || (result.failed?.length ?? 0) > 0;
           anyKept ||= (result.kept?.length ?? 0) > 0;
+          messages.push(result.messages ?? []);
         }
       } finally {
         emptyingTrashRef.current = false;
@@ -1886,6 +1889,9 @@ function AppContent({
               ? "Some selected sessions changed and were not deleted"
               : "Emptied trash",
       );
+      // The sessions are gone, so this is where their files are named.
+      const kept = keptFilesNotice(messages);
+      if (kept) toastBus.handler?.info(kept, true);
     },
     [activeSessionId, setSessionStatus, clearDeletingStatus, leaveActiveSession, confirmRemovingSessions],
   );
@@ -2812,8 +2818,10 @@ function AppContent({
       const feature = SESSION_STATE_FEATURE[action];
       if (feature) reportFeatureUse(feature);
       const result = await run[action]();
-      if (result) applySession(result);
-      else reportError(`Failed to ${action} session`);
+      if (result) {
+        applySession(result);
+        result.warnings?.forEach((warning) => toastBus.handler?.info(warning));
+      } else reportError(`Failed to ${action} session`);
     },
     [applySession, handleRestoreSession],
   );

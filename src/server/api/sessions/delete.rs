@@ -48,11 +48,11 @@ pub(crate) async fn purge_session_artifacts(
 async fn purge_session_artifacts_inner(
     state: &Arc<AppState>,
     id: &str,
-    instance: Instance,
+    mut instance: Instance,
     body: &DeleteSessionBody,
     recent_entry: Option<crate::session::RecentProjectEntry>,
     additional_protection: Option<crate::session::path_identity::CleanupProtection>,
-    selection: Option<crate::session::deletion::PurgeSelection>,
+    mut selection: Option<crate::session::deletion::PurgeSelection>,
     #[cfg(test)] observe: PurgeObserver<'_>,
 ) -> anyhow::Result<PurgeOutcome> {
     use crate::session::deletion::{DeletionDisposition, PurgeTransaction};
@@ -67,7 +67,7 @@ async fn purge_session_artifacts_inner(
     }
     let profile = instance.source_profile.clone();
     anyhow::ensure!(!profile.is_empty(), "Session has no source profile");
-    let consent = body
+    let mut consent = body
         .expected_trashed_at
         .zip(body.expected_generation)
         .zip(body.expected_trash_lifecycle_id.as_ref())
@@ -156,6 +156,28 @@ async fn purge_session_artifacts_inner(
             messages,
             cleanup_errors,
         });
+    }
+    let selected = instance.lifecycle_generation;
+    // A purge that will be refused must not move anything.
+    let admitted = consent
+        .as_ref()
+        .is_none_or(|consent| consent.matches(&instance))
+        && selection
+            .as_ref()
+            .is_none_or(|selection| selection.matches(&instance, &profile));
+    if admitted && repair_before_purge(state, &mut instance).await {
+        // The repair took the next generation; what the caller chose is still this row.
+        let chosen = consent
+            .iter_mut()
+            .map(|consent| &mut consent.lifecycle_generation)
+            .chain(
+                selection
+                    .iter_mut()
+                    .map(|selection| &mut selection.lifecycle_generation),
+            );
+        for generation in chosen.filter(|generation| **generation == selected) {
+            *generation = instance.lifecycle_generation;
+        }
     }
     // A later admission must not replace the construction frozen for this purge.
     let (_retirement_admission, retirement) = if instance.is_structured() {
@@ -350,6 +372,46 @@ async fn purge_session_artifacts_inner(
         messages,
         cleanup_errors,
     })
+}
+
+/// Put a trashed row's checkout where the row says, as the background repair would: that repair may
+/// not have reached the row, and cannot once the row is gone. Returns whether the row took a new
+/// generation, which a failed repair does too.
+/// A repair that fails does not stop the purge, which then reports the checkout it keeps.
+async fn repair_before_purge(state: &Arc<AppState>, instance: &mut Instance) -> bool {
+    // A repair would clear the failed purge that a forced retry is based on.
+    if !instance.is_trashed() || instance.failed_purge_forced().is_some() {
+        return false;
+    }
+    let worker_state = state.clone();
+    let mut row = instance.clone();
+    let repaired = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        if !crate::session::trash::needs_repair_before_purge(&row) {
+            return Ok(None);
+        }
+        let store = crate::server::session_store::NativeSessionStore::open(
+            worker_state,
+            &row.source_profile,
+            Some(row.id.clone()),
+        )?;
+        crate::session::trash::reconcile_trashed_transition(&store, &mut row)?;
+        Ok(Some(row))
+    })
+    .await;
+    match repaired {
+        // Any other generation means that another writer changed the row too.
+        Ok(Ok(Some(row))) if row.lifecycle_generation == instance.lifecycle_generation + 1 => {
+            instance.project_path = row.project_path;
+            instance.pre_trash_project_path = row.pre_trash_project_path;
+            instance.lifecycle_generation = row.lifecycle_generation;
+            true
+        }
+        Ok(Ok(_)) => false,
+        error => {
+            tracing::warn!(target: "session.delete", session = %instance.id, ?error, "trash repair before purge failed");
+            false
+        }
+    }
 }
 
 /// Prune only unused mutex authority, under healthy native absence exclusion.
@@ -654,9 +716,11 @@ pub(crate) async fn reconcile_worktree_paths(
         .await
         .iter()
         .filter(|row| {
-            row.worktree_info
-                .as_ref()
-                .is_some_and(|info| info.managed_by_aoe)
+            !row.is_trashed()
+                && row
+                    .worktree_info
+                    .as_ref()
+                    .is_some_and(|info| info.managed_by_aoe)
         })
         .map(|row| row.id.clone())
         .collect();
@@ -685,7 +749,11 @@ pub(crate) async fn reconcile_worktree_paths(
                 &profile,
                 None,
             )?;
-            let Some(mut row) = store.load()?.into_iter().find(|row| row.id == worker_id) else {
+            let Some(mut row) = store
+                .load()?
+                .into_iter()
+                .find(|row| row.id == worker_id && !row.is_trashed())
+            else {
                 return Ok(());
             };
             if cityhall && !row.is_structured() {
@@ -714,12 +782,8 @@ pub(crate) async fn reconcile_worktree_paths(
     failed
 }
 
-/// Relocate any trashed managed worktree still sitting in the active dir into
-/// the holding area, and heal a pointer left stale by a crash between the move
-/// and its persist. Backfills rows trashed before relocation existed. Runs
-/// once on daemon startup, best-effort and per-session locked; a failure on one
-/// session logs and moves on. The git move is blocking, so it runs off the
-/// async runtime.
+/// Move verified trashed worktrees into holding and repair paths left stale by a crash.
+/// Runs once in the background; a failed row does not stop the rest.
 pub(crate) async fn reconcile_trashed_worktrees(
     state: &Arc<AppState>,
 ) -> std::collections::HashSet<String> {
@@ -728,23 +792,29 @@ pub(crate) async fn reconcile_trashed_worktrees(
     if state.read_only {
         return failed;
     }
-    let _namespace = state.profile_namespace.read().await;
-    if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
-        return failed;
-    }
-    let candidates: Vec<String> = state
+    let trashed: Vec<crate::session::Instance> = state
         .instances
         .read()
         .await
         .iter()
         .filter(|row| row.is_trashed())
-        .map(|row| row.id.clone())
+        .cloned()
         .collect();
+    let shutdown = state.shutdown.clone();
+    let candidates = tokio::task::spawn_blocking(move || {
+        crate::session::trash::rows_needing_reconcile(&trashed, || shutdown.is_cancelled())
+    })
+    .await
+    .unwrap_or_default();
     for id in candidates {
         if state.shutdown.is_cancelled() {
             break;
         }
-        crate::daemon::lifecycle::startup_row();
+        // Per row: a queued profile change waits for one move at most.
+        let _namespace = state.profile_namespace.read().await;
+        if *state.canonical_health.read().await != crate::daemon::RuntimeHealth::Healthy {
+            break;
+        }
         let lock = state.instance_lock(&id).await;
         let _guard = lock.lock().await;
         let profile = {
@@ -780,11 +850,11 @@ pub(crate) async fn reconcile_trashed_worktrees(
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 failed.insert(id.clone());
-                tracing::warn!(target: "http.api.sessions", session = %id, %error, "trash reconcile failed; recovery excluded");
+                tracing::warn!(target: "http.api.sessions", session = %id, %error, "trash reconcile failed");
             }
             Err(error) => {
                 failed.insert(id.clone());
-                tracing::warn!(target: "http.api.sessions", session = %id, %error, "trash reconcile join failed; recovery excluded");
+                tracing::warn!(target: "http.api.sessions", session = %id, %error, "trash reconcile join failed");
             }
         }
     }
@@ -873,8 +943,14 @@ pub(crate) async fn purge_expired_trash(state: &Arc<AppState>) {
             ..Default::default()
         };
         match purge_session_artifacts(state, &id, instance, &body, recent_entry, None, None).await {
-            Ok(outcome) => {
-                tracing::info!(target: "http.api.sessions", session = %id, removed = matches!(outcome, PurgeOutcome::Deleted { .. }), "expired trash purge completed")
+            Ok(PurgeOutcome::Deleted {
+                messages,
+                cleanup_errors,
+            }) => {
+                tracing::info!(target: "http.api.sessions", session = %id, removed = true, ?messages, ?cleanup_errors, "expired trash purge completed")
+            }
+            Ok(PurgeOutcome::Kept { messages, .. }) => {
+                tracing::info!(target: "http.api.sessions", session = %id, removed = false, ?messages, "expired trash purge completed")
             }
             Err(error) => {
                 tracing::warn!(target: "http.api.sessions", session = %id, %error, "expired trash purge failed")
@@ -1447,8 +1523,9 @@ pub(super) fn order_workspace_deletion(
 
 /// Owner-worktree dirty preflight for a workspace delete, mirroring the
 /// per-session gate in `perform_deletion` so dirty plus non-force stays
-/// all-or-nothing. A worktree kept for a session outside `session_ids` is not
-/// removed, so its dirtiness does not block. Returns the first dirty message.
+/// all-or-nothing. A worktree kept for a session outside `session_ids`, or whose
+/// trash ownership cannot be proven, is not removed, so its dirtiness does not
+/// block. Returns the first dirty message.
 async fn workspace_dirty_message(instance: Instance, session_ids: Vec<String>) -> Option<String> {
     tokio::task::spawn_blocking(move || {
         let ids: Vec<&str> = session_ids.iter().map(String::as_str).collect();
@@ -1464,10 +1541,20 @@ fn workspace_dirty_message_blocking(
     kept: &crate::session::deletion::PathsInUse,
 ) -> Option<String> {
     if let Some(wt) = &instance.worktree_info {
-        let path = std::path::PathBuf::from(&instance.project_path);
-        if wt.managed_by_aoe && !kept.covers(&path) {
-            if let Some(msg) = crate::git::cleanup::dirty_worktree_message(&path) {
-                return Some(msg);
+        if wt.managed_by_aoe {
+            // A completed holding move can precede its saved row pointer. Inspect that proven
+            // checkout before any sibling is removed, without repairing or reserving the owner.
+            let holding = crate::session::trash::owned_holding_checkout(instance);
+            let path = holding
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new(&instance.project_path));
+            if !kept.covers(path)
+                && (holding.is_some()
+                    || !crate::session::deletion::keeps_unverified_trash_checkout(instance))
+            {
+                if let Some(msg) = crate::git::cleanup::dirty_worktree_message(path) {
+                    return Some(msg);
+                }
             }
         }
     }

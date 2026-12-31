@@ -1450,13 +1450,14 @@ async fn startup_reconcile_keeps_worktree_after_failed_trash_teardown() -> anyho
 #[tokio::test]
 #[serial_test::serial]
 async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Result<()> {
-    for (startup, moved_before_crash, recreated, shared_original) in [
-        (false, false, false, false),
-        (true, false, false, false),
-        (true, true, false, false),
-        (true, true, true, false),
-        (true, true, true, true),
-        (true, false, false, true),
+    for (startup, moved_before_crash, recreated, shared_original, recovered_elsewhere) in [
+        (false, false, false, false, false),
+        (true, false, false, false, false),
+        (true, true, false, false, false),
+        (true, true, true, false, false),
+        (true, true, true, true, false),
+        (true, false, false, true, false),
+        (false, false, false, false, true),
     ] {
         let _guard = crate::session::test_support::isolate_app_dir();
         crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
@@ -1508,7 +1509,7 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
                 - Instance::LIFECYCLE_RESERVATION_TTL
                 - crate::time::Duration::seconds(1),
         )?;
-        row.trash();
+        crate::session::trash::mark_and_trash(&mut row);
         let mut generation = row.lifecycle_generation;
         let stamp = row.trashed_at;
         let trash_id = row.trash_lifecycle_id.clone();
@@ -1584,6 +1585,25 @@ async fn trash_retry_finishes_expired_transition_after_startup() -> anyhow::Resu
                 assert!(crate::tmux::session_exists(pane.name()));
             }
             assert_eq!(std::fs::read(storage.sessions_path())?, before);
+        }
+        if recovered_elsewhere {
+            let rescued = root.path().join("rescued");
+            std::fs::rename(&worktree, &rescued)?;
+            let response = trash_session(State(state.clone()), Path(id.clone()), None)
+                .await
+                .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+            let response = restore_session(State(state.clone()), Path(id.clone()))
+                .await
+                .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+            let response = delete_session(State(state.clone()), Path(id.clone()), None)
+                .await
+                .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(!storage.load()?.iter().any(|row| row.id == id));
+            assert_eq!(std::fs::read(rescued.join("payload"))?, b"retained");
+            continue;
         }
         if !startup {
             let holding = crate::session::trash::trash_holding_path(&worktree, &id).unwrap();
@@ -11405,6 +11425,186 @@ async fn permanent_delete_keeps_a_worktree_a_surviving_session_uses() {
     }
 }
 
+/// Legacy Trash rows have no ownership mark. Both delete entry points must forget the row
+/// without requiring the user to discard dirty files that the purge will not remove. A marked,
+/// completed holding move must block workspace deletion before any record-only sibling is removed,
+/// even when the owner still records its absent or recreated original path.
+#[tokio::test]
+#[serial_test::serial]
+async fn permanent_delete_keeps_dirty_unmarked_trash_at_both_entry_points() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::purge_owners::initialize(&crate::session::get_app_dir()?)?;
+    crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir()?)?;
+    for (workspace_endpoint, marked, recreate_original) in [
+        (false, false, None),
+        (true, false, None),
+        (true, true, None),
+        (true, true, Some(false)),
+        (true, true, Some(true)),
+    ] {
+        let root = tempfile::tempdir()?;
+        let main = root.path().join("main");
+        let checkout = root.path().join("checkout");
+        let repo = git2::Repository::init(&main)?;
+        let signature = git2::Signature::now("Test", "test@example.com")?;
+        let tree = repo.find_tree(repo.index()?.write_tree()?)?;
+        repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])?;
+        let git = crate::git::GitWorktree::new(main.clone())?;
+        git.create_worktree("legacy-feature", &checkout, true, None)?;
+        std::fs::write(checkout.join("unsaved"), b"keep these files")?;
+
+        let profile = "dirty-legacy-trash";
+        let mut row = Instance::new("legacy trash", checkout.to_str().unwrap());
+        row.source_profile = profile.into();
+        row.status = Status::Stopped;
+        row.worktree_info = Some(crate::session::WorktreeInfo {
+            branch: "legacy-feature".into(),
+            main_repo_path: main.to_string_lossy().into_owned(),
+            managed_by_aoe: true,
+            created_at: crate::time::Timestamp::now(),
+            base_branch: None,
+        });
+        if marked {
+            crate::session::trash::mark_and_trash(&mut row);
+        } else {
+            // Pre-marking versions persisted only the trash lifecycle, not checkout ownership.
+            row.trash();
+        }
+        let id = row.id.clone();
+        let mut rows = vec![row.clone()];
+        let effective_checkout = if let Some(recreate_original) = recreate_original {
+            // Simulate a crash after Git's holding move but before persisting its updated pointer.
+            let mut moved = row.clone();
+            assert!(matches!(
+                crate::session::trash::relocate_worktree_to_trash(&mut moved),
+                crate::session::trash::RelocateOutcome::Relocated { .. }
+            ));
+            if recreate_original {
+                std::fs::create_dir(&checkout)?;
+                std::fs::write(checkout.join("replacement"), b"not this session's checkout")?;
+            }
+            let mut sibling = Instance::new("record-only sibling", checkout.to_str().unwrap());
+            sibling.source_profile = profile.into();
+            sibling.status = Status::Stopped;
+            sibling.trash();
+            rows.push(sibling);
+            std::path::PathBuf::from(moved.project_path)
+        } else {
+            checkout.clone()
+        };
+        let workspace_body = DeleteWorkspaceBody {
+            session_ids: rows.iter().map(|row| row.id.clone()).collect(),
+            delete_worktree: true,
+            delete_branch: true,
+            expected_trash: true,
+            trash_consents: rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.id.clone(),
+                        TrashPurgeConsent {
+                            expected_trashed_at: row.trashed_at.unwrap(),
+                            expected_trash_lifecycle_id: row.trash_lifecycle_id.clone().unwrap(),
+                            expected_generation: row.lifecycle_generation,
+                        },
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let plan =
+            super::delete::order_workspace_deletion(&workspace_body.session_ids, &workspace_body);
+        crate::server::test_support::seed_instances_on_disk_for_test(profile, rows.clone());
+        let storage = Storage::open_unwatched(profile)?;
+        let before = std::fs::read(storage.sessions_path())?;
+        let state = crate::server::test_support::build_test_app_state(rows.clone());
+        *state.canonical_metadata.write().await =
+            crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+        let response = if workspace_endpoint {
+            delete_workspace(State(state.clone()), Some(Json(workspace_body)))
+                .await
+                .into_response()
+        } else {
+            delete_session(
+                State(state.clone()),
+                Path(id.clone()),
+                Some(Json(DeleteSessionBody {
+                    delete_worktree: true,
+                    delete_branch: true,
+                    expected_trash: true,
+                    expected_trashed_at: row.trashed_at,
+                    expected_trash_lifecycle_id: row.trash_lifecycle_id.clone(),
+                    expected_generation: Some(row.lifecycle_generation),
+                    ..Default::default()
+                })),
+            )
+            .await
+            .into_response()
+        };
+        let expected = if marked {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::OK
+        };
+        let response = assert_response_status(response, expected, "dirty trash ownership").await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        let body: serde_json::Value = serde_json::from_slice(&body)?;
+        let stored = storage.load()?;
+        if marked {
+            assert_eq!(body["error"], "dirty_worktree", "{body}");
+            for selected in &rows {
+                assert!(stored.iter().any(|row| row.id == selected.id));
+                assert!(state
+                    .instances
+                    .read()
+                    .await
+                    .iter()
+                    .any(|row| row.id == selected.id));
+            }
+            if recreate_original.is_some() {
+                assert_eq!(std::fs::read(storage.sessions_path())?, before);
+                // Exercise the authoritative preflight too, bypassing the endpoint's early gate.
+                let (deleted, _, failed, _, dirty) =
+                    purge_workspace_artifacts(&state, id.clone(), plan, true).await;
+                assert!(dirty.is_some());
+                assert!(deleted.is_empty());
+                assert!(failed.iter().any(|failure| failure.id == id));
+                assert_eq!(std::fs::read(storage.sessions_path())?, before);
+                for selected in &rows {
+                    assert!(state.instances.read().await.iter().any(|row| {
+                        row.id == selected.id
+                            && row.project_path == selected.project_path
+                            && row.lifecycle_generation == selected.lifecycle_generation
+                    }));
+                }
+            }
+        } else {
+            assert!(body["messages"].to_string().contains("kept"), "{body}");
+            assert!(!stored.iter().any(|row| row.id == id));
+            assert!(state.instances.read().await.iter().all(|row| row.id != id));
+        }
+        assert_eq!(
+            std::fs::read(effective_checkout.join("unsaved"))?,
+            b"keep these files"
+        );
+        assert!(effective_checkout.join(".git").is_file());
+        assert!(git.branch_exists("legacy-feature")?);
+        assert_eq!(
+            git2::Repository::open(&effective_checkout)?
+                .head()?
+                .shorthand()?,
+            "legacy-feature"
+        );
+        if recreate_original == Some(true) {
+            assert_eq!(
+                std::fs::read(checkout.join("replacement"))?,
+                b"not this session's checkout"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn purges_finish_when_request_is_cancelled() {
@@ -13577,6 +13777,293 @@ async fn same_timestamp_retrash_rejects_stale_force_and_drop_consent() -> anyhow
             snapshot.value.contents.sessions[0].failed_purge_forced,
             Some(true)
         );
+    }
+    Ok(())
+}
+
+/// The background repair may not have reached the row when the user deletes it.
+#[tokio::test]
+#[serial_test::serial]
+async fn purge_repairs_the_checkout_location_first_and_spares_other_files() -> anyhow::Result<()> {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let app = crate::session::get_app_dir()?;
+    crate::session::purge_owners::initialize(&app)?;
+    crate::tmux::tool_retirement::initialize(&app)?;
+    for case in [
+        "returned",
+        "repair fails",
+        "stale consent",
+        "row changed",
+        "path reused",
+        "checked out again",
+        "unsaved move",
+        "unsaved move, branch unchanged",
+        "unsaved move, then moved out",
+        "moved out",
+        "holding reused, checkout moved out",
+        "holding reused, checkout repaired after it moved out",
+        "holding reused by a worktree, checkout repaired after it moved out",
+        "holding reused by a worktree of its branch, checkout repaired after it moved out",
+        "holding reused by a worktree of its branch, record replaced",
+        "older trash, holding reused by a worktree from before Trash, checkout repaired after it moved out",
+        "older trash",
+        "branch switched",
+        "record pruned",
+        "holding reused by a worktree of its branch, both records pruned",
+        "another checkout, first one moved out",
+        "unsaved move, another checkout, first one moved out",
+        "unsaved move, another checkout, first one repaired after it moved out",
+        "moved back",
+        "moved back after an unsaved move",
+        "moved back after an unsaved move, then Trash failed",
+        "unsaved move, another checkout, unreadable record, first one moved out",
+    ] {
+        // Only a default branch goes back to its original path.
+        let branch = match case {
+            "returned" | "repair fails" | "stale consent" | "row changed" => "main",
+            _ => "feature",
+        };
+        let root = tempfile::tempdir()?;
+        let bare = root.path().join(".bare");
+        let original = root.path().join("main");
+        let repo = git2::Repository::init_bare(&bare)?;
+        let signature = git2::Signature::now("Test", "test@example.com")?;
+        let tree = repo.find_tree(repo.treebuilder(None)?.write()?)?;
+        let main = Some("refs/heads/main");
+        repo.commit(main, &signature, &signature, "init", &tree, &[])?;
+        repo.set_head("refs/heads/main")?;
+        let git = crate::git::GitWorktree::new(bare.clone())?;
+        git.create_worktree(branch, &original, branch != "main", None)?;
+
+        let profile = "legacy-default-branch";
+        let mut row = Instance::new("default branch", original.to_str().unwrap());
+        row.source_profile = profile.into();
+        row.worktree_info = Some(crate::session::WorktreeInfo {
+            branch: branch.into(),
+            main_repo_path: bare.to_string_lossy().into_owned(),
+            managed_by_aoe: true,
+            created_at: crate::time::Timestamp::now(),
+            base_branch: None,
+        });
+        let run_git = |dir: &std::path::Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+        };
+        let spare = root.path().join("spare");
+        let from_before = case.contains("from before Trash");
+        if from_before {
+            let spare = spare.to_str().unwrap();
+            run_git(&bare, &["worktree", "add", "-f", spare, branch]);
+        }
+        // Older versions did not mark the checkout.
+        if case.starts_with("older trash") {
+            row.trash();
+        } else {
+            crate::session::trash::mark_and_trash(&mut row);
+        }
+        let holding = crate::session::trash::trash_holding_path(&original, &row.id).unwrap();
+        if branch == "main" || case.starts_with("older trash") {
+            // Trash does not move a default branch; an older version did.
+            std::fs::create_dir_all(holding.parent().unwrap())?;
+            git.move_worktree(&original, &holding)?;
+            row.pre_trash_project_path = Some(row.project_path.clone());
+            row.project_path = holding.to_string_lossy().into_owned();
+        } else {
+            let moved = crate::session::trash::relocate_worktree_to_trash(&mut row);
+            assert!(
+                matches!(
+                    moved,
+                    crate::session::trash::RelocateOutcome::Relocated { .. }
+                ),
+                "{case}: {moved:?}"
+            );
+        }
+        let moved_out = root.path().join("moved-out");
+        match case {
+            "path reused" => std::fs::remove_dir_all(&holding)?,
+            "checked out again" => {
+                let (holding, original) = (holding.to_str().unwrap(), original.to_str().unwrap());
+                run_git(&bare, &["worktree", "remove", "-f", "-f", holding]);
+                run_git(&bare, &["worktree", "add", original, branch]);
+            }
+            "unsaved move, branch unchanged" => {
+                row.project_path = row.pre_trash_project_path.take().unwrap();
+            }
+            "unsaved move" | "unsaved move, then moved out" => {
+                row.project_path = row.pre_trash_project_path.take().unwrap();
+                run_git(&holding, &["checkout", "-b", "other"]);
+                if case != "unsaved move" {
+                    std::fs::rename(&holding, &moved_out)?;
+                }
+            }
+            "moved out" => std::fs::rename(&holding, &moved_out)?,
+            "branch switched" => run_git(&holding, &["checkout", "-b", "other"]),
+            _ if case.contains("holding reused") => {
+                std::fs::rename(&holding, &moved_out)?;
+                if case.contains("repaired") {
+                    let moved_out = moved_out.to_str().unwrap();
+                    run_git(&bare, &["worktree", "repair", moved_out]);
+                }
+                let holding_arg = holding.to_str().unwrap();
+                if from_before {
+                    let spare = spare.to_str().unwrap();
+                    run_git(&bare, &["worktree", "move", spare, holding_arg]);
+                } else if case.contains("of its branch") {
+                    run_git(&bare, &["worktree", "add", "-f", "-f", holding_arg, branch]);
+                } else if case.contains("by a worktree") {
+                    run_git(&bare, &["worktree", "add", "-b", "other", holding_arg]);
+                } else {
+                    std::fs::create_dir(&holding)?;
+                }
+                std::fs::write(holding.join("sentinel"), b"keep me")?;
+                if case.contains("both records pruned") {
+                    std::fs::remove_dir_all(bare.join("worktrees"))?;
+                }
+            }
+            "record pruned" => std::fs::remove_dir_all(bare.join("worktrees"))?,
+            _ if case.contains("another checkout") => {
+                if case.starts_with("unsaved move") {
+                    row.project_path = row.pre_trash_project_path.take().unwrap();
+                }
+                std::fs::rename(&holding, &moved_out)?;
+                if case.contains("repaired") {
+                    let moved_out = moved_out.to_str().unwrap();
+                    run_git(&bare, &["worktree", "repair", moved_out]);
+                }
+                let original = original.to_str().unwrap();
+                run_git(&bare, &["worktree", "add", "-f", original, branch]);
+            }
+            "moved back" => std::fs::rename(&holding, &original)?,
+            _ if case.starts_with("moved back after an unsaved move") => {
+                row.project_path = row.pre_trash_project_path.take().unwrap();
+                std::fs::rename(&holding, &original)?;
+            }
+            _ => {}
+        }
+        let record = std::fs::read_dir(bare.join("worktrees"))
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path().join("gitdir"))
+            .find(|record| std::fs::read_to_string(record).unwrap().contains(&row.id))
+            .unwrap_or_default();
+        let recorded = std::fs::read(&record).unwrap_or_default();
+        if case.contains("unreadable record") {
+            std::fs::remove_file(&record)?;
+            std::fs::create_dir(&record)?;
+        } else if case.contains("Trash failed") {
+            std::fs::remove_dir(holding.parent().unwrap())?;
+            std::fs::write(holding.parent().unwrap(), b"no directory")?;
+        }
+        if case.contains("unreadable record") || case.contains("Trash failed") {
+            // What a retried Trash runs; it stays unfinished while the location is not verified.
+            let refused = crate::session::trash::relocate_worktree_to_trash(&mut row);
+            assert!(
+                matches!(
+                    refused,
+                    crate::session::trash::RelocateOutcome::Failed { .. }
+                ),
+                "{case}: {refused:?}"
+            );
+            assert!(!crate::session::trash::can_stay_in_place(&row));
+        }
+        let unrelated = original.join("unrelated");
+        if !matches!(case, "returned" | "stale consent" | "row changed") {
+            std::fs::create_dir_all(&original)?;
+            std::fs::write(&unrelated, b"keep me")?;
+        }
+        if case.starts_with("unsaved move") {
+            let refused = crate::session::trash::restore_worktree_location(&mut row.clone());
+            assert!(
+                matches!(
+                    refused,
+                    crate::session::trash::RestoreOutcome::Failed { .. }
+                ),
+                "{refused:?}"
+            );
+        }
+        let mut stored = row.clone();
+        stored.lifecycle_generation += u64::from(case == "row changed");
+        crate::server::test_support::seed_instances_on_disk_for_test(profile, vec![stored]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        *state.canonical_metadata.write().await =
+            crate::server::reload::load_all_profiles(&state.file_watch)?.metadata;
+
+        let body = DeleteSessionBody {
+            delete_worktree: true,
+            delete_branch: branch != "main",
+            force_delete: true,
+            expected_trash: true,
+            expected_trashed_at: row.trashed_at,
+            expected_trash_lifecycle_id: row.trash_lifecycle_id.clone(),
+            expected_generation: Some(
+                row.lifecycle_generation + u64::from(case == "stale consent"),
+            ),
+            ..Default::default()
+        };
+        let storage = Storage::open_unwatched(profile)?;
+        let before = std::fs::read(storage.sessions_path())?;
+        if case == "row changed" {
+            // Another writer got in after the caller read the row.
+            let id = row.id.clone();
+            let kept =
+                super::delete::purge_session_artifacts(&state, &id, row, &body, None, None, None)
+                    .await?;
+            assert!(matches!(kept, crate::daemon::PurgeOutcome::Kept { .. }));
+            assert_eq!(std::fs::read(storage.sessions_path())?, before);
+            assert!(holding.exists() && !original.exists());
+            continue;
+        }
+        let response = delete_session(State(state), Path(row.id), Some(Json(body)))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        if case == "stale consent" {
+            assert_eq!(std::fs::read(storage.sessions_path())?, before);
+            assert!(holding.exists() && !original.exists());
+            continue;
+        }
+        assert!(storage.load()?.is_empty(), "{case}");
+        assert!(original.exists(), "{case}");
+        let kept_in_trash = matches!(
+            case,
+            "repair fails" | "unsaved move" | "older trash" | "record pruned"
+        );
+        let by_a_worktree = case.contains("by a worktree");
+        if kept_in_trash || by_a_worktree || case.contains("unreadable record") {
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+            let body = String::from_utf8_lossy(&body);
+            assert!(!body.contains("worktree remove"), "{case}: {body}");
+        }
+        if by_a_worktree && !case.contains("pruned") {
+            run_git(&holding, &["status"]);
+        }
+        let reused = case.contains("holding reused");
+        assert_eq!(holding.join("sentinel").exists(), reused, "{case}");
+        assert_eq!(holding.exists(), kept_in_trash || reused, "{case}");
+        assert_eq!(unrelated.exists(), case != "returned", "{case}");
+        assert_eq!(
+            git.branch_exists(branch)?,
+            !matches!(case, "branch switched" | "unsaved move, branch unchanged"),
+            "{case}"
+        );
+        let moved_to = match case {
+            _ if case.starts_with("moved back") => &original,
+            _ if case.ends_with("moved out") => &moved_out,
+            _ => continue,
+        };
+        if case.contains("unreadable record") {
+            std::fs::remove_dir(&record)?;
+            std::fs::write(&record, &recorded)?;
+        }
+        // What the kept record is for: git can take the checkout back.
+        run_git(&bare, &["worktree", "repair", moved_to.to_str().unwrap()]);
+        run_git(moved_to, &["status"]);
     }
     Ok(())
 }

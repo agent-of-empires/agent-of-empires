@@ -1029,6 +1029,8 @@ pub async fn trash_session(
         let store: &dyn crate::session::SessionStore = native;
         let (title, mut lifecycle, binding, updated) =
             blocking_retirement_capture(&worker_id, || {
+                // No checkout may move between its mark and the trash intent.
+                let _identity = crate::session::acquire_session_identity_lock()?;
                 let title = crate::session::acquire_session_title_lock(&worker_id)?;
                 let lifecycle = Some(store.storage().acquire_instance_lifecycle_lock(&worker_id)?);
                 let mut binding = None;
@@ -1066,7 +1068,7 @@ pub async fn trash_session(
                         LifecycleOperation::Trash, Instance::LIFECYCLE_RESERVATION_TTL, crate::time::Timestamp::now(),
                     )?;
                     retirement.generation = Some(row.lifecycle_generation);
-                    row.trash();
+                    crate::session::trash::mark_and_trash(row);
                     row.rebase_acp_generation(store.storage())?;
                     if let Some(binding) = binding.as_mut() { binding.promote(row, store.storage())?; }
                     Ok(Some((row.clone(), retrying)))
@@ -1163,7 +1165,7 @@ pub async fn trash_session(
         };
         let terminal = !retrying
             || matches!(outcome, crate::session::trash::RelocateOutcome::Relocated { .. })
-            || crate::session::trash::trashed_worktree_location_is_verified(&instance)
+            || crate::session::trash::can_stay_in_place(&instance)
             || crate::session::trash::trashed_worktree_paths_are_missing(&instance);
         let outcome = if retrying && !terminal && matches!(outcome, crate::session::trash::RelocateOutcome::Skipped) {
             crate::session::trash::RelocateOutcome::Failed {
@@ -1387,8 +1389,7 @@ pub async fn restore_session(
                     rows,
                     &worker_id,
                     generation,
-                    &instance.project_path,
-                    &instance.pre_trash_project_path,
+                    &instance,
                 ) {
                     crate::session::claim::RestoreCommit::Committed => Ok(()),
                     crate::session::claim::RestoreCommit::AlreadyGone => {
@@ -1400,7 +1401,7 @@ pub async fn restore_session(
                 }
             })?;
             if let Some(warning) = &warning {
-                tracing::warn!(target: "http.api.sessions", session = %worker_id, %warning, "restored worktree is degraded");
+                tracing::warn!(target: "http.api.sessions", session = %worker_id, %warning, "restore reported a warning");
             }
             Ok(crate::daemon::RestoreOutcome::Restored { warning })
         })

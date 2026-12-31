@@ -339,14 +339,63 @@ pub fn is_submodule_blocker(error: &str) -> bool {
     lower.contains("working trees containing submodules cannot be moved or removed")
 }
 
+/// Read metadata without waiting on a FIFO or consuming an unbounded file.
+/// Follow symlinks, but require both the path and the opened target to be regular files.
+pub(crate) fn read_regular_metadata(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+
+    // Match Git's read_gitfile_raw limit in setup.c rather than narrowing valid pointers.
+    const MAX_BYTES: u64 = 1 << 20;
+
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "metadata is not a regular file",
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        // The target may have changed since metadata(), including behind a symlink.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "metadata is not a regular file",
+        ));
+    }
+    if metadata.len() > MAX_BYTES {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "metadata file is too large",
+        ));
+    }
+    let mut contents = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_BYTES + 1).read_to_end(&mut contents)?;
+    if contents.len() as u64 > MAX_BYTES {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "metadata file is too large",
+        ));
+    }
+    Ok(contents)
+}
+
 /// Resolve a linked worktree's `.git` pointer to its admin dir.
 ///
 /// The target is resolved against the worktree, since aoe rewrites every
 /// managed worktree's pointer to a relative path in `create_worktree` and git
 /// itself writes one under `worktree.useRelativePaths`.
 pub fn read_linked_worktree_gitdir(worktree_path: &Path) -> Option<PathBuf> {
-    let contents = std::fs::read_to_string(worktree_path.join(".git")).ok()?;
-    let raw = contents
+    let contents = read_regular_metadata(&worktree_path.join(".git")).ok()?;
+    let raw = std::str::from_utf8(&contents)
+        .ok()?
         .lines()
         .find_map(|line| line.strip_prefix("gitdir:").map(str::trim))?;
     let path = PathBuf::from(raw);
@@ -712,6 +761,79 @@ fn try_sandbox_dir_cleanup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_worktree_gitdir_accepts_relative_and_absolute_regular_pointers() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let worktree = dir.path().join("worktree");
+        let admin = dir.path().join("main/.git/worktrees/feature");
+        std::fs::create_dir(&worktree).unwrap();
+        std::fs::create_dir_all(&admin).unwrap();
+        let pointer = worktree.join(".git");
+
+        for target in [Path::new("../main/.git/worktrees/feature"), admin.as_path()] {
+            std::fs::write(&pointer, format!("gitdir: {}\n", target.display())).unwrap();
+            assert_eq!(
+                read_linked_worktree_gitdir(&worktree),
+                Some(worktree.join(target))
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let target = worktree.join("git-pointer");
+            std::fs::rename(&pointer, &target).unwrap();
+            std::os::unix::fs::symlink("git-pointer", &pointer).unwrap();
+            assert_eq!(read_linked_worktree_gitdir(&worktree), Some(admin));
+        }
+    }
+
+    #[test]
+    fn linked_worktree_gitdir_rejects_directory_and_oversized_pointers() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pointer = dir.path().join(".git");
+        std::fs::create_dir(&pointer).unwrap();
+        assert_eq!(read_linked_worktree_gitdir(dir.path()), None);
+        std::fs::remove_dir(&pointer).unwrap();
+
+        let target = "../main/.git/worktrees/feature";
+        let mut contents = format!("gitdir: {target}").into_bytes();
+        contents.resize(1 << 20, b'\n');
+        std::fs::write(&pointer, &contents).unwrap();
+        assert_eq!(
+            read_linked_worktree_gitdir(dir.path()),
+            Some(dir.path().join(target))
+        );
+        contents.push(b'\n');
+        std::fs::write(&pointer, &contents).unwrap();
+        assert_eq!(read_linked_worktree_gitdir(dir.path()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_worktree_gitdir_rejects_fifo_without_waiting_for_a_writer() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let pointer = CString::new(dir.path().join(".git").as_os_str().as_bytes()).unwrap();
+        // SAFETY: pointer is a NUL-terminated path valid for this call.
+        assert_eq!(unsafe { libc::mkfifo(pointer.as_ptr(), 0o600) }, 0);
+        let worktree = dir.path().to_path_buf();
+        let (sender, receiver) = mpsc::channel();
+        // Bound the test itself so a regression reports failure instead of hanging the suite.
+        let reader = std::thread::spawn(move || {
+            let result = read_linked_worktree_gitdir(&worktree);
+            let _ = sender.send(result);
+        });
+        let result = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a FIFO pointer must not wait for a writer");
+        reader.join().unwrap();
+        assert_eq!(result, None);
+    }
 
     #[test]
     fn test_remove_worktree_dir_refuses_same_as_main_repo() {

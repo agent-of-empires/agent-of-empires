@@ -13,6 +13,7 @@ import { openExternalHref } from "../../lib/pluginHref";
 import { readOnceMore, sendOnce } from "../../lib/readRetry";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
 import type { PageSpeechCalls } from "./usePageSpeech";
+import { toastBus } from "../../lib/toastBus";
 
 export type MenuArgs = Omit<SessionMenuRequest, "key" | "onClose">;
 
@@ -92,10 +93,14 @@ export async function runCall(call: BridgeCall, pluginId: string, host: PageHost
       await requireListed(pluginId, call.sessionId, sendOnce());
       if (!(await setSessionArchive(call.sessionId, true))) throw new Error("archive failed");
       return null;
-    case "session.trash":
+    case "session.trash": {
       await requireListed(pluginId, call.sessionId, sendOnce());
-      if (!(await trashSession(call.sessionId))) throw new Error("trash failed");
+      const result = await trashSession(call.sessionId);
+      if (!result) throw new Error("trash failed");
+      // The Session is in Trash, so the page gets success and the user gets what was left behind.
+      result.warnings?.forEach((warning) => toastBus.handler?.info(warning));
       return null;
+    }
     case "session.contextMenu": {
       await requireListed(pluginId, call.sessionId);
       const { sessionId, x, y, items } = call;

@@ -202,6 +202,42 @@ fn parse_nul_delimited_paths(output: &[u8]) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
+/// The git dir that a submodule's `.git` file names, without a check that it exists. `None` when the
+/// submodule is not populated, or is a repository of its own.
+fn submodule_pointer(checkout: &Path) -> Result<Option<PathBuf>> {
+    let gitfile = checkout.join(".git");
+    let unread = |reason: String| {
+        GitError::WorktreeCommandFailed(format!(
+            "could not read the submodule link {}: {reason}",
+            gitfile.display()
+        ))
+    };
+    match std::fs::metadata(&gitfile) {
+        Ok(metadata) if metadata.is_dir() => return Ok(None),
+        Ok(_) => {}
+        // Also `NotFound` for a dangling symlink, which is not an absent link.
+        Err(error) => {
+            return match error.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    if std::fs::symlink_metadata(&gitfile).is_err() =>
+                {
+                    Ok(None)
+                }
+                _ => Err(unread(error.to_string())),
+            }
+        }
+    }
+    let contents = crate::git::cleanup::read_regular_metadata(&gitfile)
+        .map_err(|error| unread(error.to_string()))?;
+    let named = contents
+        .strip_prefix(b"gitdir:")
+        .map(<[u8]>::trim_ascii)
+        .filter(|named| !named.is_empty())
+        .ok_or_else(|| unread("it names no git directory".to_string()))?;
+    let named = path_from_git_bytes(named, "submodule git directory")?;
+    Ok(Some(checkout.join(named)))
+}
+
 fn submodule_gitdir(checkout: &Path) -> Result<PathBuf> {
     let output = run_bounded(
         checkout,
@@ -224,6 +260,30 @@ fn submodule_gitdir(checkout: &Path) -> Result<PathBuf> {
             "could not resolve submodule git directory: {error}"
         ))
     })
+}
+
+/// The git dirs below a `modules` directory, parents first. A submodule's name can hold slashes.
+fn collect_submodule_gitdirs(modules: &Path, gitdirs: &mut Vec<PathBuf>) -> Result<()> {
+    let entries = match std::fs::read_dir(modules) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let path = entry.path();
+        if path.join("HEAD").is_file() {
+            let nested = path.join("modules");
+            gitdirs.push(path);
+            collect_submodule_gitdirs(&nested, gitdirs)?;
+        } else {
+            collect_submodule_gitdirs(&path, gitdirs)?;
+        }
+    }
+    Ok(())
 }
 
 /// Git lists canonical paths; resolve while the source and destination parent exist.
@@ -642,6 +702,70 @@ impl GitWorktree {
         .map(drop)
     }
 
+    /// [`Self::repair_worktree`] for a checkout that something other than git moved, under the rule of
+    /// [`Self::finish_move`]: a relative `.git` pointer stays relative. Returns a warning if it does not.
+    pub(crate) fn repair_moved_worktree(&self, path: &Path) -> Result<Option<String>> {
+        let relative = has_relative_pointer(path);
+        self.repair_worktree(path)?;
+        Ok(relative.then(|| relative_pointer_problem(path)).flatten())
+    }
+
+    /// Repoints the submodules of a checkout, whose admin directory is `admin`, that something other
+    /// than git moved from `from` to `to`. All paths must be canonical. Git cannot list these
+    /// submodules, since their relative links still count from `from`, so their git dirs are read.
+    /// Unrecognized readable links stay unchanged. Warning paths are relative to the checkout.
+    pub(crate) fn repair_moved_submodules(
+        admin: &Path,
+        from: &Path,
+        to: &Path,
+    ) -> Result<Option<String>> {
+        let mut warnings = Vec::new();
+        let mut gitdirs = Vec::new();
+        collect_submodule_gitdirs(&admin.join("modules"), &mut gitdirs)?;
+        for gitdir in gitdirs {
+            let recorded =
+                match git2::Config::open(&gitdir.join("config"))?.get_path("core.worktree") {
+                    Ok(recorded) => crate::git::template::lexical_normalize(&gitdir.join(recorded)),
+                    Err(error) if error.code() == git2::ErrorCode::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
+            let Ok(relative) = recorded
+                .strip_prefix(from)
+                .or_else(|_| recorded.strip_prefix(to))
+            else {
+                continue;
+            };
+            let checkout = to.join(relative);
+            let Some(pointer) = submodule_pointer(&checkout)? else {
+                continue;
+            };
+            let resolve =
+                |pointer: &Path| crate::git::template::lexical_normalize(pointer).canonicalize();
+            let current = resolve(&pointer);
+            let original = pointer
+                .strip_prefix(&checkout)
+                .ok()
+                .and_then(|pointer| resolve(&from.join(relative).join(pointer)).ok());
+            if current.as_ref().is_ok_and(|named| named == &gitdir)
+                || original.as_ref() == Some(&gitdir)
+            {
+                Self::repoint_submodule(
+                    to,
+                    &SubmoduleCheckout {
+                        relative: relative.to_path_buf(),
+                        gitdir,
+                    },
+                )?;
+            } else {
+                warnings.push(format!(
+                    "the submodule link {} does not name its expected Git directory at either location and was left unchanged; inspect and repair this link before using the submodule",
+                    relative.join(".git").display()
+                ));
+            }
+        }
+        Ok((!warnings.is_empty()).then(|| warnings.join("; ")))
+    }
+
     /// `submodule foreach` visits only populated checkouts and `$displaypath`
     /// is cumulative, so nested submodules come back worktree-relative.
     fn populated_submodule_checkouts(worktree_path: &Path) -> Result<Vec<SubmoduleCheckout>> {
@@ -703,8 +827,9 @@ impl GitWorktree {
         let core_worktree =
             Self::diff_paths(&canonical, gitdir).unwrap_or_else(|| canonical.clone());
         let config = gitdir.join("config");
+        // Not in the checkout: its own `.git` link can be stale, and git then refuses to start.
         run_bounded(
-            worktree_path,
+            Path::new("/"),
             [
                 OsStr::new("config"),
                 OsStr::new("--file"),

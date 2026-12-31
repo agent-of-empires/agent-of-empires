@@ -579,8 +579,23 @@ async fn empty_trash(profile: &str) -> Result<()> {
     let mut being_restored_elsewhere = 0usize;
     for session in &outcome.sessions {
         match &session.outcome {
-            PurgeOutcome::Deleted { cleanup_errors, .. } => {
+            PurgeOutcome::Deleted {
+                messages,
+                cleanup_errors,
+            } => {
                 removed += 1;
+                // What stayed on disk is only named here: the row is gone.
+                let kept = |msg: &&String| {
+                    // A branch name can hold any of these words.
+                    !(msg.starts_with("Branch '") && msg.ends_with(" deleted"))
+                        && !msg.ends_with(" worktree removed")
+                        && ["kept", "preserved", "retained"]
+                            .iter()
+                            .any(|word| msg.contains(word))
+                };
+                for msg in messages.iter().filter(kept) {
+                    println!("  ({}) {}", session.id, super::terminal_text(msg));
+                }
                 for err in cleanup_errors {
                     eprintln!("Warning ({}): {}", session.id, err);
                 }

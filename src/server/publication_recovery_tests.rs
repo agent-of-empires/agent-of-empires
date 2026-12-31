@@ -69,8 +69,8 @@ async fn publication_restart_child() {
 #[serial]
 async fn default_remote_publication_reconciles_after_crash() {
     use crate::git::test_support::run_git;
-    use tokio::io::AsyncReadExt as _;
-    use tokio::net::{UnixDatagram, UnixListener};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{UnixDatagram, UnixListener, UnixStream};
     use tokio::process::Command;
 
     let fixture = tempfile::tempdir_in("/tmp").unwrap();
@@ -253,6 +253,28 @@ async fn default_remote_publication_reconciles_after_crash() {
                 assert_eq!(config.grant.is_some(), case == "install-committed");
             }
         }
+        // Serving starts after the handoff, so READY alone cannot satisfy this check.
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut socket =
+                UnixStream::connect(crate::daemon::host_transport::local_socket_path().unwrap())
+                    .await?;
+            socket
+                .write_all(
+                    b"GET /api/system/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+            let mut status = [0; 12];
+            socket.read_exact(&mut status).await?;
+            Ok::<_, std::io::Error>(status)
+        })
+        .await
+        .unwrap_or_else(|error| panic!("{case}: daemon did not serve after readiness: {error}"))
+        .unwrap_or_else(|error| panic!("{case}: daemon failed after readiness: {error}"));
+        assert_eq!(&status, b"HTTP/1.1 200", "{case}");
+        assert!(
+            restarted.try_wait().unwrap().is_none(),
+            "{case}: the daemon died after readiness"
+        );
         restarted.kill().await.unwrap();
         assert!(check_recovery_evidence().is_ok());
         assert!(begin_operation().is_ok());
