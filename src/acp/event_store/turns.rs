@@ -405,8 +405,11 @@ impl EventStore {
             return Some(title);
         }
         // Project the two fields in SQL so larger tool payloads are never decoded on this path.
-        let conn = self.reader();
-        let table = self.schema.events_table();
+        let (conn, table) = {
+            let conn = self.reader();
+            let table = self.schema.events_table();
+            (conn, table)
+        };
         let one = |sql: &str| {
             conn.query_row(sql, params![session_id], |row| {
                 Ok((
@@ -423,6 +426,8 @@ impl EventStore {
             "SELECT seq, json_extract(event_json, '$.ToolCallStarted.tool_call.name')
              FROM {table}
              WHERE session_id = ?1 AND discriminant = 'ToolCallStarted'
+               AND seq > COALESCE((SELECT MAX(seq) FROM {table}
+                                   WHERE session_id = ?1 AND discriminant IN ('SessionCleared', 'AgentSwitched')), 0)
              ORDER BY seq DESC LIMIT 1"
         ));
         // An update can only win if it follows the latest start.
@@ -435,6 +440,13 @@ impl EventStore {
                      WHERE session_id = ?1 AND discriminant = 'ToolCallUpdated'
                        AND seq > ?2
                        AND json_extract(event_json, '$.ToolCallUpdated.title') IS NOT NULL
+                       AND json_extract(event_json, '$.ToolCallUpdated.tool_call_id') =
+                           COALESCE((
+                               SELECT json_extract(event_json, '$.ToolCallStarted.tool_call.id')
+                               FROM {table}
+                               WHERE session_id = ?1 AND discriminant = 'ToolCallStarted' AND seq <= ?2
+                               ORDER BY seq DESC LIMIT 1
+                           ), json_extract(event_json, '$.ToolCallUpdated.tool_call_id'))
                      ORDER BY seq DESC LIMIT 1"
                 ),
                 params![session_id, after],
