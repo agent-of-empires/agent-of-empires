@@ -68,6 +68,8 @@ pub(crate) struct SessionJson {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) command: String,
     pub(crate) profile: String,
+    /// Fresh runtime activity, as `aoe show --json` reports it.
+    pub(crate) status: &'static str,
     pub(crate) state: &'static str,
     pub(crate) created_at: crate::time::Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]

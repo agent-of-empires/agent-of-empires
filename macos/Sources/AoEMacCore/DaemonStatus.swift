@@ -96,11 +96,10 @@ public enum VersionParser {
     }
 }
 
-/// Reads `aoe list --json --state=live` and says whether any session is busy.
+/// Reads `aoe list --json --all` and says whether every session row reports
+/// a quiet runtime `status`. A missing or unfamiliar status is not idle.
 public enum SessionIdleParser {
-    private static let activeStates: Set<String> = [
-        "running", "waiting", "starting", "creating", "deleting", "unknown",
-    ]
+    private static let idleStates: Set<String> = ["idle", "stopped", "error"]
 
     public static func isIdle(json: String) -> Bool {
         guard let data = json.data(using: .utf8),
@@ -109,8 +108,8 @@ public enum SessionIdleParser {
             return false
         }
         return rows.allSatisfy { row in
-            guard let state = row["state"] as? String else { return false }
-            return !activeStates.contains(state.lowercased())
+            guard let status = row["status"] as? String else { return false }
+            return idleStates.contains(status.lowercased())
         }
     }
 }

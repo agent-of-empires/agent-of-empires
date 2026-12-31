@@ -87,6 +87,7 @@ public enum DaemonControllerError: Error, LocalizedError {
     case startFailed(detail: String)
     case stopFailed(detail: String)
     case restartFailed(detail: String)
+    case daemonChanged
     case commandFailed(program: String, detail: String)
 
     public var errorDescription: String? {
@@ -103,6 +104,8 @@ public enum DaemonControllerError: Error, LocalizedError {
             return detail.isEmpty
                 ? "The Daemon did not restart. Try again."
                 : "The Daemon did not restart. \(detail)"
+        case .daemonChanged:
+            return "A different Daemon is running now. Refresh, then try again."
         case .commandFailed(let program, let detail):
             return detail.isEmpty
                 ? "Could not run \(program)."
@@ -195,16 +198,22 @@ public final class DaemonController: @unchecked Sendable {
         return DaemonStart(status: started, ownedByApp: true)
     }
 
-    /// True when no live session is running, waiting or starting.
+    /// True when every live session in every profile reports a quiet runtime
+    /// status. An unreadable or incomplete answer is not idle.
     public func isIdle() throws -> Bool {
-        let result = try run(["list", "--json", "--state=live"], stdin: nil)
+        let result = try run(["list", "--json", "--all"], stdin: nil)
         guard result.exitCode == 0 else { return false }
         return SessionIdleParser.isIdle(json: result.stdout)
     }
 
-    public func stop() throws {
+    /// Stops the local Daemon. With `expectedPid`, refuses when the running
+    /// Daemon is a different process than the one the app started.
+    public func stop(expectedPid: Int? = nil) throws {
         let current = try status()
         guard current.running else { return }
+        if let expectedPid, current.pid != expectedPid {
+            throw DaemonControllerError.daemonChanged
+        }
         let result = try run(["serve", "--stop"], stdin: nil)
         guard result.exitCode == 0 else {
             throw DaemonControllerError.stopFailed(detail: Self.detail(result))
@@ -212,11 +221,15 @@ public final class DaemonController: @unchecked Sendable {
     }
 
     /// Restarts a running Daemon with its recorded launch options, or starts
-    /// one when none is running.
-    public func restart(tailnet: Bool) throws -> DaemonStatus {
+    /// one when none is running. With `expectedPid`, refuses a different
+    /// running Daemon.
+    public func restart(tailnet: Bool, expectedPid: Int? = nil) throws -> DaemonStatus {
         let current = try status()
         guard current.running else {
             return try start(tailnet: tailnet)
+        }
+        if let expectedPid, current.pid != expectedPid {
+            throw DaemonControllerError.daemonChanged
         }
         let result = try run(["serve", "--restart"], stdin: nil)
         guard result.exitCode == 0 else {

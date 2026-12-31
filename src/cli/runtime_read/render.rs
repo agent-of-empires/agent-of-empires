@@ -304,6 +304,7 @@ fn session_json(
         tool: session.tool.clone(),
         command: session.command.clone(),
         profile: profile.to_string(),
+        status: session_status(session.status).as_str(),
         state: session.state.as_str(),
         created_at: wire_instant_at(&session.created_at)?,
         trashed_at: wire_instant(session.trashed_at.as_deref())?,

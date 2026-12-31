@@ -40,18 +40,20 @@ final class BinaryUpgradeTests: XCTestCase {
         XCTAssertNil(DaemonMarker.load(from: url))
     }
 
-    func testSessionIdleParserOnlyAcceptsIdleStoppedAndErrorRows() {
+    func testSessionIdleParserReadsRuntimeStatusNotStorageState() {
         XCTAssertTrue(SessionIdleParser.isIdle(json: "[]"))
         XCTAssertTrue(SessionIdleParser.isIdle(
-            json: #"[{"state":"idle"},{"state":"stopped"},{"state":"error"}]"#
+            json: #"[{"state":"live","status":"idle"},{"state":"live","status":"stopped"},{"state":"live","status":"error"}]"#
         ))
-        for state in ["running", "waiting", "starting", "creating", "deleting", "unknown"] {
+        for status in ["running", "waiting", "starting", "creating", "deleting", "unknown"] {
             XCTAssertFalse(SessionIdleParser.isIdle(
-                json: #"[{"state":"idle"},{"state":"\#(state)"}]"#
+                json: #"[{"state":"live","status":"idle"},{"state":"live","status":"\#(status)"}]"#
             ))
         }
+        XCTAssertFalse(SessionIdleParser.isIdle(
+            json: #"[{"state":"live","status":"idle"},{"title":"missing status"}]"#
+        ))
         XCTAssertFalse(SessionIdleParser.isIdle(json: "not json"))
-        XCTAssertFalse(SessionIdleParser.isIdle(json: #"[{"title":"missing state"}]"#))
     }
 
     func testStartOrAttachReportsOwnershipAndIdleUsesTheSessionList() throws {
@@ -66,9 +68,9 @@ final class BinaryUpgradeTests: XCTestCase {
             switch invocation.arguments {
             case ["serve", "--status"]:
                 return running
-            case ["list", "--json", "--state=live"]:
+            case ["list", "--json", "--all"]:
                 return CommandResult(
-                    stdout: #"[{"title":"one","state":"idle"}]"#,
+                    stdout: #"[{"title":"one","state":"live","status":"idle"}]"#,
                     stderr: "",
                     exitCode: 0
                 )
@@ -95,9 +97,9 @@ final class BinaryUpgradeTests: XCTestCase {
                     ? CommandResult(stdout: "", stderr: "Daemon: not running", exitCode: 1)
                     : running
             }
-            if invocation.arguments == ["list", "--json", "--state=live"] {
+            if invocation.arguments == ["list", "--json", "--all"] {
                 return CommandResult(
-                    stdout: #"[{"title":"one","state":"running"}]"#,
+                    stdout: #"[{"title":"one","state":"live","status":"running"}]"#,
                     stderr: "",
                     exitCode: 0
                 )

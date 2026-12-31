@@ -173,6 +173,9 @@ final class DaemonControllerTests: XCTestCase {
         XCTAssertTrue(runner.invocations.contains { $0.arguments == ["serve", "--restart"] })
         XCTAssertFalse(runner.invocations.contains { $0.arguments.contains("serve")
             && $0.arguments.contains("--no-open") })
+        XCTAssertThrowsError(try controller.stop(expectedPid: 9999)) { error in
+            XCTAssertEqual(error.localizedDescription, "A different Daemon is running now. Refresh, then try again.")
+        }
     }
 
     func testRestartStartsDaemonWhenNoneIsRunning() throws {

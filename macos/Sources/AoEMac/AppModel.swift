@@ -194,8 +194,9 @@ final class AppModel: ObservableObject {
             return
         }
         let markerURL = markerURL
+        let expectedPid = DaemonMarker.load(from: markerURL)?.pid
         perform { controller in
-            try controller.stop()
+            try controller.stop(expectedPid: expectedPid)
             DaemonMarker.clear(at: markerURL)
             return (try controller.status(), try? controller.version(), false)
         }
@@ -212,8 +213,9 @@ final class AppModel: ObservableObject {
     private func restartOwnedDaemon() {
         let tailnet = tailnetAvailable
         let markerURL = markerURL
+        let expectedPid = DaemonMarker.load(from: markerURL)?.pid
         perform { controller in
-            let status = try controller.restart(tailnet: tailnet)
+            let status = try controller.restart(tailnet: tailnet, expectedPid: expectedPid)
             let version = try? controller.version()
             if let pid = status.pid {
                 DaemonMarker.save(OwnedDaemon(pid: pid, version: version), to: markerURL)
