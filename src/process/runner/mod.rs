@@ -854,7 +854,7 @@ mod tests {
         let marker = project.path().join("agent-born");
         let mut row = Instance::new("native registration", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.status = Status::Running;
         row.lifecycle_generation = 5;
         row.acp_session_id = Some("registration-native".into());
