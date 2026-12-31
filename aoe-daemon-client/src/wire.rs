@@ -2387,6 +2387,9 @@ pub struct AcpWorkerStart {
 /// No other failover pool account is free.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PoolExhausted {
+    /// No eligible alternative account is configured for this session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_other_account: bool,
     /// The one that is free again first. Absent when that is not known: an
     /// account whose deadline is only an estimate, or whose login failed, has no known reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2448,12 +2451,10 @@ pub struct PendingApproval {
     /// the pre-#3741 projection.
     #[serde(default)]
     pub choice: bool,
-    /// The decision a pane approval already took while the plugin's report still
-    /// names its prompt (`Allow`, `AllowAlways`, or `Deny`); absent otherwise.
+    /// The pane approval's recorded decision while the report still names the prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_decision: Option<String>,
-    /// True when only `accepted_decision` may be retried; a retry publishes a fresh
-    /// reply and wakes the pane again.
+    /// Only the recorded decision may be retried.
     #[serde(default, skip_serializing_if = "is_false")]
     pub retry: bool,
 }
@@ -2765,6 +2766,10 @@ pub struct SessionResponse {
     /// sidebar badge clears when a resume lands with no tab open (#3514).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<crate::RateLimitInfo>,
+    /// Whether the daemon knows this session's durable quota park state.
+    /// `false` means unknown, not unparked. Omitted when not evaluated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_known: Option<bool>,
     /// Whether `[acp] rate_limit_auto_resume` is on for this session's
     /// profile, so the rate-limit banner can say whether the park ends by
     /// itself. Set by the list handler; omitted by single-session responses,

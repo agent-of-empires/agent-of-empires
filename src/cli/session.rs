@@ -1167,7 +1167,7 @@ async fn restart_session_dispatch(profile: &str, args: RestartArgs) -> Result<()
         println!("✓ Restarted session: {}", row.title);
         return Ok(());
     }
-    restart_terminal_session(profile, &identifier).await
+    restart_current_session(profile, &identifier).await
 }
 
 /// Picks from the Daemon's rows after checking runtime readiness.
@@ -1434,7 +1434,7 @@ async fn restart_all_sessions(profile: &str, parallel: usize) -> Result<()> {
     Ok(())
 }
 
-async fn restart_terminal_session(profile: &str, identifier: &str) -> Result<()> {
+async fn restart_current_session(profile: &str, identifier: &str) -> Result<()> {
     use crate::acp::client::HttpClient;
     use crate::cli::daemon_start::require_config_daemon;
 
@@ -1459,18 +1459,25 @@ async fn restart_terminal_session(profile: &str, identifier: &str) -> Result<()>
             rows: std::num::NonZeroU16::new(rows)?,
         })
     });
+    let terminal = row.view == crate::daemon::View::Terminal;
     let receipt = daemon
         .restart_session(
             &row.id,
             &RestartSessionBody {
                 size,
-                expected_terminal_profile: Some(row.profile),
+                expected_terminal_profile: terminal.then_some(row.profile),
                 ..Default::default()
             },
             &info.epoch,
         )
         .await
-        .map_err(|error| restart_terminal_refusal(error, &row.id))?;
+        .map_err(|error| {
+            if terminal {
+                restart_terminal_refusal(error, &row.id)
+            } else {
+                refusal(error)
+            }
+        })?;
     let title = super::terminal_text(&row.title);
     if let Some(sid) = receipt.outcome.prior_session_id {
         let sid = super::terminal_text(&sid);
