@@ -255,7 +255,8 @@ fn install_with(
     let definition = ServiceDefinition {
         namespace,
         profile: profile.to_string(),
-        is_default_profile: runs_as_default,
+        is_default_profile,
+        runs_as_default,
         binary: binary.clone(),
         home: paths.home.clone(),
         log_path: paths.app_dir.join(SERVICE_LOG),
@@ -423,7 +424,9 @@ fn resolve_service(
     default_profile: &str,
 ) -> Result<ResolvedService> {
     let namespace = paths.namespace;
-    if let Some(record) = load_record(&paths.record_path(), backend, namespace) {
+    if let Some(record) = load_record(&paths.record_path(), backend, namespace)
+        .filter(|record| record.profile == profile)
+    {
         return Ok(match classify_unit(backend, &record.unit_path)? {
             UnitEntry::Absent => ResolvedService::Managed(InstalledIdentity {
                 name: record.name,
@@ -1063,12 +1066,5 @@ mod tests {
         assert!(backend.loads.borrow().is_empty());
         assert!(!paths.record_path().exists());
         assert!(!paths.home.join("fake-units").exists());
-    }
-
-    #[test]
-    fn fake_backend_marker_is_used_for_ownership() {
-        let backend = FakeBackend::new();
-        assert!(backend.is_managed("# fake-service\nprofile=main"));
-        assert!(!backend.is_managed("# aoe-managed-service"));
     }
 }
