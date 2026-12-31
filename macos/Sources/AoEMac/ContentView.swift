@@ -1,0 +1,116 @@
+import SwiftUI
+import AoEMacCore
+
+struct ContentView: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                header
+                daemonSection
+                Divider()
+                loginSection
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(minWidth: 560, minHeight: 420)
+        .onAppear { model.startMonitoring() }
+        .onDisappear { model.stopMonitoring() }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Agent of Empires")
+                .font(.largeTitle.bold())
+            Text("Your local Daemon runs the sessions your phone and browser reach.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var daemonSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(model.status.running ? Color.green : Color.secondary)
+                    .frame(width: 10, height: 10)
+                Text(model.status.running ? "Daemon running" : "Daemon stopped")
+                    .font(.title2.bold())
+                Spacer()
+                if model.busy {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+
+            if model.binaryMissing {
+                Text("Could not find the aoe program. Reinstall Agent of Empires.")
+                    .foregroundStyle(.red)
+            } else {
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
+                    row("Version", model.version ?? "Not reported")
+                    if let pid = model.status.pid {
+                        row("Process", String(pid))
+                    }
+                    row("Mode", modeLabel)
+                    row("Address", model.status.primaryURL ?? "Not published")
+                }
+            }
+
+            HStack(spacing: 10) {
+                Button("Start") { model.startDaemon() }
+                    .disabled(model.status.running || model.busy || model.binaryMissing)
+                Button("Stop") { model.stopDaemon() }
+                    .disabled(!model.status.running || model.busy)
+                Button("Restart") { model.restartDaemon() }
+                    .disabled(model.busy || model.binaryMissing)
+                Spacer()
+            }
+
+            if let message = model.message {
+                Text(message)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    private var loginSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(
+                "Open Agent of Empires at login",
+                isOn: Binding(
+                    get: { model.loginItemState == .enabled },
+                    set: { model.setLoginItem($0) }
+                )
+            )
+            .disabled(model.binaryMissing)
+            if model.loginItemState == .requiresApproval {
+                Text("Allow Agent of Empires in System Settings > General > Login Items.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            Text("The app starts the local Daemon when none is running and attaches to one the CLI or TUI already started.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var modeLabel: String {
+        guard let mode = model.status.mode, !mode.isEmpty else { return "Not reported" }
+        return mode
+    }
+
+    private func row(_ label: String, _ value: String) -> some View {
+        GridRow(alignment: .firstTextBaseline) {
+            Text(label)
+                .foregroundStyle(.secondary)
+                .gridColumnAlignment(.trailing)
+            Text(value)
+                .textSelection(.enabled)
+                .gridColumnAlignment(.leading)
+        }
+    }
+}

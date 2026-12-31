@@ -1,0 +1,97 @@
+import Foundation
+
+/// One address a running Daemon advertises.
+public struct DaemonURL: Equatable, Sendable {
+    public let label: String?
+    public let url: String
+
+    public init(label: String?, url: String) {
+        self.label = label
+        self.url = url
+    }
+}
+
+/// What the Mac app knows about the local Daemon.
+public struct DaemonStatus: Equatable, Sendable {
+    public var running: Bool
+    public var pid: Int?
+    public var mode: String?
+    public var urls: [DaemonURL]
+    public var logPath: String?
+
+    public init(
+        running: Bool,
+        pid: Int? = nil,
+        mode: String? = nil,
+        urls: [DaemonURL] = [],
+        logPath: String? = nil
+    ) {
+        self.running = running
+        self.pid = pid
+        self.mode = mode
+        self.urls = urls
+        self.logPath = logPath
+    }
+
+    public static let stopped = DaemonStatus(running: false)
+
+    /// The address a phone or another device should use: the published tailnet
+    /// or tunnel address first, else the first advertised address.
+    public var primaryURL: String? {
+        urls.first(where: { $0.label == "tailscale" || $0.label == "tailnet" })?.url
+            ?? urls.first?.url
+    }
+}
+
+/// Reads the text `aoe serve --status` prints, as `print_local_status` writes it.
+public enum DaemonStatusParser {
+    public static func parse(_ output: String) -> DaemonStatus {
+        var status = DaemonStatus.stopped
+        for rawLine in output.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine)
+            if let pid = pid(from: line) {
+                status.running = true
+                status.pid = pid
+            } else if line.hasPrefix("Daemon: reachable") {
+                status.running = true
+            } else if let value = value(after: "Mode:", in: line), !value.isEmpty {
+                status.mode = value
+            } else if let value = value(after: "URL:", in: line), !value.isEmpty {
+                if value != "(serve.url missing)" {
+                    status.urls.append(DaemonURL(label: nil, url: value))
+                }
+            } else if let value = value(after: "Log:", in: line), !value.isEmpty {
+                status.logPath = value
+            } else if line.hasPrefix(" ") || line.hasPrefix("\t") {
+                let parts = line.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" })
+                guard parts.count == 2 else { continue }
+                let url = String(parts[1]).trimmingCharacters(in: .whitespaces)
+                guard url.contains("://") else { continue }
+                status.urls.append(DaemonURL(label: String(parts[0]), url: url))
+            }
+        }
+        return status
+    }
+
+    private static func pid(from line: String) -> Int? {
+        let prefix = "Daemon: running (PID "
+        guard line.hasPrefix(prefix), line.hasSuffix(")") else { return nil }
+        let digits = line.dropFirst(prefix.count).dropLast()
+        return Int(digits)
+    }
+
+    private static func value(after key: String, in line: String) -> String? {
+        guard line.hasPrefix(key) else { return nil }
+        return line.dropFirst(key.count).trimmingCharacters(in: .whitespaces)
+    }
+}
+
+/// Reads the version from `aoe --version` (`aoe 1.32.0`).
+public enum VersionParser {
+    public static func parse(_ output: String) -> String? {
+        let line = output.split(separator: "\n").first.map(String.init) ?? output
+        let token = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).last.map(String.init)
+        guard let token, !token.isEmpty else { return nil }
+        return token
+    }
+}

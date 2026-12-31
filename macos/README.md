@@ -1,0 +1,46 @@
+# Agent of Empires for Mac
+
+The native Mac app that sets up and watches the local Daemon. Its bundle id is
+`com.agentofempires.mac`.
+
+It is not sandboxed: App Sandbox blocks `Process` (running `aoe`, `tmux` and
+agent CLIs) and `SMAppService`, so the app ships outside the App Store and is
+signed with a Developer ID and hardened runtime instead.
+
+## Build and test
+
+You need Xcode 26 or newer and Rust for the bundled `aoe` binary.
+
+```sh
+swift test --package-path macos
+swift build --package-path macos
+
+# Build the app and bundle a release aoe binary.
+AOE_BINARY=target/release/aoe macos/scripts/build-app.sh
+open "macos/build/Agent of Empires.app"
+```
+
+Without `AOE_BINARY` the app uses the `aoe` from `PATH` or the usual install
+paths (`~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`).
+
+## Sign and notarize
+
+```sh
+MACOS_SIGN_IDENTITY="Developer ID Application: ..." \
+MACOS_NOTARY_PROFILE=my-profile \
+macos/scripts/package.sh
+```
+
+## What it does
+
+- Finds `aoe` (bundled first) and runs `aoe serve --status` for the Daemon's
+  PID, mode, addresses and log path, plus `aoe --version`.
+- Generates a login passphrase once and keeps it in the login Keychain under
+  service `com.agentofempires.mac`. It passes the passphrase to
+  `aoe serve --auth passphrase --passphrase-stdin` over stdin, never in argv.
+- Starts the Daemon with `--tailnet` when Tailscale is installed, stops it with
+  `aoe serve --stop`, and restarts it. It attaches to a Daemon that the CLI or
+  TUI already started instead of starting a second one.
+- Registers the app itself as a login item with `SMAppService.mainApp`.
+- Gives child processes a `PATH` that includes `/opt/homebrew/bin` and
+  `/usr/local/bin`, because Finder-launched apps get a minimal `PATH`.

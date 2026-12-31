@@ -1,0 +1,201 @@
+import Foundation
+
+public struct CommandResult: Equatable, Sendable {
+    public let stdout: String
+    public let stderr: String
+    public let exitCode: Int32
+
+    public init(stdout: String, stderr: String, exitCode: Int32) {
+        self.stdout = stdout
+        self.stderr = stderr
+        self.exitCode = exitCode
+    }
+}
+
+/// Runs the `aoe` executable. Tests pass a fake so no Daemon starts.
+public protocol CommandRunning: Sendable {
+    func run(
+        executable: URL,
+        arguments: [String],
+        stdin: String?,
+        environment: [String: String]?
+    ) throws -> CommandResult
+}
+
+public struct SystemCommandRunner: CommandRunning {
+    public init() {}
+
+    public func run(
+        executable: URL,
+        arguments: [String],
+        stdin: String?,
+        environment: [String: String]?
+    ) throws -> CommandResult {
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        if let environment {
+            process.environment = environment
+        }
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+        if let stdin {
+            let inPipe = Pipe()
+            process.standardInput = inPipe
+            try process.run()
+            if let data = stdin.data(using: .utf8) {
+                inPipe.fileHandleForWriting.write(data)
+            }
+            try? inPipe.fileHandleForWriting.close()
+        } else {
+            process.standardInput = FileHandle.nullDevice
+            try process.run()
+        }
+        let out = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let err = errPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return CommandResult(
+            stdout: String(decoding: out, as: UTF8.self),
+            stderr: String(decoding: err, as: UTF8.self),
+            exitCode: process.terminationStatus
+        )
+    }
+}
+
+public enum DaemonControllerError: Error, LocalizedError {
+    case startFailed(detail: String)
+    case stopFailed(detail: String)
+    case commandFailed(program: String, detail: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .startFailed(let detail):
+            return detail.isEmpty
+                ? "The Daemon did not start. Check the aoe log, then try again."
+                : "The Daemon did not start. \(detail)"
+        case .stopFailed(let detail):
+            return detail.isEmpty
+                ? "The Daemon did not stop. Try again."
+                : "The Daemon did not stop. \(detail)"
+        case .commandFailed(let program, let detail):
+            return detail.isEmpty
+                ? "Could not run \(program)."
+                : "Could not run \(program). \(detail)"
+        }
+    }
+}
+
+/// Arguments for starting the local Daemon. The passphrase never appears in
+/// argv: it goes over stdin through `--passphrase-stdin`.
+public enum DaemonLaunch {
+    public static func arguments(tailnet: Bool) -> [String] {
+        var arguments = ["serve", "--no-open", "--auth", "passphrase", "--passphrase-stdin"]
+        if tailnet {
+            arguments.append("--tailnet")
+        }
+        return arguments
+    }
+}
+
+/// Starts, stops and reads the local Daemon through the `aoe` CLI it bundles.
+public final class DaemonController: @unchecked Sendable {
+    public let binary: URL
+    private let vault: PassphraseVault
+    private let runner: CommandRunning
+    private let environment: [String: String]
+
+    public init(
+        binary: URL,
+        vault: PassphraseVault,
+        runner: CommandRunning = SystemCommandRunner(),
+        environment: [String: String] = ChildEnvironment.value(
+            current: ProcessInfo.processInfo.environment
+        )
+    ) {
+        self.binary = binary
+        self.vault = vault
+        self.runner = runner
+        self.environment = environment
+    }
+
+    /// Reads the Daemon's state without starting it. An existing Daemon that
+    /// the CLI or TUI started is reported as running, so the app attaches to it.
+    public func status() throws -> DaemonStatus {
+        let result = try run(["serve", "--status"], stdin: nil)
+        let parsed = DaemonStatusParser.parse(result.stdout + "\n" + result.stderr)
+        if result.exitCode != 0 && !parsed.running {
+            return .stopped
+        }
+        return parsed
+    }
+
+    public func version() throws -> String? {
+        let result = try run(["--version"], stdin: nil)
+        guard result.exitCode == 0 else { return nil }
+        return VersionParser.parse(result.stdout)
+    }
+
+    /// Starts the Daemon, or attaches to one that is already running.
+    public func start(tailnet: Bool) throws -> DaemonStatus {
+        let current = try status()
+        if current.running {
+            return current
+        }
+        let passphrase = try vault.passphrase()
+        let result = try run(DaemonLaunch.arguments(tailnet: tailnet), stdin: passphrase + "\n")
+        guard result.exitCode == 0 else {
+            throw DaemonControllerError.startFailed(detail: Self.detail(result))
+        }
+        let started = try status()
+        guard started.running else {
+            throw DaemonControllerError.startFailed(detail: Self.detail(result))
+        }
+        return started
+    }
+
+    public func stop() throws {
+        let current = try status()
+        guard current.running else { return }
+        let result = try run(["serve", "--stop"], stdin: nil)
+        guard result.exitCode == 0 else {
+            throw DaemonControllerError.stopFailed(detail: Self.detail(result))
+        }
+    }
+
+    public func restart(tailnet: Bool) throws -> DaemonStatus {
+        try stop()
+        return try start(tailnet: tailnet)
+    }
+
+    private func run(_ arguments: [String], stdin: String?) throws -> CommandResult {
+        do {
+            return try runner.run(
+                executable: binary,
+                arguments: arguments,
+                stdin: stdin,
+                environment: environment
+            )
+        } catch {
+            throw DaemonControllerError.commandFailed(
+                program: binary.path,
+                detail: error.localizedDescription
+            )
+        }
+    }
+
+    private static func detail(_ result: CommandResult) -> String {
+        let text = [result.stderr, result.stdout]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? ""
+        guard let line = text.split(separator: "\n").last.map(String.init) else {
+            return ""
+        }
+        let cleaned = line.trimmingCharacters(in: .whitespaces)
+        if cleaned.hasPrefix("Error: ") {
+            return String(cleaned.dropFirst("Error: ".count))
+        }
+        return cleaned
+    }
+}

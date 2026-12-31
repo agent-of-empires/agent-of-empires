@@ -1,0 +1,156 @@
+import Foundation
+import SwiftUI
+import AoEMacCore
+
+@MainActor
+final class AppModel: ObservableObject {
+    @Published private(set) var status: DaemonStatus = .stopped
+    @Published private(set) var version: String?
+    @Published private(set) var message: String?
+    @Published private(set) var busy = false
+    @Published private(set) var loginItemState: LoginItemState = .notRegistered
+    @Published private(set) var binaryPath: String?
+
+    private let controller: DaemonController?
+    private let loginItem: LoginItemControlling
+    private var timer: Timer?
+    private var refreshing = false
+
+    init(
+        controller: DaemonController? = nil,
+        loginItem: LoginItemControlling = SystemLoginItem()
+    ) {
+        if let controller {
+            self.controller = controller
+        } else {
+            let bundleURL = Bundle.main.bundleURL
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            let pathEnvironment = ProcessInfo.processInfo.environment["PATH"]
+            if let binary = BinaryLocator.locate(
+                bundleURL: bundleURL,
+                homeDirectory: home,
+                pathEnvironment: pathEnvironment
+            ) {
+                self.controller = DaemonController(
+                    binary: binary,
+                    vault: PassphraseVault(store: KeychainStore())
+                )
+            } else {
+                self.controller = nil
+            }
+        }
+        self.loginItem = loginItem
+        self.binaryPath = self.controller?.binary.path
+        self.loginItemState = loginItem.state
+    }
+
+    var binaryMissing: Bool {
+        controller == nil
+    }
+
+    var tailnetAvailable: Bool {
+        Tailscale.isInstalled()
+    }
+
+    func startMonitoring() {
+        guard timer == nil else { return }
+        refresh()
+        timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.refresh()
+            }
+        }
+    }
+
+    func stopMonitoring() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    func refresh() {
+        guard let controller, !busy, !refreshing else { return }
+        refreshing = true
+        Task.detached(priority: .utility) { [weak self] in
+            let result: Result<(DaemonStatus, String?), Error>
+            do {
+                result = .success((try controller.status(), try? controller.version()))
+            } catch {
+                result = .failure(error)
+            }
+            await MainActor.run {
+                guard let self else { return }
+                self.refreshing = false
+                switch result {
+                case .success(let (status, version)):
+                    self.status = status
+                    self.version = version
+                case .failure(let error):
+                    self.status = .stopped
+                    self.message = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func startDaemon() {
+        let tailnet = tailnetAvailable
+        perform { controller in
+            let status = try controller.start(tailnet: tailnet)
+            return (status, try? controller.version())
+        }
+    }
+
+    func stopDaemon() {
+        perform { controller in
+            try controller.stop()
+            return (try controller.status(), try? controller.version())
+        }
+    }
+
+    func restartDaemon() {
+        let tailnet = tailnetAvailable
+        perform { controller in
+            let status = try controller.restart(tailnet: tailnet)
+            return (status, try? controller.version())
+        }
+    }
+
+    func setLoginItem(_ enabled: Bool) {
+        do {
+            if enabled {
+                try loginItem.register()
+            } else {
+                try loginItem.unregister()
+            }
+            message = nil
+        } catch {
+            message = "Could not change the login item. \(error.localizedDescription)"
+        }
+        loginItemState = loginItem.state
+    }
+
+    private func perform(_ action: @escaping @Sendable (DaemonController) throws -> (DaemonStatus, String?)) {
+        guard let controller, !busy else { return }
+        busy = true
+        message = nil
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result: Result<(DaemonStatus, String?), Error>
+            do {
+                result = .success(try action(controller))
+            } catch {
+                result = .failure(error)
+            }
+            await MainActor.run {
+                guard let self else { return }
+                self.busy = false
+                switch result {
+                case .success(let (status, version)):
+                    self.status = status
+                    if let version { self.version = version }
+                case .failure(let error):
+                    self.message = error.localizedDescription
+                }
+            }
+        }
+    }
+}

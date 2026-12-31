@@ -3,6 +3,9 @@
 !.claude/skills/
 # Rust build artifacts
 /target/
+# Swift Package and Mac app bundle output
+macos/.build/
+macos/build/
 # JS / Python tooling artifacts (per-subproject installs in web/, website/, etc.)
 node_modules/
 .venv/
