@@ -1058,4 +1058,14 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn scroll_down_saturates_near_u16_max() {
+        let mut view = DiffView::test_default();
+        view.total_lines = u16::MAX;
+        view.visible_lines = 16;
+        view.scroll_offset = u16::MAX - 16;
+        view.scroll_down(24);
+        assert_eq!(view.scroll_offset, u16::MAX - 16);
+    }
 }

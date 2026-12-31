@@ -3,7 +3,7 @@
 import type { Page } from "@playwright/test";
 
 import { test, expect } from "./helpers/mockedTest";
-import { mockAcpSession, openStructuredSession } from "./helpers/acpMock";
+import { mockAcpSession, openStructuredSession, waitForComposerConnected } from "./helpers/acpMock";
 
 const MESSAGE =
   'Failed to start structured view agent "claude": acp client error: agent spawn failed: runner closed before Hello';
@@ -13,7 +13,7 @@ async function openFailedSession(page: Page) {
   const mock = await mockAcpSession(page, {
     agent: "claude",
     title: "story-startup-error",
-    initialEvents: [{ AgentStartupError: { message: MESSAGE } }],
+    nativeAvailable: true,
   });
   const disables: string[] = [];
   await page.route("**/api/sessions/*/acp/disable", (r) => {
@@ -35,16 +35,17 @@ async function openFailedSession(page: Page) {
       },
     }),
   );
-  // A known Worker's way to the terminal must not depend on a surfaces read.
-  await page.route("**/api/sessions/*/surfaces", (r) => r.fulfill({ status: 500 }));
   await openStructuredSession(page, mock);
+  await waitForComposerConnected(page);
+  mock.setNativeState({ ready: false });
+  mock.pushEvents([{ AgentStartupError: { message: MESSAGE } }]);
   const banner = page.getByTestId("startup-error-banner");
   await expect(banner.getByRole("heading", { name: "Claude couldn't start in Structured view" })).toBeVisible();
   await expect(banner.getByTestId("startup-error-banner-command")).toBeVisible();
   return { banner, disables };
 }
 
-test("Use Terminal view confirms through the switch-view dialog, in keyboard order", async ({ page }) => {
+test("Use Terminal view confirms through the switch-view dialog, in keyboard order", async ({ page }, testInfo) => {
   const { banner, disables } = await openFailedSession(page);
 
   await banner.getByRole("button", { name: "Copy" }).focus();
@@ -60,6 +61,9 @@ test("Use Terminal view confirms through the switch-view dialog, in keyboard ord
   await expect(dialog).toContainText("The conversation continues in the terminal");
   // The banner only opens the confirmation; the switch waits for it.
   expect(disables).toEqual([]);
+  const capture = testInfo.outputPath("runtime-startup-refusal-terminal-confirmation.png");
+  await page.screenshot({ path: capture, fullPage: true, animations: "disabled" });
+  await testInfo.attach("runtime-startup-refusal-terminal-confirmation", { path: capture, contentType: "image/png" });
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await expect(dialog).toBeHidden();
   expect(disables).toEqual([]);
@@ -74,6 +78,8 @@ test.describe("Retry", () => {
       agent: "claude",
       title: "story-startup-error-retry",
       acpSessionId: "acp-1",
+      workerState: "absent",
+      nativeAvailable: false,
       initialEvents: [{ AgentStartupError: { message: MESSAGE } }],
     });
     for (const path of ["spawn", "restart"])
