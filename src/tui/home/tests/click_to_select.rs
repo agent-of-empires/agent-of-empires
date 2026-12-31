@@ -407,8 +407,9 @@ fn structured_click_leaves_a_relay_on_another_session() {
         Item::Session { id, .. } => id.clone(),
         _ => panic!("flat_items[2] should be a session"),
     };
-    env.view
-        .mutate_instance(&target, |inst| inst.runtime = crate::session::View::Structured);
+    env.view.mutate_instance(&target, |inst| {
+        inst.runtime = crate::session::View::Structured
+    });
     env.view.view_mode = ViewMode::Structured;
     env.view.live_send = Some(LiveSendState {
         session_id: Some(left_behind),

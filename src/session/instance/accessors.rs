@@ -161,6 +161,7 @@ impl Instance {
             acp_effort: None,
             acp_model_config: std::collections::BTreeMap::new(),
             acp_session_id: None,
+            acp_establishment: None,
             import_pending: None,
             fork_pending: None,
             fork_source_store: None,
@@ -1325,6 +1326,12 @@ impl Instance {
         self.runtime == View::Structured
     }
 
+    pub fn has_unresolved_acp_establishment(&self) -> bool {
+        self.acp_establishment
+            .as_ref()
+            .is_some_and(|authority| authority.unresolved())
+    }
+
     /// Require an asserted or worker-proven native store before planning a terminal handoff.
     pub fn terminal_keep_context_state(
         &self,
@@ -1461,42 +1468,6 @@ impl Instance {
             attested |= super::execution::attest_observed_default_store(binding, Some(observed));
         }
         attested
-    }
-
-    /// Persist the store a worker observed for the ACP id it was just assigned,
-    /// so a dormant session can still prove it at the next terminal switch.
-    pub fn record_observed_acp_store(
-        &mut self,
-        registry: &crate::acp::AgentRegistry,
-        sid: &str,
-        observed: Option<&ExecutionBinding>,
-    ) -> bool {
-        let Some(observed) = observed.filter(|o| {
-            crate::session::capture::store::transcript_layout(&o.agent).is_some()
-                && o.filesystem == "host"
-        }) else {
-            return false;
-        };
-        if self.is_sandboxed()
-            // An unshared adapter's id is not the CLI's: keep the Terminal binding.
-            || !self.acp_transcript_cli_resumable(registry, &self.effective_acp_agent())
-            || self.agent_session_binding.as_ref().is_some_and(|binding| {
-                binding.session_id == sid
-                    && (binding.provenance != ConversationProvenance::Observed
-                        || binding.execution.as_ref().is_some_and(|known| {
-                            known.stores == observed.stores && known.cwd == observed.cwd
-                        }))
-            })
-        {
-            return false;
-        }
-        self.agent_session_binding = Some(ConversationBinding {
-            session_id: sid.to_owned(),
-            execution: Some(observed.clone()),
-            provenance: ConversationProvenance::Observed,
-            transcript_path: None,
-        });
-        true
     }
 
     /// The persisted observed store for `sid`, only while its transcript still exists.
@@ -1920,15 +1891,9 @@ mod tests {
         inst.runtime = View::Structured;
         inst.acp_session_id = Some("sid-abc".to_string());
         let worker = inst.resolve_native_execution(None).unwrap().binding;
-        let agents = crate::acp::AgentRegistry::with_defaults();
-        assert!(inst.record_observed_acp_store(&agents, "sid-abc", Some(&worker)));
-        assert!(!inst.record_observed_acp_store(&agents, "sid-abc", Some(&worker)));
-        let moved = ExecutionBinding {
-            stores: vec![temp.path().join("other-store")],
-            ..worker.clone()
-        };
-        assert!(inst.record_observed_acp_store(&agents, "sid-abc", Some(&moved)));
-        assert!(inst.record_observed_acp_store(&agents, "sid-abc", Some(&worker)));
+        let mut choice = inst.conversation_state();
+        choice.establish_acp_identity("sid-abc", Some(&worker), false, false, Some(true));
+        inst.set_agent_conversation(choice.session_id, choice.binding, choice.pi_session_path);
 
         assert!(inst.terminal_keep_context_state(None).is_err());
 

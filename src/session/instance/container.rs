@@ -1639,7 +1639,7 @@ impl Instance {
         self.build_container_config_with(config, container_config::CredentialFold::Freshest)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(super) fn build_container_config_for_test(
         &self,
     ) -> Result<crate::containers::ContainerConfig> {

@@ -103,7 +103,8 @@ mod v088_suggestion_link_displaced;
 mod v089_push_login_ids;
 mod v090_drop_event_sequence_index;
 mod v091_mcp_drift_stores;
-mod v092_instance_runtime;
+mod v092_reconcile_acp;
+mod v093_instance_runtime;
 
 /// Fixtures shared by migrations that rewrite agent hook files.
 #[cfg(test)]
@@ -138,7 +139,7 @@ use anyhow::{Context, Result};
 use std::fs;
 use tracing::{debug, info};
 
-const CURRENT_VERSION: u32 = 92;
+const CURRENT_VERSION: u32 = 93;
 const VERSION_FILE: &str = ".schema_version";
 
 /// Version, log name, and the one-time transformation to run.
@@ -428,7 +429,8 @@ const MIGRATIONS: &[Migration] = &[
         v090_drop_event_sequence_index::run,
     ),
     (91, "mcp_drift_stores", v091_mcp_drift_stores::run),
-    (92, "instance_runtime", v092_instance_runtime::run),
+    (92, "reconcile_acp", v092_reconcile_acp::run),
+    (93, "instance_runtime", v093_instance_runtime::run),
 ];
 
 /// The data-schema version this build targets, i.e. the version every install
@@ -777,6 +779,7 @@ mod tests {
             assert!(*version > prev, "Migration {version} should be > {prev}");
             prev = *version;
         }
+        assert_eq!(prev, CURRENT_VERSION);
     }
 
     #[test]

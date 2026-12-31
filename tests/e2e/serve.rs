@@ -3313,7 +3313,10 @@ fn serve_tells_when_tmux_keeps_its_secrets() {
     let told = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{told}");
     assert!(
-        told.contains("could not remove AOE_SERVE_PASSPHRASE") && told.contains("(refused)"),
+        told.lines().any(|line| line.contains("could not remove")
+            && line.contains("AOE_SERVE_PASSPHRASE")
+            && line.contains("AOE_SERVE_TOKEN")
+            && line.contains("(refused)")),
         "{told}"
     );
     assert!(!told.contains("e2e-made-up-passphrase"));
@@ -3396,13 +3399,92 @@ fn cli_serve_passphrase_keeps_unix_owner_access_without_tcp_bypass() {
     }
 }
 
-/// Regression test for #3843. `--auth=passphrase --behind-proxy` is the
-/// documented "TLS terminated upstream, passphrase is the only human
-/// gate" deployment. The proxy runs on the same host, so its requests
-/// arrive from a loopback socket; the #1525 loopback carve-out then
-/// waved them all through, and an upstream that does not set
-/// `X-Forwarded-For` (a bare nginx `proxy_pass`) turned the whole API
-/// into an unauthenticated public surface.
+#[tokio::test]
+#[parallel]
+async fn cli_serve_host_bearer_authenticates_without_publishing_the_credential() {
+    use std::process::Stdio;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    let mut h = TuiTestHarness::new_in_tmp("host_bearer");
+    h.stop_daemon_on_drop();
+    let app = app_dir_in(h.home_path());
+    let previous = "b".repeat(64);
+    let token = "a".repeat(64);
+    let host_token_file = h.home_path().join("host.token");
+    std::fs::write(&host_token_file, format!("{token}\n")).unwrap();
+    std::fs::write(app.join("serve.token"), &previous).unwrap();
+    let port = pick_free_port();
+    let daemon = tokio::process::Command::from(h.cli_command(&[
+        "serve",
+        "--foreground",
+        "--no-open",
+        "--port",
+        &port.to_string(),
+        "--behind-proxy",
+        "--allowed-host",
+        "127.0.0.1",
+        "--token-file",
+        host_token_file.to_str().unwrap(),
+    ]))
+    .env_remove("AOE_SERVE_PASSPHRASE")
+    .env_remove("AOE_CITYHALL_MODE")
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true)
+    .spawn()
+    .unwrap();
+    assert!(wait_for_port(port, Duration::from_secs(10)));
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("http://127.0.0.1:{port}/api/about");
+    for (bearer, want) in [(None, 401), (Some(&previous), 401), (Some(&token), 200)] {
+        let request = client.get(&url);
+        let request = match bearer {
+            Some(bearer) => request.bearer_auth(bearer),
+            None => request,
+        };
+        assert_eq!(request.send().await.unwrap().status().as_u16(), want);
+    }
+    let mut ws = format!("ws://127.0.0.1:{port}/api/runtime/ws")
+        .into_client_request()
+        .unwrap();
+    ws.headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let (ws, _) =
+        tokio::time::timeout(Duration::from_secs(5), tokio_tungstenite::connect_async(ws))
+            .await
+            .unwrap()
+            .unwrap();
+    drop(ws);
+
+    assert_eq!(
+        std::fs::read_to_string(app.join("serve.token")).unwrap(),
+        previous
+    );
+    assert!(!std::fs::read_to_string(app.join("serve.url"))
+        .unwrap()
+        .contains(&token));
+    assert!(!h.run_cli(&["url", "--token-only"]).status.success());
+    h.run_cli_ok(&["serve", "--stop"]);
+    let output = tokio::time::timeout(Duration::from_secs(10), daemon.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    for stream in [
+        &output.stdout,
+        &output.stderr,
+        &std::fs::read(app.join("debug.log")).unwrap_or_default(),
+    ] {
+        assert!(!String::from_utf8_lossy(stream).contains(&token));
+    }
+}
+
+/// Regression test for #3843. Passphrase-only auth must not trust the
+/// loopback connection from an external reverse proxy.
 ///
 /// Flow: start a `--behind-proxy` passphrase daemon, then send exactly
 /// what such a proxy sends: loopback socket, the public `Host`, no
@@ -3952,6 +4034,27 @@ fn cli_serve_controls_skip_migrations_and_lock() {
             "{flag}"
         );
     }
+}
+
+#[test]
+#[parallel]
+fn daemon_start_deletes_the_worker_log_of_a_dead_session() {
+    let mut h = TuiTestHarness::new("serve_reclaims_dead_worker_log");
+    h.remove_env("AOE_DAEMON_URL");
+    h.stop_daemon_on_drop();
+    let app = app_dir_in(h.home_path());
+    std::fs::write(app.join("profiles/default/sessions.json"), "[]").unwrap();
+    let workers = app.join("acp-workers");
+    std::fs::create_dir_all(&workers).unwrap();
+    let log = workers.join("deadbeefdeadbeef.log");
+    std::fs::write(&log, "left by a deleted session\n").unwrap();
+    h.start_daemon();
+
+    wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        (!log.exists())
+            .then_some(())
+            .ok_or_else(|| format!("{} still exists", log.display()))
+    });
 }
 
 #[test]

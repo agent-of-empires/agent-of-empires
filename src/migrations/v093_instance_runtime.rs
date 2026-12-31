@@ -1,4 +1,4 @@
-//! Migration v092: rename `view` to `runtime` on session instances in `sessions.json`.
+//! Migration v093: rename `view` to `runtime` on session instances in `sessions.json`.
 //! Older rows persisted `"view"` (or omitted it for terminal/default); this migration
 //! renames the JSON key to `"runtime"` while preserving the value (`"structured"` or absent/default).
 
@@ -24,7 +24,7 @@ fn rename_instance_view_to_runtime(path: &Path) -> Result<()> {
         crate::session::STORAGE_LOCK_FILENAME,
     )?;
     let Ok(content) = String::from_utf8(fs::read(path)?) else {
-        warn!(target: "migrations.v092", path = %path.display(), "Preserved unreadable session component; its view key is ignored once repaired");
+        warn!(target: "migrations.v093", path = %path.display(), "Preserved unreadable session component; its view key is ignored once repaired");
         return Ok(());
     };
     let changed = sessions_file::heal_rows(path, &content, |row| {
@@ -36,7 +36,7 @@ fn rename_instance_view_to_runtime(path: &Path) -> Result<()> {
         }
     })?;
     if changed > 0 {
-        info!(target: "migrations.v092", changed, path = %path.display(), "renamed instance view to runtime");
+        info!(target: "migrations.v093", changed, path = %path.display(), "renamed instance view to runtime");
     }
     Ok(())
 }

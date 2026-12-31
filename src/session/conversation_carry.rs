@@ -538,7 +538,15 @@ fn a_takeover_of_claude_hands_a_structured_row_back_to_its_store() {
         .execution;
     instance.acp_session_id = Some(sid.into());
     let agents = crate::acp::AgentRegistry::with_defaults();
-    assert!(instance.record_observed_acp_store(&agents, sid, observed.as_ref()));
+    let mut choice = instance.conversation_state();
+    choice.establish_acp_identity(
+        sid,
+        observed.as_ref(),
+        false,
+        false,
+        Some(instance.acp_transcript_cli_resumable(&agents, "claude")),
+    );
+    instance.adopt_conversation_state(choice);
     let state = instance.terminal_keep_context_state(None).unwrap();
     assert_eq!(
         state.binding.unwrap().execution.unwrap().stores,
