@@ -97,7 +97,7 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # Rebuilding an older release, or a prerelease, must not move a tag users follow.
+      # Manual stable rebuilds must not move aliases, even during a re-draft.
       - name: Choose the floating tags
         id: floating
         env:
@@ -112,7 +112,7 @@ jobs:
           version="^v$number\.$number\.$number(-$identifier(\.$identifier)*)?$"
           [[ ! "$TAG" =~ $version ]] || raw=false
           stable="^v?($number\.$number)\.$number$"
-          if [[ "$TAG" =~ $stable ]]; then
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch && "$TAG" =~ $stable ]]; then
             series="${BASH_REMATCH[1]}."
             published="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
               --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')"
