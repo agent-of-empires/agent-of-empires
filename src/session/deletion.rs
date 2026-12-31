@@ -2953,6 +2953,52 @@ mod tests {
             keep_scratch: false,
         }
     }
+    /// The submodule fallback in worktree cleanup ignores `force`, so the dirty preflight is what
+    /// keeps uncommitted submodule work.
+    #[test]
+    #[serial_test::serial]
+    fn delete_without_force_keeps_a_dirty_submodule() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
+        let repos = crate::git::test_support::repo_with_nested_submodules(
+            "subject",
+            Path::new("submodule"),
+        );
+        let main_repo = repos[0].path();
+        let checkouts = tempfile::tempdir().unwrap();
+        let checkout = checkouts.path().join("subject");
+        GitWorktree::new(main_repo.into())
+            .unwrap()
+            .allow_submodule_file_transport()
+            .create_worktree("subject", &checkout, false, None)
+            .unwrap();
+        let dirty = checkout.join("submodule/mid.md");
+        std::fs::write(&dirty, b"uncommitted submodule work").unwrap();
+        let mut row = Instance::new("subject", checkout.to_str().unwrap());
+        row.worktree_info = Some(crate::session::WorktreeInfo {
+            branch: "subject".into(),
+            main_repo_path: main_repo.to_string_lossy().into_owned(),
+            managed_by_aoe: true,
+            created_at: crate::time::Timestamp::now(),
+            base_branch: None,
+        });
+
+        let result = perform_deletion(&DeletionRequest {
+            delete_worktree: true,
+            ..test_request(row)
+        });
+
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.contains("modified submodule")),
+            "{:?}",
+            result.errors
+        );
+        assert_eq!(std::fs::read(dirty).unwrap(), b"uncommitted submodule work");
+    }
+
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]

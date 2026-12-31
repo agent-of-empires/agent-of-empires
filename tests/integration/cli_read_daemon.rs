@@ -1,7 +1,8 @@
-//! Daemon-only CLI reads against isolated homes and owned endpoints.
+//! CLI reads and destructive commands against isolated homes and owned endpoints.
 
-use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 
 use agent_of_empires::session::{Instance, View, APP_DIR_NAME_XDG};
 use serial_test::parallel;
@@ -34,7 +35,11 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_aoe"));
+        self.command_at(Path::new(env!("CARGO_BIN_EXE_aoe")), args)
+    }
+
+    fn command_at(&self, binary: &Path, args: &[&str]) -> Command {
+        let mut command = Command::new(binary);
         command
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -62,6 +67,54 @@ impl Fixture {
         self.command(args).output().unwrap()
     }
 
+    fn run_with_stdin(&self, args: &[&str], input: &[u8]) -> Output {
+        output_with_stdin(self.command(args), input)
+    }
+
+    fn tmux(&self, args: &[&str]) -> Output {
+        Command::new("tmux")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.home.path())
+            .args(["-S"])
+            .arg(self.home.path().join("tmux.sock"))
+            .args(["-f", "/dev/null"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn worker(&self, id: &str) -> (tokio::process::Child, PathBuf) {
+        use agent_of_empires::process::worker_registry::WorkerRecord;
+        let worker = tokio::process::Command::new("sleep")
+            .arg("600")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let dir = self.app.join("acp-workers");
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = WorkerRecord::new(
+            id.into(),
+            worker.id().unwrap(),
+            dir.join(format!("{id}.sock")),
+            "fixture".into(),
+            "fixture".into(),
+            self.home.path().to_owned(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+            Some("main".into()),
+        )
+        .with_generation(1);
+        assert!(record.runner_identity.is_some());
+        let path = dir.join(format!("{id}.json"));
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        (worker, path)
+    }
+
     fn assert_not_started(&self) {
         for path in [
             "serve.pid",
@@ -87,6 +140,186 @@ impl Drop for Fixture {
         // npm outlives the Daemon and would fill the deleted home again.
         if !std::thread::panicking() {
             assert!(!self.app.join("acp-worker/adapter-versions").exists());
+        }
+    }
+}
+
+fn output_with_stdin(mut command: Command, input: &[u8]) -> Output {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+#[parallel]
+fn profile_delete_decline_and_eof_preserve_data_without_starting_daemon() {
+    let fixture = Fixture::new();
+    let profile = fixture.app.join("profiles/main");
+    std::fs::create_dir_all(fixture.app.join("profiles/other")).unwrap();
+    std::fs::write(profile.join("config.toml"), "# Profile settings\n").unwrap();
+    std::fs::write(profile.join("groups.json"), "[]\n").unwrap();
+    let paths = [
+        fixture.app.join("config.toml"),
+        profile.join("sessions.json"),
+        profile.join("config.toml"),
+        profile.join("groups.json"),
+    ];
+    // Startup migrations may reformat these files, so compare what they hold.
+    let held = || {
+        let text = |path: &Path| std::fs::read_to_string(path).unwrap();
+        let config: toml::Value = toml::from_str(&text(&paths[0])).unwrap();
+        let rows: Vec<Instance> = serde_json::from_str(&text(&paths[1])).unwrap();
+        (
+            config["default_profile"].as_str().unwrap().to_owned(),
+            rows.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+            text(&paths[2]),
+            text(&paths[3]),
+        )
+    };
+    let before = held();
+
+    for input in [b"n\n".as_slice(), b""] {
+        let output = fixture.run_with_stdin(&["profile", "delete", "main"], input);
+        assert!(output.status.success(), "{output:?}");
+        assert!(profile.is_dir());
+        assert_eq!(held(), before);
+        fixture.assert_not_started();
+    }
+
+    let start = fixture.run(&["-p", "other", "serve", "--core-only"]);
+    assert!(start.status.success(), "{start:?}");
+    let output = fixture.run_with_stdin(&["profile", "delete", "main"], b"y\n");
+    assert!(output.status.success(), "{output:?}");
+    assert!(!profile.exists());
+    let config: toml::Value = toml::from_str(&std::fs::read_to_string(&paths[0]).unwrap()).unwrap();
+    assert_eq!(config["default_profile"].as_str(), Some("other"));
+}
+
+#[test]
+#[parallel]
+fn uninstall_decline_eof_and_dry_run_preserve_installation() {
+    // Uninstall probes these absolute paths, so a broken prompt would remove a real install.
+    if [
+        "/usr/local/bin/aoe",
+        "/usr/local/bin/agent-of-empires",
+        "/usr/local/Cellar/aoe",
+        "/opt/homebrew/Cellar/aoe",
+        "/home/linuxbrew/.linuxbrew/Cellar/aoe",
+    ]
+    .iter()
+    .any(|path| Path::new(path).exists())
+    {
+        agent_of_empires::test_require::skip_or_fail("this host has an aoe install outside HOME");
+        return;
+    }
+    let fixture = Fixture::new();
+    let installed = fixture.home.path().join(".local/bin/aoe");
+    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_aoe"), &installed).unwrap();
+    // Uninstall deliberately targets the release data path, including in debug builds.
+    let data = fixture.home.path().join(".config/agent-of-empires");
+    std::fs::create_dir_all(data.join("profiles/main")).unwrap();
+    let paths = [
+        data.join("profiles/main/sessions.json"),
+        data.join("config.toml"),
+        fixture.home.path().join(".tmux.conf"),
+    ];
+    let contents = [
+        "[{\"id\":\"keep-me\"}]\n",
+        "default_profile = \"main\"\n",
+        "set -g mouse on\n# agent-of-empires configuration\nset -g status off\n# End agent-of-empires configuration\n",
+    ];
+    for (path, content) in paths.iter().zip(contents) {
+        std::fs::write(path, content).unwrap();
+    }
+    for (args, input) in [
+        (vec!["uninstall"], b"n\n".as_slice()),
+        (vec!["uninstall"], b"".as_slice()),
+        (vec!["uninstall", "--dry-run", "-y"], b"".as_slice()),
+    ] {
+        let mut command = fixture.command_at(&installed, &args);
+        // Do not let PATH's brew discover another host installation.
+        command.env("PATH", installed.parent().unwrap());
+        let output = output_with_stdin(command, input);
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains(&data.display().to_string()));
+        for (path, content) in paths.iter().zip(contents) {
+            assert_eq!(std::fs::read(path).unwrap(), content.as_bytes());
+        }
+        assert!(installed.is_file());
+        assert!(!fixture
+            .home
+            .path()
+            .join(".tmux.conf.bak.aoe-uninstall")
+            .exists());
+        fixture.assert_not_started();
+    }
+}
+
+#[tokio::test]
+#[parallel]
+#[cfg(unix)]
+async fn killall_stops_owned_runtimes_without_confirmation_and_keeps_stored_sessions() {
+    if !Command::new("tmux")
+        .arg("-V")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        agent_of_empires::test_require::skip_or_fail("tmux not available");
+        return;
+    }
+    for keep_daemon in [false, true] {
+        let fixture = Fixture::new();
+        let start = fixture.run(&["serve", "--core-only"]);
+        assert!(start.status.success(), "{start:?}");
+        let client =
+            agent_of_empires::daemon::local_unix_client(fixture.app.join("daemon/api.sock"))
+                .unwrap();
+        client.runtime_info().await.unwrap();
+        let pid = std::fs::read(fixture.app.join("serve.pid")).unwrap();
+        let sessions = fixture.app.join("profiles/main/sessions.json");
+        let owned = format!("{}killall_fixture", agent_of_empires::tmux::SESSION_PREFIX);
+        for name in [owned.as_str(), "bystander"] {
+            let output = fixture.tmux(&["new-session", "-d", "-s", name, "sleep 600"]);
+            assert!(output.status.success(), "{output:?}");
+            assert!(fixture.tmux(&["has-session", "-t", name]).status.success());
+        }
+        let (mut worker, record) = fixture.worker("owned-worker");
+        assert!(worker.try_wait().unwrap().is_none());
+        let args = if keep_daemon {
+            vec!["killall", "--keep-daemon"]
+        } else {
+            vec!["killall"]
+        };
+        let output = fixture.run(&args);
+        assert!(output.status.success(), "{output:?}");
+        tokio::time::timeout(std::time::Duration::from_secs(2), worker.wait())
+            .await
+            .expect("killall left its owned worker running")
+            .unwrap();
+        assert!(!record.exists());
+        assert!(!fixture
+            .tmux(&["has-session", "-t", &owned])
+            .status
+            .success());
+        assert!(fixture
+            .tmux(&["has-session", "-t", "bystander"])
+            .status
+            .success());
+        let stored: Vec<Instance> =
+            serde_json::from_slice(&std::fs::read(&sessions).unwrap()).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, "daemon-only-row");
+        assert_eq!(client.runtime_info().await.is_ok(), keep_daemon);
+        if keep_daemon {
+            assert_eq!(std::fs::read(fixture.app.join("serve.pid")).unwrap(), pid);
+        } else {
+            assert!(!fixture.app.join("serve.pid").exists());
         }
     }
 }
@@ -827,33 +1060,8 @@ async fn acp_stop_and_kill_worker_never_replay_or_use_local_store() {
     let session_bytes = std::fs::read(&sessions).unwrap();
     #[cfg(unix)]
     let (mut worker, record_path, record_bytes) = {
-        use agent_of_empires::process::worker_registry::WorkerRecord;
-        let worker = tokio::process::Command::new("sleep")
-            .arg("600")
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let dir = fixture.app.join("acp-workers");
-        std::fs::create_dir(&dir).unwrap();
-        let record = WorkerRecord::new(
-            "absent".into(),
-            worker.id().unwrap(),
-            dir.join("absent.sock"),
-            "fixture".into(),
-            "fixture".into(),
-            fixture.home.path().to_owned(),
-            None,
-            Vec::new(),
-            Vec::new(),
-            None,
-            Some("main".into()),
-        )
-        .with_generation(1);
-        assert!(record.runner_identity.is_some());
-        let path = dir.join("absent.json");
-        let bytes = serde_json::to_vec(&record).unwrap();
-        std::fs::write(&path, &bytes).unwrap();
+        let (worker, path) = fixture.worker("absent");
+        let bytes = std::fs::read(&path).unwrap();
         (worker, path, bytes)
     };
     let seen = Arc::new(Mutex::new(Vec::new()));
