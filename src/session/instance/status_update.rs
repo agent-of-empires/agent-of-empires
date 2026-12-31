@@ -1032,6 +1032,67 @@ impl Instance {
         }
     }
 
+    /// Whether a worktree edit can proceed without moving a terminal agent's active checkout.
+    /// Reads fresh tmux inventory and pane evidence without changing this Instance's displayed
+    /// status. Only a confirmed absent/dead pane or a positively detected Idle is safe; a kept
+    /// viewer status, unmatched rules, capture failure, or unreachable tmux is not evidence of idle.
+    pub fn terminal_worktree_edit_is_safe(&self) -> bool {
+        if self.is_structured()
+            || self.status == Status::Starting
+            || !self.launch_is_finalized()
+            || self.has_fresh_lifecycle_reservation(Timestamp::now())
+        {
+            return false;
+        }
+
+        // This lookup refreshes the inventory even when the shared cache is still fresh, and
+        // refuses ambiguous identities rather than mistaking a title-derived miss for absence.
+        let session = match tmux::unique_agent_session_name(&self.id) {
+            Ok(Some(name)) => tmux::Session::from_name(&name),
+            Ok(None) => return true,
+            Err(_) => return false,
+        };
+        match tmux::utils::probe_pane(session.name()) {
+            tmux::utils::PaneProbe::Missing | tmux::utils::PaneProbe::Dead => return true,
+            tmux::utils::PaneProbe::Unknown => return false,
+            tmux::utils::PaneProbe::Alive => {}
+        }
+
+        let profile = &self.source_profile;
+        let rules_tool = tmux::status_rules::detection_tool(profile, &self.tool, &self.detect_as);
+        let alias = tmux::status_rules::effective_detect_as(profile, &self.tool, &self.detect_as);
+        let manifest_tool: &str = if alias.is_empty() { &self.tool } else { &alias };
+        let lines = tmux::DetectionPlan::for_instance(self, profile, &rules_tool, manifest_tool)
+            .map_or(0, |plan| plan.capture_policy().scope.lines());
+        let Ok(Some((pane, capture))) = session.capture_pane_with_id(lines) else {
+            return false;
+        };
+        let hook = HookRead::load(&self.id).map(HookRead::observation);
+        let hook_idle = hook.is_some_and(|hook| hook.status == Status::Idle);
+        let configured = tmux::status_rules::has_rules(profile, &rules_tool);
+        // Configured rules outrank the hook for display and default to Idle, so here a busy
+        // hook or an unmatched screen still refuses.
+        if configured
+            && (hook.is_some_and(|hook| hook.status != Status::Idle && !hook.running_expired())
+                || tmux::status_rules::matched_rule(
+                    profile,
+                    &rules_tool,
+                    &tmux::utils::strip_ansi(&capture),
+                ) != Some(Status::Idle))
+        {
+            return false;
+        }
+        match self.detect_pane_now(profile, &session, Some((&capture, lines)), Some(&pane)) {
+            // A no-match default is evidence only beside an idle hook.
+            Some((Some(Status::Idle), rule)) => {
+                hook_idle || rule != tmux::detect::Detection::idle_by_default().rule
+            }
+            // No manifest reads this pane.
+            None => configured || hook_idle,
+            _ => false,
+        }
+    }
+
     /// A status read of this session's pane taken now, through its detection manifest, for
     /// callers outside the poller (`aoe session show`, MCP). `None` when the agent has no
     /// manifest. `reuse` is a capture the caller already took and how many lines it holds; it is
@@ -1608,6 +1669,228 @@ mod tests {
     use super::*;
     use crate::session::instance::test_helpers::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    #[serial_test::serial]
+    fn terminal_worktree_safety_reads_live_screen_without_changing_displayed_status() {
+        tmux::test_helpers::require_tmux!();
+        let home = crate::session::test_support::isolate_app_dir();
+        let _cache = tmux::SessionCacheGuard::capture_restore_only();
+        let rule = "─".repeat(60);
+        let idle = format!("{rule}\n❯ \n{rule}\n");
+        let viewer = "showing detailed transcript · ctrl+o to toggle\n";
+        let picker = "Select model\nEnter to set as default\nEsc to cancel\n";
+        for (tool, screen, hook, displayed, expected) in [
+            ("claude", idle.as_str(), None, Status::Running, true),
+            (
+                "claude",
+                idle.as_str(),
+                Some("running"),
+                Status::Idle,
+                false,
+            ),
+            (
+                "claude",
+                "quiet screen\n",
+                Some("idle"),
+                Status::Running,
+                true,
+            ),
+            (
+                "claude",
+                "quiet screen\n",
+                Some("waiting"),
+                Status::Idle,
+                false,
+            ),
+            (
+                "claude",
+                "quiet screen\n",
+                Some("error"),
+                Status::Idle,
+                false,
+            ),
+            ("claude", "quiet screen\n", None, Status::Idle, false),
+            ("claude", viewer, Some("idle"), Status::Idle, false),
+            ("claude", picker, Some("idle"), Status::Idle, false),
+            // No idle screen rule, then no manifest at all: the hook is the evidence.
+            (
+                "gemini",
+                "quiet screen\n",
+                Some("idle"),
+                Status::Running,
+                true,
+            ),
+            ("gemini", "quiet screen\n", None, Status::Idle, false),
+            (
+                "kiro",
+                "quiet screen\n",
+                Some("idle"),
+                Status::Running,
+                true,
+            ),
+            (
+                "kiro",
+                "quiet screen\n",
+                Some("running"),
+                Status::Idle,
+                false,
+            ),
+        ] {
+            let mut inst = Instance::new("worktree safety screen", "/tmp");
+            inst.tool = tool.into();
+            inst.view = crate::session::View::Terminal;
+            inst.status = displayed;
+            let name = tmux::Session::generate_name(&inst.id, &inst.title);
+            let frame = home.path().join("screen.txt");
+            std::fs::write(&frame, format!("{screen}\nsafety-ready\n")).unwrap();
+            let _pane = spawn_pane(&name, &format!("cat {}; sleep 300", shell_quote(&frame)));
+            assert!(wait_for_pane(&name, "safety-ready"));
+            if let Some(hook) = hook {
+                write_hook_status(&inst.id, hook);
+            }
+            let before = serde_json::to_value(&inst).unwrap();
+            assert_eq!(
+                inst.terminal_worktree_edit_is_safe(),
+                expected,
+                "{tool} {screen:?} {hook:?}"
+            );
+            assert_eq!(serde_json::to_value(&inst).unwrap(), before);
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn terminal_worktree_safety_requires_positive_configured_idle_with_or_without_manifest() {
+        tmux::test_helpers::require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _cache = tmux::SessionCacheGuard::capture_restore_only();
+        const PROFILE: &str = "terminal-worktree-safety-rules";
+        for tool in ["claude", "custom-safety-agent"] {
+            for (matched, expected) in [(true, true), (false, false)] {
+                let _rules = install_status_rules(
+                    PROFILE,
+                    tool,
+                    vec![crate::session::config::StatusRule {
+                        status: crate::agents::HookStatus::Idle,
+                        contains: Some(
+                            if matched {
+                                "safety-ready"
+                            } else {
+                                "not-on-screen"
+                            }
+                            .into(),
+                        ),
+                        regex: None,
+                    }],
+                );
+                let mut inst = Instance::new("worktree safety rules", "/tmp");
+                inst.tool = tool.into();
+                inst.source_profile = PROFILE.into();
+                inst.view = crate::session::View::Terminal;
+                inst.status = Status::Stopped;
+                let name = tmux::Session::generate_name(&inst.id, &inst.title);
+                let _pane = spawn_pane(&name, "echo safety-ready; sleep 300");
+                assert!(wait_for_pane(&name, "safety-ready"));
+                assert_eq!(
+                    inst.terminal_worktree_edit_is_safe(),
+                    expected,
+                    "{tool} matched={matched}"
+                );
+                write_hook_status(&inst.id, "running");
+                assert!(!inst.terminal_worktree_edit_is_safe(), "{tool} busy hook");
+                assert_eq!(inst.status, Status::Stopped);
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn terminal_worktree_safety_refreshes_presence_and_preserves_lifecycle_fences() {
+        tmux::test_helpers::require_tmux!();
+        let _home = crate::session::test_support::isolate_app_dir();
+        let cache = tmux::SessionCacheGuard::capture_restore_only();
+        let mut inst = Instance::new("worktree safety absence", "/tmp");
+        inst.view = crate::session::View::Terminal;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        // A stale positive cannot stop an absent session from being edited.
+        cache.force_present(&[&name]);
+        for status in [Status::Stopped, Status::Error, Status::Running] {
+            inst.status = status;
+            assert!(inst.terminal_worktree_edit_is_safe(), "absent {status:?}");
+        }
+        for status in [Status::Starting, Status::Creating, Status::Deleting] {
+            inst.status = status;
+            assert!(!inst.terminal_worktree_edit_is_safe(), "absent {status:?}");
+        }
+        inst.status = Status::Idle;
+        let generation = inst
+            .try_acquire_lifecycle_reservation(
+                LifecycleOperation::Launch,
+                Instance::LIFECYCLE_RESERVATION_TTL,
+                Timestamp::now(),
+            )
+            .unwrap();
+        assert!(!inst.terminal_worktree_edit_is_safe());
+        assert!(inst.release_lifecycle_reservation_if_owned(LifecycleOperation::Launch, generation));
+
+        let _pane = spawn_pane(&name, "sleep 300");
+        let pane = tmux::first_pane_id(&name).unwrap();
+        assert!(tmux::tmux_command()
+            .args(["set-option", "-p", "-t", &pane, "remain-on-exit", "on"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(tmux::tmux_command()
+            .args(["respawn-pane", "-k", "-t", &pane, "exit 0"])
+            .status()
+            .unwrap()
+            .success());
+        tmux::test_helpers::wait_for_pane_dead(&pane);
+        cache.force_present(&[]);
+        inst.status = Status::Running;
+        assert!(
+            inst.terminal_worktree_edit_is_safe(),
+            "a fresh scan finds the corpse"
+        );
+        let other = tmux::Session::generate_name(&inst.id, "another worktree safety name");
+        let _other = spawn_pane(&other, "sleep 300");
+        assert!(
+            !inst.terminal_worktree_edit_is_safe(),
+            "ambiguous agent identity"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn terminal_worktree_safety_rejects_failed_capture_and_unknown_inventory() {
+        use std::os::unix::fs::PermissionsExt;
+        tmux::test_helpers::require_tmux!();
+        let home = crate::session::test_support::isolate_app_dir();
+        let _cache = tmux::SessionCacheGuard::capture_restore_only();
+        let real_tmux = which::which("tmux").expect("tmux executable");
+        let mut inst = Instance::new("worktree safety failures", "/tmp");
+        inst.tool = "claude".into();
+        inst.view = crate::session::View::Terminal;
+        inst.status = Status::Idle;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let _pane = spawn_pane(&name, "echo safety-ready; sleep 300");
+        assert!(wait_for_pane(&name, "safety-ready"));
+        write_hook_status(&inst.id, "idle");
+        assert!(inst.terminal_worktree_edit_is_safe());
+        let shim = home.path().join("tmux");
+        for refused in ["capture-pane", "list-sessions", "list-panes"] {
+            std::fs::write(&shim, format!(
+                "#!/bin/sh\ncase \" $* \" in *\" {refused} \"*) echo 'permission denied' >&2; exit 1 ;; esac\nexec {} \"$@\"\n",
+                shell_quote(&real_tmux),
+            )).unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = crate::session::test_support::path_prepended(home.path());
+            assert!(!inst.terminal_worktree_edit_is_safe(), "failed {refused}");
+            assert_eq!(inst.status, Status::Idle);
+            drop(path);
+        }
+    }
 
     #[test]
     fn skip_capture_requires_an_unchanged_pane_captured_past_its_activity_second() {

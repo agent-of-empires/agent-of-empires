@@ -6849,39 +6849,59 @@ async fn set_worktree_name_refuses_busy_pane_despite_idle_cache() -> anyhow::Res
         )
     };
     let before = std::fs::read(storage.sessions_path())?;
-    for (profile, tied, missing, code) in [
+    for (profile, tied, missing, matched, code) in [
         (
             "default",
             false,
             false,
+            true,
             crate::daemon::ApiErrorCode::ProfileMismatch,
         ),
         (
             PROFILE,
             false,
             false,
+            true,
+            crate::daemon::ApiErrorCode::SessionRunning,
+        ),
+        (
+            PROFILE,
+            false,
+            false,
+            false,
             crate::daemon::ApiErrorCode::SessionRunning,
         ),
         (
             PROFILE,
             true,
             false,
+            true,
             crate::daemon::ApiErrorCode::WorktreeTied,
         ),
         (
             PROFILE,
             false,
             true,
+            true,
             crate::daemon::ApiErrorCode::SessionRunning,
         ),
         (
             PROFILE,
+            true,
             true,
             true,
             crate::daemon::ApiErrorCode::WorktreeTied,
         ),
     ] {
-        std::fs::write(&config, profile_config(tied))?;
+        let rules = profile_config(tied);
+        std::fs::write(
+            &config,
+            if matched {
+                rules
+            } else {
+                rules.replace("agent-busy", "not-on-pane")
+            },
+        )?;
         if missing && source.is_dir() {
             std::fs::remove_dir(&source)?;
         }
@@ -6902,6 +6922,117 @@ async fn set_worktree_name_refuses_busy_pane_despite_idle_cache() -> anyhow::Res
         assert_eq!(std::fs::read(storage.sessions_path())?, before);
         assert_eq!(source.is_dir(), !missing);
         assert!(!paths.path().join("new-leaf").exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn terminal_folder_edits_refuse_kept_idle_without_touching_the_agent() -> anyhow::Result<()> {
+    use crate::tmux::test_helpers::{only_pane_id, pane_field, TmuxTestSession};
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let home = crate::session::test_support::isolate_app_dir();
+    let _socket = crate::session::test_support::EnvGuard::unset(&["TMUX", "TMUX_PANE"])
+        .and_set("AOE_TMUX_SOCKET", home.path().join("tmux.sock"));
+    let root = tempfile::tempdir()?;
+    let (checkout, mut row) = explicit_branch_fixture(root.path())?;
+    row.status = Status::Idle;
+    row.tool = "claude".into();
+    row.command = "claude".into();
+    let tmux = row.tmux_session()?;
+    let _pane_guard = TmuxTestSession::from_name(tmux.name());
+    tmux.create(
+        &row.project_path,
+        Some("printf 'showing detailed transcript · ctrl+o to toggle\\n'; exec sleep 300"),
+        "default",
+    )?;
+    let pane = only_pane_id(tmux.name());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !tmux
+        .try_capture_pane(50)?
+        .contains("showing detailed transcript")
+    {
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "viewer never painted"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let pid = pane_field(&pane, "#{pane_pid}");
+    let (storage, state) = build_rename_test_state(vec![row.clone()], vec![row.clone()]);
+    crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+    let (added, added_repo) = crate::git::test_support::init_repo();
+    let before = std::fs::read(storage.sessions_path())?;
+    for operation in ["workdir", "rename", "cli-rename", "attach"] {
+        let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(operation != "workdir");
+        let response = match operation {
+            "workdir" => set_worktree_name(
+                State(state.clone()),
+                Path(row.id.clone()),
+                Ok(Json(SetWorktreeNameBody {
+                    name: "new-leaf".into(),
+                    rename_branch: false,
+                    expected_profile: Some("default".into()),
+                })),
+            )
+            .await
+            .into_response(),
+            "attach" => attach_session_project(
+                State(state.clone()),
+                Path(row.id.clone()),
+                None,
+                Ok(Json(crate::daemon::AttachProjectBody {
+                    project: added.path().to_string_lossy().into_owned(),
+                    attach_existing_branch: false,
+                    expected_profile: Some("default".into()),
+                })),
+            )
+            .await
+            .into_response(),
+            _ => rename_session(
+                State(state.clone()),
+                Path(row.id.clone()),
+                cli_rename_test_headers(),
+                Ok(Json(RenameSessionBody {
+                    title: Some("New leaf".into()),
+                    group: None,
+                    profile: None,
+                    rename_branch: false,
+                    cli: (operation == "cli-rename").then(|| crate::daemon::CliRenameOptions {
+                        expected_profile: "default".into(),
+                        branch: None,
+                    }),
+                })),
+            )
+            .await
+            .into_response(),
+        };
+        let response = assert_response_status(response, StatusCode::CONFLICT, operation).await;
+        let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body)?["error"],
+            "session_running",
+            "{operation}"
+        );
+        assert_eq!(
+            std::fs::read(storage.sessions_path())?,
+            before,
+            "{operation}"
+        );
+        assert_eq!(checkout.head()?.shorthand()?, "old");
+        assert_eq!(
+            std::fs::read(checkout.workdir().unwrap().join("uncommitted"))?,
+            b"keep"
+        );
+        assert!(added_repo
+            .find_branch("old", git2::BranchType::Local)
+            .is_err());
+        assert_eq!(pane_field(&pane, "#{pane_pid}"), pid, "{operation}");
+        assert_eq!(pane_field(&pane, "#{pane_dead}"), "0", "{operation}");
+        assert_eq!(state.instances.read().await[0].status, Status::Idle);
     }
     Ok(())
 }

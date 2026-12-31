@@ -120,6 +120,13 @@ pub(crate) async fn attach_project(
             plan.check_placement_filesystems()?;
             let restarts =
                 crate::session::attach_project::needs_restart(&plan, instance.is_sandboxed());
+            // A surviving ACP worker can belong to a row switched to Terminal.
+            if strict && restarts && was_running && !instance.is_structured() {
+                anyhow::ensure!(
+                    instance.terminal_worktree_edit_is_safe(),
+                    crate::session::rename_transaction::RenameRefusal::Running
+                );
+            }
             let original_identity = if restarts {
                 Some(
                     crate::session::AnchoredDir::open_traversal(Path::new(&instance.project_path))?
@@ -134,6 +141,11 @@ pub(crate) async fn attach_project(
         .map_err(|error| {
             if error.is::<crate::session::SessionGone>() {
                 AttachError::NotFound
+            } else if matches!(
+                error.downcast_ref::<crate::session::rename_transaction::RenameRefusal>(),
+                Some(crate::session::rename_transaction::RenameRefusal::Running)
+            ) {
+                AttachError::Refused(crate::daemon::ApiErrorCode::SessionRunning)
             } else {
                 AttachError::Rejected(error)
             }
@@ -158,16 +170,10 @@ pub(crate) async fn attach_project(
             })?;
     }
     let quiesced = if restarts {
-        let mut instance = instance.clone();
-        let quiesced = run_blocking(state, &profile, id, move |storage| {
-            if strict && !instance.is_structured() {
-                instance.last_error_check = None;
-                instance.detection = Default::default();
-                crate::tmux::refresh_session_cache();
-                instance.update_status_once(None, None);
-                if instance.status.blocks_worktree_edit() {
-                    return Ok(None);
-                }
+        let instance = instance.clone();
+        run_blocking(state, &profile, id, move |storage| {
+            if strict && !instance.is_structured() && !instance.terminal_worktree_edit_is_safe() {
+                return Ok(None);
             }
             crate::session::attach_project::quiesce_for_conversion(
                 storage,
@@ -183,8 +189,8 @@ pub(crate) async fn attach_project(
             } else {
                 AttachError::Rejected(error)
             }
-        })?;
-        quiesced.ok_or(AttachError::Refused(
+        })?
+        .ok_or(AttachError::Refused(
             crate::daemon::ApiErrorCode::SessionRunning,
         ))?
     } else {
