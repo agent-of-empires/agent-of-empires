@@ -1269,9 +1269,14 @@ fn publish_serve_pid(path: &std::path::Path) -> Result<()> {
              Startup details: {error:#}"
         )
     })?;
-    std::fs::write(path, std::process::id().to_string())
-        .with_context(|| format!("Could not publish daemon PID at {}", path.display()))?;
-    Ok(())
+    std::fs::write(path, std::process::id().to_string()).map_err(|error| {
+        anyhow::anyhow!(
+            "The daemon did not start. Move the old daemon PID file aside or restore write \
+             access to the location below, then run `aoe serve` again.\n\
+             Startup details: {}: {error}",
+            path.display()
+        )
+    })
 }
 
 fn remove_serve_file(path: &std::path::Path) -> Result<()> {
@@ -5471,6 +5476,24 @@ mod tests {
             assert!(cleared);
             worker.join().unwrap();
             drop(lifetime);
+        }
+
+        #[test]
+        #[serial]
+        fn blocked_pid_publication_explains_how_to_retry() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            let path = pid_file_path().unwrap();
+            std::fs::create_dir(&path).unwrap();
+
+            let error = publish_serve_pid(&path).unwrap_err().to_string();
+            let (guidance, detail) = error.split_once("\nStartup details: ").unwrap();
+            assert!(guidance.starts_with("The daemon did not start."));
+            assert!(guidance.contains("restore write access"));
+            assert!(guidance.contains("`aoe serve`"));
+            assert!(detail.contains(&path.display().to_string()));
+
+            std::fs::remove_dir(&path).unwrap();
+            publish_serve_pid(&path).unwrap();
         }
 
         #[test]
