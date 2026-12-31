@@ -135,6 +135,25 @@ pub struct WsHandle {
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
 
 impl WsHandle {
+    /// Keeps the frame channel open until shutdown without yielding a frame.
+    #[cfg(any(test, debug_assertions))]
+    pub fn for_test() -> Self {
+        let (tx, rx) = mpsc::channel(1);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let token = shutdown.clone();
+        let task = tokio::spawn(async move {
+            token.cancelled().await;
+            drop(tx);
+        });
+        Self {
+            rx,
+            task,
+            _drop_guard: shutdown.clone().drop_guard(),
+            shutdown,
+            opened: mpsc::unbounded_channel().0,
+        }
+    }
+
     /// A handle fed by the test, with no socket behind it.
     #[cfg(any(test, debug_assertions))]
     pub fn for_test_with(rx: mpsc::Receiver<Result<WsMessage, WsError>>) -> Self {
@@ -587,18 +606,16 @@ mod tests {
 
         let hello = |version: u16| format!(r#"{{"kind":"protocol","version":{version}}}"#);
         let text = |frame: String| ServerMessage::Text(frame.into());
-        let v4_first_frame = r#"{"kind":"reduced_state","seq":1,"state":{}}"#.to_string();
+        let unversioned_first_frame = r#"{"kind":"reduced_state","seq":1,"state":{}}"#.to_string();
         for (first_frame, refused) in [
             (text(hello(RUNTIME_PROTOCOL_VERSION)), None),
             (
                 text(hello(RUNTIME_PROTOCOL_VERSION + 1)),
                 Some(Some(RUNTIME_PROTOCOL_VERSION + 1)),
             ),
-            (
-                text(hello(RUNTIME_PROTOCOL_VERSION - 1)),
-                Some(Some(RUNTIME_PROTOCOL_VERSION - 1)),
-            ),
-            (text(v4_first_frame), Some(None)),
+            // v1.31.0 snapshots lack connection_ready and may carry empty_output rows.
+            (text(hello(9)), Some(Some(9))),
+            (text(unversioned_first_frame), Some(None)),
             (
                 ServerMessage::Binary(hello(RUNTIME_PROTOCOL_VERSION).into_bytes().into()),
                 Some(None),

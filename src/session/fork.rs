@@ -1469,11 +1469,15 @@ mod tests {
         let mut parent = parent_in_a();
         let mut binding = bound(ConversationProvenance::Observed);
         binding.execution.as_mut().unwrap().stores = vec!["/old".into()];
-        parent.record_observed_acp_store(
-            &crate::acp::AgentRegistry::with_defaults(),
+        let mut recorded = parent.conversation_state();
+        recorded.establish_acp_identity(
             "sid",
             binding.execution.as_ref(),
+            false,
+            false,
+            Some(true),
         );
+        parent.adopt_conversation_state(recorded);
         for (acp_id, profile, allowed) in [
             ("sid", "b", true),
             ("sid", "c", false),
