@@ -3040,7 +3040,7 @@ mod tests {
         assert!(escapee.child_up());
         control.kill_group(escapee.id);
         wait_until("the KILL to land", || !control.is_alive(escapee.id));
-        assert!(!escapee.child_up());
+        wait_until("child exit", || !escapee.child_up());
     }
 
     /// The #7978 stall: `terminate_group` used to wait on a stalled `ps` start, miss its
