@@ -449,6 +449,27 @@ describe("FilesPane", () => {
     expect((await screen.findByRole("button", { name: "lib" })).getAttribute("aria-expanded")).toBe("false");
   });
 
+  it("finds a file in an open folder whose parent was closed before a refresh", async () => {
+    const tree: Record<string, api.DirEntry[]> = {
+      "": [{ name: "src", kind: "dir" }],
+      src: [{ name: "lib", kind: "dir" }],
+      "src/lib": [{ name: "x.ts", kind: "file" }],
+    };
+    vi.mocked(api.listSessionDir).mockImplementation(async (_id, path) => listing(tree[path] ?? []));
+    render(<FilesPane sessionId="s34" onOpenFile={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "src" }));
+    fireEvent.click(await screen.findByRole("button", { name: "lib" }));
+    await screen.findByRole("button", { name: "x.ts" });
+    // Closing src keeps lib open, so a refresh lists lib without src.
+    fireEvent.click(screen.getByRole("button", { name: "src" }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() =>
+      expect(vi.mocked(api.listSessionDir).mock.calls.filter(([, p]) => p === "src/lib")).toHaveLength(2),
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter files" }), { target: { value: "x.ts" } });
+    expect(await screen.findByRole("button", { name: "src/lib/x.ts" })).toBeTruthy();
+  });
+
   it("focuses the row App names once it is listed, or the filter when it is gone", async () => {
     const onFocused = vi.fn();
     const { rerender } = render(

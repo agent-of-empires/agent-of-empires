@@ -193,12 +193,12 @@ function ProjectTree({
       );
     };
     // A typed path through a link to a folder caches that folder under the link's name, which no draft is keyed by.
-    const underFolders = (path: string) => {
+    const throughLink = (path: string) => {
       const parts = path.split("/").slice(0, -1);
-      return parts.every((_, i) => known.get(parts.slice(0, i + 1).join("/")) === "dir");
+      return parts.some((_, i) => (known.get(parts.slice(0, i + 1).join("/")) ?? "dir") !== "dir");
     };
     return [
-      ...loaded.filter((entry) => underFolders(entry.path)),
+      ...loaded.filter((entry) => !throughLink(entry.path)),
       ...index.files
         .filter((path) => !known.has(path) && !gone(path))
         .map((path) => ({ path, kind: "file" as const, unlisted: true })),
