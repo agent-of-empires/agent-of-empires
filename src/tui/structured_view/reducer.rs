@@ -29,9 +29,10 @@
 
 use crate::acp::elicitations::ElicitationKind;
 use crate::acp::state::{
-    AcpState, ArmedMonitor, AuthStatus, AvailableCommand, ConfigOptionDescriptor,
-    ConfigOptionSwitchFailure, DiffPreview, IntegrationLostReason, LifecycleRunRecord, ModeInfo,
-    PendingWakeup, PlanStepStatus, SessionNotice, SessionUsage, SubagentRecord, SubagentState,
+    AcpState, ArmedMonitor, AuthStatus, AvailableCommand, BackgroundTaskRecord,
+    BackgroundTaskStatus, ConfigOptionDescriptor, ConfigOptionSwitchFailure, DiffPreview,
+    IntegrationLostReason, LifecycleRunRecord, ModeInfo, PendingWakeup, PlanStepStatus,
+    SessionNotice, SessionUsage, SubagentRecord, SubagentState,
 };
 use crate::acp::transcript::{
     label_handoff, merge_transcript_rows, patch_transcript_row, prepend_transcript_rows,
@@ -102,7 +103,7 @@ pub struct AcpTranscript {
     background_subagent_active: bool,
     /// Open background tasks, workflow runs, wakeup and monitor, for the
     /// status-line badges.
-    pub background_task_count: usize,
+    pub background_tasks: Vec<BackgroundTaskRecord>,
     pub lifecycle_runs: Vec<LifecycleRunRecord>,
     pub pending_wakeup: Option<PendingWakeup>,
     pub armed_monitor: Option<ArmedMonitor>,
@@ -279,7 +280,7 @@ impl AcpTranscript {
             compacting: false,
             turn_active: false,
             background_agent_active: false,
-            background_task_count: 0,
+            background_tasks: Vec::new(),
             lifecycle_runs: Vec::new(),
             pending_wakeup: None,
             armed_monitor: None,
@@ -479,18 +480,15 @@ impl AcpTranscript {
                 .iter()
                 .any(|agent| agent.ended_at.is_none());
         }
+        self.background_tasks = state
+            .background_tasks
+            .into_iter()
+            .filter(|t| t.status == BackgroundTaskStatus::Running)
+            .collect();
         self.background_agent_active = self.background_subagent_active
-            || state
-                .background_tasks
-                .iter()
-                .any(|t| t.status == crate::acp::state::BackgroundTaskStatus::Running)
+            || !self.background_tasks.is_empty()
             || !state.lifecycle_runs.is_empty()
             || state.subagents.iter().any(|s| s.state.is_active());
-        self.background_task_count = state
-            .background_tasks
-            .iter()
-            .filter(|t| t.status == crate::acp::state::BackgroundTaskStatus::Running)
-            .count();
         self.lifecycle_runs = state.lifecycle_runs;
         self.pending_wakeup = state.pending_wakeup;
         self.armed_monitor = state.armed_monitor;
@@ -791,7 +789,7 @@ mod tests {
                 tool_call_id: None,
                 description: None,
                 workflow: None,
-                label: None,
+                label: Some("check build".into()),
                 started_at: None,
             },
             Event::WorkflowRunStarted {
@@ -819,7 +817,8 @@ mod tests {
         ]);
         let mut t = AcpTranscript::new("s-1");
         t.apply_reduced_state(1, open, &[]);
-        assert_eq!(t.background_task_count, 1);
+        assert_eq!(t.background_tasks.len(), 1);
+        assert_eq!(t.background_tasks[0].label.as_deref(), Some("check build"));
         assert_eq!(t.lifecycle_runs.len(), 1);
         assert_eq!(
             t.lifecycle_runs[0].progress.as_ref().unwrap().completed,
@@ -835,8 +834,11 @@ mod tests {
         );
         assert!(t.background_agent_active);
 
-        t.apply_reduced_state(2, reduced(&[]), &[]);
-        assert_eq!(t.background_task_count, 0);
+        let mut closed = reduced(&[]);
+        closed.background_tasks = t.background_tasks.clone();
+        closed.background_tasks[0].status = BackgroundTaskStatus::Completed;
+        t.apply_reduced_state(2, closed, &[]);
+        assert!(t.background_tasks.is_empty());
         assert!(t.lifecycle_runs.is_empty());
         assert!(t.pending_wakeup.is_none() && t.armed_monitor.is_none());
         assert!(!t.background_agent_active);

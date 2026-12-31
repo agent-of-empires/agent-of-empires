@@ -1981,10 +1981,17 @@ fn badge_text(text: &str) -> String {
 /// armed monitor.
 fn lifecycle_badges(t: &super::reducer::AcpTranscript, now: crate::time::Timestamp) -> Vec<String> {
     let mut badges = Vec::new();
-    match t.background_task_count {
-        0 => {}
-        1 => badges.push("1 task".to_string()),
-        n => badges.push(format!("{n} tasks")),
+    match t.background_tasks.as_slice() {
+        [] => {}
+        [task] => {
+            let label = task
+                .label
+                .as_deref()
+                .filter(|label| !label.trim().is_empty())
+                .unwrap_or(&task.task_id);
+            badges.push(format!("1 task: {}", badge_text(label)));
+        }
+        tasks => badges.push(format!("{} tasks", tasks.len())),
     }
     match t.lifecycle_runs.as_slice() {
         [] => {}
@@ -3554,6 +3561,44 @@ mod tests {
 
     fn render_dump(state: &StructuredViewState, w: u16, h: u16) -> String {
         render_rows(state, w, h, true).concat()
+    }
+
+    #[test]
+    fn background_task_badges_show_short_labels_or_ids() {
+        let mut state = test_state();
+        for (label, expected) in [
+            (Some("check\n  build"), "check build"),
+            (None, "task-1"),
+            (Some(" \t\n"), "task-1"),
+            (
+                Some("abcdefghijklmnopqrstuvwxyz"),
+                "abcdefghijklmnopqrstuvwx...",
+            ),
+        ] {
+            state.transcript.background_tasks = vec![serde_json::from_value(serde_json::json!({
+                "task_id": "task-1",
+                "command": "native command must not appear",
+                "label": label,
+                "status": "running"
+            }))
+            .unwrap()];
+            let out = render_dump(&state, 120, 20);
+            assert!(out.contains(&format!("1 task: {expected}")), "{out}");
+            assert!(!out.contains("native command"), "{out}");
+            if let Some(label) = label.filter(|label| label.len() > 24) {
+                assert!(!out.contains(label), "{out}");
+            }
+        }
+        state
+            .transcript
+            .background_tasks
+            .push(state.transcript.background_tasks[0].clone());
+        let out = render_dump(&state, 120, 20);
+        assert!(out.contains("2 tasks"), "{out}");
+        assert!(!out.contains("1 task:"), "{out}");
+        state.transcript.background_tasks.clear();
+        let out = render_dump(&state, 120, 20);
+        assert!(!out.contains("tasks") && !out.contains("1 task:"), "{out}");
     }
 
     /// Render once and report where the transcript landed, so a test can check
