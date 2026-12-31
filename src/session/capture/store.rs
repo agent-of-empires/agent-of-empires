@@ -68,6 +68,89 @@ pub fn transcript_lookup(
     }
 }
 
+/// A pinned conversation with a declared transcript layout can use the
+/// recorded store even when the launch's working directory has changed.
+pub(crate) fn pinned_transcript_layout(
+    store: &AgentStoreDeclaration,
+) -> Option<TranscriptLayout<'_>> {
+    if store.pin_per_conversation {
+        store.transcript_layout()
+    } else {
+        None
+    }
+}
+
+/// Tri-state lookup over the declared project's directories. A missing recorded
+/// root is unknown; only a newly configured store may genuinely not exist yet.
+pub(crate) fn transcript_lookup_across_projects(
+    layout: TranscriptLayout,
+    store: &Path,
+    agent_cwd: &str,
+    session_id: &str,
+    missing_root_is_absent: bool,
+) -> Option<bool> {
+    use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+    if transcript_lookup(layout, store, agent_cwd, session_id) == Some(true) {
+        return Some(true);
+    }
+    let projects = match std::fs::read_dir(store.join(layout.directory)) {
+        Ok(projects) => projects,
+        Err(error) if error.kind() == NotFound => {
+            // Confirm a readable ancestor lacks the next layout component.
+            // A dangling link is uncertainty, not absence.
+            let mut entries = match std::fs::read_dir(store) {
+                Ok(entries) => entries,
+                Err(error)
+                    if missing_root_is_absent
+                        && error.kind() == NotFound
+                        && std::fs::symlink_metadata(store)
+                            .is_err_and(|error| error.kind() == NotFound) =>
+                {
+                    return Some(false);
+                }
+                Err(_) => return None,
+            };
+            let mut parent = store.to_path_buf();
+            let mut components = Path::new(layout.directory).components().peekable();
+            while let Some(std::path::Component::Normal(name)) = components.next() {
+                if entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() != name)) {
+                    return Some(false);
+                }
+                if components.peek().is_none() {
+                    return None;
+                }
+                parent.push(name);
+                entries = std::fs::read_dir(&parent).ok()?;
+            }
+            return None;
+        }
+        Err(_) => return None,
+    };
+    let launch_folder = store
+        .join(layout.directory)
+        .join(encode_claude_project_path(agent_cwd));
+    let leaf = format!("{session_id}{}", layout.suffix);
+    let mut unreadable = false;
+    for project in projects {
+        let Ok(project) = project else {
+            unreadable = true;
+            continue;
+        };
+        match std::fs::metadata(project.path().join(&leaf)) {
+            Ok(metadata) if metadata.is_file() => return Some(true),
+            Ok(_) => {}
+            Err(error) => {
+                unreadable |= match error.kind() {
+                    NotFound | NotADirectory => false,
+                    PermissionDenied => project.path() == launch_folder,
+                    _ => true,
+                }
+            }
+        }
+    }
+    (!unreadable).then_some(false)
+}
+
 /// [`transcript_lookup`] in the store a host launch of `agent` resolves; `None` when the
 /// agent declares no layout or its store doesn't resolve.
 pub fn host_transcript_lookup(

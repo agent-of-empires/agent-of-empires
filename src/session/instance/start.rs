@@ -812,9 +812,9 @@ impl Instance {
             if !self.is_sandboxed() {
                 let launch = prepared.execution.as_ref();
                 let required_root =
-                    launch.and_then(|execution| execution.required_recorded_claude_root.as_ref());
+                    launch.and_then(|execution| execution.required_recorded_store.as_ref());
                 if let Some((root, sid)) = required_root {
-                    super::hooks::require_available_recorded_claude_root(root, sid)?;
+                    super::hooks::require_available_recorded_store(root, sid)?;
                 }
                 self.recheck_hook_path_before_install();
                 self.with_hook_agent(|this, agent| {
@@ -833,7 +833,7 @@ impl Instance {
                 });
                 // The root may have disappeared while the hook writer was running.
                 if let Some((root, sid)) = required_root {
-                    super::hooks::require_available_recorded_claude_root(root, sid)?;
+                    super::hooks::require_available_recorded_store(root, sid)?;
                 }
                 // A plugin-declared tool's extension ships with the plugin, so core
                 // installs no hook file that would mark it launched.
@@ -1680,7 +1680,7 @@ mod tests {
             opencode_preassign: false,
             opencode_schema: None,
             store_override: None,
-            required_recorded_claude_root: None,
+            required_recorded_store: None,
         }
     }
 

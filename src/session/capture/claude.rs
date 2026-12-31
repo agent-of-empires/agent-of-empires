@@ -113,55 +113,14 @@ fn claude_transcript_lookup(
     session_id: &str,
     missing_root_is_absent: bool,
 ) -> Option<bool> {
-    use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
-    if claude_transcript_lookup_in(store, agent_cwd, session_id) == Some(true) {
-        return Some(true);
-    }
-    let projects = match std::fs::read_dir(store.join("projects")) {
-        Ok(projects) => projects,
-        Err(error) if error.kind() == NotFound => {
-            // Confirm the root is readable and projects is absent, not a lost mount or link.
-            let mut entries = match std::fs::read_dir(store) {
-                Ok(entries) => entries,
-                Err(error)
-                    if missing_root_is_absent
-                        && error.kind() == NotFound
-                        && std::fs::symlink_metadata(store)
-                            .is_err_and(|error| error.kind() == NotFound) =>
-                {
-                    return Some(false);
-                }
-                Err(_) => return None,
-            };
-            return entries
-                .all(|entry| entry.is_ok_and(|entry| entry.file_name() != "projects"))
-                .then_some(false);
-        }
-        Err(_) => return None,
-    };
-    let launch_folder = store
-        .join("projects")
-        .join(super::store::encode_claude_project_path(agent_cwd));
-    let leaf = format!("{session_id}.jsonl");
-    let mut unreadable = false;
-    for project in projects {
-        let Ok(project) = project else {
-            unreadable = true;
-            continue;
-        };
-        match std::fs::metadata(project.path().join(&leaf)) {
-            Ok(metadata) if metadata.is_file() => return Some(true),
-            Ok(_) => {}
-            Err(error) => {
-                unreadable |= match error.kind() {
-                    NotFound | NotADirectory => false,
-                    PermissionDenied => project.path() == launch_folder,
-                    _ => true,
-                }
-            }
-        }
-    }
-    (!unreadable).then_some(false)
+    let layout = super::store::transcript_layout("claude")?;
+    super::store::transcript_lookup_across_projects(
+        layout,
+        store,
+        agent_cwd,
+        session_id,
+        missing_root_is_absent,
+    )
 }
 
 #[cfg(test)]

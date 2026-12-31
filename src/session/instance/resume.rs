@@ -1051,8 +1051,8 @@ impl Instance {
     fn preflight_conversation_target(&self) -> Result<()> {
         if self.conversation_target().is_some() {
             if let Some(execution) = self.resolve_launch_execution()? {
-                if let Some((root, sid)) = &execution.required_recorded_claude_root {
-                    super::hooks::require_available_recorded_claude_root(root, sid)?;
+                if let Some((root, sid)) = &execution.required_recorded_store {
+                    super::hooks::require_available_recorded_store(root, sid)?;
                 }
                 let validate_target = !matches!(self.resume_intent, ResumeIntent::Default)
                     || self

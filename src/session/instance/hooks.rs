@@ -8,9 +8,9 @@ use anyhow::bail;
 #[error("agent hook paths have not been approved; run `aoe hooks approve` on the Daemon host before launching this host session")]
 pub struct HostHookApprovalRequired;
 
-pub(super) fn require_available_recorded_claude_root(root: &Path, sid: &str) -> Result<()> {
+pub(super) fn require_available_recorded_store(root: &Path, sid: &str) -> Result<()> {
     std::fs::read_dir(root).map(|_| ()).with_context(|| {
-        format!("recorded Claude store {} is unavailable; restore access before launching conversation {sid}", root.display())
+        format!("recorded conversation store {} is unavailable; restore access before launching conversation {sid}", root.display())
     }).context(ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested))
 }
 
@@ -614,8 +614,7 @@ impl Instance {
             return;
         };
         // Auto-propagation uses the agent's default skills directory, not the
-        // recorded launch route. Never recursively create its ancestors while a
-        // native recorded Claude target is still being decided.
+        // recorded route. Never create its ancestors while that route is pending.
         let protect_recorded = !self.is_sandboxed()
             && self.resume_intent != ResumeIntent::Cleared
             && self
@@ -623,7 +622,10 @@ impl Instance {
                 .and_then(|(_, binding, _)| binding)
                 .is_some_and(|binding| {
                     binding.execution.as_ref().is_some_and(|execution| {
-                        execution.agent == "claude" && execution.filesystem == "host"
+                        execution.filesystem == "host"
+                            && crate::session::capture::store::declared_store(&execution.agent)
+                                .and_then(crate::session::capture::store::pinned_transcript_layout)
+                                .is_some()
                     }) && self.recorded_store_decides(binding)
                 });
         let outcomes = if protect_recorded {
@@ -797,9 +799,15 @@ impl Instance {
         agent: &crate::agents::AgentDef,
     ) -> Option<std::path::PathBuf> {
         let (_, binding, _) = self.conversation_target()?;
-        let binding = binding.filter(|binding| self.recorded_store_decides(binding))?;
+        let binding =
+            binding.filter(|binding| self.recorded_store_decides_for(binding, agent.name))?;
         let execution = binding.execution.as_ref()?;
-        (agent.name == "claude" && execution.agent == agent.name && execution.filesystem == "host")
+        (agent
+            .native_store
+            .and_then(crate::session::capture::store::pinned_transcript_layout)
+            .is_some()
+            && execution.agent == agent.name
+            && execution.filesystem == "host")
             .then(|| execution.stores.first().cloned())
             .flatten()
     }
@@ -808,7 +816,12 @@ impl Instance {
     /// if it disappeared between the launch check and the installer. Compare
     /// both the named parent and the destination of a possibly dangling link.
     fn recorded_hook_parent(&self, agent: &crate::agents::AgentDef<'_>, path: &Path) -> bool {
-        if agent.name != "claude" || self.resume_intent == ResumeIntent::Cleared {
+        if agent
+            .native_store
+            .and_then(crate::session::capture::store::pinned_transcript_layout)
+            .is_none()
+            || self.resume_intent == ResumeIntent::Cleared
+        {
             return false;
         }
         let target = crate::hooks::resolved_config_target(path);
@@ -849,7 +862,7 @@ impl Instance {
                 (
                     &execution.binding,
                     execution
-                        .required_recorded_claude_root
+                        .required_recorded_store
                         .as_ref()
                         .map(|(root, _)| root.as_path()),
                 )
@@ -940,7 +953,10 @@ impl Instance {
             .map(|(binding, _)| binding)
             .filter(|launch| {
                 !events.is_empty()
-                    && agent.name == "claude"
+                    && agent
+                        .native_store
+                        .and_then(crate::session::capture::store::pinned_transcript_layout)
+                        .is_some()
                     && launch.agent == agent.name
                     && launch.filesystem == "host"
             })
