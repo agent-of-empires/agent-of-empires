@@ -5255,6 +5255,30 @@ sandbox = "unsupported"
             "{error}"
         );
 
+        use crate::session::ResumeAttemptPolicy::{
+            Allow, Automatic, ExplicitTerminalStart, HonorAutoResumeSetting,
+        };
+        crate::session::update_config(|config| config.session.auto_resume_on_restart = false)
+            .unwrap();
+        instance.agent_session_id = Some(sid.into());
+        instance.resume_probe_failed_sid = Some(sid.into());
+        for policy in [ExplicitTerminalStart, HonorAutoResumeSetting] {
+            let mut launch = instance.clone();
+            launch.apply_resume_policy(policy).unwrap();
+            assert!(launch.apply_fresh_launch_intent(), "{policy:?}");
+            assert!(launch.conversation_target().is_none());
+        }
+        for policy in [Automatic, Allow] {
+            let refusal = instance.check_resume_attempt(policy).unwrap_err();
+            assert_eq!(
+                refusal
+                    .downcast_ref::<crate::session::ManagedResumeRefused>()
+                    .unwrap()
+                    .0,
+                ManagedResumeCause::PreviousProbeFailed,
+            );
+        }
+
         // A sandboxed session has no host execution identity to bind a store to.
         instance.sandbox_info = Some(crate::session::instance::test_helpers::test_sandbox(
             "declared-recovery",
