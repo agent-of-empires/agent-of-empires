@@ -11,7 +11,11 @@ const h = vi.hoisted(() => ({
   openLink: vi.fn(),
 }));
 vi.mock("../../../hooks/useIsWideViewport", () => ({ useIsWideViewport: () => true }));
-vi.mock("../../../lib/sessionRoute", () => ({ requestOpenSession: vi.fn(), openSessionTab: vi.fn() }));
+vi.mock("../../../lib/sessionRoute", () => ({
+  NAVIGATE_EVENT: "aoe-navigate",
+  requestOpenSession: vi.fn(),
+  openSessionTab: vi.fn(),
+}));
 vi.mock("../../../lib/pluginUiContext", () => ({ usePluginPages: () => h.pages, usePluginUiRead: () => vi.fn() }));
 vi.mock("../../../lib/toastBus", () => ({
   reportOpenLink: (message: string, href: string) => h.openLink(message, href),

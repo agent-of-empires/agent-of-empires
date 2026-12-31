@@ -46,6 +46,7 @@
                 ./acp-worker/test-shim/shim.mjs
                 ./assets
                 ./bundled_sounds
+                ./scripts/install.sh
                 ./tests/fixtures/acp-events.jsonl
                 ./tests/fixtures/app-dirs
                 ./tests/fixtures/cli-read
@@ -107,7 +108,7 @@
             pname = "agent-of-empires-web";
             version = "0";
             src = ./web;
-            npmDepsHash = "sha256-ccEq6jOJBmCfVnTIuDM3ollNiUCnJ7VX5yvOg7gHZaM=";
+            npmDepsHash = "sha256-3bRT5xXJ5Iu21S4i1+NDjmKyf3FRVrH+QuBmr/hjMwc=";
             # tsc -b && vite build; output goes to web/dist
             installPhase = ''
               mkdir $out

@@ -524,7 +524,14 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
             false,
             1,
         ),
-        ("structured", "ok", "cannot `aoe session restart`", false, 0),
+        (
+            "terminal",
+            "surface_unavailable",
+            "Structured view only",
+            false,
+            1,
+        ),
+        ("structured", "ok", "Restarted session", true, 1),
     ] {
         let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
         let requests = captured.clone();
@@ -584,6 +591,11 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
                             .header(agent_of_empires::daemon::ERROR_CODE_HEADER, mode);
                         "{}".to_owned()
                     }
+                    "surface_unavailable" => {
+                        receipt = receipt.status(StatusCode::BAD_REQUEST)
+                            .header(agent_of_empires::daemon::ERROR_CODE_HEADER, mode);
+                        "{}".to_owned()
+                    }
                     _ => json!({"outcome": {
                         "lifecycle_generation": 1, "profile": "work", "target": null,
                         "prior_session_id": mode.starts_with("fresh").then_some("prior-id"),
@@ -633,7 +645,11 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
         if let Some((id, epoch, body)) = requests.first() {
             assert_eq!(id, "selected");
             assert_eq!(epoch, "epoch");
-            assert_eq!(body["expected_terminal_profile"], "work");
+            assert_eq!(
+                body["expected_terminal_profile"].as_str(),
+                (view == "terminal").then_some("work"),
+                "{view}: {mode}"
+            );
             assert!(body["tool"].is_null() && body["profile"].is_null());
         }
         assert_eq!(std::fs::read(&store)?, decoy);
@@ -665,7 +681,13 @@ async fn terminal_start_checks_capability_and_never_replays_a_lost_receipt() -> 
     std::fs::write(&local, decoy)?;
     for (old, view, outcome, expected, posts) in [
         (true, "terminal", "ok", "aoe serve --restart", 0),
-        (false, "structured", "ok", "cannot `aoe session start`", 0),
+        (
+            false,
+            "structured",
+            "surface_unavailable",
+            "Structured view only",
+            1,
+        ),
         (false, "terminal", "lost", "Start outcome unconfirmed", 1),
         (
             false,
@@ -781,6 +803,7 @@ async fn terminal_start_checks_capability_and_never_replays_a_lost_receipt() -> 
                         let status = match code {
                             "start_failed" => StatusCode::INTERNAL_SERVER_ERROR,
                             "before_start_hook_failed" => StatusCode::BAD_GATEWAY,
+                            "surface_unavailable" => StatusCode::BAD_REQUEST,
                             _ => StatusCode::CONFLICT,
                         };
                         response = response.status(status)

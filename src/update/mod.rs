@@ -119,7 +119,7 @@ fn load_fresh_cache_for(current_version: &str) -> Option<UpdateCache> {
         return None;
     }
     tracing::debug!(
-        target: "update.cache",
+        target: "update.cache.hit",
         age_hours = age.whole_hours(),
         latest = %cache.latest_version,
         "update cache hit"
@@ -419,12 +419,6 @@ pub(crate) fn is_newer_version(latest: &str, current: &str) -> bool {
         (Some(latest), Some(current)) => latest.cmp_precedence(&current).is_gt(),
         _ => false,
     }
-}
-
-/// Whether both versions parse as semver. An unorderable pair, such as a
-/// manifest's `1.0` against `1.1`, needs another signal to call one newer.
-pub(crate) fn versions_are_orderable(latest: &str, current: &str) -> bool {
-    parse_version(latest).is_some() && parse_version(current).is_some()
 }
 
 fn parse_version(v: &str) -> Option<semver::Version> {

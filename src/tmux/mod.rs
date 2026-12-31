@@ -13,6 +13,7 @@ pub mod status_rules;
 mod terminal_session;
 #[cfg(any(test, debug_assertions))]
 pub mod test_helpers;
+pub mod theme_background;
 pub mod tool_retirement;
 mod tool_session;
 pub mod utils;
@@ -333,6 +334,7 @@ pub fn native_socket_locator() -> Option<PathBuf> {
 pub(crate) fn tmux_query_command_for_socket(socket: &str) -> Command {
     let mut cmd = Command::new("tmux");
     cmd.args(["-S", socket, "-u"]);
+    cmd.env_remove(env::SERVE_TOKEN_ENV);
     cmd.env_remove("TMUX");
     cmd.env_remove("TMUX_PANE");
     cmd.env_remove("LC_ALL");
@@ -582,12 +584,65 @@ thread_local! {
     pub(crate) static TMUX_COMMAND_EXECUTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// Sessions whose exact-target commands time out, one entry per live [`TmuxTimeoutGuard`].
+#[cfg(any(test, debug_assertions))]
+static TIMED_OUT_SESSIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Test-only: every deadline-bounded tmux command aimed at the exact session `=name` (or one of
+/// its windows or panes) times out until the guard drops, as when the server is too slow to
+/// answer. Keyed by name, so a parallel test's commands run normally.
+#[cfg(any(test, debug_assertions))]
+pub struct TmuxTimeoutGuard(String);
+
+#[cfg(any(test, debug_assertions))]
+impl TmuxTimeoutGuard {
+    pub fn arm(session_name: &str) -> Self {
+        TIMED_OUT_SESSIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(session_name.to_owned());
+        Self(session_name.to_owned())
+    }
+
+    fn times_out(cmd: &Command) -> bool {
+        let sessions = TIMED_OUT_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        cmd.get_args().any(|arg| {
+            let arg = arg.to_string_lossy();
+            arg.strip_prefix('=').is_some_and(|target| {
+                sessions.iter().any(|name| {
+                    target == name
+                        || target
+                            .strip_prefix(name.as_str())
+                            .is_some_and(|rest| rest.starts_with(':'))
+                })
+            })
+        })
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+impl Drop for TmuxTimeoutGuard {
+    fn drop(&mut self) {
+        let mut sessions = TIMED_OUT_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = sessions.iter().position(|name| *name == self.0) {
+            sessions.remove(at);
+        }
+    }
+}
+
 fn run_tmux_command_with_timeout_inner(
     cmd: &mut Command,
     timeout: Duration,
 ) -> std::io::Result<Output> {
     #[cfg(test)]
     TMUX_COMMAND_EXECUTIONS.with(|count| count.set(count.get() + 1));
+    #[cfg(any(test, debug_assertions))]
+    if TmuxTimeoutGuard::times_out(cmd) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "tmux command timed out (test)",
+        ));
+    }
     match crate::process::run_with_timeout(cmd, timeout)? {
         Some(output) => Ok(output),
         None => Err(std::io::Error::new(
@@ -786,17 +841,20 @@ pub fn any_owned_live_pane<'a>(
     session_id: &str,
     pane_dead: impl Fn(&str) -> bool,
 ) -> bool {
-    let suffix = id_suffix(session_id);
-    live.into_iter().any(|name| {
-        name.starts_with(SESSION_PREFIX)
-            && name.rsplit_once(&suffix).is_some_and(|(_, tail)| {
+    live.into_iter()
+        .any(|name| is_owned_name(name, session_id) && !pane_dead(name))
+}
+
+fn is_owned_name(name: &str, session_id: &str) -> bool {
+    name.starts_with(SESSION_PREFIX)
+        && name
+            .rsplit_once(&id_suffix(session_id))
+            .is_some_and(|(_, tail)| {
                 tail.is_empty()
                     || tail.strip_prefix("_t").is_some_and(|index| {
                         !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
                     })
             })
-            && !pane_dead(name)
-    })
 }
 
 /// [`any_owned_live_pane`] restricted to the agent's own session, so a paired
@@ -2242,7 +2300,8 @@ impl SessionCacheGuard {
         }
     }
 
-    /// Pin names with a fresh timestamp; the cache TTL still applies.
+    /// Pin names in a snapshot that never expires: the guard blocks refreshes, so past
+    /// `CACHE_TTL` a slow test would read its own live session as unreachable.
     pub fn force_present(&self, names: &[&str]) {
         if let Ok(mut cache) = SESSION_CACHE.write() {
             cache.data = Some(
@@ -2251,7 +2310,7 @@ impl SessionCacheGuard {
                     .map(|n| (n.to_string(), LiveSession::unmarked()))
                     .collect(),
             );
-            cache.time = Some(Instant::now());
+            cache.time = Some(Instant::now() + Duration::from_secs(3600));
             cache.outcome = SessionCacheRefresh::Populated;
         }
     }
@@ -6727,8 +6786,6 @@ exit 1
             .expect("tmux new-session");
         assert!(created.status.success());
 
-        // No fork between forcing the snapshot and reading it, so the TTL
-        // cannot expire out from under the assertions.
         guard.force_present(&[]);
         assert!(
             !session_exists_for_display(session.name()),

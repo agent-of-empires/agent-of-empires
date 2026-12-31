@@ -1,0 +1,17 @@
+{
+  "keys": {
+    "privateKey": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
+    "auth": "CQkJCQkJCQkJCQkJCQkJCQ=="
+  },
+  "p256dh": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+  "key": "d20ab9c155091d6a",
+  "message": "Gqb_ueoeiJDYsieZSaTaZQAAAMVBBLzX3ZCPkIt3mTrxI0-v3_lfrPC434zXsmyjTF5Grc1sGZTO9rhPGbHg8xMvgwzwQvCJOt8li03ZJofTOQfPak1ngyy5e72gn4ADqGyg5wp0DLeRdLEIzQmDRCj9GH4TqsVDiY1wHb-SVK1QgLZKvSzS8hcZ8dNgJ3vcZxVWxLjASSuK8GxCZ5jFzkEmdlrWB27dckg4jhbkwv4OpNcvylmaMmF3WhFxQ2CFCLtSXpnxhhaF56cV02vpW4qwVrKKP8DqXMusVK32-mgJSZba6rU7uBn_jo6Qh6fdL2NJ5PVfuox9lGsmedIMBdl2JFDGHbvQyOY",
+  "content": {
+    "title": "Claude is waiting",
+    "body": "Mira’s notes: rm notes.txt?",
+    "url": "https://mini.example.ts.net/session/s-1",
+    "tag": "session-s-1",
+    "session_id": "s-1",
+    "seq": 1
+  }
+}
