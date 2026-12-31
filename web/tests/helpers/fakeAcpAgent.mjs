@@ -620,9 +620,9 @@ async function handleRequest(msg) {
       if (configOptions) result.configOptions = configOptions;
       const modes = buildSessionModes(sessionId);
       if (modes) result.modes = modes;
-      // FAKE_ACP_LOAD_REPLAY(_USER): replay history on session/load like claude-agent-acp.
+      // FAKE_ACP_LOAD_REPLAY(_USER): replay history before the session/load response, as ACP requires.
       const loadReplay = process.env.FAKE_ACP_LOAD_REPLAY;
-      const replayLoadHistory = () => {
+      if (method === "session/load" && loadReplay) {
         const userReplay = process.env.FAKE_ACP_LOAD_REPLAY_USER;
         if (userReplay) {
           sendNotification("session/update", {
@@ -640,10 +640,6 @@ async function handleRequest(msg) {
             content: { type: "text", text: loadReplay },
           },
         });
-      };
-      const replayBeforeResponse = process.env.FAKE_ACP_LOAD_REPLAY_BEFORE_RESPONSE === "1";
-      if (method === "session/load" && loadReplay && replayBeforeResponse) {
-        replayLoadHistory();
       }
       if (method === "session/load" && script.holdLoad === true) {
         fakeDebug(`session/load held sessionId=${sessionId} pid=${process.pid}`);
@@ -653,9 +649,6 @@ async function handleRequest(msg) {
         fakeDebug(`session/load released sessionId=${sessionId} pid=${process.pid}`);
       }
       sendResult(id, result);
-      if (method === "session/load" && loadReplay && !replayBeforeResponse) {
-        setImmediate(replayLoadHistory);
-      }
       return;
     }
 
