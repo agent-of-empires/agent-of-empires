@@ -1375,12 +1375,12 @@ mod tests {
                 row.status = crate::session::Status::Stopped;
             }
             c.group_path = String::new();
-            c.view = crate::session::View::Structured;
+            c.runtime = crate::session::View::Structured;
             if !native_peer {
-                a.view = crate::session::View::Structured;
+                a.runtime = crate::session::View::Structured;
             }
             if structured {
-                b.view = crate::session::View::Structured;
+                b.runtime = crate::session::View::Structured;
             }
             let storage = crate::session::Storage::new_unwatched("default").unwrap();
             storage

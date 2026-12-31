@@ -11,6 +11,16 @@ pub(super) use super::unix::{
 
 use super::unix::mark_close_on_exec;
 
+/// Has libnotify set itself up. Every forked child waits for that, and macOS kills the child if
+/// another thread was in the middle of it at the fork (#8566).
+pub(super) fn prepare_to_fork() {
+    unsafe extern "C" {
+        safe fn notify_is_valid_token(token: libc::c_int) -> bool;
+    }
+    // Sets up first and only then looks at the token: seen on macOS 27 and in Libnotify-348.100.7.
+    notify_is_valid_token(-1);
+}
+
 pub(super) fn supervisor_signals() -> super::SupervisorSignals {
     super::SupervisorSignals {
         xpc_service_name: std::env::var_os("XPC_SERVICE_NAME"),
@@ -3591,6 +3601,7 @@ mod tests {
             let group = original.0.as_ref().unwrap();
             let pid = published_pid(&effects.path().join("ready"));
             let before = audit_token(pid).unwrap().unwrap();
+            let birth = unique_identity(pid, false).unwrap().unwrap().unique_id;
             let stale = CapturedProcessTree::capture(pid).unwrap();
             if descendant_exec {
                 original.1 = ProcessHandle::capture_owned(
@@ -3607,6 +3618,11 @@ mod tests {
             assert_eq!(published_pid(&effects.path().join("advanced")), pid);
             let after = audit_token(pid).unwrap().unwrap();
             assert_ne!(before.values[7], after.values[7]);
+            assert_eq!(
+                unique_identity(pid, false).unwrap().unwrap().unique_id,
+                birth,
+                "exec changes signal authority, not the underlying process birth"
+            );
             assert!(!group.exited().unwrap());
 
             let recovered = CapturedProcessTree::resume(stale.receipt().clone(), pid).unwrap();
