@@ -3183,6 +3183,11 @@ function AppContent({
                           agentProfile={session.agent_profile}
                           onStartSession={() => void handleStartSession(session.id)}
                           archivedAt={session.archived_at ?? null}
+                          onUnarchive={
+                            session.archived_at && session.status !== "Deleting" && !caps.readOnly
+                              ? () => handleSessionStateAction(session.id, "unarchive")
+                              : undefined
+                          }
                           snoozedUntil={session.snoozed_until ?? null}
                           queuedCount={session.queued_count}
                           trashedAt={session.trashed_at ?? null}

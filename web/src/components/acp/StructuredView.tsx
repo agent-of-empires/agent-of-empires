@@ -125,6 +125,7 @@ interface Props {
   /** Start this Session, for a queued row's "Start and send". */
   onStartSession?: () => void;
   archivedAt: string | null;
+  onUnarchive?: () => Promise<void>;
   snoozedUntil: string | null;
   queuedCount?: number;
   /** Trashed sessions are read-only: no composer or queue strips. */
@@ -411,6 +412,7 @@ function AcpChrome({
           sessionStopped={view.sessionStopped}
           trashedAt={view.trashedAt}
           archivedAt={view.archivedAt}
+          onUnarchive={view.onUnarchive}
           snoozedUntil={view.snoozedUntil}
           onRestore={view.onRestore}
           onSwitchToTerminal={view.onSwitchToTerminal}
