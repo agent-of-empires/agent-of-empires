@@ -2905,10 +2905,12 @@ fn purge_dialog_rejects_stale_target_on_keyboard_and_mouse() {
                         .map(|x| terminal.backend().buffer()[(x, y)].symbol())
                         .collect();
                     line.find("Yes").map(|byte| {
-                        (
-                            unicode_width::UnicodeWidthStr::width(&line[..byte]) as u16,
-                            y,
-                        )
+                        #[allow(
+                            clippy::string_slice,
+                            reason = "byte comes from find on the same line"
+                        )]
+                        let width = unicode_width::UnicodeWidthStr::width(&line[..byte]) as u16;
+                        (width, y)
                     })
                 })
                 .expect("delete confirmation must expose its Yes button");

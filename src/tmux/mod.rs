@@ -4,6 +4,8 @@ pub mod composite;
 pub mod detect;
 pub mod env;
 pub mod home_terminal;
+#[cfg(test)]
+pub(crate) mod hostile_input;
 pub mod osc8;
 mod session;
 mod session_kind;

@@ -7,6 +7,7 @@
 mod aoe_ingress;
 mod batch;
 mod between_prompt;
+mod bounded_lines;
 mod close;
 mod commands;
 mod config_options;

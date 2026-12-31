@@ -1183,6 +1183,10 @@ fn render_help_overlay(
 }
 
 /// Split `https://host/?token=XYZ` into base URL and token for narrow screens.
+#[allow(
+    clippy::string_slice,
+    reason = "q_start locates the ASCII ?token= delimiter"
+)]
 fn split_url_and_token(url: &str) -> (String, Option<&str>) {
     if let Some(q_start) = url.find("?token=") {
         let token = url[q_start + "?token=".len()..]

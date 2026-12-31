@@ -30,6 +30,10 @@ fn grapheme_width(g: &str) -> usize {
 
 /// Truncate a string from the left by display width, adding an ellipsis prefix if it
 /// doesn't fit. Never splits a grapheme cluster.
+#[allow(
+    clippy::string_slice,
+    reason = "start and skip follow complete graphemes from s"
+)]
 fn truncate_left(s: &str, max_width: usize) -> String {
     if s.graphemes(true).map(grapheme_width).sum::<usize>() <= max_width {
         return s.to_string();

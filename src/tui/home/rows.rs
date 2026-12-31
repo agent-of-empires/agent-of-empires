@@ -408,6 +408,10 @@ impl HomeView {
                 GroupByMode::Group => inst.group_path.clone(),
             };
             let ends = path.match_indices('/').map(|(at, _)| at);
+            #[allow(
+                clippy::string_slice,
+                reason = "ends are this path's match_indices offsets or its length"
+            )]
             for key in ends.chain([path.len()]).map(|end| &path[..end]) {
                 *counts
                     .0
@@ -790,6 +794,10 @@ impl HomeView {
                 .filter(|i| !i.is_archived() && !i.is_trashed())
             {
                 let path = inst.group_path.as_str();
+                #[allow(
+                    clippy::string_slice,
+                    reason = "at comes from this path's match_indices"
+                )]
                 paths.extend(
                     path.match_indices('/')
                         .map(|(at, _)| path[..at].to_string()),

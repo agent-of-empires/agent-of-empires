@@ -404,6 +404,10 @@ impl SessionFilterDialog {
 }
 
 /// Split `label` into lines of at most `width` display cells so no text is clipped.
+#[allow(
+    clippy::string_slice,
+    reason = "cuts consume either a complete scalar or a grapheme-aligned prefix"
+)]
 fn wrap_label(label: &str, width: usize) -> Vec<&str> {
     if label.is_empty() {
         return vec![""];
@@ -446,6 +450,10 @@ fn keys_with_picks(
 }
 
 /// Draw `label` with `letter` underlined in the accent, as the pickers mark the key that picks.
+#[allow(
+    clippy::string_slice,
+    reason = "at is a char_indices offset and end adds that scalar's len_utf8"
+)]
 fn push_mnemonic<'a>(
     spans: &mut Vec<Span<'a>>,
     label: &str,

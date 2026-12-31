@@ -159,6 +159,11 @@ observed; neither zero nor nonzero exit establishes a crash cause.
 Malformed JSON retains the SDK's existing parse-error response behavior. That
 response alone does not prove closure; real transport closure remains fatal.
 
+ACP stdio lines are limited to 64 MiB. Invalid UTF-8 and oversized lines are
+skipped through their newline, logged under `acp.protocol`, and never forwarded
+as partial messages. Later valid lines can still arrive; a skipped reply may
+leave its request waiting for the normal timeout.
+
 | Producer | Evidence and consumer behavior |
 | --- | --- |
 | Terminal detector | The winning current rule owns the diagnostic. Terminal text remains heuristic; pane metadata supplies independent liveness. Ongoing retry and newer activity retain their existing Status rules. |

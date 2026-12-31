@@ -623,6 +623,7 @@ fn pending_notice_keys() -> Vec<String> {
         .collect()
 }
 
+#[allow(clippy::string_slice, reason = "at comes from find on the same line")]
 fn dismiss_cell(shown: &str) -> Option<(u16, u16)> {
     shown.lines().enumerate().find_map(|(row, line)| {
         let col = line.find("dismiss").map(|at| line[..at].chars().count())?;
@@ -870,6 +871,10 @@ fn a_sessions_palette_row_ends_with_its_state_and_is_found_by_it() {
         assert_eq!(shown.matches("Cache ").count(), found, "{shown}");
         assert_eq!(shown.contains("Jump to session: "), width == 100, "{shown}");
         for (title, _, state) in &rows[rows.len() - found..] {
+            #[allow(
+                clippy::string_slice,
+                reason = "all fixture titles start with at least nine ASCII bytes"
+            )]
             let (x, y) = find(&screen, &title[..9]);
             let row = shown
                 .lines()

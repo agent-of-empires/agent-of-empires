@@ -165,6 +165,18 @@ const MAX_OSC: usize = MAX_URI + 256;
 /// SGR, an OSC 8 close and the next run's opener.
 const MAX_HELD: usize = MAX_OSC + 64;
 
+/// Bytes at the end of `bytes` that may begin a mark. The grid must not get
+/// them until the whole mark can be recognised and dropped.
+fn partial_mark_len(bytes: &[u8]) -> usize {
+    // U+E0100..U+E01EF encodes as F3 A0 84..87 xx.
+    match bytes {
+        [.., 0xF3, 0xA0, 0x84..=0x87] => 3,
+        [.., 0xF3, 0xA0] => 2,
+        [.., 0xF3] => 1,
+        _ => 0,
+    }
+}
+
 fn is_mark(c: char) -> bool {
     (MARK_BASE..MARK_BASE + MARK_RADIX).contains(&u32::from(c))
 }
@@ -215,7 +227,8 @@ pub(crate) struct GridLinks {
     /// The last read ended on a linked cell zero-width code points from the
     /// next read may still join (U+FE0F must follow its glyph directly).
     owed: Option<Owed>,
-    /// The bytes after `owed`'s glyph, not yet given to the grid.
+    /// The bytes after `owed`'s glyph, or a mark the read cut short, not yet
+    /// given to the grid.
     held: Vec<u8>,
 }
 
@@ -491,7 +504,8 @@ impl GridLinks {
                 Event::Stray => {
                     settle(&mut out, &mut flushed, owed.take());
                     let out = out.get_or_insert_with(|| Vec::with_capacity(input.len() + 64));
-                    // A mark is four UTF-8 bytes; one split across reads stays.
+                    // A mark is four UTF-8 bytes, all still in `input`: see
+                    // `partial_mark_len`.
                     out.extend_from_slice(&input[flushed..(i + 1).saturating_sub(4).max(flushed)]);
                     flushed = i + 1;
                 }
@@ -510,6 +524,10 @@ impl GridLinks {
             self.held = input[o.at..used].to_vec();
             used = o.at;
             self.owed = Some(Owed { at: 0, ..o });
+        } else {
+            let cut = used - partial_mark_len(&input[..used]);
+            self.held = input[cut..used].to_vec();
+            used = cut;
         }
         settle(&mut out, &mut flushed, owed);
         let marked = match out {
@@ -529,7 +547,8 @@ impl GridLinks {
         if let Some(o) = self.owed.take().filter(|o| o.cell < MARKED_CELL_LIMIT) {
             push_mark(&mut out, o.id);
         }
-        out.append(&mut self.held);
+        let cut = self.held.len() - partial_mark_len(&self.held);
+        out.extend(self.held.drain(..cut));
         out
     }
 

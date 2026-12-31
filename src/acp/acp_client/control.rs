@@ -14,6 +14,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tracing::{debug, info, warn};
 
+use super::bounded_lines::BoundedLines;
 use super::errors::{acp_error_from_value, acp_internal_error, AcpError};
 use super::lifecycle::TerminalClaim;
 use super::runner::runner_socket_deadline;
@@ -809,13 +810,15 @@ pub(super) async fn connect_runner_control_v3(
     let pump_correlation = correlation.clone();
     let pump_session = session_label.clone();
     tokio::spawn(async move {
-        let mut reader = tokio::io::BufReader::new(shim_read);
-        let mut line = String::new();
+        let mut reader = BoundedLines::new(
+            tokio::io::BufReader::new(shim_read),
+            control_protocol::MAX_AGENT_FRAME_BYTES,
+            "SDK shim",
+        );
         loop {
-            line.clear();
-            match tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await {
-                Ok(0) => return,
-                Ok(_) => {}
+            let line = match reader.next_line().await {
+                Ok(Some(line)) => line,
+                Ok(None) => return,
                 Err(error) => {
                     debug!(
                         target: "acp.protocol",
@@ -824,7 +827,7 @@ pub(super) async fn connect_runner_control_v3(
                     );
                     return;
                 }
-            }
+            };
             let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
                 continue;
             };
@@ -1468,6 +1471,32 @@ mod tests {
             &error.message
         ));
         assert!(!peer.terminal.claimed());
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_shim_line_does_not_close_or_mutate_the_transport() {
+        let mut fixture = PromptControlPeer::new().await;
+        fixture
+            .transport
+            .get_mut()
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\xff\"}\n")
+            .await
+            .unwrap();
+        fixture
+            .transport
+            .get_mut()
+            .write_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\u{fffd}\"}\n".as_bytes())
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(
+            Duration::from_secs(5),
+            control_protocol::read_frame(&mut fixture.peer),
+        )
+        .await
+        .expect("the valid request survives")
+        .unwrap()
+        .unwrap();
+        assert!(matches!(frame, ControlBody::AgentCall { method, .. } if method == "\u{fffd}"));
     }
 
     #[tokio::test]

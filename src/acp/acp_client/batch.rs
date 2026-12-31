@@ -2,6 +2,8 @@
 //! so incoming batches are split into single lines and the replies to their
 //! requests are regrouped into one array line.
 
+use super::bounded_lines::BoundedLines;
+use crate::acp::control_protocol::MAX_AGENT_FRAME_BYTES;
 use agent_client_protocol::{RawJsonRpcMessage, TransportFrame};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -110,7 +112,11 @@ async fn split_incoming<R: AsyncRead + Unpin>(
     ready: mpsc::Sender<Value>,
     broken: CancellationToken,
 ) {
-    let mut lines = BufReader::new(agent_out).lines();
+    let mut lines = BoundedLines::new(
+        BufReader::new(agent_out),
+        MAX_AGENT_FRAME_BYTES,
+        "agent stdout",
+    );
     'pump: loop {
         let line = tokio::select! {
             _ = broken.cancelled() => break,
@@ -416,6 +422,49 @@ mod tests {
             .map(|r| r["id"].clone())
             .collect();
         assert_eq!(ids, [serde_json::json!("x"), serde_json::json!(1)]);
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_line_does_not_close_or_mutate_the_transport() {
+        let (mut writer, agent_out) = tokio::io::duplex(4096);
+        let (agent_in, _agent_side_in) = tokio::io::duplex(4096);
+        let mut incoming = BufReader::new(wrap(agent_out, agent_in)).lines();
+        writer
+            .write_all(b"[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\xff\"}]\n")
+            .await
+            .unwrap();
+        let valid = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "\u{fffd}"});
+        writer
+            .write_all(format!("[{valid}]\n").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(read_value(&mut incoming).await, valid);
+    }
+
+    #[tokio::test]
+    async fn oversized_line_is_drained_before_batch_admission() {
+        let (mut writer, agent_out) = tokio::io::duplex(64 * 1024);
+        let (agent_in, _agent_side_in) = tokio::io::duplex(4096);
+        let mut incoming = BufReader::new(wrap(agent_out, agent_in)).lines();
+        let valid = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "after"});
+        let expected = valid.clone();
+        let sender = tokio::spawn(async move {
+            writer
+                .write_all(b"[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"oversize\",\"params\":\"")
+                .await
+                .unwrap();
+            let chunk = [b'x'; 64 * 1024];
+            for _ in 0..MAX_AGENT_FRAME_BYTES / chunk.len() {
+                writer.write_all(&chunk).await.unwrap();
+            }
+            writer.write_all(b"\"}]\n").await.unwrap();
+            writer
+                .write_all(format!("[{valid}]\n").as_bytes())
+                .await
+                .unwrap();
+        });
+        assert_eq!(read_value(&mut incoming).await, expected);
+        sender.await.unwrap();
     }
 
     #[tokio::test]

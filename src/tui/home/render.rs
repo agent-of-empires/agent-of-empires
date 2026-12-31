@@ -5548,6 +5548,10 @@ impl HomeView {
         }
     }
 
+    #[allow(
+        clippy::string_slice,
+        reason = "split locates an ASCII space in a grapheme-aligned prefix of text"
+    )]
     fn setting_notice_rows(&self, text: &str, width: u16) -> Vec<String> {
         let dismiss_width = if self.home_takes_char('.') {
             "dismiss"

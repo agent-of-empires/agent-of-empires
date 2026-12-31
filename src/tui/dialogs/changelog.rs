@@ -408,6 +408,10 @@ fn group_label_to_category(label: &str) -> Option<Category> {
 /// Strip a leading `**scope:** ` (the bold-prefix git-cliff emits when a
 /// commit has a scope). Returns the scope (if matched) and the rest of the
 /// bullet with the bold prefix removed.
+#[allow(
+    clippy::string_slice,
+    reason = "close is the byte index of the ASCII :** delimiter"
+)]
 fn strip_bold_scope_prefix(bullet: &str) -> (Option<String>, String) {
     let rest = match bullet.strip_prefix("**") {
         Some(r) => r,
@@ -477,6 +481,10 @@ fn flatten_markdown(s: &str) -> String {
 /// and return the bare message. Trailing parenthesized content is only stripped
 /// when it looks like a short commit hash; legitimate `(parenthetical)`s in the
 /// subject survive.
+#[allow(
+    clippy::string_slice,
+    reason = "idx locates the ASCII attribution delimiter"
+)]
 fn strip_attribution(line: &str) -> (String, Option<u32>) {
     let mut working = line.to_string();
     let mut pr_number: Option<u32> = None;
@@ -505,6 +513,10 @@ fn strip_attribution(line: &str) -> (String, Option<u32>) {
 /// If `s` ends with ` (xxxxxxx)` where the inside is a short hex commit hash,
 /// return the slice without it. Returns `None` for anything else, including
 /// legitimate parenthetical content like `(workaround)`.
+#[allow(
+    clippy::string_slice,
+    reason = "open locates the ASCII space and parenthesis delimiter"
+)]
 fn strip_trailing_hash_paren(s: &str) -> Option<&str> {
     let inner = s.strip_suffix(')')?;
     let open = inner.rfind(" (")?;

@@ -826,6 +826,10 @@ impl SettingsView {
                             .collect();
                         // Truncate on a char boundary: byte slicing panics
                         // when a multi-byte char spans the cut.
+                        #[allow(
+                            clippy::string_slice,
+                            reason = "cut comes from collapsed.char_indices"
+                        )]
                         match collapsed.char_indices().nth(47) {
                             Some((cut, _)) => format!("{}...", &collapsed[..cut]),
                             None => collapsed,

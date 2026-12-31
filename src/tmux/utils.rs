@@ -10,25 +10,54 @@ use std::sync::OnceLock;
 pub(crate) const PANE_ENV_FILE_PREFIX: &str = "aoe-pane-env-";
 
 pub fn strip_ansi(content: &str) -> String {
-    let mut result = strip_osc_st(content);
+    let bytes = content.as_bytes();
+    let mut result = String::with_capacity(content.len());
+    let mut span = 0;
+    let mut cursor = 0;
+    let mut scan_osc = true;
 
-    while let Some(start) = result.find("\x1b[") {
-        let rest = &result[start + 2..];
-        let end_offset = rest
-            .find(|c: char| c.is_ascii_alphabetic())
-            .map(|i| i + 1)
-            .unwrap_or(rest.len());
-        result = format!("{}{}", &result[..start], &result[start + 2 + end_offset..]);
-    }
-
-    while let Some(start) = result.find("\x1b]") {
-        if let Some(end) = result[start..].find('\x07') {
-            result = format!("{}{}", &result[..start], &result[start + end + 1..]);
-        } else {
-            break;
+    while cursor + 1 < bytes.len() {
+        if bytes[cursor] != b'\x1b' {
+            cursor += 1;
+            continue;
         }
+        let end = match bytes[cursor + 1] {
+            b'[' => {
+                let mut end = cursor + 2;
+                while end < bytes.len() && !bytes[end].is_ascii_alphabetic() {
+                    end += 1;
+                }
+                // CSI ends at the first ASCII letter, or consumes an unfinished tail.
+                end + usize::from(end < bytes.len())
+            }
+            b']' if scan_osc => {
+                let mut end = cursor + 2;
+                while end < bytes.len()
+                    && bytes[end] != b'\x07'
+                    && !(bytes[end] == b'\x1b' && bytes.get(end + 1) == Some(&b'\\'))
+                {
+                    end += 1;
+                }
+                if end == bytes.len() {
+                    // Keep an unfinished OSC, but still strip CSI inside it.
+                    // No later OSC can terminate, so do not scan this tail again.
+                    scan_osc = false;
+                    cursor += 2;
+                    continue;
+                }
+                end + if bytes[end] == b'\x07' { 1 } else { 2 }
+            }
+            _ => {
+                cursor += 1;
+                continue;
+            }
+        };
+        // Escape markers and terminators are ASCII, hence UTF-8 boundaries.
+        result.push_str(&content[span..cursor]);
+        span = end;
+        cursor = end;
     }
-
+    result.push_str(&content[span..]);
     result
 }
 
@@ -1879,6 +1908,73 @@ fn format_tmux_prefix(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_ansi_preserves_unicode_and_handles_malformed_sequences() {
+        for (label, input, expected) in [
+            ("plain Unicode", "前🦀café後", "前🦀café後"),
+            ("CSI Unicode", "前\x1b[31m🦀\x1b[0m後", "前🦀後"),
+            ("BEL Unicode", "前\x1b]0;标题\x07🦀後", "前🦀後"),
+            ("ST Unicode", "前\x1b]0;标题\x1b\\🦀後", "前🦀後"),
+            ("adjacent CSI", "a\x1b[31m\x1b[0mz", "az"),
+            ("adjacent OSC", "a\x1b]a\x07\x1b]b\x1b\\z", "az"),
+            (
+                "mixed sequences",
+                "a\x1b]t\x07\x1b[31mb\x1b]t\x1b\\c",
+                "abc",
+            ),
+            ("BEL before ST", "a\x1b]t\x07b\x1b\\c", "ab\x1b\\c"),
+            ("ST before BEL", "a\x1b]t\x1b\\b\x07c", "ab\x07c"),
+            ("repeated CSI", "a\x1b[\x1b[31mz", "az"),
+            ("repeated ESC", "a\x1b\x1b[31mz", "a\x1bz"),
+            ("repeated OSC", "a\x1b]x\x1b]y\x07z", "az"),
+            (
+                "overlapping CSI OSC",
+                "a\x1b[0\x1b]title\x1b\\z",
+                "aitle\x1b\\z",
+            ),
+            ("incomplete CSI", "前\x1b[31🦀", "前"),
+            ("bare CSI", "前\x1b[", "前"),
+            ("incomplete OSC", "前\x1b]标题🦀", "前\x1b]标题🦀"),
+            ("incomplete OSC CSI", "a\x1b]🦀\x1b[31mb", "a\x1b]🦀b"),
+            ("incomplete OSCs", "a\x1b]🦀\x1b]标题", "a\x1b]🦀\x1b]标题"),
+            ("bare ESC", "前\x1b", "前\x1b"),
+            ("unknown escape", "前\x1bX🦀", "前\x1bX🦀"),
+            ("nonletter CSI final", "a\x1b[1~rest", "aest"),
+            ("empty", "", ""),
+        ] {
+            assert_eq!(strip_ansi(input), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn strip_ansi_hostile_input_is_panic_free() {
+        let mut rng = crate::tmux::hostile_input::Rng::new(0x6351_a451);
+        for case in 0..10_000 {
+            let bytes = rng.stream();
+            let input = String::from_utf8_lossy(&bytes);
+            let output = strip_ansi(&input);
+            let mut remaining = input.chars();
+            for ch in output.chars() {
+                assert!(remaining.any(|candidate| candidate == ch), "case {case}");
+            }
+        }
+    }
+
+    #[test]
+    fn strip_ansi_dense_megabyte_is_linear() {
+        let repetitions = 1024 * 1024 / 6;
+        let mut input = "\x1b[31mx".repeat(repetitions);
+        input.push('🦀');
+        let started = std::time::Instant::now();
+        let output = strip_ansi(&input);
+        let elapsed = started.elapsed();
+        assert_eq!(output, format!("{}🦀", "x".repeat(repetitions)));
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "stripping dense ANSI took {elapsed:?}"
+        );
+    }
 
     #[test]
     fn birth_inventory_accepts_only_unchanged_preexisting_panes() {

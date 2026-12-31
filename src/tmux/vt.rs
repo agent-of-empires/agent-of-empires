@@ -3967,6 +3967,172 @@ mod tests {
         (lines, window.wrapped)
     }
 
+    fn assert_same_visible_grid(whole: &Grid, split: &Grid, case: usize, bytes: &[u8]) {
+        let a = whole.screen();
+        let b = split.screen();
+        assert_eq!(
+            a.cursor_position(),
+            b.cursor_position(),
+            "case {case}: {bytes:?}"
+        );
+        assert_eq!(
+            a.alternate_screen(),
+            b.alternate_screen(),
+            "case {case}: {bytes:?}"
+        );
+        assert_eq!(
+            a.application_cursor(),
+            b.application_cursor(),
+            "case {case}: {bytes:?}"
+        );
+        assert_eq!(a.hide_cursor(), b.hide_cursor(), "case {case}: {bytes:?}");
+        assert_eq!(
+            a.bracketed_paste(),
+            b.bracketed_paste(),
+            "case {case}: {bytes:?}"
+        );
+        assert_eq!(
+            a.mouse_protocol_mode(),
+            b.mouse_protocol_mode(),
+            "case {case}: {bytes:?}"
+        );
+        assert_eq!(
+            a.mouse_protocol_encoding(),
+            b.mouse_protocol_encoding(),
+            "case {case}: {bytes:?}"
+        );
+        let (rows, cols) = a.size();
+        for row in 0..rows.get() {
+            assert_eq!(
+                a.row_wrapped(row),
+                b.row_wrapped(row),
+                "case {case}, row {row}: {bytes:?}"
+            );
+            for col in 0..cols.get() {
+                let a = a.cell(row, col).expect("visible cell");
+                let b = b.cell(row, col).expect("visible cell");
+                let (a_text, a_id) = crate::tmux::osc8::split_cell(a.contents());
+                let (b_text, b_id) = crate::tmux::osc8::split_cell(b.contents());
+                assert_eq!(
+                    (
+                        a_text,
+                        a_id.and_then(|id| whole.callbacks().uri(id)),
+                        cell_sgr(a),
+                        a.is_wide(),
+                        a.is_wide_continuation(),
+                    ),
+                    (
+                        b_text,
+                        b_id.and_then(|id| split.callbacks().uri(id)),
+                        cell_sgr(b),
+                        b.is_wide(),
+                        b.is_wide_continuation(),
+                    ),
+                    "case {case}, cell ({row}, {col}): {bytes:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_grid_streams_match_random_chunks() {
+        let mut rng = crate::tmux::hostile_input::Rng::new(0x6351_08a1_62df_937b);
+        for case in 0..10_000 {
+            let bytes = rng.stream();
+            let mut whole = new_parser(3, 24, 4);
+            let mut split = new_parser(3, 24, 4);
+            feed_whole(&mut whole, &bytes);
+            let mut offset = 0;
+            while offset < bytes.len() {
+                let end = offset + rng.chunk_len(bytes.len() - offset);
+                feed(&mut split, &bytes[offset..end]);
+                offset = end;
+            }
+            flush(&mut split);
+            assert_same_visible_grid(&whole, &split, case, &bytes);
+            // Mode 47 exposes either hidden grid without clearing its cells.
+            for switch in [&b"\x1b[?47l"[..], &b"\x1b[?47h"[..]] {
+                feed_whole(&mut whole, switch);
+                feed_whole(&mut split, switch);
+                assert_same_visible_grid(&whole, &split, case, &bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_grid_streams_match_at_every_split() {
+        let cases: [&[u8]; 6] = [
+            "\x1b]8;;https://a.example/\x1b\\é漢🦀a\u{301}❤\u{fe0f}\x1b]8;;\x07".as_bytes(),
+            "a\u{e0100}\u{e0101}b".as_bytes(),
+            "\x1b]8;;https://a.example/\x07a\x1b[31m\u{301}❤\u{fe0f}\x1b[0mZ".as_bytes(),
+            "\x1b]8;;https://a.example/\x07primary\x1b[?1049halt\x1b[?1049lback".as_bytes(),
+            "\x1b]8;;https://a.example/\x07old\x1bcnew\x1b]8;;https://b.example/\x07next"
+                .as_bytes(),
+            // Half a stray mark must not join the next byte into a new one.
+            b"a\xf3\xa0\x84\x80\xf3\xa0\x84\x81\x88",
+        ];
+        for (case, bytes) in cases.into_iter().enumerate() {
+            let mut whole = new_parser(3, 24, 4);
+            feed_whole(&mut whole, bytes);
+            let halves = (1..bytes.len()).map(|at| {
+                let (head, tail) = bytes.split_at(at);
+                vec![head, tail]
+            });
+            for chunks in halves.chain([bytes.chunks(1).collect()]) {
+                let mut split = new_parser(3, 24, 4);
+                for chunk in chunks {
+                    feed(&mut split, chunk);
+                }
+                flush(&mut split);
+                assert_same_visible_grid(&whole, &split, case, bytes);
+            }
+        }
+    }
+
+    fn assert_scanner_chunks(bytes: &[u8], mut chunk_len: impl FnMut(usize) -> usize) {
+        let want_copy = Osc52Scanner::new().feed(bytes);
+        let mut want_sync = Vec::new();
+        SyncOutputScanner::new().feed(bytes, &mut want_sync);
+        let mut clipboard = Osc52Scanner::new();
+        let mut sync = SyncOutputScanner::new();
+        let mut got_copy = None;
+        let mut got_sync = Vec::new();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let end = offset + chunk_len(bytes.len() - offset);
+            let chunk = &bytes[offset..end];
+            if let Some(copy) = clipboard.feed(chunk) {
+                got_copy = Some(copy);
+            }
+            sync.feed(chunk, &mut got_sync);
+            offset = end;
+        }
+        assert_eq!(got_copy, want_copy, "clipboard: {bytes:?}");
+        assert_eq!(got_sync, want_sync, "synchronized output: {bytes:?}");
+    }
+
+    #[test]
+    fn hostile_scanner_streams_match_random_chunks() {
+        let mut rng = crate::tmux::hostile_input::Rng::new(0x6351_52c5_6202_6f91);
+        for _ in 0..10_000 {
+            let bytes = rng.stream();
+            assert_scanner_chunks(&bytes, |remaining| rng.chunk_len(remaining));
+        }
+    }
+
+    #[test]
+    fn hostile_scanner_streams_match_one_byte_chunks() {
+        for bytes in [
+            &b"\x1b]52;c;aGVsbG8=\x07\x1b]52;c;aGk\x1b\\"[..],
+            b"\x1bPtmux;\x1b\x1b]52;c;eA==\x1b\x1b\\\x1b\\",
+            b"\x1b]52;c;bad!\x07\xff\x1b]52;c;?\x07\x1b]52;c;eQ==\x07",
+            b"\x1b[?2026h\x1b[?25;2026l\x1b[?2026h\x1b[?2026",
+            b"\x1b]52;c;eA==\x1b",
+        ] {
+            assert_scanner_chunks(bytes, |_| 1);
+        }
+    }
+
     #[test]
     fn osc8_targets_ride_their_cells_through_the_grid() {
         let url = "https://example.com/a/very/long/path";

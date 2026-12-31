@@ -222,6 +222,10 @@ impl HomeView {
         let key = self.key_label(super::bindings::ActionId::ToggleArchive);
         let body = if key.is_empty() {
             let mut verb = verb.to_string();
+            #[allow(
+                clippy::string_slice,
+                reason = "verb is the ASCII literal restore or unarchive above"
+            )]
             verb[..1].make_ascii_uppercase();
             format!("This session is {state}; its agent stays stopped. {verb} it first.")
         } else {

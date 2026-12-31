@@ -85,6 +85,10 @@ impl HomeView {
             }
             let path = project_view_path(inst);
             for (at, _) in path.match_indices('/') {
+                #[allow(
+                    clippy::string_slice,
+                    reason = "at comes from this path's match_indices"
+                )]
                 known.insert(path[..at].to_string());
             }
             known.insert(path);

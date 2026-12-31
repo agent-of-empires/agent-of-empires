@@ -94,11 +94,16 @@ pub(crate) fn link_spans_for_line(
         if end_column >= width || (columns.is_clipped() && end == columns.text.len()) {
             continue;
         }
+        #[allow(
+            clippy::string_slice,
+            reason = "bare_url_ranges returns scalar-aligned offsets into columns.text"
+        )]
+        let uri = columns.text[start..end].to_string();
         candidates.push(Candidate {
             span: LinkSpan {
                 start: columns.column_at(start),
                 end: end_column,
-                uri: columns.text[start..end].to_string(),
+                uri,
             },
             advertised: false,
             rank: 0,
@@ -185,6 +190,10 @@ fn holds_scheme(text: &str) -> bool {
 /// Deliberately simple: a scheme, then everything up to whitespace, with
 /// trailing punctuation trimmed. Matching too little costs the user a link they
 /// can see and cannot click.
+#[allow(
+    clippy::string_slice,
+    reason = "ASCII case folding preserves offsets; find and trim_url_end return scalar boundaries"
+)]
 fn bare_url_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let lower = text.to_ascii_lowercase();
@@ -215,6 +224,10 @@ fn bare_url_ranges(text: &str) -> Vec<(usize, usize)> {
 
 /// Walk `end` back over punctuation that reads as sentence structure rather
 /// than part of the URL.
+#[allow(
+    clippy::string_slice,
+    reason = "caller passes scalar boundaries and each step removes a complete trailing scalar"
+)]
 fn trim_url_end(text: &str, start: usize, mut end: usize) -> usize {
     while end > start {
         let candidate = text[start..end].chars().next_back();

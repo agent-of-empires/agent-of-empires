@@ -13,6 +13,11 @@ cargo fmt --all
 cargo clippy --workspace
 ```
 
+The TUI denies byte-indexed string slices in Clippy. A local exception must
+explain why both offsets are UTF-8 boundaries. Parser regression tests use fixed
+seeds and bounded streams, including arbitrary read boundaries for incremental
+scanners; they run with the normal unit tests.
+
 Local dashboard end-to-end tests on Linux require `bubblewrap`, `iproute2`, and
 `tmux`. Host security policy must allow `CAP_NET_ADMIN` in bubblewrap's children
 to configure their private network namespace. The
