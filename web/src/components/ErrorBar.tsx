@@ -14,7 +14,7 @@ let remaining: { error: AppError | null; ms: number } = { error: null, ms: 0 };
 
 // The fixed line over a dialog: opaque, at the page's top edge, where it covers the least of the dialog.
 const LIFTED =
-  "fixed inset-x-0 top-[calc(var(--vv-offset-top,0px)+env(safe-area-inset-top))] z-[95] bg-surface-850 shadow-xl max-md:inset-x-3 max-md:mt-2 max-md:overflow-hidden max-md:rounded-xl max-md:border max-md:border-surface-700/60";
+  "fixed inset-x-0 top-[calc(var(--vv-offset-top,0px)+var(--page-top))] z-[95] bg-surface-850 shadow-xl max-md:inset-x-3 max-md:mt-2 max-md:overflow-hidden max-md:rounded-xl max-md:border max-md:border-surface-700/60";
 
 /** The element that shows an error's message, which tells the buttons of one error from another's. */
 const messageId = (error: AppError) => `error-message-${error.id}`;

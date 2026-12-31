@@ -2,6 +2,47 @@
   "description": "Surface/flow coverage matrix for the agent-of-empires web dashboard. Every component file under web/src/components/** must appear in at least one entry's `components` list (covered, deferred, or out-of-scope), or in coverage-matrix.exempt.json. Each surface's `id` is unique. CI validates this on every PR via tests/validate-coverage-matrix.mjs.",
   "surfaces": [
     {
+      "id": "acp.current-native-authority",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": ["tests/acp-structured-view.spec.ts", "tests/acp-startup-wait.spec.ts", "tests/acp-plan-modal.spec.ts"],
+      "components": [
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/Composer.tsx",
+        "web/src/components/acp/ComposerControls.tsx",
+        "web/src/components/acp/SessionConfigControls.tsx",
+        "web/src/components/acp/SessionBanners.tsx",
+        "web/src/components/acp/startupWait.ts"
+      ],
+      "notes": "Browser regressions specify socket/history refusal, a current healthy receipt without historical readiness, stale covered raw loss, same-seq healthy/lost/Unknown refreshes, preserved request diagnostics and explicit next-request delivery. A separate current-governor case permits an existing managed queue intent without enabling native model/config controls. Fixtures emit explicit daemon snapshots instead of granting readiness from socket-open; historical context remains visible across authority withdrawal."
+    },
+    {
+      "id": "acp.native-input-commit",
+      "kind": "vitest",
+      "risk": "high",
+      "specs": [
+        "src/hooks/useAcpSession.test.ts",
+        "src/lib/acpTypes.test.ts",
+        "src/components/acp/__tests__/CommittedStop.test.tsx"
+      ],
+      "components": [
+        "web/src/hooks/useAcpSession.ts",
+        "web/src/components/acp/AcpRuntime.tsx",
+        "web/src/components/acp/Composer.tsx",
+        "web/src/components/acp/ComposerControls.tsx",
+        "web/src/components/acp/useCancelEscalation.ts"
+      ],
+      "notes": "Real hooks establish an active prompt and echo, then a Host layout consumes same-frontier Unknown-to-Ready and Ready-to-Unknown snapshots before passive effects; exact cancel HTTP and force-after-acceptance follow committed authority. Original handshake decisions use only fresh canonical exact-nonce capabilities; both approval and form submissions recheck revocation without granting main input or historical request authority. Cache normalization and disconnect revoke capabilities. Existing installed-SDK stop coverage remains."
+    },
+    {
+      "id": "acp.story.cancel-unattributed-tool-output",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/acp-stories/composer-controls.spec.ts"],
+      "notes": "A genuine Native cancel result closes only its original prompt. The live story retains partial Native output across reload, verifies its written-window uncertainty and refuses a fabricated per-tool completion, error or stopped projection. Output diagnostics require an original result and the same uncertain Written window; historical silence, thinking, compaction, notices and steering do not invent an output diagnosis. A temporal observation window does not establish tool authorship or outcome.",
+      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/ToolCards.tsx"]
+    },
+    {
       "id": "acp.pane-approval",
       "kind": "vitest",
       "risk": "high",
@@ -30,15 +71,14 @@
         "src/hooks/__tests__/useDeviceSurface.test.tsx",
         "src/components/__tests__/MobileMainPane.test.tsx",
         "src/components/acp/__tests__/StructuredView.feedOnly.test.tsx",
-        "tests/mobile-keyboard.spec.ts",
-        "tests/session-surface-switch.spec.ts"
+        "tests/mobile-keyboard.spec.ts"
       ],
       "components": [
         "web/src/components/MobileMainPane.tsx",
         "web/src/components/StructuredSessionStack.tsx",
         "web/src/components/acp/StructuredView.tsx"
       ],
-      "notes": "Which surface a Client draws is this device's choice, not the Session's runtime: the dashboard reads the Session's surface document and keeps the choice in this browser's storage as a default for every Session, defaulting to the runtime's own surface. The resolver tests pin each fallback: a pending or failed read draws the runtime's own surface rather than a preference nothing has confirmed, except where this device already drew that Session, whose drawn surface stands while a re-read is in flight. A pane is remembered for the stack's keep-alive only once a document has answered. The hook test fails the first read and watches the panel hold the terminal, then asks again and draws cards; it re-reads when the Session's agent changes, when a plugin is installed, and when the registry revision changes without new UI entries, but not when a poll changes only the Session's status. A failed re-read keeps the document already drawn instead of swapping the cards for a terminal, a document whose runtime disagrees with the Session row is discarded until the row catches up, it asks again when the connection returns, drops the drawn surface when the Session changes runtime, and follows another tab's choice through storage. The keyboard rule is a pure function too: selecting a Session raises a phone's keyboard for a terminal or a worker's cards with their composer, not for a pane's plugin-fed cards, which carry no composer and would otherwise leave keys waiting for a terminal this device is not drawing. The surface a selection predicts is a third pure function, and it is the one the tap has to spend its gesture on: a Session this device has not read draws the surface its runtime serves, or the cards this device already drew for it, because a pane's cards need a feed no preference can stand in for. The same predicate covers the sidebar row and the workspace row, which select through the same helper. The command palette's two labels name the device default rather than the open Session. A pane runtime's structured surface draws only where its plugin feeds a transcript; the feed-only spec asserts that panel's own empty copy, the absence of the worker's not-running panel and of the composer, and that the transcript is where the palette hands focus back; the palette spec pins that handoff against a retained view, whose stack wrapper is `inert`, so focus lands on the surface on screen rather than an earlier Session's. The stack's candidate rule is a pure function, tested for workers, for panes this device drew as cards, and for panes it did not. The surface switch decision is a pure function too: a target surface is device-local only when the matching runtime serves it, and a pane offers the other surface while a worker offers the terminal. The mocked mobile keyboard spec exercises a phone selecting card-mode panes through the production request path: a stale pane tap holds its read pending and keeps the keyboard proxy focused through a terminal answer."
+      "notes": "Which surface a Client draws is this device's choice, not the Session's runtime: the dashboard reads the Session's surface document and keeps the choice in this browser's storage as a default for every Session, defaulting to the runtime's own surface. The resolver tests pin each fallback: a pending or failed read draws the runtime's own surface rather than a preference nothing has confirmed, except where this device already drew that Session, whose drawn surface stands while a re-read is in flight. A pane is remembered for the stack's keep-alive only once a document has answered. The hook test fails the first read and watches the panel hold the terminal, then asks again and draws cards; it re-reads when the Session's agent changes, when a plugin is installed, and when the registry revision changes without new UI entries, but not when a poll changes only the Session's status. A failed re-read keeps the document already drawn instead of swapping the cards for a terminal, a document whose runtime disagrees with the Session row is discarded until the row catches up, it asks again when the connection returns, drops the drawn surface when the Session changes runtime, and follows another tab's choice through storage. The keyboard rule is a pure function too: selecting a Session raises a phone's keyboard for a terminal or a worker's cards with their composer, not for a pane's plugin-fed cards, which carry no composer and would otherwise leave keys waiting for a terminal this device is not drawing. The surface a selection predicts is a third pure function, and it is the one the tap has to spend its gesture on: a Session this device has not read draws the surface its runtime serves, or the cards this device already drew for it, because a pane's cards need a feed no preference can stand in for. The same predicate covers the sidebar row and the workspace row, which select through the same helper. The command palette's two labels name the device default rather than the open Session. A pane runtime's structured surface draws only where its plugin feeds a transcript; the feed-only spec asserts that panel's own empty copy, the absence of the worker's not-running panel and of the composer, and that the transcript is where the palette hands focus back; the palette spec pins that handoff against a retained view, whose stack wrapper is `inert`, so focus lands on the surface on screen rather than an earlier Session's. The stack's candidate rule is a pure function, tested for workers, for panes this device drew as cards, and for panes it did not. The mocked mobile keyboard spec exercises a phone selecting card-mode panes through the production request path: a stale pane tap holds its read pending and keeps the keyboard proxy focused through a terminal answer."
     },
     {
       "id": "acp.operation-error-evidence",
@@ -115,7 +155,7 @@
         "web/src/components/settings/PluginUpdateConsentModal.tsx",
         "web/src/components/settings/agentIntegrationDetails.ts"
       ],
-      "notes": "Install and update consent expose agent launch, detection, sandbox report location and reply declarations as text with control and format characters made visible, including the declared Enter delay so a timing-only change is visible and a one-shot flag that takes the prompt. Declared pane rules (status and contains or regex matcher) are listed too. The declared launch environment is listed too, each value quoted and escaped so one entry whose value holds a comma and an equals sign cannot read as two. Each declared sandbox mount is listed with its source, destination and copied files. A declared agent profile (capabilities, name lists, card aliases, titles, memory regex, mobile_monitor_only, and the execution fields, marked as applying only to a featured or core plugin) is listed too, so a profile-only update is visible, and so is an ACP declaration, with each adapter argument quoted when its boundaries would otherwise be ambiguous; acp.agent-profile covers how the served profile then drives the dashboard."
+      "notes": "Install and update consent expose agent launch, detection, sandbox report location and reply declarations as text with control and format characters made visible, including the declared Enter delay so a timing-only change is visible and a one-shot flag that takes the prompt. Declared pane rules (status and contains or regex matcher) are listed too. The declared launch environment is listed too, each value quoted and escaped so one entry whose value holds a comma and an equals sign cannot read as two. Each declared sandbox mount is listed with its source, destination and copied files. A declared agent profile (capabilities, name lists, card aliases, titles, memory regex, mobile_monitor_only, and the execution fields, marked as applying only to a featured or core plugin) is listed too, so a profile-only update is visible, and so is an ACP declaration, with each adapter argument quoted when its boundaries would otherwise be ambiguous. The terminal fork arguments and the ACP Structured view fork yes/no line (absent when undeclared) are listed too; acp.agent-profile covers how the served profile then drives the dashboard."
     },
     {
       "id": "settings.plugin-agent-consent-browser",
@@ -391,7 +431,7 @@
         "web/src/components/sidebar/sessionActionTargets.ts",
         "web/src/components/McpServers.tsx"
       ],
-      "notes": "Inherit, on and off per layer with the deciding layer; PUT payload per layer; reset sends enabled null; unknown keys offer removal; plugin listing states, including one line per plugin that listed no servers; the shadowed-name note; the next-agent-start hint on a running Session; 403 elevation_required opens the passphrase prompt; read-only renders no controls; the Session menu entry only for structured-view Sessions and never in CityHall mode; a switched-off server stays in the MCP servers list as Off with edit and delete; on the global tab the default control sits on each own server's row (not on agent-native or project-local rows), a write reloads servers and toggles, focus returns to the managed row's selected choice in both toggle directions even when a same-named native server appears or disappears without stealing focus if the user moved it, and only plugin servers, unknown keys and silent plugins remain in the separate section, which is absent when empty."
+      "notes": "Inherit, on and off per layer with the deciding layer; PUT payload per layer; reset sends enabled null; unknown keys offer removal; plugin listing states, including one line per plugin that listed no servers; the shadowed-name note; the restart-when-idle hint on a running Session; 403 elevation_required opens the passphrase prompt; read-only renders no controls; the Session menu entry only for structured-view Sessions and never in CityHall mode; a switched-off server stays in the MCP servers list as Off with edit and delete; on the global tab the default control sits on each own server's row (not on agent-native or project-local rows), a write reloads servers and toggles, focus returns to the managed row's selected choice in both toggle directions even when a same-named native server appears or disappears without stealing focus if the user moved it, and only plugin servers, unknown keys and silent plugins remain in the separate section, which is absent when empty."
     },
     {
       "id": "settings.mcp-toggles.browser",
@@ -526,7 +566,7 @@
         "web/src/App.tsx",
         "web/src/lib/headerStatusLine.ts"
       ],
-      "notes": "The phone Session header heads the card in its flow, so the first transcript line and the first terminal row start under it. Its second line's wording is a Vitest table in src/lib/__tests__/headerStatusLine.test.ts."
+      "notes": "The phone Session header heads the card in its flow, so the first transcript line and the first terminal row start under it. Its second line's wording is a Vitest table in src/lib/__tests__/headerStatusLine.test.ts. Its ⋯ lists the Session's plugin links as real links, and a tap opens an in-dashboard one without a page load (tests/mobile-panes.spec.ts)."
     },
     {
       "id": "app-shell.dashboard-update-banner",
@@ -547,10 +587,11 @@
     },
     {
       "id": "app-shell.loading-skeleton",
-      "kind": "out-of-scope",
+      "kind": "mocked-playwright",
       "risk": "low",
-      "reason": "Static placeholder shown until the first load; no user flow",
-      "components": ["web/src/components/AppShellSkeleton.tsx"]
+      "specs": ["tests/start-placeholder.spec.ts"],
+      "components": ["web/src/components/AppShellSkeleton.tsx"],
+      "notes": "Holds the start's three requests one after the other: the loading shape stays, without a fade, until the dashboard opens."
     },
     {
       "id": "terminal.mobile-live-view",
@@ -602,7 +643,8 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/live-terminal.spec.ts"],
-      "components": ["web/src/components/MobileLiveTerminal.tsx", "web/src/hooks/useLiveTerminal.ts"]
+      "components": ["web/src/components/MobileLiveTerminal.tsx", "web/src/hooks/useLiveTerminal.ts"],
+      "notes": "Real Native PTY transport and two-device ownership changes preserve the visible prompt/cursor alignment. The existing ownership ping-pong case saves and attaches a positive screenshot after the final verified takeover."
     },
     {
       "id": "terminal.live-row-patches",
@@ -713,12 +755,14 @@
         "tests/dictation-opening.spec.ts",
         "src/components/__tests__/TerminalComposeSheet.test.tsx",
         "src/lib/__tests__/terminalComposeDrafts.test.ts",
-        "src/lib/__tests__/speechRecorder.test.ts"
+        "src/lib/__tests__/speechRecorder.test.ts",
+        "src/lib/__tests__/wakeLock.test.ts"
       ],
       "components": [
         "web/src/components/Dictation.tsx",
         "web/src/hooks/useDictation.ts",
         "web/src/lib/speechRecorder.ts",
+        "web/src/lib/wakeLock.ts",
         "web/src/lib/speechWorklet.js",
         "web/src/components/TerminalComposeSheet.tsx"
       ],
@@ -1181,7 +1225,7 @@
       "risk": "high",
       "specs": ["tests/live/startup-recovery.spec.ts"],
       "components": ["src/server/api/sessions/lifecycle.rs", "src/server/startup_recovery.rs"],
-      "notes": "Missing Idle/Waiting/Running panes resume at Daemon startup, in any profile, and a failed resume leaves no pane. For terminal sessions, neither recovery nor an API or CLI restart types anything into the agent; Structured restarts are not covered here. Uses private fake agents."
+      "notes": "Missing Idle/Waiting/Running terminal panes resume the recorded native conversation at Daemon startup, including in a non-default profile. A failed resume records the failed native ID, retains the conversation association, clears the lifecycle reservation, and leaves no pane. Startup recovery and API and CLI terminal restarts deliver neither prompts nor partial input to the private fake agents. Structured restarts are not covered here."
     },
     {
       "id": "settings.list-field",
@@ -1199,6 +1243,20 @@
         "web/src/components/SettingsView.tsx",
         "web/src/components/settings/SettingsHeader.tsx",
         "web/src/components/settings/ProfileSelector.tsx"
+      ]
+    },
+    {
+      "id": "settings.phone-app-row",
+      "kind": "vitest",
+      "risk": "low",
+      "specs": [
+        "src/components/__tests__/SettingsView.navigation.test.tsx",
+        "src/components/__tests__/ServerSwitcher.test.tsx"
+      ],
+      "components": [
+        "web/src/components/settings/ThisApp.tsx",
+        "web/src/components/SettingsView.tsx",
+        "web/src/lib/phoneApp.ts"
       ]
     },
     {
@@ -1611,8 +1669,21 @@
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/__tests__/MyWords.test.tsx", "tests/my-words.spec.ts"],
-      "components": ["web/src/components/MyWords.tsx"],
+      "components": ["web/src/components/MyWords.tsx", "web/src/components/MyWordForm.tsx"],
       "notes": "One field searches the words and what they replace, and adds what is not there. A row opens in place to edit or delete, with Undo, and a refusal keeps the form and its focus."
+    },
+    {
+      "id": "settings.speech.suggested-words",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/lib/__tests__/speechFixes.test.ts",
+        "src/components/__tests__/MyWords.test.tsx",
+        "src/components/__tests__/TerminalComposeSheet.test.tsx",
+        "src/components/acp/Composer.test.tsx"
+      ],
+      "components": ["web/src/components/SuggestedWords.tsx", "web/src/lib/speechFixes.ts"],
+      "notes": "A word fixed after dictating is sent to the Daemon as two texts once the message goes, from the composer and from Compose, and never with a cloud provider. Suggested adds it to My words or dismisses it, both with Undo."
     },
     {
       "id": "settings.suggestions",
@@ -1787,13 +1858,22 @@
       "notes": "Deferred-operation tests cover an enable that settles after every consumer unmounted and remounted, and refresh registration POSTs (one or two overlapping) that must not land after disable."
     },
     {
+      "id": "notifications.phone-app",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": ["tests/phone-app-notifications.spec.ts", "src/hooks/usePushSubscription.test.ts"],
+      "components": ["web/src/lib/pushDevice.ts", "web/src/components/NotificationSettings.tsx"],
+      "notes": "A pretend phone app: turning notifications on, the test message and turning them off use the app's address and keys on a plain http page without service worker or Push API. A refused permission makes no keys, and keys the server rejects are forgotten, but not while the server may still send."
+    },
+    {
       "id": "notifications.install-banner",
       "kind": "vitest",
       "risk": "medium",
       "specs": [
         "src/components/__tests__/InstallBanner.test.tsx",
         "src/components/__tests__/BannerStack.test.tsx",
-        "src/components/__tests__/NotificationSettings.test.tsx"
+        "src/components/__tests__/NotificationSettings.test.tsx",
+        "src/components/__tests__/nativeAppNotifications.test.tsx"
       ],
       "components": [
         "web/src/components/InstallBanner.tsx",
@@ -1850,7 +1930,7 @@
         "web/src/lib/soundPlayer.ts",
         "web/src/App.tsx"
       ],
-      "notes": "Sounds are built in and fetched per event from `/api/sounds/{event}`. They play through one Web Audio context that each click or key press resumes, closed while a dictation records. Where `navigator.audioSession` exists (Safari), it runs only for the click that unlocks it and while a chime plays, as `ambient`, so that iOS does not pause other apps' music, and Voice mode leaves that type alone; a sound that comes before that first click stays silent and fires `onSoundBlocked` once. The tests fake the context, so they cover this logic, not a real browser's autoplay policy or App's toast. The Daemon plays the host sounds itself (`server::sound_cues`). An Idle entered from Stopped or Starting (a resume, a launch reaching its prompt, or a cancelled Retry's rollback) ended no turn and never sounds, as the server's idle push rule; an Idle after a turn does."
+      "notes": "Sounds are built in and fetched per event from `/api/sounds/{event}`. They play through one Web Audio context that each click or key press resumes, closed while a dictation records. Where `navigator.audioSession` exists (Safari), it runs only for the click that unlocks it and while a chime plays, as `ambient`, so that iOS does not pause other apps' music; a sound that comes before that first click stays silent and fires `onSoundBlocked` once. The tests fake the context, so they cover this logic, not a real browser's autoplay policy or App's toast. The Daemon plays the host sounds itself (`server::sound_cues`). An Idle entered from Stopped or Starting (a resume, a launch reaching its prompt, or a cancelled Retry's rollback) ended no turn and never sounds, as the server's idle push rule; an Idle after a turn does."
     },
     {
       "id": "notifications.linked-toasts",
@@ -1904,14 +1984,15 @@
         "src/components/__tests__/SidebarGroupHeader.test.tsx",
         "src/lib/__tests__/sidebarSort.test.ts",
         "src/hooks/useNeedsYouCount.test.tsx",
-        "tests/sidebar-waiting.spec.ts"
+        "tests/sidebar-waiting.spec.ts",
+        "tests/needs-you-colours.spec.ts"
       ],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/sidebar/RowBadges.tsx",
         "web/src/lib/sidebarCounts.ts"
       ],
-      "notes": "Header counts and the Needs you filter count a session waiting, in error, urgent, plugin-flagged, or, while the unread indicator is on, finished and unseen. `web.show_sidebar_counts` hides the counts on the headers and the sidebar toggle."
+      "notes": "Header counts and the Needs you filter count a session waiting, in error, urgent, plugin-flagged, or, while the unread indicator is on, finished and unseen. A header shows one count of these besides errors, in the unread colour, or in the waiting colour while one of them waits; errors keep a red pill (#7679). `web.show_sidebar_counts` hides the counts on the headers and the sidebar toggle."
     },
     {
       "id": "sidebar.group-expand",
@@ -1974,13 +2055,17 @@
       "id": "app-shell.topbar-needs-you-badge",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/__tests__/TopBar.test.tsx", "src/hooks/useNeedsYouCount.test.tsx"],
+      "specs": [
+        "src/components/__tests__/TopBar.test.tsx",
+        "src/hooks/useNeedsYouCount.test.tsx",
+        "tests/needs-you-colours.spec.ts"
+      ],
       "components": [
         "web/src/components/TopBar.tsx",
         "web/src/hooks/useNeedsYouCount.ts",
         "web/src/lib/sidebarSort.ts"
       ],
-      "notes": "The sidebar toggle, and a phone's Show sessions button, show one needs-you count, counting what the headers count: Waiting, Error, urgent, plugin-flagged, and unread while the unread indicator is on (the TUI's needs_you). The desktop toggle shows it only while the sidebar is hidden; its accessible name and a persistent live region carry the count (#5896)."
+      "notes": "The sidebar toggle, and a phone's Show sessions button, show one needs-you count, counting what the headers count: Waiting, Error, urgent, plugin-flagged, and unread while the unread indicator is on (the TUI's needs_you). The desktop toggle shows it only while the sidebar is hidden; its accessible name and a persistent live region carry the count (#5896). Both badges draw it in the unread colour, as text that reads at 4.5:1 (#7679)."
     },
     {
       "id": "app-shell.topbar-header-start",
@@ -2962,10 +3047,15 @@
       "id": "palette.category-tabs",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/command-palette/__tests__/CommandPalette.test.tsx"],
+      "specs": [
+        "src/components/command-palette/__tests__/CommandPalette.test.tsx",
+        "src/hooks/usePluginSearch.test.ts"
+      ],
       "components": [
         "web/src/components/command-palette/CommandPalette.tsx",
-        "web/src/components/command-palette/groups.ts"
+        "web/src/components/command-palette/Marked.tsx",
+        "web/src/components/command-palette/groups.ts",
+        "web/src/hooks/usePluginSearch.ts"
       ]
     },
     {
@@ -3032,12 +3122,11 @@
       "id": "sidebar.compact-mode",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/sidebar-chrome.spec.ts", "tests/sidebar-legend.spec.ts"],
+      "specs": ["tests/sidebar-chrome.spec.ts"],
       "components": [
         "web/src/components/WorkspaceSidebar.tsx",
         "web/src/components/sidebar/useSidebarWidth.ts",
         "web/src/components/sidebar/SidebarToolbar.tsx",
-        "web/src/components/sidebar/SidebarLegend.tsx",
         "web/src/lib/sidebarCompact.ts",
         "web/src/App.tsx"
       ],
@@ -3097,7 +3186,11 @@
       "id": "sidebar.system-health",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/lib/api.test.ts", "src/components/__tests__/SystemHealthStrip.test.tsx"],
+      "specs": [
+        "src/lib/api.test.ts",
+        "src/components/__tests__/SystemHealthStrip.test.tsx",
+        "tests/sidebar-chrome.spec.ts"
+      ],
       "components": [
         "web/src/lib/systemHealth.ts",
         "web/src/lib/sessionFlagGate.ts",
@@ -3386,6 +3479,32 @@
       "components": ["web/src/components/WorkspaceSidebar.tsx"]
     },
     {
+      "id": "sidebar.menu-escape-owner",
+      "kind": "mocked-playwright",
+      "risk": "high",
+      "specs": [
+        "tests/sidebar-context-menu.spec.ts",
+        "tests/session-trash.spec.ts",
+        "tests/sidebar-project-pin.spec.ts",
+        "tests/terminal-switcher.spec.ts"
+      ],
+      "components": [
+        "web/src/App.tsx",
+        "web/src/components/ContextMenu.tsx",
+        "web/src/components/PanelControl.tsx",
+        "web/src/components/useOutsideDismiss.ts",
+        "web/src/components/ProjectsSection.tsx",
+        "web/src/components/TerminalSwitcher.tsx",
+        "web/src/components/PaneDndController.tsx",
+        "web/src/components/diff/FileContextMenu.tsx",
+        "web/src/components/sidebar/GroupLists.tsx",
+        "web/src/components/sidebar/TrashMenu.tsx",
+        "web/src/components/sidebar/dnd.ts",
+        "web/src/lib/menuBus.ts"
+      ],
+      "notes": "One Escape closes one surface: an active drag, then a dialog or dropdown in front of the menu, then the menu. The file behind them stays open, wherever focus is, also behind the menu of a file row. A held Escape closes only the first. A cancelled drag sends no reorder, whether the menu was open before it or opened during it with Shift+F10. When the focused menu item goes with the menu, focus returns to its Project or Trash row."
+    },
+    {
       "id": "sidebar.longpress-menu-persists",
       "kind": "mocked-playwright",
       "risk": "high",
@@ -3408,32 +3527,26 @@
       ]
     },
     {
-      "id": "sidebar.status-legend",
+      "id": "help.symbols",
       "kind": "mocked-playwright",
       "risk": "medium",
-      "specs": ["tests/sidebar-legend.spec.ts"],
+      "specs": ["tests/help-symbols.spec.ts"],
       "components": [
-        "web/src/components/sidebar/SidebarLegend.tsx",
-        "web/src/components/sidebar/SidebarToolbar.tsx",
-        "web/src/components/sidebar/SessionRow.tsx",
-        "web/src/components/sidebar/SidebarGroupHeader.tsx",
-        "web/src/components/Tooltip.tsx"
+        "web/src/components/HelpOverlay.tsx",
+        "web/src/components/HelpSymbols.tsx",
+        "web/src/components/OverflowMenu.tsx",
+        "web/src/lib/statusLegend.ts",
+        "web/src/lib/sidebarMarks.ts"
       ],
-      "reason": "The Symbol legend opens from ⋯ as a popover on desktop, also from the compact rail, and Escape or an outside click closes it."
+      "reason": "Help lists the sidebar's symbols beside the keys, first on a phone. It takes the focus, scrolls by keyboard and gives the focus back, to ⋯ when opened from there. Escape closes only the top one of Help, About, Tips and the wizard."
     },
     {
-      "id": "sidebar.status-legend-unit",
+      "id": "help.symbols-unit",
       "kind": "vitest",
       "risk": "medium",
-      "specs": ["src/components/__tests__/SessionRowTriage.test.tsx"],
-      "components": [
-        "web/src/lib/statusLegend.ts",
-        "web/src/lib/sidebarMarks.ts",
-        "web/src/components/StatusGlyph.tsx",
-        "web/src/components/Tooltip.tsx",
-        "web/src/components/sidebar/SidebarLegend.tsx"
-      ],
-      "reason": "Every SessionStatus has a legend row; animated glyphs hold still under reduced motion; Tooltip describes its trigger; row marks carry no title."
+      "specs": ["src/components/__tests__/StatusGlyph.test.tsx"],
+      "components": ["web/src/components/StatusGlyph.tsx"],
+      "reason": "Animated glyphs hold still under reduced motion."
     },
     {
       "id": "sidebar.row-tag",
@@ -3549,7 +3662,8 @@
         "web/src/components/sidebar/SidebarGroupHeader.tsx",
         "web/src/components/sidebar/FilterMenu.tsx",
         "web/src/components/sidebar/FilterChips.tsx",
-        "web/src/components/sidebar/useMenuFilters.ts"
+        "web/src/components/sidebar/useMenuFilters.ts",
+        "web/src/components/sidebar/useFitInList.ts"
       ],
       "notes": "The result line, Needs you's global count, the empty state with Clear filters, and Escape kept from the app. The Filter menu (#6451): a Status pick combining with the text, and its chip, which says so and removes it. An open bar comes back with its filters after a reload."
     },
@@ -3585,6 +3699,13 @@
       "notes": "The fetch on open and the rendered content are covered here; the refetch on a session UI revision change and an eager pane never fetching are covered by Vitest in src/components/plugin/__tests__/PluginSlots.test.tsx. Vitest also covers an open pane after a Daemon restart: it loads again, also when no plugin poll failed, and keeps its content when the same Daemon comes back. A first sessions read that follows a failed one counts as a possible restart, since no epoch was seen before it. A read dropped for a newer one, or refused for sign-in, does not count as failed."
     },
     {
+      "id": "phone-app.notification-tap",
+      "kind": "mocked-playwright",
+      "risk": "medium",
+      "specs": ["tests/phone-app-links.spec.ts", "tests/plugin-pages.spec.ts", "src/lib/__tests__/phoneApp.test.tsx"],
+      "components": ["web/src/lib/phoneApp.ts", "web/src/lib/fileEditGuard.ts", "web/src/App.tsx"]
+    },
+    {
       "id": "plugins.page-back-focus",
       "kind": "mocked-playwright",
       "risk": "low",
@@ -3613,7 +3734,7 @@
         "web/src/lib/pluginBridge.ts",
         "web/src/lib/tabFit.ts"
       ],
-      "notes": "A page's header.tabs request puts its tabs in place of its title, also read-only: after Back for a header page, in the title's pill on a phone. Unselected tabs lose their titles first, then the last ones move behind a +N menu; the selected one always shows, and each tab is in the bar or the menu. Focus stays in the tabs when the +N menu goes and when the bar moves across 768px, on the +N button for a tab that moved behind it. Tab and Shift+Tab leave the +N menu and close it. Vitest covers a refused list, picks (the selected tab's too), the keyboard, a maximized session pane, and the title coming back when the page reloads itself."
+      "notes": "A page's header.tabs request puts its tabs in place of its title, also read-only: after Back for a header page, in the title's pill on a phone. Unselected tabs lose their titles first, then the last ones move behind a +N menu; the selected one always shows, and each tab is in the bar or the menu. Focus stays in the tabs when the +N menu goes and when the bar moves across 768px, on the +N button for a tab that moved behind it. Tab and Shift+Tab leave the +N menu and close it. A movable tab is dragged to another one's place with a mouse, or with a finger that rests first, and is not picked by it, not even after Escape; a tab that is not movable keeps its place in the order, also between two that are. Vitest covers a refused list, picks (the selected tab's too), the keyboard, a maximized session pane, and the title coming back when the page reloads itself."
     },
     {
       "id": "plugins.page-dictation",
@@ -3637,14 +3758,19 @@
       "id": "plugins.page-count",
       "kind": "vitest",
       "risk": "low",
-      "specs": ["src/components/plugin/__tests__/PluginPageButtons.test.tsx"],
+      "specs": [
+        "src/components/plugin/__tests__/PluginPageButtons.test.tsx",
+        "src/components/plugin/__tests__/PluginPageView.test.tsx",
+        "src/hooks/usePluginUiState.test.tsx"
+      ],
       "components": [
+        "web/src/hooks/usePluginUiState.ts",
         "web/src/lib/pluginPages.tsx",
         "web/src/components/plugin/PluginPageButtons.tsx",
         "web/src/components/plugin/TopBarPluginStrip.tsx",
         "web/src/components/CornerCount.tsx"
       ],
-      "notes": "The aoe.count of a page's pushed state shows on its sidebar row, drawer row and header button while the page is closed, and on the icon on the compact rail. A malformed one shows nothing."
+      "notes": "The aoe.count of a page's pushed state shows on its sidebar row, drawer row and header button while the page is closed, and on the icon on the compact rail. A malformed one shows nothing. The open page's own read of the state updates it at once."
     },
     {
       "id": "plugins.pages",
@@ -3676,7 +3802,7 @@
         "web/src/components/sidebar/SidebarNav.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "TopBar page buttons and palette entries appear only with a declared page, the button marking the open page; a page whose `visible_when` setting is off is in none of the lists, still opens by its URL, and returns on the next poll after the setting goes on (each list unit-tested in PluginPageButtons.test.tsx and pluginPages.test.tsx); a page with `placement = \"sidebar\"` is a row under Search in a wide screen's sidebar, icon only on the compact rail, and the open row is marked current; opening it keeps the sidebar and the session header, with no Back button, and puts the title in the header page slot; focus stays on the row, and hiding the sidebar moves it to the page's TopBar button, which is where a sidebar page is listed while the sidebar is hidden (split, fallback and both focus handoffs unit-tested in PluginPageButtons.test.tsx); on a phone it uses the session header, Show sessions at the top left, with no Back button and the page title in a heading pill, and the drawer row is marked current; a phone's Session view has no header buttons and lists each page as a 44px row in the session drawer, which opens the page and closes the drawer; a header page hides the sidebar, mints a page ticket before framing, and the app header's Back pops history; a wide deep link shows the sidebar toggle with no Back, no raw page id and no sidebar while ui-state is pending or has failed, then the sidebar page once the poll succeeds; a header page draws nothing of its own on a wide screen, and a phone heads it with a round back button and its title (unit-tested in PluginPageView.test.tsx). A page click that calls openSession with newTab opens `/session/<id>` in a new tab, in split view too, leaving the page and the split as they were. A fixture page served under the daemon's page CSP proves the sandboxed frame cannot read storage, cookies or call the API and fills the screen only on a click, and another plays a `data:` and a `blob:` video under it while a network video is refused without a request. A bridge fixture page round-trips ready, sessions.list, plugins.uiState, its own action, a worker request with a 2 MiB reply (the cap of four at a time and failed calls are unit-tested in PluginPageView.test.tsx), session.archive, session.trash and openSession, openUrl opens the parsed form of `http:example.org/docs` in a new tab whose opener is null, and when the tab is blocked it replies opened false and the toast opens the same URL in a new tab, leaving the page in place; a page without session.write is refused both lifecycle calls, and it receives a theme change without reloading; on a page without `split_view`, or in a window under 768px, openSession navigates by route, also to a session the dashboard has not loaded, such as one in Trash, and an old split bookmark's `?session=` on it never opens that session or marks it read; a page that declares it starts at full size, and openSession opens the session below it with its docks, in `?session=` rather than navigating, and pushes the selection, which also says whether openSession would open the split; the pane maximizes over the page without reloading it, Open full navigates, and Close clears `?session=`, gives the page its full size back without reloading it and returns focus to it; from the pane's header the viewer can move the session beside the page and back, dragging the vertical divider (beside a 480px sidebar the pane still fits its buttons, and Panels open over a narrow session as a sheet) and narrowing below 1024px (which shows it below), with the frame, the terminal's socket and its typed text kept and the terminal refitted; the legacy redirect rewrites only the root path, so a reload of that URL keeps `?session=` and the split (redirect unit-tested in legacySessionRedirect.test.ts); session.contextMenu opens the sidebar's session menu at the frame-relative point, resolves with a picked page item or null, opens the snooze picker and a rename dialog that PATCHes the title, and a click over the frame dismisses it; a page that navigates to another plugin's page before ready never hands that page the bridge; a page that declares `deep_link` gets the URL's `?link=` value over the bridge (never in the frame URL), a page without it or an unsafe value gets null, and a notification toast carrying a link keeps its tone and opens the page on that item. Mint ordering, empty states, the nonce-checked ready-only channel handoff, theme pushes, teardown on a second load, the frame staying invisible until its first load, the Retry state for a frame that never loads, and remount resets are unit-tested in PluginPageView.test.tsx; envelope validation and gating, openUrl's canonical href and its refusal of the dashboard's own origin in pluginBridge.test.ts and PluginPageViewOpenUrl.test.tsx; the ticket's server side in src/server/api/plugins.rs. Session lists carry canonical runtime epoch/revision headers, and rename completion consumes a matching advancing receipt and outcome. plugin-page-gestures.spec.ts: a right swipe on a sidebar page body opens the phone session drawer; a host chord in the frame opens the palette from a text field. A real press of n in the page opens New session, and the same press stays in the page when a document or window listener calls preventDefault."
+      "notes": "TopBar page buttons and palette entries appear only with a declared page, the button marking the open page; a page whose `visible_when` setting is off is in none of the lists, still opens by its URL, and returns on the next poll after the setting goes on (each list unit-tested in PluginPageButtons.test.tsx and pluginPages.test.tsx); a page with `placement = \"sidebar\"` is a row pinned above the footer of a wide screen's sidebar, in view however long the session list, icon only on the compact rail, and the open row is marked current; opening it keeps the sidebar and the session header, with no Back button, and puts the title in the header page slot; focus stays on the row, and hiding the sidebar moves it to the page's TopBar button, which is where a sidebar page is listed while the sidebar is hidden (split, fallback and both focus handoffs unit-tested in PluginPageButtons.test.tsx); on a phone it uses the session header, Show sessions at the top left, with no Back button and the page title in a heading pill, and the drawer row is marked current; a phone's Session view has no header buttons and lists each page as a 44px row in the session drawer, which opens the page and closes the drawer; a header page hides the sidebar, mints a page ticket before framing, and the app header's Back pops history; a wide deep link shows the sidebar toggle with no Back, no raw page id and no sidebar while ui-state is pending or has failed, then the sidebar page once the poll succeeds; a header page draws nothing of its own on a wide screen, and a phone heads it with a round back button and its title (unit-tested in PluginPageView.test.tsx). A page click that calls openSession with newTab opens `/session/<id>` in a new tab, in split view too, leaving the page and the split as they were. A fixture page served under the daemon's page CSP proves the sandboxed frame cannot read storage, cookies or call the API and fills the screen only on a click, and another plays a `data:` and a `blob:` video under it while a network video is refused without a request. A bridge fixture page round-trips ready, sessions.list, plugins.uiState, its own action, a worker request with a 2 MiB reply (the cap of four at a time and failed calls are unit-tested in PluginPageView.test.tsx), session.archive, session.trash and openSession, openUrl opens the parsed form of `http:example.org/docs` in a new tab whose opener is null, and when the tab is blocked it replies opened false and the toast opens the same URL in a new tab, leaving the page in place; a page without session.write is refused both lifecycle calls, and it receives a theme change without reloading; on a page without `split_view`, or in a window under 768px, openSession navigates by route, also to a session the dashboard has not loaded, such as one in Trash, and an old split bookmark's `?session=` on it never opens that session or marks it read; a page that declares it starts at full size, and openSession opens the session below it with its docks, in `?session=` rather than navigating, and pushes the selection, which also says whether openSession would open the split; the pane maximizes over the page without reloading it, Open full navigates, and Close clears `?session=`, gives the page its full size back without reloading it and returns focus to it; from the pane's header the viewer can move the session beside the page and back, dragging the vertical divider (beside a 480px sidebar the pane still fits its buttons, and Panels open over a narrow session as a sheet) and narrowing below 1024px (which shows it below), with the frame, the terminal's socket and its typed text kept and the terminal refitted; the legacy redirect rewrites only the root path, so a reload of that URL keeps `?session=` and the split (redirect unit-tested in legacySessionRedirect.test.ts); session.contextMenu opens the sidebar's session menu at the frame-relative point, resolves with a picked page item or null, opens the snooze picker and a rename dialog that PATCHes the title, and a click over the frame dismisses it; a page that navigates to another plugin's page before ready never hands that page the bridge; a page that declares `deep_link` gets the URL's `?link=` value over the bridge (never in the frame URL), a page without it or an unsafe value gets null, and a notification toast carrying a link keeps its tone and opens the page on that item. Mint ordering, empty states, the nonce-checked ready-only channel handoff, theme pushes, teardown on a second load, the frame staying invisible until its first load, the Retry state for a frame that never loads, and remount resets are unit-tested in PluginPageView.test.tsx; envelope validation and gating, openUrl's canonical href and its refusal of the dashboard's own origin in pluginBridge.test.ts and PluginPageViewOpenUrl.test.tsx; the ticket's server side in src/server/api/plugins.rs. Session lists carry canonical runtime epoch/revision headers, and rename completion consumes a matching advancing receipt and outcome. plugin-page-gestures.spec.ts: a right swipe on a sidebar page body opens the phone session drawer; a host chord in the frame opens the palette from a text field. A real press of n in the page opens New session, and the same press stays in the page when a document or window listener calls preventDefault."
     },
     {
       "id": "plugins.topbar-strip",
@@ -4245,8 +4371,17 @@
       "id": "acp.clear-fold-remount",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/acp/__tests__/AcpRuntime.test.tsx"],
-      "components": ["web/src/components/acp/AcpRuntime.tsx"]
+      "specs": [
+        "src/components/acp/__tests__/AcpRuntime.test.tsx",
+        "src/components/acp/activityMessages.test.ts",
+        "src/lib/acpHistoryWindow.test.ts"
+      ],
+      "components": [
+        "web/src/components/acp/AcpRuntime.tsx",
+        "web/src/components/acp/activityMessages.ts",
+        "web/src/lib/acpHistoryWindow.ts"
+      ],
+      "notes": "Certified journal cuts preserve New output published before a late clear marker in the actual default message consumer, including empty Original history. Shared projection drives fold identity, hidden count and history pagination without mutating stored chronology."
     },
     {
       "id": "diff-comments.storage-cleanup",
@@ -4342,6 +4477,14 @@
         "web/src/components/diff/pierre/DiffWorkerPoolProvider.tsx"
       ],
       "notes": "The find bar ignores Enter while an IME composes."
+    },
+    {
+      "id": "settings.number-units",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/settings/__tests__/UnitNumberField.test.tsx"],
+      "components": ["web/src/components/settings/UnitNumberField.tsx"],
+      "notes": "A number shows in the largest unit that divides it and saves in its stored unit; a 0 that is not an amount gets a switch."
     },
     {
       "id": "settings.diff-section",
@@ -4537,6 +4680,7 @@
       "id": "acp.spawn-prompt",
       "kind": "live-playwright",
       "risk": "high",
+      "notes": "Live fixtures explicitly create a first structured conversation and spawn its selected Native. Enabling an unselected terminal row cannot silently substitute a Fresh conversation.",
       "specs": ["tests/live/acp-prompt-lifecycle.spec.ts"],
       "components": [
         "web/src/components/acp/StructuredView.tsx",
@@ -4729,8 +4873,20 @@
       "id": "acp.stop-button-escalation",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/acp/__tests__/useCancelEscalation.test.tsx"],
-      "components": ["web/src/components/acp/AcpRuntime.tsx", "web/src/components/acp/useCancelEscalation.ts"]
+      "specs": [
+        "src/components/acp/__tests__/useCancelEscalation.test.tsx",
+        "src/components/acp/Composer.test.tsx",
+        "src/hooks/useAcpSession.test.ts"
+      ],
+      "components": [
+        "web/src/components/acp/AcpRuntime.tsx",
+        "web/src/components/acp/useCancelEscalation.ts",
+        "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/Composer.tsx",
+        "web/src/components/acp/ComposerControls.tsx",
+        "web/src/hooks/useAcpSession.ts"
+      ],
+      "notes": "Graceful Stop requires current native readiness even when managed prompt intent may queue. Server-confirmed cancellation or an accepted current-identity cancel enables explicit local force after readiness withdraws, including server confirmation before the first HTTP response settles. Only unconfirmed pending gestures coalesce. Refusal never arms escalation; distinct committed identities prevent late A-to-B-to-A results or stale callbacks from granting or erasing newer eligibility. Composer tests exercise disabled Unknown, restored Ready, accepted cancellation followed by Unknown, and server-confirmed cancellation while Unknown. The existing live Stop story retains one deliberate click and the native cancelled outcome."
     },
     {
       "id": "acp.spinner-tool-precedence",
@@ -4872,7 +5028,7 @@
         "web/src/components/plugin/PluginSlots.tsx",
         "web/src/lib/acpConfigOptions.ts"
       ],
-      "notes": "#6990: on a touch-only phone width (under 768px) the footer collapses Mode and the config controls into a mode chip and an Options chip that open bottom sheets, and a + button opens an Add to your message sheet: Attach (enabled while the agent takes attachments, with the accepted kinds), Mention a file and Run a command (both insert @ or / at the caret), Voice mode, then a From plugins group of the plugin composer actions. The desktop footer keeps @, / and the paperclip, and Voice mode sits in the + sheet on a phone, so that dictation fits the row beside Stop. Sheets render in a portal on body, so the composer collapse tab neither stacks over them nor makes them inert. Mode and Options sheets reuse the mode channel and config option setters, keep the confirmed value while a pick is pending, lock the provider mid-turn, show the plan line with usage and sign-in, and link to Settings > New Sessions. Each Session seeds a baseline from the first reported values seen in this page load; rows that differ read Changed since you opened this and the Options chip carries a dot until they return; permanent deletion clears the baseline. Chips, the + and mic buttons, and the defaults link meet the 44px phone tap target; at 390px and 360px the footer stays on one row with a long mode name and a mid-turn Stop, microphone and Send, with the Send later arrow left out mid-turn, and the mode chip truncates to fit. A logged-out Agent keeps its sign-in button in the footer, and the sign-in panel stays inside the viewport over a short sheet. The Send/Stop slot swap and 320px mid-turn layout are deferred to the rest of the + menu part of #6990. Sheets close on swipe down, backdrop tap and Escape, and return focus to their chip. Desktop, fine-pointer and wide touch layouts keep the existing footer; the pure row and baseline model is unit tested."
+      "notes": "#6990: on a touch-only phone width (under 768px) the footer collapses Mode and the config controls into a mode chip and an Options chip that open bottom sheets, and a + button opens an Add to your message sheet: Attach (enabled while the agent takes attachments, with the accepted kinds), Mention a file and Run a command (both insert @ or / at the caret), then a From plugins group of the plugin composer actions. The desktop footer keeps @, / and the paperclip. Sheets render in a portal on body, so the composer collapse tab neither stacks over them nor makes them inert. Mode and Options sheets reuse the mode channel and config option setters, keep the confirmed value while a pick is pending, lock the provider mid-turn, show the plan line with usage and sign-in, and link to Settings > New Sessions. Each Session seeds a baseline from the first reported values seen in this page load; rows that differ read Changed since you opened this and the Options chip carries a dot until they return; permanent deletion clears the baseline. Chips, the + and mic buttons, and the defaults link meet the 44px phone tap target; at 390px and 360px the footer stays on one row with a long mode name and a mid-turn Stop, microphone and Send, with the Send later arrow left out mid-turn, and the mode chip truncates to fit. A logged-out Agent keeps its sign-in button in the footer, and the sign-in panel stays inside the viewport over a short sheet. The Send/Stop slot swap and 320px mid-turn layout are deferred to the rest of the + menu part of #6990. Sheets close on swipe down, backdrop tap and Escape, and return focus to their chip. Desktop, fine-pointer and wide touch layouts keep the existing footer; the pure row and baseline model is unit tested."
     },
     {
       "id": "acp.model-default",
@@ -4919,7 +5075,7 @@
         "web/src/components/acp/ContextPrimerBanner.tsx",
         "web/src/components/acp/useFilesIndex.ts"
       ],
-      "notes": "Lagged broadcast recovery is exercised through an upgraded WebSocket by src/server/acp_ws.rs::tests::lagged_broadcast_reports_gap_and_rebuilds_control_state; the former skipped browser sketch is not counted as coverage."
+      "notes": "Primer coverage requires fresh native readiness and accepted held input before force-end. src/server/acp_ws.rs::tests::lagged_broadcast_reports_gap_and_rebuilds_control_state exercises lagged recovery through an upgraded WebSocket."
     },
     {
       "id": "acp.mode-switch-tmux-teardown",
@@ -4956,10 +5112,13 @@
       "risk": "high",
       "specs": [
         "src/lib/acpTypes.test.ts",
+        "src/lib/acpTypes.reducer.test.ts",
+        "src/components/acp/SystemNotices.test.tsx",
         "src/hooks/useRespawnSession.test.tsx",
         "src/components/acp/UsageLimitBanner.test.tsx",
         "src/components/acp/SwitchAgentModal.test.tsx",
         "src/hooks/useAcpSession.test.ts",
+        "src/components/acp/__tests__/StructuredView.feedOnly.test.tsx",
         "tests/acp-usage-limit.spec.ts"
       ],
       "components": [
@@ -4971,7 +5130,8 @@
         "web/src/lib/acpTypes.ts",
         "web/src/components/acp/UsageLimitBanner.tsx",
         "web/src/lib/autoResumeSettingsHref.ts"
-      ]
+      ],
+      "notes": "Canonical rate_limit_park snapshots alone drive park and exhaustion notices and queued reasons. Foreign or unqualified raw history, hydration and disconnect cannot recreate control. Null or omission is unknown; stale snapshots do not replace current knowledge. Current native readiness still permits distinct input."
     },
     {
       "id": "acp.switch-agent-manual",
@@ -5027,7 +5187,7 @@
         "web/src/components/SwitchViewDialog.tsx",
         "web/src/App.tsx"
       ],
-      "notes": "The sidebar row menu and session header menu offer Show structured view on this device / Show terminal on this device when the Session's runtime serves the requested surface, and Switch to structured view… / Switch to terminal… otherwise. When the runtime serves the requested surface, the action changes only this browser's surface choice and makes no runtime request; when the runtime cannot serve it, the switch dialog confirms the runtime conversion and names the effect on other clients. The switch dialogs say the conversation continues when it has a saved transcript or can be resumed, otherwise the agent starts fresh. SwitchViewDialog.test.tsx covers the conditional confirmation copy, and that Escape does nothing while the switch is pending and closes the dialog as soon as a failed switch shows its error."
+      "notes": "The switch dialogs say the conversation continues when it has a saved transcript or can be resumed, otherwise the agent starts fresh. SwitchViewDialog.test.tsx covers the conditional confirmation copy, and that Escape does nothing while the switch is pending and closes the dialog as soon as a failed switch shows its error."
     },
     {
       "id": "acp.switch-view-api",
@@ -5041,6 +5201,7 @@
       "id": "acp.keep-context-round-trip",
       "kind": "live-playwright",
       "risk": "high",
+      "notes": "View round trips first establish an actual Native identity and captured store, then disable and re-enable that retained conversation. Fresh reset checks the new persisted SID and subsequent explicit input rather than internal frame ordering.",
       "specs": ["tests/live/acp-session-history.spec.ts"],
       "components": ["src/server/api/acp/"]
     },
@@ -5068,7 +5229,7 @@
         "web/src/hooks/useAcpSession.ts",
         "web/src/hooks/acpSession/useAcpConnection.ts"
       ],
-      "notes": "Web sends protocol=<runtime version> on initial and reconnect sockets and stays connecting until the first frame is a hello with a matching version; a mismatch closes the socket and applies nothing; the update banner offers the reload. reduced_state.background_agents is the daemon authority unless listed as unchanged. A transcript_snapshot with has_more_history drops the rows held and reloads the REST tail; one without keeps them. Raw launch, progress and completion events retain complete prompt, tools and result for browser panels and Copy. Rust query and WebSocket tests cover connect, live updates, reconnect and lag rebuilds."
+      "notes": "Web sends protocol=<runtime version> on initial and reconnect sockets and marks the socket open only after a hello with a matching version; a mismatch closes the socket and applies nothing. Reconnect tests separately cover ordinary socket drops, backoff, the retry limit and manual reconnect. The dashboard update banner offers the reload. reduced_state.background_agents is the daemon authority unless listed as unchanged. A transcript_snapshot with has_more_history drops the rows held and reloads the REST tail; one without keeps them. Raw launch, progress and completion events retain complete prompt, tools and result for browser panels and Copy. Rust query and WebSocket tests cover connect, live updates, reconnect and lag rebuilds."
     },
     {
       "id": "acp.drafts",
@@ -5185,7 +5346,7 @@
       "risk": "high",
       "specs": ["src/components/acp/ApprovalCard.test.tsx"],
       "components": ["web/src/components/acp/ApprovalCard.tsx", "web/src/components/acp/PlanModal.tsx"],
-      "notes": "Destructive holds run by mouse, touch, or Space/Enter held 800ms; release, button blur, window blur, and page hiding cancel. Offline buttons are disabled and dimmed. A rejected submit re-enables every decision. Card and modal order decisions Allow, Always, Deny."
+      "notes": "Native decision permission is explicit and independent of offline/submitting state. Withdrawing permission retires an active destructive hold; regranting permission cannot revive it and requires a new full hold. Destructive holds run by mouse, touch, or Space/Enter held 800ms; release, button blur, window blur, and page hiding cancel. Offline buttons are disabled and dimmed. A rejected submit re-enables every authorized decision. Card and modal order decisions Allow, Always, Deny."
     },
     {
       "id": "acp.approval-option-preview",
@@ -5221,7 +5382,7 @@
       "risk": "medium",
       "specs": ["tests/acp-plan-modal.spec.ts"],
       "components": ["web/src/components/acp/PlanModal.tsx", "web/src/components/Dialog.tsx"],
-      "notes": "On a short 390px screen an answer list wraps inside a bounded, scrollable footer; every action stays inside the panel and Dismiss is reachable by scrolling."
+      "notes": "View plan, local expansion, Raw/Rendered, copy, and dismissal remain available without current native authority. A browser case opens under Unknown, changes current sequenced readiness while the modal stays open, then reads/copies/closes the plan with native decisions disabled and zero approval POSTs. On a short 390px screen an answer list wraps inside a bounded, scrollable footer; every action stays inside the panel and Dismiss is reachable by scrolling."
     },
     {
       "id": "acp.markdown",
@@ -5490,6 +5651,19 @@
       "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/ToolCards.tsx"]
     },
     {
+      "id": "acp.story.original-tool-output-after-correlated-failure",
+      "kind": "live-playwright",
+      "risk": "high",
+      "specs": ["tests/live/acp-transcript.spec.ts", "src/components/acp/ThreadMessages.test.tsx"],
+      "components": [
+        "web/src/components/acp/activityMessages.ts",
+        "web/src/components/acp/ThreadMessages.tsx",
+        "web/src/components/acp/ToolCardChrome.tsx",
+        "web/src/components/acp/ToolCards.tsx"
+      ],
+      "notes": "A controlled real Native emits an original tool start and partial output, then fails its current request. The actual thread and card retain that partial output across reload without inventing a tool terminal. A second explicit prompt produces the real terminal and replaces the partial output. The DOM regression also checks that streamed output stays separate from the SDK result."
+    },
+    {
       "id": "acp.todo-group-fold",
       "kind": "vitest",
       "risk": "medium",
@@ -5617,7 +5791,7 @@
         "web/src/components/acp/PromptStrips.tsx",
         "web/src/components/acp/StructuredView.tsx"
       ],
-      "notes": "The queued strip header says why the queue waits (Agent starting, rate limit, compacting, cancelling, a running turn, a solo command, or offline with an unconfirmed row as Not sent (n)) at text-text-subtle, and each row's action matches: Send now, Stop and send, Stop and run, Start and send, an aria-disabled waiting button with its reason, or none. Stop and run on a solo command behind a steerable turn posts a real cancel, while message rows still steer. Rate-limit copy promises delivery only while auto-resume is armed. Enabled action labels use text-text-primary. A row that can't send yet shows the queue's reason on a focusable aria-disabled button. At 375px a long reason wraps inside the strip without horizontal scroll or overlapping Clear all."
+      "notes": "The queued strip header says why the queue waits (Agent starting, rate limit, compacting, cancelling, a running turn, a solo command, or offline with an unconfirmed row as Not sent (n)) at text-text-subtle, and each row's action matches: Send now, Stop and send, Stop and run, Start and send, an aria-disabled waiting button with its reason, or none. Stop and run on a solo command behind a steerable turn posts a real cancel, while message rows still steer. Rate-limit copy promises delivery only while auto-resume is armed. Enabled action labels use text-text-primary. A row that can't send yet shows the queue's reason on a focusable aria-disabled button. At 375px a long reason wraps inside the strip without horizontal scroll or overlapping Clear all. Explicit Start posts /start under core admission without granting native send authority; socket-open with Unknown cannot send or wake queued intent until a current governor receipt permits it."
     },
     {
       "id": "acp.startup-error-screen",
@@ -5638,14 +5812,18 @@
       "id": "acp.startup-error-banner",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/acp/__tests__/StartupErrorBanner.test.tsx"],
+      "specs": [
+        "src/components/acp/__tests__/StartupErrorBanner.test.tsx",
+        "src/components/acp/__tests__/SessionBanners.test.tsx"
+      ],
       "components": [
         "web/src/components/acp/StructuredView.tsx",
+        "web/src/components/acp/SessionBanners.tsx",
         "web/src/components/acp/StartupErrorBanner.tsx",
         "web/src/components/acp/RecoveryActionRow.tsx",
         "web/src/components/acp/signInSteps.ts"
       ],
-      "notes": "Auth-required startup errors name the agent's own sign-in step, read from its profile's sign_in by signInSteps.ts, and show its profile's startup_error_hints (first case-insensitive match, with its docs link) for any agent id: Claude gets claude auth login and ANTHROPIC_API_KEY, Codex gets codex login (codex login --device-auth in a Container) and OPENAI_API_KEY, other agents get generic sign-in copy with no Claude or Codex commands. A sandboxed Session with install off runs the command inside the container and points new Sessions at the dashboard's \"Sandbox image update available\" banner, which offers Update now to pull it or shows the command to run, never at the TUI. A Session stopped with aoe acp stop shows a was stopped headline and says its queued message waits for Retry, with no adapter install hint or Install button."
+      "notes": "Startup guidance uses the agent profile's sign-in steps and first matching startup hint, including its HTTPS docs link. Claude and Codex name their own commands and API key variables, including Codex device login in a container. Agents without sign-in steps get generic guidance. A sandbox with install off points to the dashboard's image update banner, not the TUI. Cold and replayed diagnostics keep Details and logs available during Native unavailability. Retry, Install and Switch stay disabled when unavailable or when canRestart is false. After aoe acp stop, queued messages wait for Retry and the banner does not offer Install."
     },
     {
       "id": "acp.container-gone-banner",
@@ -6219,7 +6397,7 @@
       "id": "story.projects-add",
       "kind": "live-playwright",
       "risk": "medium",
-      "specs": ["tests/live/acp-stories/projects.spec.ts"],
+      "specs": ["tests/live/acp-stories/projects.spec.ts", "tests/sidebar-view.spec.ts"],
       "components": ["web/src/components/ProjectsSection.tsx", "web/src/components/ProjectFormModal.tsx"]
     },
     {
@@ -6515,7 +6693,8 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/acp-stories/composer-controls.spec.ts"],
-      "components": ["web/src/components/acp/Composer.tsx", "web/src/components/acp/ToolCards.tsx"]
+      "components": ["web/src/components/acp/Composer.tsx", "web/src/components/acp/ToolCards.tsx"],
+      "notes": "The four-phase cancellation story checks enabled and activates Stop in one browser task, once only; it observes while disabled and never retries an admitted or refused click. Cancellation count, idle, hidden Stop and absent tail output remain required. This story does not certify physical pointer down/up; the other Stop stories retain real pointer clicks."
     },
     {
       "id": "acp.story.composer-queue-follow-up",
@@ -6999,6 +7178,14 @@
         "web/src/hooks/useSidebarTriage.ts"
       ],
       "notes": "Hidden rows fold into the Hidden section above the footer, which counts them but none that need you; a query opens it and lists matches under their hidden Group's header, while Needs you leaves hidden rows out. Selection ranges walk the section in render order. A shared worktree splits into a row per hiding mark, and Archive all takes only the live Sessions its header lists. A snoozed Session lists in the footer while its hidden sibling stays in the section. Hiding the only Group or row moves focus to the section's toggle; unhiding or pinning a row out of it keeps focus on the row. Hide sends PATCH /hidden; a row hidden by its Group sends PATCH /api/groups/hide for that Group. The daemon side is covered by the Rust hide tests in #7368."
+    },
+    {
+      "id": "triage.unused-sessions",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": ["src/components/__tests__/WorkspaceSidebarView.test.tsx"],
+      "components": ["web/src/components/sidebar/UnusedLine.tsx", "web/src/components/sidebar/rowModel.ts"],
+      "notes": "Rows the Daemon marks as unused say so, and one click archives them all in one request, then offers to do it automatically. Which Sessions are unused, and leaving out one used in the meantime, is covered by the Rust tests in src/session/unused.rs and src/server/unused.rs."
     },
     {
       "id": "triage.api-wire-format",
@@ -7684,7 +7871,7 @@
         "web/src/components/sidebar/SidebarGroupHeader.tsx",
         "web/src/lib/sessionRowChrome.ts"
       ],
-      "notes": "A Session waiting for you gets an amber-tinted, semibold row whose name ends ', waiting for you'; its phone line keeps only the branch. Its group's header counts Waiting Sessions in an amber pill, visible when collapsed, while the red pill counts the rest of attention. #6427."
+      "notes": "A Session waiting for you gets an amber-tinted, semibold row whose name ends ', waiting for you'; its phone line says 'Waiting for you' instead. Its group's header counts Waiting Sessions in an amber pill, visible when collapsed, while the red pill counts the rest of attention. #6427."
     },
     {
       "id": "sidebar.row-actions",
@@ -7747,20 +7934,6 @@
       "notes": "A Settings page that shows fields, none of which can differ per Profile, shows a dashed Same for every Profile chip with '<Page> can't be customized per Profile.' in place of the Profile picker, and the picker otherwise; a page with no schema fields, and Plugins, never shows the chip; CityHall shows neither (table in settingsRoutes.test.ts). Every page shows its intro line. Layout renders the Layout fields of any section, so theme.idle_decay_minutes (web_tab layout, Terminal app only) shows and saves to the selected Profile there, and Theme no longer shows it or the picker."
     },
     {
-      "id": "acp.voice-mode",
-      "kind": "vitest",
-      "risk": "medium",
-      "specs": [
-        "src/components/acp/__tests__/VoiceMode.test.tsx",
-        "src/components/acp/Composer.test.tsx",
-        "src/hooks/useAcpSession.test.ts",
-        "src/lib/__tests__/voiceLoop.test.ts",
-        "src/lib/__tests__/wakeLock.test.ts"
-      ],
-      "components": ["web/src/components/acp/VoiceMode.tsx", "web/src/lib/wakeLock.ts"],
-      "notes": "The composer's waveform button, on a phone Voice mode in the + sheet, opens a foreground hands-free loop over the Web Speech API: recognized speech is sent once the speaker has been quiet briefly, with an optional remember-in-browser Send when I pause toggle that restores the review-and-tap confirm step, the finished turn's reply is filtered (code, tables, links and paths become short cues) and chunked before speaking, and speaking returns the loop to listening. Auto-send stays suspended while the words on screen still end in a provisional suffix, and a phrase the engine never finalized is offered for review instead of being sent as its prefix. A blocked microphone, an offline session, a refused send, a cleared receipt, a removed or cleared queued command, or a turn with nothing speakable ends or re-arms the loop with the right state; a refusal after the send cleared the banner it replaced is reported as this turn's failure. The loop goes quiet while the page is hidden or the session view is covered, holding the reply until the panel is back in front, and a command queued behind a running turn waits for its own prompt to land and finish instead of reading the earlier turn, reading only the turn its own prompt starts even when a later prompt's reply lands first or replay renumbers the transcript. The panel holds a screen wake lock while the loop runs and its session is on screen, taken again after the page hides and returns, and a browser without the API or one that rejects the request still runs the loop. See docs/structured-view/interface.md#voice-mode."
-    },
-    {
       "id": "acp.dictation",
       "kind": "vitest",
       "risk": "medium",
@@ -7769,28 +7942,29 @@
       "notes": "While the composer's microphone listens and until the final text is in the field, Enter does not send, also mid-turn, and an arrow takes Send's place: it stops and sends the final text, or saves a recalled message; a failure, nothing heard or a cancel sends nothing, nor does Try again, and a box that closes before the final text says that nothing was sent. While an unconfirmed Clear or a pending Send later holds Send off, there is no arrow. Sending takes a failed dictation's Try again away. The agent's Stop stays, Escape ends dictation before it leaves a recalled message, leaving it or a Clear drops a pending final text and Try again, submitting the Speech server's setup saves no recalled message, and dictated text leaves a newer draft another tab stored, kept on the page and counted as a draft until Send. A Send later saved during a recording leaves the box and Try again to it, and a Send waiting on Clear goes once a dictation that changed nothing ends. terminal.dictation covers the recording itself."
     },
     {
-      "id": "acp.voice-mode-read-only",
-      "kind": "mocked-playwright",
-      "risk": "medium",
-      "specs": ["tests/voice-read-only.spec.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/VoiceMode.tsx"],
-      "notes": "A read-only server still draws the composer's voice mode button, and opening the panel says the dashboard cannot send a command instead of listening: recognition is never started and no prompt is sent. acp.voice-mode covers the loop itself."
-    },
-    {
-      "id": "acp.voice-mode-refused-send",
-      "kind": "mocked-playwright",
-      "risk": "medium",
-      "specs": ["tests/voice-refused-send.spec.ts"],
-      "components": ["web/src/components/acp/StructuredView.tsx", "web/src/components/acp/VoiceMode.tsx"],
-      "notes": "A voice command the Daemon refuses reports that failure in the panel instead of waiting for a turn that never started, even when the banner an earlier refusal left carries the same words. acp.voice-mode covers the loop itself."
-    },
-    {
       "id": "settings.notifications.plugins",
       "kind": "vitest",
       "risk": "medium",
       "specs": ["src/components/settings/__tests__/PluginNotificationsWidget.test.tsx", "src/__tests__/sw.test.ts"],
       "components": ["web/src/components/settings/PluginNotificationsWidget.tsx", "web/public/sw.js"],
       "notes": "A push with `toast: false` shows a system notification even in a focused window. The Daemon's side (silenced plugins, cap, tag, in-use rule and link) is in src/server/plugin_push.rs and src/plugin/phone_push.rs."
+    },
+    {
+      "id": "servers.switcher",
+      "kind": "vitest",
+      "risk": "medium",
+      "specs": [
+        "src/components/settings/__tests__/ServersWidget.test.tsx",
+        "src/components/__tests__/ServerSwitcher.test.tsx",
+        "src/components/__tests__/SettingsView.servers.test.tsx",
+        "tests/server-switcher.spec.ts"
+      ],
+      "components": [
+        "web/src/components/ServerSwitcher.tsx",
+        "web/src/components/AddServerDialog.tsx",
+        "web/src/components/settings/ServersWidget.tsx"
+      ],
+      "notes": "A pasted access link is saved without its token, and a second port of a known host name is refused. The switcher opens the chosen server's own dashboard."
     }
   ]
 }

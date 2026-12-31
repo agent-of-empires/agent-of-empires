@@ -44,7 +44,7 @@ export function TerminalConnectionBanners({ banner, exitedText, onRetry, onResta
   if (banner === "reconnecting") {
     return (
       <div className="bg-status-warning/15 border-b border-status-warning/30 px-4 py-1.5 flex items-center gap-2 shrink-0">
-        <span className="text-xs md:text-meta text-status-warning">Reconnecting…</span>
+        <span className="text-xs md:text-meta text-status-warning-text">Reconnecting…</span>
       </div>
     );
   }

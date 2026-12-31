@@ -2,7 +2,7 @@
 id = "aoe.claude-fallback"
 name = "Claude offline fallback"
 version = "1.0.0"
-api_version = 72
+api_version = 75
 
 [[agent_integrations]]
 tool = "claude"
@@ -90,6 +90,7 @@ home_seed_files = [
 config_dir_env = "CLAUDE_CONFIG_DIR"
 default_dir = ".claude"
 pin_per_conversation = true
+transcript = "projects/{cwd}/{id}.jsonl"
 
 [agent_integrations.reply_fallback]
 allow = [{ kind = "literal", value = "1" }]

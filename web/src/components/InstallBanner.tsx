@@ -61,7 +61,7 @@ export function InstallBanner({ hidden = false }: { hidden?: boolean }) {
         <span className="font-semibold">Get notifications on this device.</span>{" "}
         {hint === "push" ? (
           <span className="text-text-secondary">
-            Turn them on in{" "}
+            Enable them in{" "}
             <Link to="/settings/notifications" className={BUTTON_INLINE}>
               Settings › Notifications
             </Link>

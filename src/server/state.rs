@@ -403,6 +403,7 @@ pub struct AppState {
     /// not treat ordinary polling or a backgrounded PWA as evidence that
     /// somebody is looking at the dashboard.
     pub web_presence: std::sync::Mutex<std::collections::HashMap<WebPresenceKey, WebPresence>>,
+    pub(crate) unused: super::unused::Unused,
     /// Packed sleep-inhibit reconciler snapshot for read-only status reporting:
     /// bit `SLEEP_INHIBIT_SNAPSHOT_ENABLED` is the
     /// `prevent_sleep_when_active` toggle as the reconciler last read it, bit
@@ -542,6 +543,7 @@ impl AppState {
         if *profile == old_name {
             new_name.clone_into(&mut *profile);
         }
+        crate::server::voice::session::VoiceRegistry::instance().rename_profile(old_name, new_name);
     }
 
     /// Invalidates disk reads taken before an in-memory row change, so a reload can't

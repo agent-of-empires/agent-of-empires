@@ -556,7 +556,8 @@ pub enum QueueReason {
     /// rate-limit park).
     WorkerDown,
     /// The agent's proxy broke the `_meta.aoe` contract, so core discards its
-    /// output; the queue drains once a new connection restores the integration.
+    /// output, or the agent's connection ended (for example for want of a sign-in); the
+    /// queue drains once a new connection assigns a session.
     IntegrationLost,
 }
 

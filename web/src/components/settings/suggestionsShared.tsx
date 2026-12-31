@@ -1,10 +1,12 @@
 /** 36x20 switch from the Suggestions settings design. */
 export function SuggestionSwitch({
+  ref,
   checked,
   onChange,
   label,
   disabled,
 }: {
+  ref?: React.Ref<HTMLButtonElement>;
   checked: boolean;
   onChange: (v: boolean) => void;
   label: string;
@@ -12,6 +14,7 @@ export function SuggestionSwitch({
 }) {
   return (
     <button
+      ref={ref}
       type="button"
       role="switch"
       aria-checked={checked}

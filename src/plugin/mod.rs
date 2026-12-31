@@ -30,6 +30,7 @@ pub mod mcp_rewrite;
 pub mod mcp_serve;
 pub mod message_keys;
 pub mod page_folder;
+pub mod page_search;
 pub mod page_terminal;
 pub mod phone_push;
 pub mod protocol;
@@ -47,6 +48,8 @@ pub mod launch;
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+
+use anyhow::Context;
 
 pub fn plugins_dir() -> anyhow::Result<PathBuf> {
     Ok(plugins_dir_in(&crate::session::get_app_dir()?))
@@ -95,13 +98,14 @@ impl Drop for RemoteExposureGuard {
 
 pub(crate) type NodeEnv = Vec<(&'static str, std::ffi::OsString)>;
 
-fn resolve_node() -> Option<crate::acp::node::ResolvedNode> {
+fn resolve_node() -> anyhow::Result<crate::acp::node::ResolvedNode> {
     let config = crate::session::Config::load_or_warn();
-    let app_dir = crate::session::get_app_dir().ok()?;
-    let node = crate::acp::node::resolve(&config.acp.node_path, &app_dir).ok()?;
+    let app_dir = crate::session::get_app_dir()?;
+    let node = crate::acp::node::resolve(&config.acp.node_path, &app_dir)?;
     // Builds and workers run in their own cwd, so a relative or bare path must not reach them.
-    let path = absolute_node_path(&node.path, std::env::var_os("PATH"))?;
-    Some(crate::acp::node::ResolvedNode { path, ..node })
+    let path = absolute_node_path(&node.path, std::env::var_os("PATH"))
+        .with_context(|| format!("no absolute path for Node at {}", node.path.display()))?;
+    Ok(crate::acp::node::ResolvedNode { path, ..node })
 }
 
 fn absolute_node_path(
@@ -128,9 +132,13 @@ pub(crate) fn needs_node(manifest: &aoe_plugin_api::PluginManifest) -> bool {
 /// `AOE_NODE` plus a `PATH` led by that node's directory, for build steps and
 /// workers. Empty when no Node resolves.
 pub(crate) fn node_env() -> NodeEnv {
-    resolve_node()
-        .map(|node| node_env_for(&node.path))
-        .unwrap_or_default()
+    match resolve_node() {
+        Ok(node) => node_env_for(&node.path),
+        Err(error) => {
+            tracing::warn!(target: "plugin", %error, "no Node for plugins");
+            NodeEnv::new()
+        }
+    }
 }
 
 fn node_env_for(node: &std::path::Path) -> NodeEnv {
@@ -154,9 +162,7 @@ fn node_env_for(node: &std::path::Path) -> NodeEnv {
 pub(crate) async fn ensure_node() {
     if tokio::task::spawn_blocking(resolve_node)
         .await
-        .ok()
-        .flatten()
-        .is_some()
+        .is_ok_and(|node| node.is_ok())
     {
         return;
     }
@@ -197,6 +203,11 @@ fn bump_registry_revision() {
 /// derived from plugin declarations even when no UI entry changes.
 pub fn registry_revision() -> u64 {
     REGISTRY_REVISION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Keeps the registry, and so [`registry_revision`], from changing while held.
+pub fn hold_registry() -> std::sync::RwLockReadGuard<'static, Option<Arc<PluginRegistry>>> {
+    REGISTRY.read_safe()
 }
 
 pub fn registry() -> Arc<PluginRegistry> {
@@ -241,7 +252,9 @@ pub fn reload_registry_if_config_reads() -> anyhow::Result<Arc<PluginRegistry>> 
 
 fn publish_registry(config: &crate::session::Config) -> Arc<PluginRegistry> {
     let reg = Arc::new(PluginRegistry::load(config));
-    *REGISTRY.write_safe() = Some(reg.clone());
+    // The revision moves under the lock, for `hold_registry`.
+    let mut slot = REGISTRY.write_safe();
+    *slot = Some(reg.clone());
     agent_integration::install_pane_rules(&reg);
     bump_registry_revision();
     reg
@@ -261,7 +274,8 @@ pub struct TestRegistryGuard {
 impl Drop for TestRegistryGuard {
     fn drop(&mut self) {
         let previous = self.previous.take();
-        *REGISTRY.write_safe() = previous.clone();
+        let mut slot = REGISTRY.write_safe();
+        *slot = previous.clone();
         match previous {
             Some(registry) => agent_integration::install_pane_rules(&registry),
             None => crate::tmux::detect::install_declared_pane_rules(Vec::new()),
@@ -276,9 +290,11 @@ pub fn install_test_registry(plugins: Vec<LoadedPlugin>) -> TestRegistryGuard {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let registry = Arc::new(PluginRegistry::from_test_plugins(plugins));
-    let previous = REGISTRY.write_safe().replace(registry.clone());
+    let mut slot = REGISTRY.write_safe();
+    let previous = slot.replace(registry.clone());
     agent_integration::install_pane_rules(&registry);
     bump_registry_revision();
+    drop(slot);
     TestRegistryGuard {
         previous,
         _reload: reload,
@@ -310,6 +326,12 @@ pub fn write_fake_node(dir: &std::path::Path, name: &str) -> std::path::PathBuf 
     )
     .unwrap();
     std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The first exec of a fresh script can outlast the Node probe's timeout on a loaded macOS runner.
+    assert!(std::process::Command::new(&node)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success());
     node
 }
 
@@ -400,7 +422,7 @@ mod node_env_tests {
         let node = super::write_fake_node(temp.path(), "node");
         let _env = crate::session::test_support::EnvGuard::set(&[("AOE_ACP_NODE", &node)]);
 
-        let env = super::node_env();
+        let env = node_env_for(&super::resolve_node().unwrap().path);
         let get = |k: &str| {
             env.iter()
                 .find(|(key, _)| *key == k)

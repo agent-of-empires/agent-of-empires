@@ -10,7 +10,13 @@ import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { ClockStrip } from "../components/ClockStrip";
-import { readCachedResolvedTheme, setResolvedTheme, type ResolvedTheme } from "./theme";
+import {
+  fillCachedCountColours,
+  readCachedResolvedTheme,
+  setResolvedTheme,
+  withCountFallbacks,
+  type ResolvedTheme,
+} from "./theme";
 
 const STORAGE_KEY = "aoe-resolved-theme";
 
@@ -44,6 +50,55 @@ describe("setResolvedTheme", () => {
     expect(root.dataset.themeAppearance).toBe("dark");
     expect(root.style.colorScheme).toBe("dark");
     expect(localStorage.getItem(STORAGE_KEY)).toContain("dracula");
+  });
+});
+
+// A grey palette from before the count colours: white unread text reads 4.17:1 on its #7c7c7c page.
+describe("withCountFallbacks", () => {
+  const grey = {
+    "--color-surface-900": "#7c7c7c",
+    "--color-surface-800": "#101010",
+    "--color-status-unread": "#fff",
+    "--color-status-error": "red",
+  };
+  it.each([
+    [
+      "fills what a previous-format projection lacks",
+      grey,
+      {
+        ...grey,
+        "--color-status-unread-badge-text": "#000000",
+        "--color-status-waiting-badge-text": "#000000",
+        "--color-status-waiting-control-text": "#ffffff",
+        "--color-status-unread-count": "#fff",
+        "--color-status-unread-count-text": "#000000",
+      },
+    ],
+    [
+      "leaves a current projection alone",
+      {
+        ...grey,
+        "--color-status-unread-badge-text": "#0f0f0f",
+        "--color-status-waiting-badge-text": "#0f0f0f",
+        "--color-status-waiting-control-text": "#0f0f0f",
+        "--color-status-unread-count": "#fff1a",
+        "--color-status-unread-count-text": "#111",
+      },
+      null,
+    ],
+    ["skips colours that aren't strings", { "--color-surface-900": 7, "--color-status-unread": 5 }, null],
+  ])("%s", (_, vars, want) => {
+    const input = vars as Record<string, string>;
+    expect(withCountFallbacks(input)).toEqual(want ?? input);
+  });
+
+  it.each([
+    ["a colour that isn't a string", { "--color-surface-900": 7 }],
+    ["cssVars that aren't an object", "#7c7c7c"],
+  ])("leaves the page alone before the first render for a cached theme with %s", (_, cssVars) => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...theme(), web: { cssVars } }));
+    fillCachedCountColours();
+    expect(document.documentElement.getAttribute("style")).toBeNull();
   });
 });
 

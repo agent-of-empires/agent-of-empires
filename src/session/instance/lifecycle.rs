@@ -129,6 +129,9 @@ impl Instance {
         ttl: crate::time::Duration,
         now: Timestamp,
     ) -> Result<u64, LifecycleReservationError> {
+        if operation == LifecycleOperation::Capture && self.has_unresolved_acp_establishment() {
+            return Err(LifecycleReservationError::Superseded);
+        }
         if operation != LifecycleOperation::Trash && self.has_pending_trash() {
             return Err(LifecycleReservationError::Busy(LifecycleOperation::Trash));
         }
@@ -305,11 +308,17 @@ impl Instance {
             stored.sandbox_info = self.sandbox_info.clone();
             stored.capture_started_at = self.capture_started_at;
             stored.launch_executable = self.launch_executable.clone();
-            stored.launch_declaration = self.launch_declaration.clone();
+            stored
+                .launch_declaration
+                .clone_from(&self.launch_declaration);
             stored
                 .host_terminal_takeover_owner
                 .clone_from(&self.host_terminal_takeover_owner);
+            stored
+                .launched_startup_turns
+                .clone_from(&self.launched_startup_turns);
             stored.active_execution = self.active_execution.clone();
+            stored.sandbox_launch.clone_from(&self.sandbox_launch);
             if restart && stored.agent_session_id == self.agent_session_id {
                 stored.resume_probe_failed_sid = self.resume_probe_failed_sid.clone();
             }
@@ -389,6 +398,7 @@ impl Instance {
             agent_session_binding,
             pi_session_path,
             acp_session_id,
+            acp_establishment,
             prior_tool_session_ids,
             resume_intent,
             resume_binding,
@@ -419,6 +429,27 @@ impl Instance {
         true
     }
 
+    /// [`Self::restore_refused_restart_fields`] for a failed account copy, keeping the launch's
+    /// status. The launch may have captured a newer id of the old account, which holds that
+    /// group back, so the account fields then return without the ids.
+    pub fn restore_failed_carry_fields(&mut self, before: &Instance, admitted: &Instance) -> bool {
+        if !self.restore_refused_restart_fields(before, admitted, Status::Starting) {
+            return false;
+        }
+        if self.tool == admitted.tool && self.agent_name == admitted.agent_name {
+            self.tool.clone_from(&before.tool);
+            self.detect_as.clone_from(&before.detect_as);
+            self.agent_name.clone_from(&before.agent_name);
+            self.account_pinned = before.account_pinned;
+            self.prior_tool_session_ids
+                .clone_from(&before.prior_tool_session_ids);
+            self.resume_probe_failed_sid
+                .clone_from(&before.resume_probe_failed_sid);
+            self.acp_load_session_capable = before.acp_load_session_capable;
+        }
+        true
+    }
+
     pub(super) fn apply_indeterminate_launch(
         &self,
         row: &mut Instance,
@@ -435,8 +466,11 @@ impl Instance {
             row.capture_started_at = self.capture_started_at;
             row.launch_executable.clone_from(&self.launch_executable);
             row.launch_declaration.clone_from(&self.launch_declaration);
+            row.sandbox_launch.clone_from(&self.sandbox_launch);
             row.host_terminal_takeover_owner
                 .clone_from(&self.host_terminal_takeover_owner);
+            row.launched_startup_turns
+                .clone_from(&self.launched_startup_turns);
             if let (Some(prior), Some(current), Some(stored)) = (
                 sandbox_prior,
                 self.sandbox_info.as_ref(),
@@ -540,7 +574,7 @@ impl Instance {
     ) -> Result<u64> {
         storage.check_available()?;
         let now = Timestamp::now();
-        let generation = storage.update(|instances, _groups| {
+        let (generation, establishment) = storage.update(|instances, _groups| {
             let stored = instances
                 .iter_mut()
                 .find(|instance| instance.id == self.id)
@@ -560,12 +594,14 @@ impl Instance {
             let generation =
                 stored.next_available_lifecycle_generation(Self::LIFECYCLE_RESERVATION_TTL, now)?;
             stored.lifecycle_generation = generation;
+            stored.rebase_acp_generation(storage.storage())?;
             // Availability above rejects every fresh current-generation owner.
             // Only an expired or already-inert marker can be discarded here.
             stored.lifecycle_reservation = None;
-            Ok(generation)
+            Ok((generation, stored.acp_establishment.clone()))
         })?;
         self.lifecycle_generation = generation;
+        self.acp_establishment = establishment;
         self.lifecycle_reservation = None;
         Ok(generation)
     }
@@ -598,14 +634,20 @@ impl Instance {
                     stored.set_idle_entry(None);
                 }
             }
-            acquired = Some((generation, stored.lifecycle_reservation.clone()));
+            stored.rebase_acp_generation(storage.storage())?;
+            acquired = Some((
+                generation,
+                stored.lifecycle_reservation.clone(),
+                stored.acp_establishment.clone(),
+            ));
             Ok(())
         })?;
-        let Some((generation, reservation)) = acquired else {
+        let Some((generation, reservation, establishment)) = acquired else {
             anyhow::bail!("session {} no longer exists", self.id);
         };
         self.lifecycle_generation = generation;
         self.failed_purge = None;
+        self.acp_establishment = establishment;
         self.lifecycle_reservation = reservation;
         if let Some(status) = status {
             self.status = status;
@@ -929,7 +971,17 @@ impl Instance {
         let scope_failure = cleanup.and_then(|probe| self.clean_failed_launch_runtime(probe).err());
         self.last_error_evidence = None;
         self.last_error.set(
-            if let Some(refusal) = error.downcast_ref::<ManagedResumeRefused>() {
+            if let Some(failure) =
+                error.downcast_ref::<crate::session::conversation_carry::CarryFailed>()
+            {
+                tracing::warn!(target: "session.store", session = %self.id, error = %format_args!("{error:#}"), "account copy failed");
+                failure.to_string()
+            } else if let Some(refusal) =
+                error.downcast_ref::<crate::session::conversation_carry::ForkCopyRefusal>()
+            {
+                tracing::warn!(target: "session.store", session = %self.id, error = %format_args!("{error:#}"), "fork copy failed");
+                refusal.to_string()
+            } else if let Some(refusal) = error.downcast_ref::<ManagedResumeRefused>() {
                 tracing::warn!(
                     target: "session.store",
                     session = %self.id,
@@ -1000,6 +1052,15 @@ mod tests {
         assert!(row.restore_refused_restart_fields(&before, &admitted, Status::Starting));
         assert_eq!(row.unwritten_pin, before.unwritten_pin);
         assert_eq!(row.launch_declaration, before.launch_declaration);
+
+        // A failed copy gets its account back although a capture holds the group.
+        let mut admitted = admitted;
+        admitted.tool = "b".into();
+        let mut row = admitted.clone();
+        row.agent_session_id = Some("captured".into());
+        assert!(row.restore_failed_carry_fields(&before, &admitted));
+        assert_eq!(row.tool, before.tool);
+        assert_eq!(row.agent_session_id.as_deref(), Some("captured"));
     }
 
     #[test]
@@ -1191,7 +1252,7 @@ mod tests {
     fn observed_native_resume_is_generation_owned_and_preserves_failed_reservations() {
         for case in ["resume", "superseded", "overflow", "busy"] {
             let mut row = Instance::new(case, "/tmp/native-resume");
-            row.view = crate::session::View::Structured;
+            row.runtime = crate::session::View::Structured;
             row.status = Status::Stopped;
             row.mark_idle_dormant();
             row.lifecycle_generation = if case == "overflow" { u64::MAX } else { 7 };
@@ -1500,6 +1561,9 @@ mod tests {
                     expected: instance.conversation_state(),
                 };
                 instance.launch_executable = Some(executable.clone());
+                let sandbox_launch =
+                    crate::session::test_support::sandbox_launch_record(root.path(), "launch-1");
+                instance.sandbox_launch = Some(sandbox_launch.clone());
                 storage
                     .update(|rows, _| {
                         rows[0].status = status;
@@ -1520,6 +1584,10 @@ mod tests {
                         executable
                     }),
                     "only the owned generation may publish its launch executable"
+                );
+                assert_eq!(
+                    stored.sandbox_launch,
+                    (!superseded).then_some(sandbox_launch)
                 );
                 if superseded {
                     assert!(result.unwrap_err().is::<LifecycleReservationError>());
@@ -1744,6 +1812,13 @@ mod tests {
         }));
         committed.record_launch_declaration(None);
         committed.launch_executable = Some("/opt/agent/bin/prime-agent".into());
+        committed.launched_startup_turns = Some(crate::session::capture::LaunchedTurns {
+            command: Vec::new(),
+            extra_args: vec!["review this patch".into()],
+        });
+        let sandbox_launch =
+            crate::session::test_support::sandbox_launch_record(temp.path(), "launch-1");
+        committed.sandbox_launch = Some(sandbox_launch.clone());
         committed
             .commit_lifecycle_launch(&storage, reserved_generation, false, None)
             .unwrap();
@@ -1758,6 +1833,7 @@ mod tests {
         assert_eq!(disk.status, Status::Running);
         assert_eq!(disk.capture_started_at, Some(capture_floor));
         assert!(disk.launch_declaration.is_none());
+        assert_eq!(disk.sandbox_launch, Some(sandbox_launch));
         assert_eq!(
             disk.host_terminal_takeover_owner.as_deref(),
             Some("agent-of-empires.prime-agent")
@@ -1765,6 +1841,10 @@ mod tests {
         assert_eq!(
             disk.launch_executable.as_deref(),
             Some(std::path::Path::new("/opt/agent/bin/prime-agent"))
+        );
+        assert_eq!(
+            disk.launched_startup_turns,
+            committed.launched_startup_turns
         );
 
         stale

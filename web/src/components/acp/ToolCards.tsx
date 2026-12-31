@@ -31,7 +31,7 @@ import {
 import { useSubagentFor } from "./backgroundAgentsContext";
 import { SubagentCard } from "./GroupToolCards";
 import { classifyTodoWrite, TodoUpdateCard } from "./TodoCards";
-import { statusFor } from "./ToolCardChrome";
+import { statusFor, toolOutput, WithheldReply } from "./ToolCardChrome";
 import { ToolIdProvider } from "./ToolExpansion";
 import { ToolOutputMedia } from "./ToolOutputMedia";
 
@@ -42,27 +42,30 @@ interface Props {
   nested?: boolean;
 }
 
-export function ToolCard({ tool, result, nested }: Props) {
+export function ToolCard({ tool, result: sent, nested }: Props) {
   const profile = useAgentProfile();
   // A child's launch card, however the transcript folded it, shows its roster state.
   const hasRecord = useSubagentFor(tool.id) !== undefined;
   const delegated = hasRecord && !nested && !classifyWorkflow(tool, profile);
+  // The daemon's sentence is not output: a card would count its lines or list it as a match.
+  // A sub-agent card shows it as the report.
+  const withheld = sent?.outputRedacted === true;
+  const result = withheld ? { ...sent, text: delegated ? sent.text : "", output: undefined } : sent;
   const card = delegated ? (
     <SubagentCard tool={tool} result={result} children={[]} />
   ) : (
     renderToolCard(tool, result, profile)
   );
-  // The read card shows its own output media inside its body.
-  const content =
-    result?.output?.length && card.type !== ReadToolCard ? (
-      <>
-        {card}
-        <ToolOutputMedia blocks={result.output} />
-      </>
-    ) : (
-      card
-    );
-  return <ToolIdProvider id={tool.id}>{content}</ToolIdProvider>;
+  // SubagentCard owns both running and completed media for delegated calls.
+  const output = delegated ? undefined : toolOutput(tool, result);
+  // Keep the card mounted when partial media disappears on completion.
+  return (
+    <ToolIdProvider id={tool.id}>
+      {card}
+      {output?.length && (!result || card.type !== ReadToolCard) ? <ToolOutputMedia blocks={output} /> : null}
+      {withheld && !delegated && <WithheldReply result={sent} />}
+    </ToolIdProvider>
+  );
 }
 
 const KIND_CARDS: Record<string, (props: { tool: ToolCall; result?: ActivityRow }) => ReactNode> = {

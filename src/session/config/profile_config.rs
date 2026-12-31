@@ -255,7 +255,7 @@ fn count_call() {
             .is_ok()
     {
         tracing::debug!(
-            target: "session.config",
+            target: "session.config.resolves",
             calls,
             parses = PARSES.load(Ordering::Relaxed),
             "config resolves"
@@ -395,6 +395,24 @@ pub fn validate_env_format(entry: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err("Must be KEY or KEY=VALUE (letters, digits, underscores)".to_string())
+    }
+}
+
+/// Validate a `web.servers` entry: a name, `=`, then a bare `http(s)` origin. Refusing a path or
+/// a query keeps an access link's token out of the config. A name may itself hold a `=`.
+pub fn validate_server_format(entry: &str) -> Result<(), String> {
+    let valid = entry.rsplit_once('=').is_some_and(|(name, address)| {
+        !name.trim().is_empty()
+            && !name.chars().any(char::is_control)
+            && reqwest::Url::parse(address).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.origin().ascii_serialization() == address
+            })
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err("Must be a name and an address (e.g. Mac mini=https://mini.example.com)".to_string())
     }
 }
 

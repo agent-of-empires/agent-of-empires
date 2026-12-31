@@ -111,7 +111,10 @@ export function PageDictation({
             <div className="min-w-0 flex-1 px-2">
               <DictationNotices dictation={{ ...dictation, setupOpen: false }} />
             </div>
-            <CloseButton onClick={onDismiss} />
+            {/* On a strip the row fits tightly and scrolls: room for Close's tap area, which it would clip. */}
+            <div className={`flex shrink-0 items-center ${strip ? "max-md:min-h-11 max-md:pr-0.5" : ""}`}>
+              <CloseButton onClick={onDismiss} />
+            </div>
           </>
         )}
       </div>

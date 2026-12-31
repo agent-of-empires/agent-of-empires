@@ -32,8 +32,44 @@ diagnostics omit login and elevation response bodies, which can reflect secrets.
 Native HTTP operation deadlines cover connection, headers, and the complete body
 stream with one absolute budget, including explicit longer operation timeouts.
 
-Read-only mode (`aoe serve --read-only`) blocks every write endpoint
-with `403 read_only`. Read endpoints work normally.
+Read-only mode (`aoe serve --read-only`) blocks write endpoints
+with `403 read_only`. Read endpoints work normally. `POST /api/push/unsubscribe` also stays
+allowed, so that a device can end its own notifications.
+
+## Push subscriptions
+
+`POST /api/push/subscribe` answers `410 Gone` for an address that its push service no longer takes, as
+long as the keys are the same. Sending the saved body again does not help: drop the subscription on the device,
+make a new one with fresh keys and send that. `GET /api/push/status` takes the address to ask about in
+the `X-Aoe-Push-Endpoint` header. For the owner, `subscription.p256dh` is the public key that aoe
+encrypts with; otherwise it is `null`. If it is not the device's own key, send the subscription
+again. `POST /api/push/unsubscribe` takes `endpoint` and optionally the subscription's `keys`. With them a
+device can end its notifications also after its login or access token changed.
+
+## Device sign-in
+
+A new device signs in with a one-time code that a signed-in browser or the TUI shows; see
+[Adding a device](guides/web-dashboard.md#authentication). It calls these two routes without any
+credentials. `device_binding_secret` is 32 random bytes in base64url that the device makes and keeps:
+the code, and then the login, work only with it.
+
+| Endpoint | Description |
+| --- | --- |
+| `POST /api/login/device/claim` | Body `{"code", "device_binding_secret"}`. Ties the code to this device: `{"number"}`, which the person compares on both devices. The same device may claim again until Allow and gets the same number; no other device can. |
+| `POST /api/login/device/collect` | Body `{"code", "device_binding_secret", "finish"?}`. `202` `{"ok": false}` while the code waits for Allow, then `200` `{"ok": true}`. Only `"finish": true` signs the device in and sets the login cookie; without it the answer just says whether it may. |
+
+Each step has its own time limit:
+
+| Step | Limit |
+| --- | --- |
+| Claim | 2 minutes after the code was made |
+| Allow | 2 minutes after the first claim |
+| Collect | What is left of those 2 minutes after Allow, at least 30 seconds |
+| Collect again, when the answer was lost | 30 seconds after the sign-in, for the same login |
+
+Errors: `404` `device_code_ended`, as `AoE-Error-Code` too, for a code that is wrong, used by another
+device, closed or past its limit; `400` `bad_request`; and `429` `rate_limited` with `Retry-After` after 5
+wrong codes from one address. The Unix socket answers `409` `conflict`, and CityHall mode `403` `cityhall_mode`.
 
 ## MCP server
 
@@ -59,7 +95,7 @@ without a token. To connect an agent, see
 | `list_sessions` | `state` (`live`, default, or `all`), `group` (exact path and descendants), `children_of` (direct parent id) | The `{sessions, workspace_ordering}` envelope from the published canonical snapshot. A scoped session credential sees `access_request` and `mcp_links` only on its own row. |
 | `whoami` | none | `{session, mcp_access}`: the calling session (same row shape as `GET /api/sessions`) and the `mcp.access` level its tools reach (`full` for a plain session credential), when the request carries its own session credential; both `null` otherwise. |
 | `create_session` | `path`, `tool`, and optionally `title`, `view` (`terminal` or `structured`; omitted opens the Agent's configured default view, terminal for an Agent that cannot run structured view), `agent_name`, `agent_model`, `agent_effort`, `group`, `worktree_enabled`, `worktree_branch`, `create_new_branch`, `base_branch`, `sandbox`, `sandbox_image`, `yolo_mode`, `profile`, `prompt`, `parent_session_id`, `mcp_access`, `idempotency_key` | `{session, fresh, prompt_sent, prompt_delivery, prompt_error?, prompt_error_code?}`. `fresh` is false when `idempotency_key` matched an earlier create, whose session it returns. `prompt_delivery` is one of: `none` (no `prompt`); `pending_initial_turn` (a structured session kept it for delivery, stored as the create's first turn or queued for its worker); `sent` (submitted to a structured session, or typed into a terminal session once its agent's status rules show an empty or live input box); `blocked_waiting` (the terminal agent is waiting on a dialog, such as Claude's folder-trust question, so nothing was typed: a person answers it in the terminal, then `send` the prompt); `not_ready` (the terminal agent did not reach its input prompt within 30 s, or its input box held a person's unsent text, so nothing was typed; an agent without a status manifest has no input-prompt rule to read, so it gets `not_ready` at once. `send` can deliver the prompt, but it has no dialog check for such an agent either, so check the pane first (`read_output`)); `ignored` (the session was ignored, because another session manages it, before the prompt could be typed, so nothing was typed: take ownership back, then `send` the prompt); `not_running` (the terminal session did not start); `replayed` (a retry of an earlier create with the same key; the prompt is not delivered again, and the first create's outcome is not reported, so read it with `read_output`); `failed` (submitting or typing it failed). `prompt_error` explains `failed`, `blocked_waiting`, `not_ready` and `ignored`. `prompt_error_code` is `input_line_busy` when the input box held a person's draft, the code `send` returns for one, `agent_blocked` when a plugin agent integration's declared blocked marker matched the screen, or, with `failed`, the code of a Claude Code first-run question that came up after the check (`agent_folder_not_trusted`, `agent_folder_trust_refused` or `agent_bypass_not_accepted`); it is absent otherwise. With `input_line_busy`, nothing was typed, whether `prompt_delivery` is `not_ready` or `failed`: once the draft clears, `send` the prompt to the returned session, since a retried create with the same key is `replayed` and doesn't deliver it. A `prompt` that strips to nothing is refused with `invalid_request`. An omitted `parent_session_id` defaults to the calling session when it is in the profile being created in, otherwise the new session is top-level; `group` defaults to the parent's group. `sandbox_image` runs the session in a sandbox, so it is refused with `invalid_request` beside `sandbox: false`. `mcp_access` (`tree`, `profile` or `full`) sets the new session's own level; a session credential cannot exceed its own, and a login session needs a recent passphrase to set one (`elevation_required`). |
-| `send` | `session_id`, `message` | Reaches the Sessions the caller's `mcp.access` level names (see the session credential below); any caller without a session credential reaches any Session. Returns `{disposition, reason?, queued_id?, seq?}`. A structured session reports `sent`, `steered` or `queued` and the prompt's event `seq`; a terminal session reports `sent` with no seq. A message that strips to nothing is refused with `invalid_request` in either view. A terminal session is refused with `waiting`, and nothing is typed, when its agent's status rules detect a dialog or question waiting on a person (such as Claude's folder-trust question), or, for an agent with a status manifest, when its pane can't be captured. It is refused with `input_line_busy`, without waiting, when Claude Code's or Antigravity CLI's input box holds text a person typed and has not sent. A detectorless OMP session reports `Waiting` readiness on an undecided screen and `NotYet` on a busy one. A plugin agent integration can also declare blocked markers, plain captions of the dialogs it draws: a match refuses the message with `agent_blocked` and nothing is typed, whether or not the agent has a status manifest. One of Claude Code's first-run questions that no status rule detects is refused with `agent_folder_not_trusted`, `agent_folder_trust_refused` or `agent_bypass_not_accepted`. Beyond those two checks, this one is only as good as the rules: a dialog they don't recognise is typed into, except an OMP session with no plugin or one launched by an older plugin (below 0.9.1), which keeps the legacy refusal, reading `Waiting` on an undecided screen and refusing explicit `send`; an agent with no status manifest has no input-prompt rule to read, so check the pane first (`read_output`). `send` is therefore not a way to keep an agent's questions or approvals for a person. HTTP `POST /send` refuses only Claude Code's first-run questions and declared markers. A stopped terminal session is refused with `not_running`; `send` doesn't start it. A structured prompt that was recorded before its agent stopped is refused with `send_failed`: it is in the transcript, but its delivery is not confirmed. Its `PromptHandoffFailed` event in `read_output` with `raw`, when there is one, says whether the agent refused it or may have acted on it; read that before resending it. A structured prompt held for the sandbox login, or because the session's `before_start` hook failed, stays in the queue and is refused with `send_failed` naming its `queued_id`; it goes out after the login, so don't resend it. |
+| `send` | `session_id`, `message` | Reaches the Sessions the caller's `mcp.access` level names (see the session credential below); any caller without a session credential reaches any Session. Returns `{disposition, reason?, queued_id?, seq?}`. A structured session reports `sent`, `steered` or `queued` and the prompt's event `seq`; a terminal session reports `sent` with no seq. A message that strips to nothing is refused with `invalid_request` in either view. A terminal session is refused with `waiting`, and nothing is typed, when its agent's status rules detect a dialog or question waiting on a person (such as Claude's folder-trust question), or, for an agent with a status manifest, when its pane can't be captured. It is refused with `input_line_busy`, without waiting, when Claude Code's or Antigravity CLI's input box holds text a person typed and has not sent. A detectorless OMP session reports `Waiting` readiness on an undecided screen and `NotYet` on a busy one. A plugin agent integration can also declare blocked markers, plain captions of the dialogs it draws: a match refuses the message with `agent_blocked` and nothing is typed, whether or not the agent has a status manifest. One of Claude Code's first-run questions that no status rule detects is refused with `agent_folder_not_trusted`, `agent_folder_trust_refused` or `agent_bypass_not_accepted`. Beyond those two checks, this one is only as good as the rules: a dialog they don't recognise is typed into, except an OMP session with no plugin, or a plugin below 0.9.1, which reports `Waiting` readiness on an undecided screen and refuses explicit `send`; an agent with no status manifest has no input-prompt rule to read, so check the pane first (`read_output`). `send` is therefore not a way to keep an agent's questions or approvals for a person. HTTP `POST /send` refuses only Claude Code's first-run questions and declared markers. A stopped terminal session is refused with `not_running`; `send` doesn't start it. A structured prompt that was recorded before its agent stopped is refused with `send_failed`: it is in the transcript, but its delivery is not confirmed. Its `PromptHandoffFailed` event in `read_output` with `raw`, when there is one, says whether the agent refused it or may have acted on it; read that before resending it. A structured prompt held for the sandbox login, or because the session's `before_start` hook failed, stays in the queue and is refused with `send_failed` naming its `queued_id`; it goes out after the login, so don't resend it. |
 | `set_mcp_access` | `session_id`, `mcp_access` (`tree`, `profile`, `full` or `inherit`) | `{session_id, mcp_access}`. Sets the session's own `mcp.access` level. Any caller without a scoped session credential may set any value, but a login session on a login-gated server needs a recent passphrase first (`elevation_required`); a scoped session credential may set only a session its own level reaches without counting links, and only to a level its own covers (`inherit` is refused for it, since it could resolve to a wider one). |
 | `request_access` | `mcp_access` (`tree`, `profile` or `full`), `reason` | `{status, mcp_access?}`. Asks the user to widen the calling session's own `mcp.access` level and waits for the answer, which the user gives in the session's transcript, where the call shows as a permission prompt (in the dashboard's structured view; a terminal-view session has no answer control yet, see #6770). `status` is `accepted` (with the granted `mcp_access`, which may be below the one asked), `denied`, `cancelled` (a newer request replaced it) or `timed_out` (no answer in 10 minutes; the request is withdrawn). Nothing changes until the user accepts. One request is pending per session and a new one replaces it. `already_covered` when the level already reaches that far, `out_of_scope` for a sandboxed caller. In memory only: a Daemon restart drops it. |
 | `request_link` | `session_id`, `reason` | `{status}`. Asks the user to link the calling session to another session of its profile, so each reaches the other at `tree` without a shared parent, and waits for the answer (`accepted`, `denied`, `unavailable`, `cancelled` or `timed_out`, as for `request_access`). `not_found` for a session that is missing, trashed, archived or in another profile; `out_of_scope` when the caller is sandboxed, and `not_found` for a sandboxed peer. The link is stored on both sessions (`mcp_links`), does not give approval authority, the right to parent or to set the other's `mcp.access`, and the user can remove it from the reach dialog. |
@@ -82,14 +118,16 @@ daemon-wide bearer keeps working unchanged. A session credential has the same
 authority as the daemon-wide bearer on `/mcp`: `list_sessions` is not scoped to the
 caller, so one session can list every session.
 
-With `[mcp] enabled`, every Session AoE launches under an agent that expands
-`${VAR}` in MCP entries (Claude Code, `claude` and `claude-code`) gets an `aoe`
-entry pointing at `/mcp`, unless a server already holds that key. It carries a
-second credential, derived from the same secret but distinct from the one above:
+With `[mcp] enabled`, every Session AoE launches under an agent that takes a
+credential by reference in MCP entries (Claude Code, `claude` and `claude-code`,
+and OMP, `omp`) gets an `aoe` entry pointing at `/mcp`, unless a server already
+holds that key. It carries a second credential, derived from the same secret but
+distinct from the one above:
 `hex(HMAC-SHA256(secret, "aoe-scoped-mcp-v1" ‖ len(session_id) ‖ session_id))`,
-sent with `X-AoE-Session`, by reference (`Authorization: Bearer ${AOE_PLUGIN_MCP_CRED_<id>}`),
-so the value lives in the agent's environment and not on its command line. Like
-the one above it works only while the session is neither archived nor trashed.
+sent with `X-AoE-Session`, by reference (`Authorization: Bearer ${AOE_PLUGIN_MCP_CRED_<id>}`
+for Claude Code, the bare `AOE_PLUGIN_MCP_CRED_AUTH_<id>` for OMP), so the value lives in
+the agent's environment and not on its command line. Like the one above it works
+only while the session is neither archived nor trashed.
 Unlike it, this one passes the passphrase login, from any source, on exactly
 `/mcp`, so a Session works under `--auth=passphrase` and `--behind-proxy`. Anyone
 holding the value can use it that way, including through a tunnel, which is why
@@ -192,20 +230,23 @@ scope is required) takes `overrides.mcp_toggles` as a map of key to a boolean or
 
 The Daemon turns a recording into text through one Speech server: the user's own, OpenAI, ElevenLabs
 or xAI.
-Address, model and sign-in are stored in `speech.json` in the app directory, and My words in
-`speech-words.json`, both readable by the owner only. Any Client can use these endpoints; nothing in them is particular to the dashboard. No
+Address, model and sign-in are stored in `speech.json` in the app directory, My words in
+`speech-words.json` and correction suggestions in `speech-fixes.json`, all readable by the owner only. Any Client can use these endpoints; nothing in them is particular to the dashboard. No
 response carries the sign-in. All of it answers `403` in CityHall mode.
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /api/speech` | `{"connection", "local_server", "cloud_providers"}`. `connection` is `null` or `{"provider", "address", "model", "signed_in", "live_drafts"}`; with `live_drafts` a Client may send the words still being said about every second, and without it only at pauses, since a cloud provider bills each second it hears. `local_server` is an address on the Daemon's computer where a server answered, looked for only while nothing is set up and never on a read-only Daemon. `cloud_providers` lists `{"id", "name", "keys_at", "note"?}`; `id` is the `provider` to connect with, and `note` says what it costs beyond the others. |
+| `GET /api/speech` | `{"connection", "local_server", "cloud_providers", "suggestions"}`. `connection` is `null` or `{"provider", "address", "model", "signed_in", "live_drafts"}`; with `live_drafts` a Client may send the words still being said about every second, and without it only at pauses, since a cloud provider bills each second it hears. `local_server` is an address on the Daemon's computer where a server answered, looked for only while nothing is set up and never on a read-only Daemon. `cloud_providers` lists `{"id", "name", "keys_at", "note"?}`; `id` is the `provider` to connect with, and `note` says what it costs beyond the others. `suggestions` is `{"on", "waiting", "phrases"}` with the user's own server and `null` otherwise, on a read-only Daemon or when `speech-fixes.json` cannot be read: whether a Client should notice fixes, how many suggestions wait, and the known words of more than one word. |
 | `GET /api/speech/models` | `{"models": [...]}`, as the Speech server lists them. |
 | `PUT /api/speech` | Body `{"provider": "own" \| "openai" \| "elevenlabs" \| "xai", "address"?, "model"?, "sign_in"?}`. `sign_in` is `{"kind": "none"}`, `{"kind": "key", "key"}`, `{"kind": "basic", "user", "password"}` or `{"kind": "header", "name", "value"}`; without it the saved one is kept while provider and address stay the same. An address needs no scheme, port or `/v1`. The connection is tested and saved only when it works: `{"connection", "seconds"}`. Needs an elevated session and a read-write Daemon. |
 | `DELETE /api/speech` | Forgets the connection and its sign-in (`204`). Same requirements as `PUT`. |
 | `GET /api/speech/words` | My words, newest first: `{"words": [{"word", "heard"}], "hinted"}`. `heard` lists what is always replaced by `word`. They apply only to the user's own server: the `hinted` words used last, up to 50 of them and 400 characters, go along as hints, and the replacements run on every answer, in any case and as whole words; Korean letters may follow, and in Chinese, Japanese, Thai and other scripts without spaces between words they run anywhere. A list that cannot be read is skipped, and the text comes back as heard. A cloud provider gets none of it; a plugin page the user dictates into gets the text with the replacements. Refused on a read-only Daemon. |
-| `PUT /api/speech/words` | Body `{"word", "heard"?, "replaces"?}` adds a word, or edits the one named by `replaces`. `heard` is the whole list of texts to replace: without it, as with `[]`, none are kept. Answers like `GET`. `400` with a `message` when the word is already in the list, another word already replaces it or the same text, it would replace another word in the list, the word named by `replaces` is gone, or a limit is passed: 1,000 words, 20 texts per word, 50 characters each. Needs a read-write Daemon. |
-| `DELETE /api/speech/words` | Body `{"word"}`. Answers like `GET`. Same requirement as `PUT`. |
-| `POST /api/speech/transcriptions` | The body is a WAV file of at most 10 MB. `AoE-Speech-Hints` may carry words to expect, one per line, percent-encoded; the Daemon puts My words before them and common developer words such as worktree and rebase after them. `AoE-Speech-Provider` may name the `provider` the recording began with; once another one is connected, the request is refused with `speech_changed` and no sound leaves the Daemon. Answers `{"text"}`. Nothing of the recording, the hints or the text is stored or logged, apart from when one of My words was last used. Refused on a read-only Daemon. |
+| `PUT /api/speech/words` | Body `{"word", "heard"?, "replaces"?, "was"?}` adds a word, or edits the one named by `replaces`. `heard` is the whole list of texts to replace: without it, as with `[]`, none are kept. `was` is the `heard` an edit began with: then only the difference is saved, and what another Client changed since is kept. Answers like `GET`, with `"saved": {"id", "new"}` when it changed something: `id` undoes this save with `DELETE`, and `new` tells that it made the word. `400` with a `message` when the word is already in the list, another word already replaces it or the same text, it would replace another word in the list, the word named by `replaces` is gone, or a limit is passed: 1,000 words, 20 texts per word, 50 characters each. Needs a read-write Daemon. |
+| `DELETE /api/speech/words` | Body `{"word"}` deletes a word. `{"undo": ["id"]}` takes back saves by the `id` they answered with, and keeps what every other save made. A save is taken back once: an `id` that is not known, or no longer, changes nothing, and a word that was deleted and made again is another word. The word goes along with its last text, unless a save that is left made it, renamed it or kept it without any. The last 20 saves of a word can be undone. Answers like `GET`. An undo can be refused like a `PUT`. Same requirement as `PUT`. |
+| `GET /api/speech/suggestions` | Words the user fixed after dictating, in at least two messages: `{"on", "waiting": [{"heard", "wanted", "times"}], "dismissed": [{"heard", "wanted"}]}`, most often first. What My words already replaces is left out. Nothing is added by itself; a Client adds one with `PUT /api/speech/words`. Refused on a read-only Daemon. |
+| `POST /api/speech/suggestions` | Body `{"fixes": [{"heard", "wanted"}]}`: the fixes in one sent message, up to 20 (`204`). Each counts once. Ignored with a cloud provider, or while switched off. For each fix the Daemon keeps the two texts, a count and a date, never the message. A fix made once is forgotten after 30 days, a suggestion 90 days after its last fix; at most 200 made once are kept, and the oldest goes first; at most 50 wait, and the one fixed least goes first. Needs a read-write Daemon. |
+| `PATCH /api/speech/suggestions` | Body `{"on": bool}`, `{"dismiss": {"heard", "wanted"}}` or `{"bring_back": {"heard", "wanted"}}`. Answers like `GET`. `on` is `speech.suggest_words` in `config.toml`. Switching it off also forgets the fixes made once. A dismissed one stays away until it is brought back; only the 100 dismissed last are kept. Same requirement as `POST`. |
+| `POST /api/speech/transcriptions` | The body is a WAV file of at most 10 MB. `AoE-Speech-Hints` may carry words to expect, one per line, percent-encoded; the Daemon puts My words before them and common developer words such as worktree and rebase after them. `AoE-Speech-Provider` may name the `provider` the recording began with; once another one is connected, the request is refused with `speech_changed` and no sound leaves the Daemon. Answers `{"text"}`. Nothing of the recording, the hints or the text is stored or logged, apart from when one of My words was last used. What a Client sends to `/api/speech/suggestions` is kept as described there. Refused on a read-only Daemon. |
 
 ElevenLabs bills a request with hints higher, by about a quarter
 ([price list](https://elevenlabs.io/pricing/api), "Keyterm prompting").
@@ -217,7 +258,39 @@ Speech failures carry an `AoE-Error-Code`: `speech_not_configured`, `speech_addr
 `speech_unreachable`, `speech_failed`, `speech_changed` (the connection was changed or forgotten
 while a new one was tested, or changed during a recording) or `speech_busy` (too many recordings
 are waiting). Three failures are named only in the body: `not_wav` (`415`),
-`speech_word_refused` (`400`) and `speech_store_failed` (`500`; for My words the message names the file).
+`speech_word_refused` (`400`) and `speech_store_failed` (`500`; for My words and suggestions the message names the file).
+
+## Voice
+
+The Daemon stores one GPT-Live connection for realtime voice sessions. The feature is off by
+default: turn on `voice.enabled` in the config (see [Configuration](guides/configuration.md#voice)).
+The provider, model, voice and API key are stored in `voice.json` in the app directory, readable
+by the owner only. No response carries the sign-in and no log line carries the key. Calls are
+not available yet: the SDP exchange and the call WebSocket are stubs.
+
+All routes refuse a read-only Daemon (`read_only`) and CityHall mode (`cityhall_mode`).
+While voice is off, the routes answer `voice_disabled` (`400`), except `DELETE /api/voice`
+and `POST /api/voice/sessions/{id}/end`, which still work so saved credentials can be removed
+and an active session can be ended.
+
+| Endpoint | What it does |
+| --- | --- |
+| `GET /api/voice` | `{"configured", "connection"}`. `connection` is `null` or `{"provider", "model", "voice", "signed_in"}`. |
+| `PUT /api/voice` | Body `{"provider": "gptlive", "model"?, "voice"?, "backend"?, "sign_in"?: {"kind": "key", "key"}}`. Without `sign_in`, the saved one is kept while the provider stays `gptlive`. The model is fixed to `gpt-live-1.2` for now; any other value is refused. Default voice: `marin`. The Daemon checks the key and model with OpenAI before saving: `{"connection", "seconds"}`. Needs an elevated session and voice on. |
+| `DELETE /api/voice` | Forgets the connection and ends every active voice session (`204`). Needs an elevated session; works while voice is off. |
+| `POST /api/voice/sessions` | Starts the single voice session for the served profile: `{"session_id", "state"}`. Needs an elevated session. A second start answers `voice_busy` (`429`). The session ends after 5 minutes without activity, when its WebSocket closes, when voice is turned off, or when the connection is forgotten. |
+| `GET /api/voice/sessions` | The served profile's session: `{"session_id", "state"}`, or `{"session_id": null, "state": "idle"}`. |
+| `POST /api/voice/sessions/{id}/sdp` | Stub. Always refuses with `voice_failed` (`502`): voice calls are not available yet. An unknown or stale id answers `404` `voice_session_not_found`. Needs an elevated session. |
+| `POST /api/voice/sessions/{id}/end` | Ends the session (`204`). An unknown or stale id answers `404` `voice_session_not_found`. Needs no elevation; works while voice is off. |
+| `GET /api/voice/sessions/{id}/ws` | Call WebSocket with the `aoe-auth` subprotocol. Refused unless the id is active and voice is on. Only one client can attach at a time; a second attachment answers `voice_busy` (`429`). In this slice it holds the socket and ends the session when it closes or ends; audio relay arrives later. An unknown or stale id answers `404` `voice_session_not_found`. |
+
+Voice failures carry an `AoE-Error-Code`: `voice_disabled` (`400`), `voice_not_configured` (`400`),
+`voice_session_not_found` (`404`), `voice_changed` (`409`, the connection changed while a new one
+was tested, or voice settings changed while a call was starting), `voice_busy` (`429`), and
+`voice_sign_in_refused`, `voice_unreachable`,
+`voice_failed` and `voice_sdp_exchange_failed` (`502`). The later tool features add
+`voice_tool_denied`, `voice_tool_confirmation_required` (`400`), `voice_tool_timeout` (`504`)
+and `voice_tool_rate_limited` (`429`).
 
 ## MCP server login
 
@@ -238,7 +311,7 @@ carries a token, an authorization code, a PKCE verifier or a client secret.
 | `GET /api/mcp/auth/callback?code=&state=` | The browser's landing page in `daemon` mode. Needs no Daemon credentials in any auth mode: the authorization server's redirect carries none, and the single-use `state` of a pending `daemon`-mode attempt is the credential. Completes the login whose `state` matches, then answers `200` with a fixed HTML page that repeats nothing from the request. After a stored login the page is a zero-delay `<meta http-equiv="refresh">` to the dashboard's relative `/settings/mcp` (a page navigation, not an HTTP redirect; the dashboard's `SameSite=Strict` cookies may still be withheld on that hop, so the dashboard signs the tab in itself, and under `--auth=passphrase` the daemon sends such a hard page load through `/login`) plus a link; a failure answers a short plain page with the matching status. All carry `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and a Content-Security-Policy that allows no scripts or framing. A request that lacks `state` or `code`, or whose `state` belongs to no attempt of the last 10 minutes, counts as a failed authentication for the client's address and leads to the usual lockout. A valid `state` with `error=` and no `code` (the user refused) ends the attempt and is not counted; a reload after the attempt finished shows its outcome again and is not counted either, and a reload while the code exchange still runs answers `202` with a page that reloads itself every 2 seconds. |
 | `GET /api/mcp/auth/attempts/{attempt_id}` | The state of a login attempt this Client started: `{"status": "pending" \| "logged_in" \| "failed" \| "expired" \| "cancelled", "verified"?, "error"?}`. `verified` comes with `logged_in`; `error` is the `AoE-Error-Code` of a failed or expired attempt. A Client in `daemon` mode polls this until the browser has come back. Unknown or long-finished attempts are `404` `mcp_login_not_found`. |
 | `DELETE /api/mcp/auth/attempts/{attempt_id}` | Withdraws a pending attempt (`204`): a browser that comes back for it later stores nothing. A Client calls it when the user cancels. Unknown or finished attempts are `404` `mcp_login_not_found`. Needs a read-write Daemon and, like start, an elevated session when login is enabled; the dashboard ignores a refusal, so an attempt it could not withdraw expires after 10 minutes. |
-| `GET /api/mcp/auth?project=&profile=` | `{"logins": [{"id", "server", "provenance", "project", "resource_origin", "needs_login", "expires_at"}]}`. `project` is a short hash of the project root for a project's server, else `null`; `resource_origin` is the server's scheme, host and port; `expires_at` is Unix seconds or `null`. With `project` (a registered project path of `profile`, default the Daemon's) only that project's logins are listed, so a Client never computes the hash itself; an unregistered path is `404` `project_not_found`. |
+| `GET /api/mcp/auth?project=&profile=&check_usage=` | `{"logins": [{"id", "server", "provenance", "project", "resource_origin", "needs_login", "expires_at", "unused_reason"?}]}`. `project` is a short hash of the project root for a project's server, else `null`; `resource_origin` is the server's scheme, host and port; `expires_at` is Unix seconds or `null`. `unused_reason` is present only when `check_usage=true` (default `false`) and the login's own source definition no longer uses OAuth (`"authorization_header"`, `"unsupported_transport"`, `"invalid_url"`, `"url_changed"`, `"server_removed"` or `"project_config_untrusted"`), and is omitted when `check_usage` is omitted or `false`, when it still matches, when checking usage times out, when the config cannot be read, or when a project-local root is not registered. It reflects current config eligibility rather than whether an already-running session still uses the login, and global or profile logins are checked against their own file without contextual shadowing from other layers. With `project` (a registered project path of `profile`, default the Daemon's) only that project's logins are listed, so a Client never computes the hash itself; an unregistered path is `404` `project_not_found`. |
 | `DELETE /api/mcp/auth/{id}` | Logs out: revokes the tokens when the server offers revocation and removes the login. `{"revocation_failed"}`; the login is removed either way. When removing it fails, the call fails and the login stays, marked `needs_login` (in memory if that cannot be stored either), so the proxy no longer uses its tokens. |
 
 Each row of `GET /api/mcp/servers` whose server can log in carries `loginId`: the
@@ -303,7 +376,7 @@ read-write Daemon and nothing else. Every route is refused in CityHall mode. Err
 
 | Status | Code | When |
 | --- | --- | --- |
-| `400` | `mcp_server_unsupported` | The server is a stdio server, or its URL is not http or https |
+| `400` | `mcp_server_unsupported` | The resolved server cannot use OAuth login (non-http transport, static `Authorization` header, or invalid/unsupported URL). The body includes `provenance` (`"global"`, `"profile:<name>"` or `"project-local"`), `reason` (`"authorization_header"`, `"unsupported_transport"`, `"unsupported_url_scheme"`, `"url_has_credentials"` or `"invalid_url"`), `headers` when `reason` is `"authorization_header"` (the sorted list of all matching case-insensitive header key names, never their values), and `transport` (`"stdio"` or `"sse"`) when `reason` is `"unsupported_transport"` |
 | `400` | `mcp_server_not_owned` | The effective definition comes from an agent's own config; the body's `agent` names the agent |
 | `400` | `mcp_project_required` | The request names the `project-local` provenance without a `project` |
 | `400` | `mcp_login_invalid` | The redirect URL is not the login's redirect address or its `state` does not match, or the login id is not 64 lowercase hex characters |
@@ -466,7 +539,9 @@ Native clients classify errors from the status and one `AoE-Error-Code` response
 
 `GET /api/sessions/status/ws` sends `{"kind":"ready"}`, then a `{"kind":"status", id, status, last_idle_at, epoch, revision}` frame after a status move. The frame carries the row as published in the snapshot its cursor names, `last_idle_at` null when never Idle, so a `GET /api/sessions` after it is never older; moves that land before one publication show only the latest status, and a removed row sends none. It also sends `{"kind":"sound_due", id, event}` once a Waiting, Idle or Error status has held for its dwell, and `{"kind":"resync"}` when moves were dropped. Nothing from before `ready` is replayed: read the list after `ready` and after `resync`.
 
-Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. Each `transcript_snapshot` carries `base_seq`, the seq its rows start after, and `has_more_history`, true when that is not the requested `since` and older rows exist to page over `GET /api/sessions/{id}/acp/replay?view=rows&before=base_seq+1`. While `acp.replay_events` is 0, a `since` of 0 or one far behind the head starts at a recent `base_seq`, raw frames included; with a retention cap there are no rungs and the cursor is kept; `bounded=0` replays and forwards everything after `since` instead. A mismatched dashboard stays connecting until the update banner offers a reload.
+Opening `/sessions/{id}/acp/ws` requires `protocol=<runtime protocol version>`; a missing or different value gets `426 protocol_mismatch` before the upgrade, including from the web dashboard. The daemon opens every socket with a `{"kind":"protocol","version":N}` frame. The first data frame must be a valid hello with the matching version, otherwise the client closes. Each `transcript_snapshot` carries `base_seq`, the seq its rows start after, and `has_more_history`, true when that is not the requested `since` and older rows exist to page over `GET /api/sessions/{id}/acp/replay?view=rows&before=base_seq+1`. While `acp.replay_events` is 0, a `since` of 0 or one far behind the head starts at a recent `base_seq`, raw frames included; with a retention cap there are no rungs and the cursor is kept; `bounded=0` replays and forwards everything after `since` instead. A mismatched dashboard cannot open the socket while the protocols differ. After a close, it retries up to seven times and then stops retrying automatically. It does not reload itself; the dashboard update banner offers a reload.
+
+A session counts as open, and so as used, while this socket is. A client that only previews it adds `preview=1`: the session can then still become [unused](#post-apisessionsarchive-unused), until the client sends `{"opened":true}` because its user opened it, and again after `{"opened":false}`.
 
 Raw events leave out `PromptHandoffFailed` (a stored prompt whose handoff to the worker failed) unless the client asks for it, because older clients of the same protocol version can't decode it. Add `handoffs=1` to `GET /api/sessions/{id}/acp/replay` for raw frames, or to `/sessions/{id}/acp/ws`, where it also works with `frames=0`. The event names the prompt's `row_id` and, in `failure`, the `outcome` (`refused` or `unknown`), the `reason` and the `attempt`: the `seq` of the `UserPromptSent` that failed. A later `UserPromptSent` with the same id is a new attempt, so ignore a failure whose `attempt` is not the prompt's latest `seq`. Transcript rows need no opt-in: they carry the same data as `prompt_seq` and `handoff_failure`.
 
@@ -495,17 +570,50 @@ session credentials can't. A read-only server answers 403 `read_only` and CityHa
 index out of range 400. Errors of `POST`, as `AoE-Error-Code` too: 409 `session_not_running` with
 `only_if_running`, and 500 `terminal_failed`.
 
-## Plugin terminal views
+## Plugin commands
+
+`GET /api/plugins/commands` lists active manifest contributions, not worker
+readiness. Entries with CLI support include
+`"cli":{"version":1,"context":"daemon","verb":"status"}`. Grouped entries add
+`"group":{"verb":"tools","about":"Help for tools"}` inside `cli`. A command
+without `cli` is not available for result-bearing invocation.
+
+`POST /api/plugins/commands/{fqid}/invoke` takes the UI body `{"session_id":"…"}`
+and returns `202 Accepted` when queued. For CLI v1, put the entire request,
+including `session_id` when required, under `cli`:
+
+```json
+{"cli":{"version":1,"plugin_id":"acme.tools","command_id":"status","argv":["--detail"]}}
+```
+
+The Daemon checks the structured command identity against the route and active
+manifest. A completed command returns `200 OK` with `stdout`, `stderr` and
+`exit_code`. See [CLI invocation](plugin-api.md#cli-invocation-api_version--75)
+for limits and context. Read-only allows discovery but not invocation.
+CityHall mode refuses both. No elevation is required.
+
+## Plugin pages
 
 `POST /api/plugins/{id}/pages/{page_id}/terminal` opens the [terminal view](plugin-api.md#terminal-view)
 of a plugin's page. The body is `{}` or `{"size": {"cols": 120, "rows": 40}}`; the answer is
-`{"tmux_session": "…", "status": "created"}`, or `"exists"` when it still runs. With
+`{"tmux_session": "…", "status": "created", "input_pane": {…}}`, or `"exists"` when it still runs. With
 `"only_if_running": true` it starts nothing and answers 409 `session_not_running` when the program has
-ended; `/ensure`, `/terminal`, `/container-terminal` and `/tools/ensure` of a session take the same
-field. Errors, as
-`AoE-Error-Code` too: 403 `local_owner_required` for any caller but the Daemon's owner on its Unix
+ended; `/ensure`, `/terminal`, `/container-terminal` and `/tools/ensure` of a session take the same field.
+`"link"` is what the page should show; its plugin gets it once the view is open. The answer has
+`"link_refused": true` when the plugin didn't take it within 2 seconds; the view is open then too. Without
+`input_pane` the program isn't running, and the plugin did not get the link. Errors, as `AoE-Error-Code`
+too: 400 `invalid_link`, 403 `local_owner_required` for any caller but the Daemon's owner on its Unix
 socket, 403 `read_only` and `cityhall_mode`, 404 `plugin_terminal_not_found`, 409 `plugin_inactive` when the
 plugin is off or not approved, and 500 `terminal_failed`.
+
+`GET /api/plugins/{id}/pages/{page_id}/search?q=` asks the page's plugin what it finds for `q`,
+and answers `{ total, results }` as in
+[Search in the command palette](plugin-api.md#search-in-the-command-palette). A `q` of
+fewer than two characters finds nothing, and so does a page that its setting hides, or whose setting can't
+be read. Other failures have the statuses and codes of a [provider call](plugin-api.md#provider-calls-api_version--30),
+such as 404 `provider_call_undeclared` for a page without `search`, 502 `provider_rejected` for an answer
+without a `results` list, and 504 `provider_timeout` after 2 seconds or the call's shorter `timeout_ms`. With `--read-only`, where no plugin runs,
+every search answers 503 `no_host`, and in CityHall mode 403.
 
 ## Plugin lifecycle
 
@@ -759,6 +867,43 @@ response is `201 {"ok": true}` with the mutation receipt headers.
 Nothing is written when a request is refused. Without `sessions`, an empty Group
 is created; `aoe group create` does this.
 
+## PATCH /api/groups
+
+Move a Group, with every Group and Session under it, to another path or
+profile. The body is
+
+```json
+{
+  "source": { "profile": "default", "path": "work/api" },
+  "target": { "profile": "default", "path": "work/backend" },
+  "expected_session_ids": ["<session id>"]
+}
+```
+
+`expected_session_ids` is optional: the ids of every Session in the source
+profile whose group path is the source path or under it, trashed, archived and
+hidden ones included, not only the ones on screen. When it is present and the
+Sessions under that path differ, the move is refused. Whether or not it is sent, the
+Daemon reads the Sessions to move once before it takes its locks and again
+under them, and refuses a move whose Sessions changed in between. The response
+is `200 {"ok": true}` with the mutation receipt headers.
+
+| Status | `AoE-Error-Code` | Meaning |
+| --- | --- | --- |
+| `400` | | A path is empty, a project header, or not a valid label. |
+| `403` | `read_only` | The Daemon runs `--read-only`. |
+| `403` | `cityhall_mode` | CityHall mode and the move changes profile. |
+| `403` | | CityHall mode and a Session under the Group is not in Structured view. |
+| `404` | | A profile does not exist, or, in a move within one profile without a non-empty `expected_session_ids`, the source Group does not exist. |
+| `409` | `group_membership_changed` | The Sessions under the source Group are not the ones named (a missing source Group with a non-empty list included), or changed before the move committed. |
+| `409` | | The target Group exists, a moved Session would duplicate one in the target profile, a Session is being created or deleted, or, in a move to another profile without a non-empty `expected_session_ids`, the source Group does not exist. |
+| `500` | | The move failed after it started, with the runtime still healthy. |
+| `503` | | The runtime is not healthy, before the move or after it failed. |
+
+Nothing is written when a request is refused with a `4xx` status. A `500` or
+`503` can come after the move was written in full or in part, so read the
+Groups again before retrying.
+
 ## GET /api/sessions
 
 List sessions. Returns every session by default, including trashed and
@@ -855,7 +1000,7 @@ A daemon older than this field omits it entirely. Treat an absent
 
 Each row carries `agent_profile`, the server-side profile of the agent that
 classifies the session's prompts and tool calls (reset and compact aliases,
-capability gates, card aliases, the daemon-evaluated `fullscreen` setting).
+capability gates, card aliases).
 `agent_profile.v` is its shape version; a client must ignore a profile with a
 `v` it does not know. The top-level `clear_aliases` and `compact_aliases` are
 removed (read `agent_profile.clear_aliases` and `agent_profile.compact_aliases`).
@@ -871,6 +1016,9 @@ screen is not read for the session: a plugin reports its status, it is stopped, 
 structured, its container isn't running, or the agent has exited to a shell or its pane has died. A
 poll that skips an unchanged screen keeps the previous mode, unless the pane has died or is back at
 a shell. A command-override session keeps its mode at a shell while its pane lives.
+
+A row of an [unused session](guides/web/dashboard.md#unused-sessions) carries `unused_since`, the
+time its unused days count from.
 
 **Example**
 
@@ -1154,13 +1302,44 @@ ACP agent. This field is mutually exclusive with `fork_from` (a provider ID)
 and `import_acp_session_id`. A missing row returns `404`, an active lifecycle
 reservation returns `409`, and a missing conversation or incompatible provider
 returns `400`. CityHall mode refuses canonical forks with `403`. An idempotent
-replay still succeeds when the parent row has since been removed. A Structured
-view fork through `fork_from` or `fork_session_id` returns `400 fork_unsupported`
-when its source or the new session is sandboxed. For a Structured `fork_from`,
-the source counts as sandboxed when every session that records the conversation
-is. An ID no session records does not count as sandboxed, so forking it on the
-host is accepted, and fails when the agent starts if the host does not have that
+replay still succeeds when the parent row has since been removed.
+
+A Structured view fork (`"view": "structured"` with `fork_from` or
+`fork_session_id`) runs where its source does. A fork of a sandboxed session is
+sandboxed, with the source's image, extra env and hook env, and gets the
+source's conversation when its agent first starts. Leave `sandbox`,
+`sandbox_image`, `extra_env` and `hook_env` out: `"sandbox": true` is accepted,
+while `"sandbox": false` or any of the other three returns `400
+fork_unsupported`. So do a `tool` other than the source's, a source whose
+sandbox store hasn't moved to its own folder yet or whose conversation is
+waiting to be reset, an agent whose integration names no conversation file, and
+a plugin's own adapter or adapter arguments without a user `agent_acp_cmd`. A
+fork of a host session runs on the host, and `"sandbox": true` on it returns `400 fork_unsupported`. For
+`fork_from`, the source is on the host when any session on the host records the
+conversation, and otherwise it is the recording session with the lowest ID whose
+store is ready. An ID no session records counts as on the host, so the fork is
+accepted and fails when the agent starts if the host does not have that
 conversation.
+
+A Terminal view fork of a sandboxed Claude session with `"sandbox": true` is
+sandboxed, with the source's image, extra env and hook env. Leave
+`sandbox_image`, `extra_env` and `hook_env` out: any of them returns `400
+fork_unsupported`. So do a `tool` other than the source's, a `path` other than
+the source's folder, `worktree_enabled`, `worktree_branch`, `scratch`, and a
+source whose sandbox store hasn't moved to its own folder yet, whose
+conversation is waiting to be reset or isn't stored on this machine. So does
+`"sandbox": true` on a fork of a host Claude session. The conversation is copied
+during the create, which returns `400 fork_unsupported` and creates no session
+if the copy fails. Without `"sandbox": true` the fork runs on the host.
+
+The `acp_can_fork` field of `GET /api/sessions` says whether a Structured view
+session's ACP adapter forks, independently of terminal
+fork. A user `agent_acp_cmd` that replaces a plugin's adapter makes it `false`,
+unless that tool also sets `agent_config_dir` and an `agent_execution_as` naming
+a built-in agent whose adapter forks (Claude). A sandboxed session also needs
+the bundled adapter or such a user command, over an agent that names its
+conversation file (Claude): a plugin's own `adapter` or `adapter_args`, and an
+agent that only a plugin provides, are `false` there.
 
 At creation admission, an `import_acp_session_id` found already owned is refused
 with `400 create_failed` and the safe message “Import source is already owned by
@@ -1461,6 +1640,31 @@ A target refused because its lifecycle is busy has a definite failure, not
 an unconfirmed result. A lost receipt is not evidence that no sessions
 restarted. Inspect the same Daemon and profile before issuing another restart.
 
+## POST /api/sessions/archive-unused
+
+Archives the unused sessions in `{"ids": [...]}` and stops what runs in them. The Daemon checks each one
+again right before. Returns `{"archived": [...], "failed": [...], "automatic": false}`. `failed` has those
+that aren't archived, or not known to be; a session that is gone, or no longer unused, is in neither list.
+`automatic` is true when the Daemon archives unused sessions by itself.
+Read-only and CityHall Daemons refuse with `403`.
+
+## POST /api/acp/prune/plan and /api/acp/prune/apply
+
+Deletes old structured view history on request, behind `aoe acp prune`. Both take
+`{"before_ms"}`, a required integer: milliseconds since the Unix epoch, not in the
+future. Both require `aoe-runtime-epoch` and are only for the Daemon's owner on its local Unix socket. CityHall Daemons
+refuse both. A read-only Daemon answers `plan` and refuses `apply`.
+
+`plan` returns `{events, sessions, store_bytes, unused_bytes}`. `events` is
+approximate and `unused_bytes` is what shrinking the file could give back. `apply`
+deletes the events recorded before `before_ms`, in every profile, then shrinks the
+file. Each session keeps its last two turns and at least its last 1,000 events; a
+session AoE never ran a turn in keeps everything. It returns `{events, sessions,
+bytes_before, bytes_after, result}`, where `result` is `shrunk`, `not_shrunk` or
+`delete_failed`.
+Disconnecting does not cancel it. A lost reply means the result is unknown, and
+sending the request again is safe.
+
 ## POST /api/sessions/{id}/restart
 
 Explicitly relaunch a session, including a running agent. Unlike `/start`, which
@@ -1473,7 +1677,9 @@ The outgoing worker must exit before its replacement is admitted.
 
 `expected_terminal_profile` guards a plain restart: the request must carry
 `aoe-runtime-epoch`, and the session must still be a Terminal session in that
-source profile. It does not move the session. A guarded
+source profile. A worker Session has no terminal surface, so a guarded restart
+refuses it with `400` and `aoe-error-code: surface_unavailable` without changing
+the session. It does not move the session. A guarded
 restart that starts fresh after a previous resume failed includes
 `outcome.prior_session_id`. When the agent declares a resume command, the outcome
 also carries `resume_command`, the command that reopens the prior conversation;
@@ -1560,7 +1766,7 @@ Before delivery, the HTTP endpoint removes bracketed-paste delimiters and remain
 | --- | --- | --- |
 | `200` | `{"sent": true}` | Keys delivered to the tmux pane |
 | `400` | `{"error": "message_empty"}` | `message` is empty or whitespace-only |
-| `400` | `{"error": "acp_mode_unsupported"}` | Session is structured-view/ACP mode and has no tmux pane |
+| `400` | `{"error": "surface_unavailable", "message": "..."}` | Session is structured-view/ACP mode and has no tmux pane |
 | `403` | `{"error": "read_only"}` | Server is in read-only mode |
 | `404` | `{"error": "not_found"}` | No session with that id |
 | `409` | `{"error": "session_not_running"}` | Session exists but the tmux pane is gone |
@@ -1582,7 +1788,7 @@ If the session's `host_hooks.before_start` hook fails while that launch is admit
 
 `/start`, `/ensure`, `/restart`, `/recreate-container` and `/acp/spawn` refuse a launch that needs the login the same way (`409` `sandbox_login_required`, or `502` `before_start_hook_failed`), without `queued_id`. A restart or recreate is refused before the running agent is stopped or its container is discarded. With Apple Container, which cannot run the login helper, they answer `409` `{"error": "sandbox_login_unsupported", "message"}` instead, and nothing is held. Any other launch (a prompt that revives the session, the reconciler, a terminal send) reports the same message as a launch error, such as the session's startup error, whose `cause` is `{"kind": "sandbox_login_unsupported"}`.
 
-While [`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, creating a session without a sandbox answers `409` `{"error": "sandbox_required", "message"}`, and so do the endpoints above, the view, agent and provider switches when they would launch an existing host session, a project attachment or session edit that would restart one, and a structured-view prompt, `POST /queue` message or scheduled-prompt change other than `cancel` for one whose agent isn't running or can't be reached. The message is not kept. A `config.toml` that cannot be read refuses those messages with `409` `sandbox_config_unreadable` instead, since it may hold the setting. Nothing is stopped or changed, unless the setting is turned on while the request is running. `POST /api/sessions` treats an omitted `sandbox` as `false`, so it needs `"sandbox": true`.
+While [`sandbox.required`](guides/sandbox.md#requiring-a-sandbox) is on, creating a session without a sandbox answers `409` `{"error": "sandbox_required", "message"}`, and so do the endpoints above, the view, agent and provider switches when they would launch an existing host session, a project attachment or session edit that would restart one, and a structured-view prompt, `POST /queue` message or scheduled-prompt change other than `cancel` for one whose agent isn't running or can't be reached. The message is not kept. A `config.toml` that cannot be read refuses those messages with `409` `sandbox_config_unreadable` instead, since it may hold the setting. Nothing is stopped or changed, unless the setting is turned on while the request is running. `POST /api/sessions` treats an omitted `sandbox` as `false`, so it needs `"sandbox": true`, except for a Structured view fork of a sandboxed session, which follows its source.
 
 A message typed after a person's unsent text would merge with it and be
 submitted together, so the send first waits up to 3 seconds for Claude Code's
@@ -1947,7 +2153,8 @@ Edit a Session's `title`, `group` (empty string to ungroup), or `profile`. Omitt
 
 If a prompt submission or another operation holds the Session, the Daemon
 allows up to 250 ms to retry admission without holding the Profile namespace
-between attempts. If the Session stays busy, it returns `409` with
+between attempts. If the Session is only saving a prompt's receipt, the edit
+waits for that save first. If the Session stays busy, it returns `409` with
 `AoE-Error-Code: lifecycle_locked`; the edit changes nothing.
 
 When `GET /api/runtime` advertises `cli_rename`, a CLI may send `cli: {"expected_profile":"work","branch":"team/task"}` with the runtime epoch header. `expected_profile` fences the edit to that Profile. Optional `branch` names the exact branch and suppresses a title-derived checkout move. `cli` cannot be combined with `profile`, nor `cli.branch` with `rename_branch`.
@@ -2074,6 +2281,48 @@ agent and provider at delivery time.
 Saved prompts live in the session store. Builds that predate the feature can
 drop them when rewriting that store. See [Downgrading](upgrading.md#downgrading).
 
+## CLI Terminal session attach
+
+`aoe session attach` requires a local Daemon that advertises
+`cli_terminal_attach: true`. `GET /api/sessions/terminal-attach` takes
+`identifier` and `profile` (empty for the Daemon's default) and requires the
+current `AoE-Runtime-Epoch` header. The Daemon resolves the selector and
+returns an epoch-bound target for an existing, running Terminal pane. It
+does not start a Session, run launch hooks or attach a tmux client.
+`409 attach_selection_busy` means no Session has been selected yet. The
+CLI briefly retries only that refusal, on the same Daemon and epoch.
+Once a Session is selected, the Daemon tries again for up to one second
+while a lock it needs is taken, and checks the Session anew each time. If
+the lock stays taken, it answers `409 lifecycle_locked`. The CLI does not
+retry that.
+
+The Daemon checks the profile and runtime epoch at admission. The CLI asks
+tmux to check the server PID and the session and pane IDs on the admitted
+socket in the same command queue as the attach. It never falls back to a
+pane or session name. Attach refuses a stopped Session, a dead pane, an
+unconfirmed launch, an ambiguous selector, a remote or unreachable Daemon,
+and read-only or CityHall mode. It does not read Sessions from disk.
+A Terminal Session left running by `archive --no-kill` stays archived.
+A live pane can be attached even if its agent has returned to a shell.
+
+Inside tmux, attach switches the selected source session's most recently
+active client, including in session groups. If that client has a private
+active pane, run attach from outside tmux. Attach refuses when a modal
+pane prevents selecting the admitted pane.
+
+Tmux refreshes the session environment, including `SSH_AUTH_SOCK` when
+configured, if it can show that `update-environment` contains only literal
+names outside `AOE_*`. Patterns, AoE metadata names, and older tmux
+versions that cannot display the full list skip the refresh. This protects
+the hidden environment used to identify the pane and capture conversations.
+
+This guarantees the exact pane, not a particular process incarnation inside
+it. Process birth is checked before the native command. At the handoff,
+tmux checks liveness and PID, but cannot distinguish a same-pane respawn
+that reuses the same PID. A foreground command change alone does not
+replace the pane. The Daemon owns conversation capture; detaching the
+client does not stop it.
+
 ## CLI Terminal session stop
 
 `aoe session stop` selects a Terminal session in the requested profile, or
@@ -2150,10 +2399,10 @@ with the same ID.
 Existing queue rows keep their IDs on upgrade. Outcomes are recorded from
 the upgrade onward.
 
-Once the worker accepts the prompt, the Daemon returns `202` even if saving
-the receipt fails. It retries the write in the background. A retry with the
+Once the worker accepts the prompt, the Daemon returns `202` and saves the
+receipt in the background, retrying if the write fails. A retry with the
 same ID can still report `delivered` while the write is pending. If the Daemon
-restarts before the write succeeds, the ID stays reserved as `delivery_unknown`.
+stops unexpectedly before the write succeeds, the ID stays reserved as `delivery_unknown`.
 If a handoff write returns `500`, retry with the same ID.
 
 An ACP replay returns `202` with `disposition: "replayed"` and an `outcome`:
@@ -2213,7 +2462,7 @@ an aoe session as a controlled subagent. A typical loop:
 3. Capture the trailing region of `content` as the agent's reply.
 
 This loop works for terminal-view sessions only. A structured-view
-session answers `send` with `400 acp_mode_unsupported`; drive it with
+session answers `send` with `400 surface_unavailable`; drive it with
 `POST /api/sessions/{id}/acp/prompt`.
 
 For long-running prompts in a terminal-view session, prefer polling status via

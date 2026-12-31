@@ -36,7 +36,7 @@ export function ProjectsSection({
   onEditProject,
   onRemoveProject,
 }: ProjectsSectionProps) {
-  const [expanded, toggle] = usePersistedFlag("aoe-projects-section-expanded", true);
+  const [expanded, toggle] = usePersistedFlag("aoe-projects-section-expanded", false);
   const compact = useSidebarCompact();
 
   const visible = query
@@ -45,27 +45,29 @@ export function ProjectsSection({
 
   // A header over no rows reads as broken, so the section shows only while it lists a Project.
   if (visible.length === 0) return null;
+  // A filter opens the section, as it opens Hidden, so its matches show.
+  const open = expanded || !!query;
   const canAdd = !readOnly && !offline;
   const label = drawsRepoHeaders ? "Projects, no sessions" : "Projects";
 
   return (
     <div data-testid="sidebar-projects-section">
-      <div className="w-full flex items-center gap-2 border-t border-surface-800/60 max-md:mt-4 max-md:border-t-0">
+      <div className="w-full flex items-center gap-2 max-md:mt-4">
         <button
-          onClick={toggle}
+          onClick={() => !query && toggle()}
           data-testid="sidebar-projects-toggle"
-          aria-expanded={expanded}
+          aria-expanded={open}
           className={`flex-1 min-w-0 flex items-center gap-2 py-1.5 rounded-md md:text-meta font-medium text-text-dim hover:text-text-secondary hover:bg-surface-800/60 cursor-pointer transition-colors max-md:text-[12px] max-md:uppercase max-md:tracking-[0.06em] max-md:font-semibold ${
-            compact ? "px-2" : "px-3 md:tracking-wider"
+            compact ? "px-2" : "px-3"
           }`}
         >
-          <FoldChevron className={`shrink-0 transition-transform duration-75 ${expanded ? "" : "-rotate-90"}`} />
+          <FoldChevron className={`shrink-0 transition-transform duration-75 ${open ? "" : "-rotate-90"}`} />
           {/* Only a folded section counts. A clipped count looks broken, so the label truncates and the count
               never does; the rail has room for neither (#2288). */}
           <span className="truncate" title={label}>
             {compact ? "Projects" : label}
           </span>
-          {!compact && !expanded && <span className="shrink-0">({visible.length})</span>}
+          {!compact && !open && <span className="shrink-0">({visible.length})</span>}
         </button>
         {canAdd && !compact && (
           <button
@@ -79,7 +81,7 @@ export function ProjectsSection({
           </button>
         )}
       </div>
-      {expanded &&
+      {open &&
         visible.map((project) => (
           <ProjectRow
             key={project.repoPath}
@@ -111,6 +113,7 @@ const ProjectRow = memo(function ProjectRow({
   onRemoveProject: (group: RepoGroup) => void;
 }) {
   const openedAtRef = useRef(0);
+  const rowRef = useRef<HTMLDivElement>(null);
   const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>(openedAtRef);
   const baseBranch = project.registeredProjects[0]?.default_base_branch;
   const pinned = project.registeredProjects.some((p) => p.pinned);
@@ -123,6 +126,7 @@ const ProjectRow = memo(function ProjectRow({
   return (
     <>
       <div
+        ref={rowRef}
         data-testid="sidebar-project-row"
         data-repo-path={project.repoPath}
         tabIndex={canModify ? 0 : undefined}
@@ -184,7 +188,13 @@ const ProjectRow = memo(function ProjectRow({
       </div>
 
       {canModify && menu && (
-        <ContextMenu menu={menu} menuRef={menuRef} testId="sidebar-project-context-menu">
+        <ContextMenu
+          menu={menu}
+          menuRef={menuRef}
+          testId="sidebar-project-context-menu"
+          onClose={closeMenu}
+          returnFocusTo={rowRef}
+        >
           {project.registeredProjects.map((reg) => (
             <MenuItem
               key={`${reg.scope}:${reg.path}`}

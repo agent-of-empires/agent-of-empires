@@ -60,11 +60,11 @@ Rebuilding an already published tag re-drafts that release (a step before `Creat
 
 ## macOS builds on the self-hosted Mac
 
-`release.yml` builds both macOS binaries on the self-hosted `aoe-mini` runner; nightlies use GitHub's `macos-latest`. The runner takes one job at a time, so the two builds run one after the other and wait behind any test job.
+`release.yml` builds both macOS binaries on the self-hosted `aoe-mini` runner; nightlies use GitHub's `macos-latest`. The runner takes one job at a time, so the two builds run one after the other and wait behind any test job of `main` or the merge queue, and at most one of a pull request.
 
 Same-repo PR code runs on that Mac as the same user. A release build therefore starts with an empty workspace, a new home directory (so its own rustup, Cargo and npm data) and a fresh Node download. The workspace and the home directory are removed at the end; Node stays in the runner's tool cache. The build stops if a folder above the workspace holds a `.cargo/config.toml`, which cargo would read. It still shares the user account, the runner program and its settings, and Homebrew (`tmux`, `python3`, and `bash` if installed there). PR code that changed those, or left a process running, could change a release binary; that risk is accepted.
 
-If the Mac is offline or stuck, a job waits up to 24 hours for it. To build on GitHub instead:
+If the Mac is offline or stuck, a job waits up to 24 hours for it. Pull request test jobs start that wait one after the other, so the last of them can hang for days. To build on GitHub instead:
 
 1. Confirm that `Deny advisories` passed in the tag's run. The new run skips it, so if it failed, handle the advisory first.
 2. Set the repository variable `AOE_MINI_DISABLED` to `true`. This also moves the macOS tests.
@@ -87,7 +87,7 @@ Semver, from conventional commits since the last `v*` tag: `feat` is minor, anyt
 
 ## Nightly channel
 
-`.github/workflows/nightly.yml` runs daily, and on `workflow_dispatch`. It skips when `main` has not moved since the last nightly. Otherwise it requires `tests.yml` and `ci.yml` green on that commit, runs the release-profile tests (`release-profile-tests`, covering code that differs when `debug_assertions` is off), and builds `main` through `build-binaries.yml` with the version stamped as `X.Y.(Z+1)-nightly.YYYYMMDD`, where `X.Y.Z` is the version in `Cargo.toml`, publishes a GitHub prerelease tagged `nightly-YYYYMMDD`, pushes the sandbox images as `:nightly` (a scheduled run holds them back when `Deny advisories` fails), and deletes all but the newest `NIGHTLY_KEEP` nightlies with their tags. It does not need `release` environment approval and never publishes to ClawHub. If a run for that commit is missing or cancelled, no ref names it once `main` moves, so re-dispatching cannot help: the next nightly, on the new tip, is the recovery.
+`.github/workflows/nightly.yml` runs daily, and on `workflow_dispatch`. It skips when `main` has not moved since the last nightly. Otherwise it requires `tests.yml` and `ci.yml` green on that commit, runs the release-profile tests (`release-profile-tests`, covering code that differs when `debug_assertions` is off), and builds `main` through `build-binaries.yml` with the version stamped as `X.Y.(Z+1)-nightly.YYYYMMDD`, where `X.Y.Z` is the version in `Cargo.toml`, publishes a GitHub prerelease tagged `nightly-YYYYMMDD`, pushes the sandbox images as `:nightly` (a scheduled run holds them back when `Deny advisories` fails; to push them anyway, run `gh workflow run docker.yml --ref main -f tag=nightly`, which builds the current tip of `main` and skips the CI and advisory checks), and deletes all but the newest `NIGHTLY_KEEP` nightlies with their tags. It does not need `release` environment approval and never publishes to ClawHub. If a run for that commit is missing or cancelled, no ref names it once `main` moves, so re-dispatching cannot help: the next nightly, on the new tip, is the recovery.
 
 The `arm64-tests` and `tmux-versions` jobs in the same file only run tests: linux arm64 lib, bins and seccomp staging tests, and the tmux module plus a live-input e2e subset on tmux 3.3a, 3.4 and 3.8. They ignore `NIGHTLY_ENABLED` and the skip check, publish nothing, and 3.3a (below the supported floor) is report-only.
 

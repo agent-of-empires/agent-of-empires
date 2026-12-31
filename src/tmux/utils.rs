@@ -2163,7 +2163,7 @@ esac
                 row.status = crate::session::Status::Stopped;
                 row.scratch = true;
                 if structured {
-                    row.view = crate::session::View::Structured;
+                    row.runtime = crate::session::View::Structured;
                 }
                 let path = crate::session::scratch::provision_scratch_dir(&row.id).unwrap();
                 row.project_path = path.to_string_lossy().into_owned();

@@ -19,6 +19,7 @@ import { TerminalSettings } from "./TerminalSettings";
 import { FontSettings } from "./settings/FontSettings";
 import {
   fetchDevices,
+  fetchSpeech,
   fetchProfiles,
   fetchThemes,
   getSettingsSchema,
@@ -32,7 +33,7 @@ import {
 } from "../lib/api";
 import { claimThemeWrite, confirmThemeWrite, isLatestThemeWrite } from "../lib/themeWrites";
 import { dispatchThemePickerChanged } from "../hooks/useResolvedTheme";
-import { loadSettings, saveField, useProfileSettings } from "../lib/settingsStore";
+import { loadSettings, saveField, trackSave, useProfileSettings } from "../lib/settingsStore";
 import type { ProfileInfo, SettingsFieldDescriptor } from "../lib/types";
 import { SchemaSection } from "./settings/SchemaSection";
 import { SettingsFolds, SettingsFoldsOutlet } from "./settings/SettingsFolds";
@@ -40,6 +41,7 @@ import { SettingsGroup } from "./settings/SettingsGroup";
 import { SelectField } from "./settings/FormFields";
 import { DiffSettings } from "./settings/DiffSettings";
 import { PanelsSettings } from "./settings/PanelsSettings";
+import { ThisApp } from "./settings/ThisApp";
 import { TelemetrySettings } from "./settings/TelemetrySettings";
 import { CityHallSettings } from "./settings/CityHallSettings";
 import { PluginsSettings } from "./settings/PluginsSettings";
@@ -56,7 +58,7 @@ import { ProfileSelector } from "./settings/ProfileSelector";
 import { safeGetItem, safeSetItem } from "../lib/safeStorage";
 import type { SettingsSearchHit } from "./settings/settingsSearchIndex";
 import { groupSidebar, type SidebarItem, type SidebarTab } from "./settings/settingsSidebar";
-import { revealSettingsAnchor } from "./settings/settingsSearchRows";
+import { revealSettingsAnchor, SETTINGS_SEARCH_ROWS, SUGGEST_WORDS_ROW } from "./settings/settingsSearchRows";
 import { WorktreePathPreview } from "./settings/WorktreePathPreview";
 import {
   CITYHALL_TAB_IDS,
@@ -204,6 +206,7 @@ const SCHEMA_BACKED_TABS = new Set<TabId>([
   "defaults",
   "sandbox",
   "worktrees",
+  "voice",
   "theme",
   "tmux",
   "idle-and-sleep",
@@ -383,8 +386,26 @@ export function SettingsView({
     const nav = phoneList ? sectionListRef.current : sidebarRef.current;
     nav?.querySelector<HTMLElement>(`[data-settings-tab="${activeTab}"]`)?.focus();
   }, [hasSuggestionProviders, phoneList, activeTab]);
+  /** Null while nothing is suggested, as with a cloud provider. */
+  const [suggestedWords, setSuggestedWords] = useState<number | null>(null);
+  const searchRows = useMemo(
+    () => SETTINGS_SEARCH_ROWS.filter((row) => row !== SUGGEST_WORDS_ROW || suggestedWords !== null),
+    [suggestedWords],
+  );
+  const countSuggestedWords = () =>
+    void fetchSpeech().then((status) => {
+      if (status && status !== "refused") setSuggestedWords(status.suggestions?.waiting ?? null);
+    });
+  useEffect(countSuggestedWords, []);
   const [deviceCount, setDeviceCount] = useState<number | null>(null);
   const [themeLabels, setThemeLabels] = useState<ReadonlyMap<string, string> | null>(null);
+  const [wasPhoneList, setWasPhoneList] = useState(phoneList);
+  if (wasPhoneList !== phoneList) {
+    // Values belong to this list visit, not to the hidden Settings page.
+    setWasPhoneList(phoneList);
+    setDeviceCount(null);
+    setThemeLabels(null);
+  }
   useEffect(() => {
     if (!phoneList) return;
     let live = true;
@@ -526,19 +547,21 @@ export function SettingsView({
       // The login row and the runtime badge re-read once the change is on the server: when the save commits, or when
       // a fetch confirms an uncertain one.
       const reread =
-        section !== "sandbox"
-          ? undefined
-          : field === "shared_credential"
-            ? () => setCredentialSaves((n) => n + 1)
-            : field === "container_runtime"
-              ? () => setRuntimeSaves((n) => n + 1)
-              : undefined;
+        section === "serve" && field === "enabled"
+          ? reloadSettings
+          : section !== "sandbox"
+            ? undefined
+            : field === "shared_credential"
+              ? () => setCredentialSaves((n) => n + 1)
+              : field === "container_runtime"
+                ? () => setRuntimeSaves((n) => n + 1)
+                : undefined;
       return saveField(selectedProfile, section, field, value, send, 0, reread).then((ok) => {
         if (ok) reread?.();
         return ok;
       });
     },
-    [selectedProfile, cityhall],
+    [selectedProfile, cityhall, reloadSettings],
   );
 
   const session = settings?.session ?? {};
@@ -979,7 +1002,7 @@ export function SettingsView({
               description="What sends a push notification, for every browser."
               section="web"
               values={web}
-              hideFields={[...fieldsOnTab(schema, "web", "layout"), ...fieldsOnTab(schema, "web", "web-terminal")]}
+              onlyFields={fieldsOnTab(schema, "web", "notifications")}
               loaded={!!settings}
             />
             <SchemaSection
@@ -1011,7 +1034,26 @@ export function SettingsView({
           </div>
         );
       case "security":
-        return <SecuritySettings />;
+        return (
+          <>
+            <SecuritySettings />
+            <SchemaSection
+              {...common}
+              title="Servers"
+              description="Other computers where you run AoE."
+              section="web"
+              values={web}
+              onlyFields={fieldsOnTab(schema, "web", "security")}
+              // Drawn by the servers row, so a jump to it goes there.
+              hideFields={["server_name"]}
+              focusRequest={
+                focusRequest?.field === "server_name" ? { ...focusRequest, field: "servers" } : focusRequest
+              }
+              loaded={!!settings}
+              guard={schemaGuard()}
+            />
+          </>
+        );
       case "devices":
         return (
           <>
@@ -1041,7 +1083,23 @@ export function SettingsView({
       case "skills":
         return <SkillsManager readOnly={readOnly || cityhall} />;
       case "speech":
-        return <SpeechSetup readOnly={readOnly} />;
+        return (
+          <SpeechSetup
+            readOnly={readOnly}
+            onSuggested={countSuggestedWords}
+            showSuggested={anchorRequest?.id === SUGGEST_WORDS_ROW.id ? anchorRequest : null}
+          />
+        );
+      case "voice":
+        return (
+          <SchemaSection
+            {...common}
+            title="Voice"
+            description="Realtime voice sessions. Calls are not available yet."
+            section="voice"
+            values={settings?.voice ?? {}}
+          />
+        );
       case "suggestions":
         return (
           <SuggestionsSettings
@@ -1063,6 +1121,7 @@ export function SettingsView({
     theme: typeof themeName === "string" ? themeLabels?.get(themeName) : undefined,
     profiles: profiles.length > 0 ? String(profiles.length) : undefined,
     devices: deviceCount === null ? undefined : String(deviceCount),
+    speech: suggestedWords ? String(suggestedWords) : undefined,
   };
   const showProfilePicker = !cityhall && profileScopedTabs.includes(activeTab);
   const showEveryProfile = !cityhall && showsEveryProfile(searchSchema, activeTab);
@@ -1086,6 +1145,7 @@ export function SettingsView({
         schema={searchSchema}
         sidebar={sidebar}
         plugins={plugins}
+        searchRows={searchRows}
         schemaLoading={schemaLoading}
         onSearchJump={handleSearchJump}
         onBackToList={showList ? undefined : pluginId !== null ? onClosePlugin : onShowList}
@@ -1102,6 +1162,7 @@ export function SettingsView({
           className="md:hidden flex-1 overflow-y-auto px-4 pt-1 pb-3"
           style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
         >
+          <ThisApp />
           {groupSidebar(sidebar).map((group) => (
             <div key={group.label ?? "top"} className="mb-5">
               {group.label && (
@@ -1145,6 +1206,7 @@ export function SettingsView({
         {/* Side tabs (desktop only) */}
         {/* Styled as the session sidebar is: quiet captions, and the open section a filled pill. */}
         <nav ref={sidebarRef} className="hidden md:flex flex-col w-48 shrink-0 px-2 py-2 overflow-y-auto">
+          <ThisApp wide />
           {sidebar.map((item, i) =>
             item.kind === "divider" ? (
               <div
@@ -1167,6 +1229,12 @@ export function SettingsView({
               >
                 {item.icon}
                 {item.label}
+                {item.id === "speech" && listValues.speech && (
+                  <span className="ml-auto text-meta tabular-nums text-text-secondary">
+                    <span className="sr-only">, suggested words: </span>
+                    {listValues.speech}
+                  </span>
+                )}
               </button>
             ),
           )}
@@ -1233,7 +1301,14 @@ export function SettingsView({
               disabled={offline}
               className="space-y-5 disabled:opacity-50 border-0 m-0 p-0 min-w-0"
             >
-              <SettingsPageContext.Provider value={{ profilePage: showProfilePicker, allWeb }}>
+              <SettingsPageContext.Provider
+                value={{
+                  profilePage: showProfilePicker,
+                  allWeb,
+                  readOnly,
+                  trackSave: (save) => trackSave(selectedProfile, save),
+                }}
+              >
                 <SettingsFolds>{renderTabContent()}</SettingsFolds>
               </SettingsPageContext.Provider>
             </fieldset>

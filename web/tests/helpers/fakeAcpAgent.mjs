@@ -193,6 +193,7 @@ const CODEX_MODE_CHOICES = [
   },
 ];
 const modeBySession = new Map();
+const configValuesBySession = new Map();
 
 function modeFixture() {
   if (process.env.FAKE_ACP_MODE_VIA_CONFIG_OPTION === "codex") {
@@ -227,13 +228,14 @@ function makeModeOption(currentValue, fixture) {
 // FAKE_ACP_EMIT_CONFIG_OPTIONS is "0".
 function buildSessionConfigOptions(sessionId) {
   if (process.env.FAKE_ACP_EMIT_CONFIG_OPTIONS === "0") return undefined;
+  const values = configValuesBySession.get(sessionId);
   const configOptions = [
     {
       id: "model",
       name: "Model",
       category: "model",
       type: "select",
-      currentValue: "claude-opus-4-7",
+      currentValue: values?.get("model") ?? "claude-opus-4-7",
       options: [
         { value: "claude-opus-4-7", name: "Claude Opus 4.7" },
         { value: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
@@ -244,7 +246,7 @@ function buildSessionConfigOptions(sessionId) {
       name: "Reasoning Effort",
       category: "thought_level",
       type: "select",
-      currentValue: "default",
+      currentValue: values?.get("effort") ?? "default",
       options: [
         { value: "default", name: "Default" },
         { value: "low", name: "Low" },
@@ -451,6 +453,12 @@ async function handleRequest(msg) {
 
   switch (method) {
     case "initialize": {
+      if (script.holdInitialize === true) {
+        fakeDebug("initialize held");
+        while (!existsSync(`${process.env.FAKE_ACP_SCRIPT}.initialize-release`)) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      }
       // script.promptCapabilities overrides the all-false defaults.
       const result = script.promptCapabilities
         ? {
@@ -465,6 +473,9 @@ async function handleRequest(msg) {
             },
           }
         : { ...INITIALIZE_RESULT, agentInfo: resolveAgentInfo() };
+      if (script.mcpCapabilities) {
+        result.agentCapabilities = { ...result.agentCapabilities, mcpCapabilities: script.mcpCapabilities };
+      }
       if (STEERING_ENABLED) {
         result._meta = { steering: { supported: true } };
       }
@@ -517,6 +528,9 @@ async function handleRequest(msg) {
 
     case "session/new":
     case "session/load": {
+      if (method === "session/new" && script.exitBeforeNewReply === true) {
+        process.exit(0);
+      }
       if (method === "session/new" && ++newSessionRequests === 2) {
         if (process.env.FAKE_ACP_RESET_REPLY === "exit") {
           process.exit(0);
@@ -548,7 +562,27 @@ async function handleRequest(msg) {
         appendFileSync(stallMarker, `${process.pid}\n`);
         return;
       }
+      if (method === "session/new" && script.holdNew === true) {
+        fakeDebug("session/new held");
+        while (!existsSync(`${process.env.FAKE_ACP_SCRIPT}.new-release`)) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      }
       const sessionId = params?.sessionId ?? makeSessionId();
+      if (method === "session/load" && script.refuseFirstLoad === true) {
+        // Keep the marker across Native replacements in this isolated test home.
+        const marker = `${process.env.FAKE_ACP_SCRIPT}.load-refused`;
+        if (!existsSync(marker)) {
+          writeFileSync(marker, "");
+          fakeDebug(`session/load refused sessionId=${sessionId}`);
+          sendError(id, -32001, "adapter refused to open the saved conversation");
+          return;
+        }
+        fakeDebug(`session/load accepted sessionId=${sessionId}`);
+      }
+      if (method === "session/new") {
+        fakeDebug(`session/new sessionId=${sessionId} mcpServers=${JSON.stringify(params?.mcpServers ?? [])}`);
+      }
       // FAKE_ACP_COMMANDS: emit available_commands_update after session/new.
       const commandsJson = process.env.FAKE_ACP_COMMANDS;
       if (commandsJson) {
@@ -582,9 +616,9 @@ async function handleRequest(msg) {
       if (configOptions) result.configOptions = configOptions;
       const modes = buildSessionModes(sessionId);
       if (modes) result.modes = modes;
-      // FAKE_ACP_LOAD_REPLAY(_USER): replay history on session/load like claude-agent-acp.
+      // FAKE_ACP_LOAD_REPLAY(_USER): replay history before the session/load response, as ACP requires.
       const loadReplay = process.env.FAKE_ACP_LOAD_REPLAY;
-      const replayLoadHistory = () => {
+      if (method === "session/load" && loadReplay) {
         const userReplay = process.env.FAKE_ACP_LOAD_REPLAY_USER;
         if (userReplay) {
           sendNotification("session/update", {
@@ -602,15 +636,15 @@ async function handleRequest(msg) {
             content: { type: "text", text: loadReplay },
           },
         });
-      };
-      const replayBeforeResponse = process.env.FAKE_ACP_LOAD_REPLAY_BEFORE_RESPONSE === "1";
-      if (method === "session/load" && loadReplay && replayBeforeResponse) {
-        replayLoadHistory();
+      }
+      if (method === "session/load" && script.holdLoad === true) {
+        fakeDebug(`session/load held sessionId=${sessionId} pid=${process.pid}`);
+        while (!existsSync(`${process.env.FAKE_ACP_SCRIPT}.load-release`)) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        fakeDebug(`session/load released sessionId=${sessionId} pid=${process.pid}`);
       }
       sendResult(id, result);
-      if (method === "session/load" && loadReplay && !replayBeforeResponse) {
-        setImmediate(replayLoadHistory);
-      }
       return;
     }
 
@@ -649,52 +683,31 @@ async function handleRequest(msg) {
     }
 
     case "session/set_config_option": {
-      // Like claude-agent-acp, respond with the new configOptions and send no notification.
+      // ACP returns the full set of current options, not a delta; no notification is needed.
       // FAKE_ACP_REJECT_CONFIG_OPTION rejects instead.
-      const configId = params?.configId;
-      const value = params?.value;
+      const { sessionId, configId, value } = params ?? {};
       if (process.env.FAKE_ACP_REJECT_CONFIG_OPTION) {
         sendError(id, -32000, process.env.FAKE_ACP_REJECT_CONFIG_OPTION);
         return;
       }
-      const fixture = modeFixture();
-      if (fixture && configId === "mode") {
-        if (!fixture.choices.some((m) => m.value === value)) {
-          sendError(id, -32000, `mode not found: ${value}`);
-          return;
-        }
-        const sessionId = params?.sessionId;
-        if (sessionId) modeBySession.set(sessionId, value);
-        sendResult(id, { configOptions: [makeModeOption(value, fixture)] });
+      const configOptions = buildSessionConfigOptions(sessionId) ?? [];
+      const changed = configOptions.find((option) => option.id === configId);
+      if (!sessionId || !changed?.options.some((option) => option.value === value)) {
+        sendError(
+          id,
+          -32000,
+          configId === "mode" ? `mode not found: ${value}` : `config option not found: ${configId}=${value}`,
+        );
         return;
       }
-      const configOptions =
-        configId && value
-          ? [
-              {
-                id: configId,
-                name: configId === "model" ? "Model" : "Reasoning Effort",
-                category: configId === "model" ? "model" : "thought_level",
-                type: "select",
-                currentValue: value,
-                options:
-                  configId === "model"
-                    ? [
-                        { value: "claude-opus-4-7", name: "Claude Opus 4.7" },
-                        {
-                          value: "claude-sonnet-4-6",
-                          name: "Claude Sonnet 4.6",
-                        },
-                      ]
-                    : [
-                        { value: "default", name: "Default" },
-                        { value: "low", name: "Low" },
-                        { value: "medium", name: "Medium" },
-                        { value: "high", name: "High" },
-                      ],
-              },
-            ]
-          : [];
+      if (configId === "mode") {
+        modeBySession.set(sessionId, value);
+      } else {
+        const values = configValuesBySession.get(sessionId) ?? new Map();
+        values.set(configId, value);
+        configValuesBySession.set(sessionId, values);
+      }
+      changed.currentValue = value;
       sendResult(id, { configOptions });
       return;
     }
