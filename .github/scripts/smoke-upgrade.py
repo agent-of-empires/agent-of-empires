@@ -25,14 +25,17 @@ REPO = "agent-of-empires/agent-of-empires"
 def run(*args, env=None):
     print("+", *map(str, args), flush=True)
     # A detached Daemon may inherit stdout; a file cannot keep communicate waiting.
-    with tempfile.TemporaryFile(mode="w+") as output:
-        result = subprocess.run(
-            list(map(str, args)), env=env, stdin=subprocess.DEVNULL,
-            stdout=output, stderr=subprocess.STDOUT, text=True, timeout=90,
-        )
-        output.seek(0)
-        text = output.read()
-    print(re.sub(r"token=[^\s]+", "token=<redacted>", text), end="", flush=True)
+    # A killed command may stop inside a multibyte character.
+    with tempfile.TemporaryFile(mode="w+", errors="replace") as output:
+        try:
+            result = subprocess.run(
+                list(map(str, args)), env=env, stdin=subprocess.DEVNULL,
+                stdout=output, stderr=subprocess.STDOUT, text=True, timeout=90,
+            )
+        finally:
+            output.seek(0)
+            text = output.read()
+            print(re.sub(r"token=[^\s]+", "token=<redacted>", text), end="", flush=True)
     result.check_returncode()
     return text.strip()
 
