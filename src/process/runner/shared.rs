@@ -774,7 +774,10 @@ impl ControlChannel {
                 *turn_signals_kept = kept;
                 let (session, leases) = &mut self.leases;
                 if session != acp_session_id {
-                    leases.clear();
+                    // Unnamed leases belong to this first conversation.
+                    if !session.is_empty() {
+                        leases.clear();
+                    }
                     session.clone_from(acp_session_id);
                 }
                 let marks = leases.wakeup_only_ids();
