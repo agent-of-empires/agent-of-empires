@@ -1044,12 +1044,16 @@ async fn managed_resume_refusal_does_not_reflect_private_bodies() {
         (false, false, "omp_transcript_binding_required"),
         (false, true, "omp_transcript_binding_required"),
         (true, false, "omp_transcript_binding_required"),
+        (false, true, "previous_probe_failed"),
+        (true, false, "automatic_resume_disabled"),
         (false, false, "secret-token"),
     ] {
         let expected = match cause {
             "wrapper_contract_required" => ManagedResumeCause::WrapperContractRequired,
             "pi_transcript_binding_required" => ManagedResumeCause::PiTranscriptBindingRequired,
             "omp_transcript_binding_required" => ManagedResumeCause::OmpTranscriptBindingRequired,
+            "previous_probe_failed" => ManagedResumeCause::PreviousProbeFailed,
+            "automatic_resume_disabled" => ManagedResumeCause::AutomaticResumeDisabled,
             _ => ManagedResumeCause::ExecutionContextUnattested,
         };
         let handler = move |req: Request<Incoming>| async move {
