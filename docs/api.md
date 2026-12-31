@@ -1625,7 +1625,8 @@ refuse both. A read-only Daemon answers `plan` and refuses `apply`.
 
 `plan` returns `{events, sessions, store_bytes, unused_bytes}`. `events` is
 approximate and `unused_bytes` is what shrinking the file could give back. `apply`
-deletes the events recorded before `before_ms`, keeps each session's last 1,000,
+deletes the events recorded before `before_ms`, keeps each session's last 1,000 and
+its whole last turn,
 then shrinks the file. It returns `{events, sessions, bytes_before, bytes_after,
 result}`, where `result` is `shrunk`, `not_shrunk` or `delete_failed`.
 Disconnecting does not cancel it. A lost reply means the result is unknown, and

@@ -59,7 +59,7 @@ pub enum AcpCommands {
         require_hello: bool,
     },
     /// Delete structured view history recorded before a date, then shrink the file.
-    /// Each session keeps its last 1,000 events.
+    /// Each session keeps its last turn and at least its last 1,000 events.
     Prune {
         /// Delete events recorded before local midnight starting this date (YYYY-MM-DD).
         /// It goes by when AoE recorded an event, so an imported conversation counts
@@ -418,7 +418,7 @@ fn prune_question(plan: &PruneHistoryPlan, before: &str) -> Option<(String, &'st
     if plan.events > 0 {
         let warning = format!(
             "This deletes about {} in {}, recorded before {before}.\n\
-             Each session keeps its last 1,000 events.\n\
+             Each session keeps its last turn and at least its last 1,000 events.\n\
              The history file is {size} now. This can't be undone.\n\
              The structured view pauses in every session while the file shrinks.",
             counted(plan.events, "event"),

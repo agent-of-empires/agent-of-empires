@@ -346,7 +346,7 @@ warm-up, which builds missing rungs and control checkpoints one long session
 at a time, got there first.
 
 `aoe acp prune` deletes old events only on request, keeping each session's last
-1,000 and the rows it still needs, then shrinks the file. A session that loses
+1,000, its whole last turn and the rows it still needs, then shrinks the file. A session that loses
 events also loses its rungs and grouping state, so neither summarises deleted
 rows.
 
