@@ -33,7 +33,7 @@ pub(super) struct BackgroundReport {
     provenance: Option<std::sync::Arc<crate::acp::event_sender::NativeChildProvenance>>,
     message_id: Option<String>,
     text: String,
-    /// A hand-back already completed the card for this run; only an error replaces it.
+    /// A hand-back is already visible; only a terminal error needs another row.
     handed_back: bool,
     /// An earlier run's report is on the card, so a success without text adds nothing.
     resumed: bool,
@@ -667,7 +667,10 @@ impl Shared {
                 .get_mut(child.0.as_ref())
                 .filter(|record| record.background && record.provenance == route.1.provenance)
                 .map(|record| {
-                    record.report_id = Some(uuid::Uuid::new_v4().to_string());
+                    // An error belongs to the same report as an already published hand-back.
+                    if !is_error || record.report_id.is_none() {
+                        record.report_id = Some(uuid::Uuid::new_v4().to_string());
+                    }
                     record.clone()
                 })
         };
@@ -1396,15 +1399,21 @@ mod tests {
             .into_iter()
             .filter_map(|event| match event {
                 Event::ToolCallCompleted {
-                    content, is_error, ..
-                } => Some((content, is_error)),
+                    content,
+                    is_error,
+                    subagent_report_id,
+                    ..
+                } => Some((content, is_error, subagent_report_id)),
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            completions,
-            [("partial answer".into(), false), ("boom".into(), true)]
-        );
+        let [(hand_back, false, Some(report_id)), (error, true, Some(error_id))] = &completions[..]
+        else {
+            panic!("expected a hand-back and a terminal error: {completions:?}");
+        };
+        assert_eq!(hand_back, "partial answer");
+        assert_eq!(error, "boom");
+        assert_eq!(report_id, error_id);
     }
 
     #[tokio::test]

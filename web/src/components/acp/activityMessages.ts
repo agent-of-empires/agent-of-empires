@@ -233,6 +233,7 @@ type ToolResult = {
   stopped?: boolean;
   async?: boolean;
   subagentReportId?: string;
+  subagentHandBack?: string;
   outputRedacted?: boolean;
   /** Image, audio, link and resource blocks, which `content` does not carry. */
   output?: ToolOutputBlock[];
@@ -328,6 +329,13 @@ class AssistantBuilder {
       (p): p is ToolPart => p.type === "tool-call" && p.toolCallId === toolCallId,
     );
     if (!part) return;
+    const prior = part.result;
+    // A turn sweep must not hide a report; the child roster supplies Stopped.
+    if (stopped && prior?.subagentReportId) return;
+    let subagentHandBack: string | undefined;
+    if (isError && subagentReportId && prior?.subagentReportId === subagentReportId && !prior.outputRedacted) {
+      subagentHandBack = part.isError ? prior.subagentHandBack : prior.content;
+    }
     // A text block repeats `content`, except an embedded terminal's placeholder.
     const media = output?.filter((block) => block.kind !== "text" || !resultText.includes(block.text));
     part.result = {
@@ -336,6 +344,7 @@ class AssistantBuilder {
       stopped: stopped || undefined,
       async: async || undefined,
       subagentReportId,
+      subagentHandBack,
       outputRedacted: outputRedacted || undefined,
       ...(media?.length ? { output: media } : {}),
     };

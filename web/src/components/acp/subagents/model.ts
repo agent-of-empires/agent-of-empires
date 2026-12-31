@@ -130,8 +130,12 @@ function bgStatus(s: BackgroundAgent["status"]): SubagentStatus {
   return s === "completed" ? "done" : s === "error" ? "failed" : s === "requires_action" ? "waiting" : s;
 }
 
-/** A settled child's status from how its launch call ended, else from its idle roster entry. */
+/** A terminal child reason can outlive a successful hand-back. */
 function settledStatus(result: ActivityRow | undefined, roster?: RosterEntry): SubagentStatus {
+  if (roster?.background && roster.state === "idle") {
+    if (roster.stop_reason === "cancelled") return "stopped";
+    if (roster.stop_reason === "error") return "failed";
+  }
   const kind = result?.kind;
   const reason =
     kind === "tool_error" ? "error" : kind === "tool_stopped" ? "cancelled" : result ? null : roster?.stop_reason;
@@ -154,12 +158,12 @@ function backgroundTool(t: BackgroundAgentTool, i: number, ended: boolean): Acti
 /** The later of two ISO times, ignoring a missing one. */
 const latest = (a?: string, b?: string) => (a && b ? (a > b ? a : b) : (a ?? b));
 
-/** Active children have no final report. An idle child's completion identity selects its current
- *  result; older servers fall back to the run count or a child call past the result. */
+/** A matching report can arrive before idle. Without a marker, active results are
+ *  earlier output; idle legacy rows fall back to the run count or later tools. */
 function resultSuperseded(result: ActivityRow, children: ToolCardProps[], roster: RosterEntry): boolean {
+  if (roster.report_id != null) return result.subagentReportId !== roster.report_id;
   if (roster.state === "running" || roster.state === "requires_action") return true;
   if (roster.state !== "idle") return false;
-  if (roster.report_id != null) return result.subagentReportId !== roster.report_id;
   const end = result.at ? Date.parse(result.at) : NaN;
   return (roster.runs ?? 1) > 1 || children.some((c) => Date.parse(c.tool.started_at) > end);
 }
@@ -179,7 +183,8 @@ export function fromInline(
   const result = following && toolResult?.kind === "tool_stopped" ? undefined : toolResult;
   const stale = !!(following && result && resultSuperseded(result, children, roster));
   const settled = stale ? undefined : result;
-  const running = !settled && roster?.state !== "idle";
+  const active = following && (roster.state === "running" || roster.state === "requires_action");
+  const running = active || (!settled && roster?.state !== "idle");
   const status: SubagentStatus = running
     ? roster?.state === "requires_action"
       ? "waiting"
@@ -191,6 +196,12 @@ export function fromInline(
     .filter((t): t is string => !!t)
     .sort()
     .at(-1);
+  const report = result?.kind === "tool_complete" ? result.text : result?.subagentHandBack;
+  const reportText = report ? extractTaskResult(report) : "";
+  let endedAt = settled ? (settled.at ?? lastEnd) : stale ? latest(roster?.idle_since, lastEnd) : undefined;
+  if (running) endedAt = undefined;
+  else if (following && status === "stopped") endedAt = roster.idle_since ?? endedAt;
+  const error = settled?.kind === "tool_error" ? settled.text : undefined;
   return {
     id: tool.id,
     description:
@@ -198,17 +209,16 @@ export function fromInline(
     background: roster?.background ?? false,
     status,
     startedAt: tool.started_at,
-    // The roster has no end time, so a child settled without a reply shows no duration.
-    endedAt: settled ? (settled.at ?? lastEnd) : stale && !running ? latest(roster?.idle_since, lastEnd) : undefined,
+    endedAt,
     prompt: tool.prompt ?? taskPrompt(tool.args_preview),
     tools,
     toolCount: tools.length,
     lastTool: tools.at(-1)?.name ?? null,
-    report: status === "done" && settled ? extractTaskResult(settled.text ?? "") : "",
-    earlierReport: stale ? (result?.kind === "tool_complete" ? extractTaskResult(result.text ?? "") : "") : undefined,
+    report: stale ? "" : reportText,
+    earlierReport: stale ? reportText : undefined,
     latestNote: null,
     warning: null,
-    error: status === "failed" ? settled?.text || roster?.error || "" : null,
+    error: status === "failed" ? error || roster?.error || "" : null,
   };
 }
 
@@ -227,8 +237,20 @@ export function launchFromRows(
     } else if (row.kind === "tool_complete" || row.kind === "tool_error" || row.kind === "tool_stopped") {
       const done = row.toolCallId ?? row.id.replace(/^(done|stopped)-/, "");
       const child = children.get(done);
-      if (done === id) result = row;
-      else if (child) child.result = row;
+      if (done === id) {
+        if (row.kind === "tool_stopped" && result?.subagentReportId) continue;
+        if (
+          row.kind === "tool_error" &&
+          row.subagentReportId &&
+          result?.subagentReportId === row.subagentReportId &&
+          !result.outputRedacted
+        ) {
+          const handBack = result.kind === "tool_complete" ? result.text : result.subagentHandBack;
+          result = handBack ? { ...row, subagentHandBack: handBack } : row;
+        } else {
+          result = row;
+        }
+      } else if (child) child.result = row;
     }
   }
   return tool || result || children.size ? { tool, result, children: [...children.values()] } : undefined;

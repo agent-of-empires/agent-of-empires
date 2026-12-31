@@ -1210,8 +1210,10 @@ export interface ActivityRow {
   output?: ToolOutputBlock[];
   elicitationAnswers?: ElicitationAnswer[];
   asyncSubagent?: boolean;
-  /** Opaque background completion identity, matched against the child's roster entry. */
+  /** Opaque background report identity, matched against the child's roster entry. */
   subagentReportId?: string;
+  /** Earlier hand-back for this error's report ID. Set only in card projections. */
+  subagentHandBack?: string;
   /** The agent withheld this call's output; `text` says so. */
   outputRedacted?: boolean;
   /** A `message` row that opens a new agent message, so its text starts a new paragraph. */

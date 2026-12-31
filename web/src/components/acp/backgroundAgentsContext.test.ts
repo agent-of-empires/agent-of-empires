@@ -73,6 +73,41 @@ describe("paneAgents resumed background reports", () => {
     expect(agent!.record!.error).toBe("current failure");
   });
 
+  it("keeps a current hand-back while running, during a terminal error, and when stopped", () => {
+    const read = (over: Partial<SubagentRecord>, rows: ActivityRow[] = [current]) => {
+      const [agent] = paneAgents([], [roster(over)], [launch, ...rows]);
+      return agent;
+    };
+    expect(read({ state: "running", stop_reason: null })).toMatchObject({
+      status: "running",
+      result: current.text,
+      endedAt: null,
+    });
+    const ended = { stop_reason: "error", error: "roster diagnostic" };
+    expect(read(ended)).toMatchObject({
+      status: "error",
+      result: current.text,
+      record: { error: "roster diagnostic" },
+    });
+    const failed: ActivityRow = { ...current, id: "done-error", kind: "tool_error", text: "terminal diagnostic" };
+    expect(read(ended, [current, failed])).toMatchObject({
+      status: "error",
+      result: current.text,
+      record: { error: "terminal diagnostic" },
+    });
+    const stopped: ActivityRow = {
+      ...current,
+      id: "stopped-launch",
+      kind: "tool_stopped",
+      subagentReportId: undefined,
+    };
+    expect(read({ stop_reason: "cancelled", idle_since: finishedAt }, [current, stopped])).toMatchObject({
+      status: "stopped",
+      result: current.text,
+      endedAt: finishedAt,
+    });
+  });
+
   it("does not reuse the previous completion after cancellation clears its marker", () => {
     const [agent] = paneAgents([], [roster({ stop_reason: "cancelled", report_id: null })], [launch, current]);
     expect(agent!.status).toBe("stopped");

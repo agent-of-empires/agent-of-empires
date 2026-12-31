@@ -228,20 +228,18 @@ describe("fromInline resumed background child", () => {
     expect(record.earlierReport).toBeUndefined();
   });
 
-  it.each(["running", "requires_action"] as const)("keeps even a matching older report stale while %s", (state) => {
+  it.each(["running", "requires_action"] as const)("shows a current hand-back without settling %s", (state) => {
     const record = fromInline(
       launch,
-      { ...first, subagentReportId: "earlier-completion" },
-      [],
-      roster({
-        state,
-        report_id: "earlier-completion",
-      }),
+      { ...first, text: "current hand-back", subagentReportId: "current" },
+      [call("2026-01-01T00:02:00Z")],
+      roster({ state, report_id: "current" }),
     );
     expect(record.status).toBe(state === "running" ? "running" : "waiting");
-    expect(record.report).toBe("");
-    expect(record.earlierReport).toBe("first report");
+    expect(record.report).toBe("current hand-back");
+    expect(record.earlierReport).toBeUndefined();
     expect(record.endedAt).toBeUndefined();
+    expect(record.tools[0]!.status).toBe("running");
   });
 
   it("still follows a running roster when the launch call was stopped", () => {

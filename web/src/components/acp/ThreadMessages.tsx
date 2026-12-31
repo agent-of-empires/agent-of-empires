@@ -503,6 +503,7 @@ function toToolItem(part: ToolPart): { tool: ToolCall; result?: ActivityRow; kin
         output?: ToolOutputBlock[];
         outputRedacted?: boolean;
         subagentReportId?: string;
+        subagentHandBack?: string;
       }
     | null
     | undefined;
@@ -532,6 +533,7 @@ function toToolItem(part: ToolPart): { tool: ToolCall; result?: ActivityRow; kin
           output: res?.output,
           outputRedacted: res?.outputRedacted,
           subagentReportId: res?.subagentReportId,
+          subagentHandBack: res?.subagentHandBack,
         }
       : undefined;
   return { tool, result, kind: part.toolName };
@@ -548,6 +550,7 @@ interface GroupChild {
     output?: ToolOutputBlock[];
     outputRedacted?: boolean;
     subagentReportId?: string;
+    subagentHandBack?: string;
   };
   isError?: boolean;
 }

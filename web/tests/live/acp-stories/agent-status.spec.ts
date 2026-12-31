@@ -1,6 +1,6 @@
 // Agent status surfaces: rate-limit resume, plan removal, resumed children, and a refused request.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { test, recordedTest, expect } from "../../helpers/liveTest";
@@ -17,7 +17,7 @@ import {
   startAcpSession,
   waitForReplayContains,
 } from "../../helpers/acp";
-import { appDirFor, resolveAoeBinary } from "../../helpers/aoeServe";
+import { appDirFor, fakeAcpScriptPath, resolveAoeBinary } from "../../helpers/aoeServe";
 import { openReviewPane } from "../../helpers/panes";
 
 // The fake reports the reset only on a usage_update's meta, like claude-agent-acp.
@@ -140,152 +140,215 @@ test("a removed plan and /clear drop the PlanStrip and the sidebar PlanProgressM
   await expectNoPlan();
 });
 
-recordedTest(
-  "a resumed background child replaces its report in the card and Background pane after reload",
-  async ({ page, spawnServe }) => {
-    const child = "resumed-background-child";
-    const launch = "background-delegation";
-    const description = "Investigate the background result";
-    const firstReport = "The initial investigation found one candidate.";
-    const latestReport = "The resumed investigation confirmed the final candidate.";
-    const childState = (state: "running" | "idle") => ({
-      sessionUpdate: "subagent_update",
-      sessionId: child,
-      // The card and pane label a child by its roster title.
-      title: description,
-      description,
-      state: state === "idle" ? { state, stopReason: "end_turn" } : { state },
-      capabilities: { cancel: {} },
-    });
-    const childAnswer = (messageId: string, text: string) => ({
-      sessionUpdate: "child_update",
-      sessionId: child,
-      update: { ...chunk(text), messageId },
-    });
-    const { serve, sessionId } = await startAcpSession(spawnServe, {
-      title: "resumed-background-report",
-      tool: "claude",
-      fakeAcpScript: script(
-        endTurn(
-          childState("running"),
-          {
-            sessionUpdate: "session_message",
-            messageId: launch,
-            senderSessionId: "$root",
-            recipientSessionId: child,
-            recipientMessageId: launch,
-            content: [{ type: "text", text: "Investigate the candidate in the background." }],
-          },
-          {
-            sessionUpdate: "session_message",
-            messageId: `${launch}:reply`,
-            senderSessionId: child,
-            recipientSessionId: "$root",
-            content: [
-              { type: "text", text: "Async agent launched successfully. (internal metadata) agentId: report-child" },
-            ],
-          },
-          childAnswer("first-answer", firstReport),
-          childState("idle"),
-          chunk("The initial background investigation is complete."),
-        ),
-        endTurn(
-          childState("running"),
-          HOLD,
-          // No tool calls or hand-back message: an addressed text-only answer must replace the old completion.
-          childAnswer("second-answer", latestReport),
-          childState("idle"),
-          chunk("The resumed background investigation is complete."),
-        ),
+test("a resumed background child replaces its report in the card and Background pane after reload", async ({
+  page,
+  spawnServe,
+}) => {
+  const child = "resumed-background-child";
+  const launch = "background-delegation";
+  const description = "Investigate the background result";
+  const firstReport = "The initial investigation found one candidate.";
+  const latestReport = "The resumed investigation confirmed the final candidate.";
+  const failedReport = "The candidate passed inspection before verification failed.";
+  const diagnostic = "The verification service rejected the final request.";
+  const stoppedReport = "The retry verified the candidate before it was stopped.";
+  const childState = (
+    state: "running" | "idle",
+    stop = { stopReason: "end_turn" } as {
+      stopReason: string;
+      error?: { code: number; message: string };
+    },
+  ) => ({
+    sessionUpdate: "subagent_update",
+    sessionId: child,
+    // The card and pane label a child by its roster title.
+    title: description,
+    description,
+    state: state === "idle" ? { state, ...stop } : { state },
+    capabilities: { cancel: {} },
+  });
+  const handBack = (messageId: string, text: string) => ({
+    sessionUpdate: "session_message",
+    messageId,
+    senderSessionId: child,
+    recipientSessionId: "$root",
+    content: [{ type: "text", text }],
+  });
+  const childAnswer = (messageId: string, text: string) => ({
+    sessionUpdate: "child_update",
+    sessionId: child,
+    update: { ...chunk(text), messageId },
+  });
+  const { serve, sessionId } = await startAcpSession(spawnServe, {
+    title: "resumed-background-report",
+    tool: "claude",
+    fakeAcpScript: script(
+      endTurn(
+        childState("running"),
+        {
+          sessionUpdate: "session_message",
+          messageId: launch,
+          senderSessionId: "$root",
+          recipientSessionId: child,
+          recipientMessageId: launch,
+          content: [{ type: "text", text: "Investigate the candidate in the background." }],
+        },
+        handBack(`${launch}:reply`, "Async agent launched successfully. (internal metadata) agentId: report-child"),
+        childAnswer("first-answer", firstReport),
+        childState("idle"),
+        chunk("The initial background investigation is complete."),
       ),
-    });
-    type Completion = {
-      tool_call_id: string;
-      content: string;
-      completed_at: string;
-      subagent_report_id?: string;
-    };
-    type Roster = { session_id: string; state: string; report_id?: string };
-    type Frame = { event?: { ToolCallCompleted?: Completion; SubagentUpdated?: { subagent: Roster } } };
-    const completions = async () =>
-      ((await replayFrames(serve.baseUrl, sessionId)) as Frame[]).flatMap(({ event }) =>
-        event?.ToolCallCompleted?.tool_call_id === launch ? [event.ToolCallCompleted] : [],
-      );
-    const roster = async () =>
-      ((await replayFrames(serve.baseUrl, sessionId)) as Frame[])
-        .flatMap(({ event }) =>
-          event?.SubagentUpdated?.subagent.session_id === child ? [event.SubagentUpdated.subagent] : [],
-        )
-        .at(-1);
-    await page.setViewportSize({ width: 1440, height: 1000 });
-    await openStructuredView(page, serve, sessionId, "Start the background investigation");
-    const card = page.getByTestId("structured-view-root").locator(`[data-tool-id="${launch}"]`);
-    const pane = page.locator('section[data-pane-dock="right"]').filter({ has: page.getByTestId("pane-tab-agents") });
-    const paneDetail = pane.getByTestId("subagent-detail");
-    const expandCard = async () => {
-      const toggle = card.locator("button[aria-controls]").first();
-      await expect(toggle).toBeVisible();
-      if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
-    };
-    const expectReport = async (text: string) => {
-      await expect(card.getByRole("status")).toHaveText(`${description} done`, { timeout: 15_000 });
-      await expandCard();
-      for (const detail of [card, paneDetail]) {
-        await expect(detail.getByRole("button", { name: "Copy report", exact: true })).toBeVisible();
-        await expect(detail).toContainText(text);
-      }
-    };
-    const openBackgroundDetail = async () => {
-      await openReviewPane(page, "agents");
-      await page.getByTestId("pane-tab-agents").click();
-      if ((await paneDetail.count()) === 0) {
-        await pane.getByRole("button", { name: new RegExp(description) }).click();
-      }
-    };
-    await expect(card).toContainText(firstReport, { timeout: 15_000 });
-    await openBackgroundDetail();
-    await expectReport(firstReport);
-    const [first] = await completions();
-    expect(first).toMatchObject({ content: firstReport, subagent_report_id: expect.any(String) });
-    expect(await roster()).toMatchObject({ state: "idle", report_id: first.subagent_report_id });
-
-    const box = idleComposer(page);
-    await expect(box).toBeEditable();
-    await box.fill("Resume the same child and finish its investigation");
-    await box.press("Enter");
-    // Hold the answer until both live surfaces have consumed the resumed state, not an arbitrary delay.
+      endTurn(
+        childState("running"),
+        HOLD,
+        // No tool calls or hand-back message: an addressed text-only answer must replace the old completion.
+        childAnswer("second-answer", latestReport),
+        childState("idle"),
+        chunk("The resumed background investigation is complete."),
+      ),
+      endTurn(
+        childState("running"),
+        handBack("verification-hand-back", failedReport),
+        HOLD,
+        childState("idle", { stopReason: "error", error: { code: -32000, message: diagnostic } }),
+      ),
+      endTurn(
+        childState("running"),
+        handBack("retry-hand-back", stoppedReport),
+        HOLD,
+        childState("idle", { stopReason: "cancelled" }),
+      ),
+    ),
+  });
+  type Completion = {
+    tool_call_id: string;
+    content: string;
+    completed_at: string;
+    subagent_report_id?: string;
+  };
+  type Roster = { session_id: string; state: string; report_id?: string; stop_reason?: string; error?: string };
+  type Frame = { event?: { ToolCallCompleted?: Completion; SubagentUpdated?: { subagent: Roster } } };
+  const completions = async () =>
+    ((await replayFrames(serve.baseUrl, sessionId)) as Frame[]).flatMap(({ event }) =>
+      event?.ToolCallCompleted?.tool_call_id === launch ? [event.ToolCallCompleted] : [],
+    );
+  const roster = async () =>
+    ((await replayFrames(serve.baseUrl, sessionId)) as Frame[])
+      .flatMap(({ event }) =>
+        event?.SubagentUpdated?.subagent.session_id === child ? [event.SubagentUpdated.subagent] : [],
+      )
+      .at(-1);
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await openStructuredView(page, serve, sessionId, "Start the background investigation");
+  const card = page.getByTestId("structured-view-root").locator(`[data-tool-id="${launch}"]`);
+  const pane = page.locator('section[data-pane-dock="right"]').filter({ has: page.getByTestId("pane-tab-agents") });
+  const paneDetail = pane.getByTestId("subagent-detail");
+  const expandCard = async () => {
+    const toggle = card.locator("button[aria-controls]").first();
+    await expect(toggle).toBeVisible();
+    if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
+  };
+  const expectReport = async (text: string) => {
+    await expect(card.getByRole("status")).toHaveText(`${description} done`, { timeout: 15_000 });
+    await expandCard();
     for (const detail of [card, paneDetail]) {
-      await expect(detail.getByRole("status")).toHaveText(`${description} running`, { timeout: 15_000 });
+      await expect(detail.getByRole("button", { name: "Copy report", exact: true })).toBeVisible();
+      await expect(detail).toContainText(text);
     }
-    expect(await roster()).not.toHaveProperty("report_id");
-    releaseTurn(serve);
-    await expectReport(latestReport);
-    for (const detail of [card, paneDetail]) await expect(detail).not.toContainText(firstReport);
-    await expect
-      .poll(async () => (await completions()).map((entry) => entry.content))
-      .toEqual([firstReport, latestReport]);
-    const completed = await completions();
-    const latest = completed[1];
-    expect(latest).toMatchObject({ content: latestReport, subagent_report_id: expect.any(String) });
-    expect(latest.subagent_report_id).not.toBe(first.subagent_report_id);
-    expect(latest.completed_at).toEqual(expect.any(String));
-    expect(Number.isFinite(Date.parse(latest.completed_at))).toBe(true);
-    expect(await roster()).toMatchObject({ state: "idle", report_id: latest.subagent_report_id });
+  };
+  const openBackgroundDetail = async () => {
+    await openReviewPane(page, "agents");
+    await page.getByTestId("pane-tab-agents").click();
+    if ((await paneDetail.count()) === 0) {
+      await pane.getByRole("button", { name: new RegExp(description) }).click();
+    }
+  };
+  await expect(card).toContainText(firstReport, { timeout: 15_000 });
+  await openBackgroundDetail();
+  await expectReport(firstReport);
+  const [first] = await completions();
+  expect(first).toMatchObject({ content: firstReport, subagent_report_id: expect.any(String) });
+  expect(await roster()).toMatchObject({ state: "idle", report_id: first.subagent_report_id });
 
-    // A full document reload discards the live React/store state and rebuilds both surfaces from the daemon.
-    await page.reload();
-    await expect(card).toBeVisible({ timeout: 15_000 });
-    await openBackgroundDetail();
-    await expectReport(latestReport);
-    for (const detail of [card, paneDetail]) await expect(detail).not.toContainText(firstReport);
-    // Completion provenance and the latest finish time survive replay, without ordering reports by timestamps.
-    expect(await completions()).toEqual(completed);
-    expect(await roster()).toMatchObject({ state: "idle", report_id: latest.subagent_report_id });
-    const capture = test.info().outputPath("resumed-background-report.png");
-    await page.screenshot({ path: capture, fullPage: true, animations: "disabled" });
-    await test.info().attach("resumed-background-report", { path: capture, contentType: "image/png" });
-  },
-);
+  const box = idleComposer(page);
+  const send = async (prompt: string) => {
+    await expect(box).toBeEditable();
+    await box.fill(prompt);
+    await box.press("Enter");
+  };
+  await send("Resume the same child and finish its investigation");
+  // Hold the answer until both live surfaces have consumed the resumed state, not an arbitrary delay.
+  for (const detail of [card, paneDetail]) {
+    await expect(detail.getByRole("status")).toHaveText(`${description} running`, { timeout: 15_000 });
+  }
+  expect(await roster()).not.toHaveProperty("report_id");
+  releaseTurn(serve);
+  await expectReport(latestReport);
+  for (const detail of [card, paneDetail]) await expect(detail).not.toContainText(firstReport);
+  await expect
+    .poll(async () => (await completions()).map((entry) => entry.content))
+    .toEqual([firstReport, latestReport]);
+  const completed = await completions();
+  const latest = completed[1];
+  expect(latest).toMatchObject({ content: latestReport, subagent_report_id: expect.any(String) });
+  expect(latest.subagent_report_id).not.toBe(first.subagent_report_id);
+  expect(latest.completed_at).toEqual(expect.any(String));
+  expect(Number.isFinite(Date.parse(latest.completed_at))).toBe(true);
+  expect(await roster()).toMatchObject({ state: "idle", report_id: latest.subagent_report_id });
+
+  // A full document reload discards the live React/store state and rebuilds both surfaces from the daemon.
+  await page.reload();
+  await expect(card).toBeVisible({ timeout: 15_000 });
+  await openBackgroundDetail();
+  await expectReport(latestReport);
+  for (const detail of [card, paneDetail]) await expect(detail).not.toContainText(firstReport);
+  // Completion provenance and the latest finish time survive replay, without ordering reports by timestamps.
+  expect(await completions()).toEqual(completed);
+  expect(await roster()).toMatchObject({ state: "idle", report_id: latest.subagent_report_id });
+
+  const expectOutput = async (status: "running" | "failed" | "stopped", report: string, absent: string[]) => {
+    await expandCard();
+    for (const detail of [card, paneDetail]) {
+      await expect(detail.getByRole("status")).toHaveText(`${description} ${status}`, { timeout: 15_000 });
+      // Scope to the Output body so a collapsed card or pane summary alone cannot satisfy this.
+      const output = detail.getByText("Output", { exact: true }).locator("xpath=../following-sibling::div[1]");
+      await expect(output.getByText(report, { exact: true })).toBeVisible();
+      if (status === "failed") await expect(output.getByText(diagnostic, { exact: true })).toBeVisible();
+      for (const text of absent) await expect(detail).not.toContainText(text);
+    }
+  };
+  const captureProof = async (stage: "active" | "error" | "stopped") => {
+    await card.scrollIntoViewIfNeeded();
+    const name = `resumed-background-hand-back-${stage}`;
+    const path = test.info().outputPath(`${name}.png`);
+    await page.screenshot({ path, animations: "disabled" });
+    await test.info().attach(name, { path, contentType: "image/png" });
+  };
+  const stageHandBack = async (prompt: string, report: string, absent: string[]) => {
+    // The fake does not consume the release file. The last terminal has arrived, so re-arm before prompting.
+    unlinkSync(`${fakeAcpScriptPath(serve.home)}.release`);
+    await send(prompt);
+    await expect.poll(async () => (await completions()).at(-1)?.content).toBe(report);
+    await expect.poll(roster).toMatchObject({ state: "running", report_id: expect.any(String) });
+    await expectOutput("running", report, absent);
+  };
+
+  const earlierReports = [firstReport, latestReport];
+  await stageHandBack("Resume verification and hand back the findings", failedReport, [...earlierReports, diagnostic]);
+  await captureProof("active");
+  // Both surfaces have shown the active report; only now may the terminal update arrive.
+  releaseTurn(serve);
+  await expect.poll(roster).toMatchObject({ state: "idle", stop_reason: "error", error: diagnostic });
+  await expectOutput("failed", failedReport, earlierReports);
+  await captureProof("error");
+
+  const replaced = [...earlierReports, failedReport, diagnostic];
+  await stageHandBack("Retry verification and hand back before stopping", stoppedReport, replaced);
+  releaseTurn(serve);
+  await expect.poll(roster).toMatchObject({ state: "idle", stop_reason: "cancelled" });
+  await expectOutput("stopped", stoppedReport, replaced);
+  await captureProof("stopped");
+});
 
 recordedTest(
   "request refusal preserves the real Native owner, retained diagnostic, and explicit retry",
