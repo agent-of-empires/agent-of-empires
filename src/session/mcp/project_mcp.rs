@@ -91,9 +91,31 @@ pub fn load_project_mcp_servers(repo_path: &Path) -> Result<Vec<ProjectMcpServer
     load_standard_mcp_servers(&repo_path.join(PROJECT_MCP_FILE))
 }
 
-/// A missing file yields no servers; a malformed one is an error.
+/// Opens `path` without blocking on FIFOs and rejects non-regular files.
+fn read_regular_file_to_string(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// A missing file yields no servers; a malformed or non-regular one is an error.
 pub(crate) fn load_standard_mcp_servers(path: &Path) -> Result<Vec<ProjectMcpServer>> {
-    let text = match std::fs::read_to_string(path) {
+    let text = match read_regular_file_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => {

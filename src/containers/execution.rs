@@ -159,16 +159,19 @@ impl RuntimeExecutionSnapshot {
     }
 
     fn probe(&self, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+        const PROBE_LIMIT: usize = 2 * 1024 * 1024;
         let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-        let output = self.runtime().base.probe_output(&mut self.command(&args))?;
+        let mut command = self.command(&args);
+        let output = self.runtime().base.probe_output(&mut command)?;
         anyhow::ensure!(
             output.status.success(),
             "runtime context probe failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
         anyhow::ensure!(
-            output.stdout.len() <= 2 * 1024 * 1024,
-            "runtime context probe exceeded its size limit"
+            output.stdout.len() <= PROBE_LIMIT,
+            "{}, so AoE did not use its output",
+            crate::process::printed_too_much(command.get_program(), PROBE_LIMIT)
         );
         Ok(output.stdout)
     }

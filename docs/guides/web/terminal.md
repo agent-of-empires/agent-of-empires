@@ -53,7 +53,7 @@ For a sandboxed session, a **Host** / **Container** control on the dock's tab st
 
 **This computer** is a shell that belongs to no session. It runs on the machine the Daemon runs on, as your user, starts in your home folder and is never sandboxed. The first one keeps running when you close the tab, the page or the browser, until you type `exit`.
 
-On desktop the terminal button in the top bar and `` Cmd+` `` / `` Ctrl+` `` open it in a panel at the bottom of every page without a session: the landing page, a plugin's page, Settings. The panel also has the terminal tabs you opened in sessions. The **+** starts another shell on this computer. Those keep running when you close the page or the browser, but closing the tab ends them. In a session, pick **This computer** from the **⌄** on the terminal's tab strip to open it beside the session's own terminals. The panel stays open or closed as you left it, in that browser.
+On desktop the terminal button in the top bar and `` Cmd+` `` / `` Ctrl+` `` open it in a panel at the bottom of every page without a session: the landing page, a plugin's page, Settings. The panel also has the terminal tabs you opened in sessions. The **+** starts another shell on this computer. Those keep running when you close the page or the browser, but closing the tab ends them. In a session, pick **This computer** from the **⌄** on the terminal's tab strip to open it beside the session's own terminals. The panel stays open or closed as you left it, in that browser. It also closes once every tab in it belongs to a session that was trashed or deleted.
 
 On a phone, **⋯ › Terminal** opens it full screen, and in a session **⋯ › This computer** does. Phones show only the first shell, and Settings and full-width plugin pages have no **⋯** there.
 
@@ -63,7 +63,9 @@ Images can't be pasted into it. A read-only server and CityHall mode don't offer
 
 If the WebSocket drops (network blip, tunnel re-auth, daemon restart), the terminal reconnects on a fast-start retry ladder (200ms, 400ms, 800ms, 1.5s, 3s, 6s, 10s) so transient warm-up failures recover in well under five seconds. A **Reconnecting…** banner shows only once a drop outlasts two seconds, so a phone resuming from the background redials quietly, and not while the dashboard's Daemon unreachable banner already says so. Once the ladder is spent, **Connection lost** offers **Retry**; an exited agent shows **Agent exited** and an ended shell **Shell ended**, with **Restart** instead of looping.
 
-Keystrokes typed during a redial are not queued for the new pane.
+If you restart the same session from the CLI with `aoe session restart <id>`, an open terminal showing **Agent exited** reconnects once the new agent is running. The dashboard does not start another process or replay keystrokes from the old pane.
+
+Keystrokes typed during a redial are not queued for the new pane. If the terminal reconnects during an image upload, the file may already be in the worktree, but the dashboard will not paste its path or caption into the new connection. Check the prompt before pasting again.
 
 ### Terminal WebSocket close codes
 
@@ -73,6 +75,7 @@ When the browser fails to reach a working terminal, the disconnect banner shows 
 | ---- | ----------------- | ----------------------------------------------------------------------------------------- | -------------------------- |
 | 1001 | `connection closed` | Daemon is shutting down (SIGINT/SIGTERM), or the login ended.                             | Retry with normal backoff. |
 | 1013 | `tmux_not_ready`  | Pane did not become capturable within 2s. Usually a benign warm-up on first session open. | Retry with normal backoff. |
+| 1013 | `input_unavailable` | The input route could not bind, or the Session is still `Starting` with a launch reservation. Even read-only connections wait for the Daemon to confirm which launch owns the pane. | Retry with normal backoff. |
 | 1013 | `capture_lost`    | An established live view lost its pane while the Session lives on (for example a rename or a restart replaced the agent's tmux session). | Redial with normal backoff. |
 | 4001 | `pty_dead`        | The pane is gone for good: it exited, its shell was killed, or the Session is Stopped with no tmux session.   | Show "Agent exited" or "Shell ended" with **Restart**. |
 

@@ -12,13 +12,15 @@ const isDocs = path => path.startsWith('docs/') || path.startsWith('website/') |
 // fake ACP agent), so those count as Rust inputs as well as web ones.
 const isRustReadWeb = path => path.startsWith('web/src/') || path.startsWith('web/tests/helpers/');
 const isWeb = path => path.startsWith('web/') && !isDocs(path);
+// The phone app; mobile.yml tests it.
+const isMobile = path => path.startsWith('mobile/');
 const isAdapter = path => path.startsWith('acp-worker/');
 // Workflow and action edits change how every job runs.
 const isCi = path => path.startsWith('.github/');
 
 function classify(paths) {
   const web = paths.some(p => isWeb(p) || isAdapter(p) || isCi(p));
-  const code = paths.some(p => isCi(p) || isRustReadWeb(p) || !(isDocs(p) || isWeb(p)));
+  const code = paths.some(p => isCi(p) || isRustReadWeb(p) || !(isDocs(p) || isWeb(p) || isMobile(p)));
   return {
     code,
     web,

@@ -21,6 +21,8 @@ import {
 import { type PromptSendOutcome, useAcpSession } from "../../hooks/useAcpSession";
 import { useHistoryWindow } from "../../hooks/useHistoryWindow";
 import {
+  attachmentWritesSettled,
+  clearSentAttachments as clearStoredSentAttachments,
   clearSentDraft,
   exclusiveRestore,
   getDraftAttachments,
@@ -30,9 +32,10 @@ import {
   notifyAttachmentRestoreFailure,
   setDraftAttachments,
 } from "../../lib/acpDrafts";
+import { nextRevision, type Revision } from "../../lib/attachmentStore";
 import { MAX_ATTACHMENTS } from "./composerInput";
 import { claimComposer, type ComposerField, composerAcceptingRestore } from "./composerField";
-import { isVisiblyBusy } from "../../lib/acpTypes";
+import { isVisiblyBusy, nativeInputAvailable } from "../../lib/acpTypes";
 import type {
   AcpState,
   ApprovalDecision,
@@ -87,9 +90,11 @@ export interface AcpContext {
   retryRejectedPrompt: (prompt: RejectedPrompt) => Promise<void>;
   /** The composer's Stop, escalating a cancel the Agent ignores. */
   stopTurn: () => void;
+  canForceEndTurn: boolean;
   /** Staged for the next send; owned here so assistant-ui's `onNew` can send them. */
   pendingAttachments: PromptAttachmentInput[];
   setPendingAttachments: React.Dispatch<React.SetStateAction<PromptAttachmentInput[]>>;
+  clearSentAttachments: () => void;
   forceEndTurn: () => Promise<void>;
   cancelSubagent: (childId: string) => Promise<void>;
   lastActivityRef: Session["lastActivityRef"];
@@ -98,7 +103,7 @@ export interface AcpContext {
   /** After this dashboard's restart of a start in progress succeeds. */
   markRestartStarted: (epoch: number, retriedError?: string) => void;
   /** After this dashboard's restart fails once it has stopped the Worker. */
-  markRestartFailed: (epoch: number, message: string) => void;
+  markRestartFailed: (epoch: number, message: string, code?: string) => void;
   dismissCompactionReminder: () => void;
   removeQueuedPrompt: (id: string) => void;
   editQueuedPrompt: Session["editQueuedPrompt"];
@@ -146,14 +151,20 @@ function usePendingAttachments(sessionId: string) {
   // state cannot delete the stored draft.
   const hydratedRef = useRef(false);
   const setPendingAttachments = useCallback(
-    (action: SetStateAction<PromptAttachmentInput[]>) => {
+    (action: SetStateAction<PromptAttachmentInput[]>, sentAt?: Revision) => {
       const next = typeof action === "function" ? action(pendingAttachmentsRef.current) : action;
       pendingAttachmentsRef.current = next;
       setState(next);
-      return hydratedRef.current ? setDraftAttachments(sessionId, next) : Promise.resolve(false);
+      return hydratedRef.current ? setDraftAttachments(sessionId, next, sentAt) : Promise.resolve(false);
     },
     [sessionId],
   );
+  // Resets this tab's box; storage only loses the files if they are still this tab's.
+  const clearSentAttachments = useCallback(() => {
+    pendingAttachmentsRef.current = [];
+    setState([]);
+    if (hydratedRef.current) void clearStoredSentAttachments(sessionId);
+  }, [sessionId]);
   useEffect(() => {
     let cancelled = false;
     void exclusiveRestore(sessionId, async () => {
@@ -184,7 +195,7 @@ function usePendingAttachments(sessionId: string) {
       cancelled = true;
     };
   }, [sessionId]);
-  return { pendingAttachments, setPendingAttachments, pendingAttachmentsRef, hydratedRef };
+  return { pendingAttachments, setPendingAttachments, clearSentAttachments, pendingAttachmentsRef, hydratedRef };
 }
 
 export function AcpRuntime({
@@ -198,15 +209,22 @@ export function AcpRuntime({
 }: Props) {
   const acp = useAcpSession(sessionId, acpWorkerState, archivedAt, snoozedUntil, queuedCount);
   const agentProfile = useAgentProfile();
-  const { pendingAttachments, setPendingAttachments, pendingAttachmentsRef, hydratedRef } =
+  const { pendingAttachments, setPendingAttachments, clearSentAttachments, pendingAttachmentsRef, hydratedRef } =
     usePendingAttachments(sessionId);
-  const onCancel = useCancelEscalation(
+  const { onCancel: cancelNativeTurn, canForceEndTurn: canForceNativeTurn } = useCancelEscalation(
     sessionId,
     acp.state.promptSeq,
     acp.state.cancelling,
     acp.cancelPrompt,
     acp.forceEndTurn,
   );
+  const hostOnly = acp.state.hostPromptIntent != null && !(acp.state.turnActive && nativeInputAvailable(acp.state));
+  const onCancel = hostOnly
+    ? async () => {
+        await acp.cancelPrompt();
+      }
+    : cancelNativeTurn;
+  const canForceEndTurn = !hostOnly && canForceNativeTurn;
   // Only the recent slice renders, so a long session does not block first paint.
   const { windowedActivity, canLoadEarlier, loadEarlier } = useHistoryWindow(
     sessionId,
@@ -261,14 +279,19 @@ export function AcpRuntime({
   );
   const sendPrompt = useCallback(
     async (text: string, attachments?: PromptAttachmentInput[]) => {
+      const settle = composerFieldRef.current?.sending?.(text);
+      const sentAt = nextRevision();
       const outcome = await send(text, attachments);
+      if (outcome.kind === "unsent" && outcome.attachments?.length) await attachmentWritesSettled(sessionId);
+      // Not before the text is back in the field, so nothing may wait between here and `load`.
+      queueMicrotask(() => settle?.(outcome.kind === "accepted" ? (outcome.edited ?? text) : null));
       if (outcome.kind !== "unsent") return outcome;
       const owner = composerAcceptingRestore(sessionId, outcome.text);
       if (owner) {
         if (outcome.rowId) restoreUnsentPrompt(outcome.rowId, outcome.message ?? undefined);
         else if (outcome.message) showSendFailure(outcome.message);
         owner.field.current!.load(outcome.text);
-        if (outcome.attachments?.length) void owner.setAttachments(outcome.attachments);
+        if (outcome.attachments?.length) void owner.setAttachments(outcome.attachments, sentAt);
         return outcome;
       }
       if (outcome.rowId) markPromptNotSent(outcome.rowId, outcome.text, outcome.attachments, outcome.reason);
@@ -383,7 +406,7 @@ export function AcpRuntime({
       }
       // Clear drafts before awaiting: an unmount mid-send must not rehydrate what was sent.
       clearSentDraft(sessionId);
-      setPendingAttachments([]);
+      clearSentAttachments();
       await sendPrompt(text, attachments);
     },
     onCancel,
@@ -409,8 +432,10 @@ export function AcpRuntime({
         resumeAfterClear: acp.resumeAfterClear,
         retryRejectedPrompt: acp.retryRejectedPrompt,
         stopTurn: () => void onCancel(),
+        canForceEndTurn,
         pendingAttachments,
         setPendingAttachments,
+        clearSentAttachments,
         forceEndTurn: acp.forceEndTurn,
         cancelSubagent: acp.cancelSubagent,
         lastActivityRef: acp.lastActivityRef,

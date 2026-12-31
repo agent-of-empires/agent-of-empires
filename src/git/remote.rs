@@ -41,11 +41,11 @@ pub fn clone_repo(url: &str, destination: &Path, shallow: bool) -> Result<()> {
     let mut cmd = std::process::Command::new("git");
     cmd.args(&args).stdin(std::process::Stdio::null());
 
-    // Output goes to regular files, so a grandchild inheriting the handles
-    // cannot hang the wait past the timeout.
+    // The helper does not wait for end of file, so a grandchild inheriting
+    // the handles cannot hang the wait past the timeout.
     let timeout = std::time::Duration::from_secs(300);
 
-    match crate::process::run_with_timeout(&mut cmd, timeout) {
+    match crate::process::run_with_timeout_keeping_tail(&mut cmd, timeout) {
         Ok(Some(output)) if output.status.success() => Ok(()),
         Ok(Some(output)) => {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();

@@ -1,8 +1,10 @@
 //! The rows of plugin pages with a terminal view.
 
 use super::pane_focus::{held_text, pane_running};
+use super::plugin_commands::open_palette_and_pick;
 use super::suggested_group::recorded_opens;
 use super::*;
+use crate::session::config::GroupByMode;
 use crate::session::{Item, LegacyToolObservation};
 use crate::tmux::test_helpers::{require_tmux, TmuxTestSession};
 use crate::tui::home::plugin_pages::{PageIntent, PageKey, PageOpened, PendingPluginPage};
@@ -52,6 +54,15 @@ fn rows_lead_the_list_and_leave_the_cursor_on_the_session() {
     assert_eq!(env.view.selected_session, session);
 }
 
+pub(super) fn offer_home_terminal(view: &mut HomeView) {
+    let pages = &mut view.plugin_ui.snapshot.terminal_pages;
+    pages.push(crate::plugin::ui_state::TerminalPage::home_terminal(None));
+}
+
+fn lists_home_terminal(view: &HomeView) -> bool {
+    matches!(view.flat_items.last(), Some(Item::PluginPage { page, .. }) if page.is_home_terminal())
+}
+
 fn select_row(env: &mut TestEnv, title: &str) {
     let is_row = |item: &Item| matches!(item, Item::PluginPage { page, .. } if page.title == title);
     env.view.cursor = env.view.flat_items.iter().position(is_row).unwrap();
@@ -72,6 +83,16 @@ fn a_row_opens_in_the_browser_or_leads_to_the_approval() {
     let opened = recorded_opens(|| env.view.open_plugin_page_in_browser());
     let url = "http://127.0.0.1:8080/plugins/acme.desks/desks?token=secret";
     assert_eq!(opened, [url]);
+    // A search result of a page without a terminal view.
+    let page = crate::tui::dialogs::SearchPage {
+        plugin_id: "acme.notes".into(),
+        id: "notes".into(),
+        title: "Notes".into(),
+        worker: None,
+    };
+    let opened = recorded_opens(|| env.view.open_page_link(&page, "n.1"));
+    let url = "http://127.0.0.1:8080/plugins/acme.notes/notes?token=secret&link=n.1";
+    assert_eq!(opened, [url]);
     select_row(&mut env, "Board");
     env.view.handle_key(key(KeyCode::Enter), None);
     assert!(env.view.plugin_manager_dialog.is_some());
@@ -84,10 +105,11 @@ fn running_program() -> TmuxTestSession {
     pane
 }
 
-/// Its row leads the plugins', and opening it types into the shell the Daemon answers with.
+/// The palette lists its row until the selection leaves it, and opening it types into the shell
+/// the Daemon answers with.
 #[tokio::test]
 #[serial]
-async fn the_home_terminal_opens_above_the_plugin_rows() {
+async fn the_palette_opens_the_home_terminal_whose_row_is_hidden() {
     require_tmux!();
     let pane = running_program();
     let answer = serde_json::json!({
@@ -103,21 +125,20 @@ async fn the_home_terminal_opens_above_the_plugin_rows() {
     let mut env = env_with_rows();
     let client = crate::daemon::DaemonClient::new(&url, None).unwrap();
     env.view.session_feed.connect_for_test(client);
-    let pages = &mut env.view.plugin_ui.snapshot.terminal_pages;
-    pages.push(crate::plugin::ui_state::TerminalPage::home_terminal(None));
+    offer_home_terminal(&mut env.view);
     env.view.refresh_projection_presentation();
-    assert!(
-        matches!(&env.view.flat_items[0], Item::PluginPage { page, .. } if page.is_home_terminal())
-    );
+    assert!(!lists_home_terminal(&env.view), "hidden by default");
 
     // The first session arrives while the shell opens, then while it takes keys.
     let first_session_arrives = |view: &mut HomeView| {
         view.flat_items = view.plugin_page_rows();
+        view.flat_items.extend(view.home_terminal_row());
+        view.cursor = view.flat_items.len() - 1;
+        let rows = view.flat_items.len();
         view.refresh_projection_presentation();
-        assert!(view.flat_items.len() > view.plugin_page_rows().len());
-        assert!(view
-            .plugin_page_at_cursor()
-            .is_some_and(|page| page.is_home_terminal()));
+        assert!(view.flat_items.len() > rows);
+        assert_eq!(view.cursor, view.flat_items.len() - 1);
+        assert!(lists_home_terminal(view));
     };
     env.view.open_home_terminal();
     first_session_arrives(&mut env.view);
@@ -132,6 +153,48 @@ async fn the_home_terminal_opens_above_the_plugin_rows() {
     let live = env.view.live_send.as_ref().unwrap();
     assert_eq!((&live.session_id, &*live.tmux_name), (&None, pane.name()));
     server.abort();
+
+    let exit = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL);
+    env.view.handle_key(exit, None);
+    assert!(lists_home_terminal(&env.view), "selected");
+    env.view.handle_key(key(KeyCode::Up), None);
+    assert!(!lists_home_terminal(&env.view));
+    assert!(env.view.home_terminal().is_some());
+}
+
+/// It is the last row, so the headers of another grouping move it.
+#[test]
+#[serial]
+fn a_selected_terminal_row_stays_selected_and_live() {
+    require_tmux!();
+    let mut env = create_test_env_with_sessions(2);
+    offer_home_terminal(&mut env.view);
+    env.view.show_terminal_row = true;
+    env.view.rebuild_flat_items();
+    let pane = running_program();
+    open_row(&mut env, "Terminal", PageIntent::Live, &pane);
+    assert!(env.view.take_plugin_page().is_some());
+
+    env.view.show_terminal_row = false;
+    env.view.rebuild_flat_items_keeping_cursor();
+    let rows = env.view.flat_items.len();
+    let sort = env.view.sort_order;
+    env.view.show_sidebar_view(GroupByMode::Project, sort);
+    assert!(env.view.flat_items.len() > rows);
+    let page = env.view.plugin_page_at_cursor();
+    assert!(page.is_some_and(|page| page.is_home_terminal()));
+    assert!(env.view.live_send.is_some());
+}
+
+#[test]
+#[serial]
+fn the_palette_finds_the_home_terminal_before_the_paired_one() {
+    for query in ["term", "terminal", "computer", "home"] {
+        let mut env = create_test_env_with_sessions(1);
+        offer_home_terminal(&mut env.view);
+        open_palette_and_pick(&mut env, query);
+        assert!(lists_home_terminal(&env.view), "{query}");
+    }
 }
 
 /// Enter on Desks, with the Daemon's answer already there.
@@ -140,13 +203,21 @@ fn open_desks(env: &mut TestEnv, pane: &TmuxTestSession) {
 }
 
 fn open_row(env: &mut TestEnv, title: &str, intent: PageIntent, pane: &TmuxTestSession) {
-    select_row(env, title);
-    let (answer, result) = tokio::sync::oneshot::channel();
-    let view = PreparedTerminal {
+    open_row_with(env, title, intent, prepared(pane));
+}
+
+fn prepared(pane: &TmuxTestSession) -> PreparedTerminal {
+    PreparedTerminal {
         tmux_name: pane.name().to_owned(),
         recovery: None,
         input_pane: crate::plugin::page_terminal::input_pane(pane.name()),
-    };
+        link_refused: false,
+    }
+}
+
+fn open_row_with(env: &mut TestEnv, title: &str, intent: PageIntent, view: PreparedTerminal) {
+    select_row(env, title);
+    let (answer, result) = tokio::sync::oneshot::channel();
     assert!(answer.send(Ok(view)).is_ok());
     env.view.pending_plugin_page = Some(PendingPluginPage {
         key: PageKey::of(env.view.plugin_page_at_cursor().unwrap()),
@@ -162,10 +233,50 @@ fn open_row(env: &mut TestEnv, title: &str, intent: PageIntent, pane: &TmuxTestS
 
 #[test]
 #[serial]
+fn a_click_into_the_view_keeps_the_message_that_its_plugin_did_not_take_the_link() {
+    require_tmux!();
+    let pane = running_program();
+    for intent in [PageIntent::Live, PageIntent::Focus] {
+        let mut env = env_with_rows();
+        env.view.refresh_projection_presentation();
+        let view = PreparedTerminal {
+            link_refused: true,
+            ..prepared(&pane)
+        };
+        open_row_with(&mut env, "Desks", intent, view);
+        assert!(env.view.take_plugin_page().is_some());
+        let said = env.view.info_dialog.as_ref().map(|dialog| dialog.title());
+        assert_eq!(said, Some("Result not confirmed"));
+    }
+}
+
+/// A key can come right after the news, so no tick may be needed.
+#[test]
+#[serial]
+fn the_palette_hears_of_a_new_worker_with_the_news_of_it() {
+    let mut env = create_test_env_with_sessions(1);
+    let open = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+    env.view.handle_key(open, None);
+    for worker in ["1", "2"] {
+        env.view.plugin_ui.snapshot = serde_json::from_value(serde_json::json!({
+            "entries": [],
+            "notifications": [],
+            "pages": [{ "plugin_id": "acme.notes", "id": "notes", "title": "Notes",
+                        "search": true, "search_worker": worker }]
+        }))
+        .unwrap();
+        assert!(env.view.apply_plugin_ui_updates());
+        let palette = env.view.command_palette.as_ref().unwrap();
+        assert_eq!(palette.search_pages()[0].worker.as_deref(), Some(worker));
+    }
+}
+
+#[test]
+#[serial]
 fn a_shell_that_ended_at_once_leaves_a_row_that_says_how_to_start_it() {
     let mut env = env_with_rows();
-    let pages = &mut env.view.plugin_ui.snapshot.terminal_pages;
-    pages.push(crate::plugin::ui_state::TerminalPage::home_terminal(None));
+    offer_home_terminal(&mut env.view);
+    env.view.show_terminal_row = true;
     env.view.refresh_projection_presentation();
     let never_started = TmuxTestSession::new("plugin_page");
     open_row(&mut env, "Terminal", PageIntent::Live, &never_started);
@@ -183,8 +294,8 @@ fn a_shell_that_ended_at_once_leaves_a_row_that_says_how_to_start_it() {
 fn tab_hands_the_terminal_only_to_the_shell_that_was_opened() {
     require_tmux!();
     let mut env = env_with_rows();
-    let pages = &mut env.view.plugin_ui.snapshot.terminal_pages;
-    pages.push(crate::plugin::ui_state::TerminalPage::home_terminal(None));
+    offer_home_terminal(&mut env.view);
+    env.view.show_terminal_row = true;
     env.view.refresh_projection_presentation();
     let pane = running_program();
     open_row(&mut env, "Terminal", PageIntent::Attach, &pane);
@@ -204,7 +315,8 @@ fn tab_hands_the_terminal_only_to_the_shell_that_was_opened() {
     let resize = ["resize-window", "-x", "90", "-y", "20", "-t", &tmux_name];
     let resized = crate::tmux::tmux_command().args(resize).status().unwrap();
     assert!(resized.success());
-    let error = crate::tui::app::hand_over(&tmux_name, input_pane.as_ref(), &lease).unwrap_err();
+    let error =
+        crate::tui::app::hand_over(&tmux_name, input_pane.as_ref(), &lease, false).unwrap_err();
     assert!(error.to_string().contains("started again"), "{error:#}");
     let sizing = crate::tmux::test_helpers::pane_field(&tmux_name, "#{window-size}");
     assert_eq!(sizing, "manual", "the next shell's size was touched");
@@ -261,7 +373,8 @@ fn tab_attaches_nothing_when_the_permission_or_the_program_goes_meanwhile() {
             }
             std::fs::write(changed, "\n").unwrap();
         });
-        let error = crate::tui::app::hand_over(pane.name(), Some(&opened), &lease).unwrap_err();
+        let error =
+            crate::tui::app::hand_over(pane.name(), Some(&opened), &lease, false).unwrap_err();
         assert!(!bin.path().join("attached").exists(), "{refusal}");
         assert!(error.to_string().contains(refusal), "{error:#}");
     }
@@ -288,7 +401,7 @@ fn tab_opens_a_plugin_page_when_tmux_cannot_tell_its_pane() {
     // The window's sizing changes only once the check has passed.
     let sizing_after = |pane: &TmuxTestSession, opened: &LegacyToolObservation| {
         let lease = NativeLease::valid_for_test();
-        crate::tui::app::hand_over(pane.name(), Some(opened), &lease).unwrap_err();
+        crate::tui::app::hand_over(pane.name(), Some(opened), &lease, false).unwrap_err();
         crate::tmux::test_helpers::pane_field(pane.name(), "#{window-size}")
     };
     assert_eq!(sizing_after(&page.0, &pane_running(1)), "manual");
@@ -352,7 +465,8 @@ async fn restart_and_a_click_ask_for_no_more_than_they_may() {
     let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
     let open = axum::routing::post(
         |axum::Json(body): axum::Json<PluginPageTerminalBody>| async move {
-            sent.send((body.restart, body.only_if_running)).unwrap();
+            let request = (body.restart, body.only_if_running, body.link);
+            sent.send(request).unwrap();
         },
     );
     let app = axum::Router::new().route("/api/plugins/{id}/pages/{page}/terminal", open);
@@ -369,12 +483,12 @@ async fn restart_and_a_click_ask_for_no_more_than_they_may() {
     assert!(env.view.confirm_dialog.is_none());
     let wait = std::time::Duration::from_secs(10);
     let restart = tokio::time::timeout(wait, requests.recv()).await;
-    assert_eq!(restart.unwrap(), Some((false, false)));
+    assert_eq!(restart.unwrap(), Some((false, false, None)));
 
     env.view.cancel_native_attachment();
     assert!(env.view.activate_plugin_page(PageIntent::Focus));
     let click = tokio::time::timeout(wait, requests.recv()).await;
-    assert_eq!(click.unwrap(), Some((false, true)));
+    assert_eq!(click.unwrap(), Some((false, true, None)));
 
     // Opening the row while the click's answer is out waits for it, then may start the program.
     assert!(env.view.activate_plugin_page(PageIntent::Live));
@@ -387,7 +501,18 @@ async fn restart_and_a_click_ask_for_no_more_than_they_may() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     });
-    assert_eq!(opened.await.unwrap(), (false, false));
+    assert_eq!(opened.await.unwrap(), (false, false, None));
+
+    // A search result of the same page asks again, with where to go.
+    let page = crate::tui::dialogs::SearchPage {
+        plugin_id: "acme.desks".into(),
+        id: "desks".into(),
+        title: "Desks".into(),
+        worker: None,
+    };
+    env.view.open_page_link(&page, "a.1");
+    let linked = tokio::time::timeout(wait, requests.recv()).await;
+    assert_eq!(linked.unwrap(), Some((false, false, Some("a.1".into()))));
     server.abort();
 }
 
@@ -418,6 +543,7 @@ async fn what_was_typed_after_a_click_reaches_only_the_program_that_ran_then() {
                 tmux_name: pane.name().to_owned(),
                 recovery: None,
                 input_pane: Some(input_pane),
+                link_refused: false,
             });
             assert!(answer.send(opened.ok_or("ended".to_owned())).is_ok());
             view.pending_plugin_page

@@ -13,6 +13,8 @@ use crate::plugin::protocol::WorkerReply;
 pub enum WorkerRequestError {
     NoWorker,
     Timeout,
+    AdmissionTimeout,
+    ContextGone,
     WorkerGone,
     /// The running worker was launched from another manifest than the one the request was
     /// chosen from, so it is not delivered.
@@ -35,6 +37,8 @@ pub enum WorkerInput {
         id: String,
         line: String,
         permit: tokio::sync::OwnedSemaphorePermit,
+        deadline: tokio::time::Instant,
+        active: Option<ActiveRequest>,
     },
 }
 
@@ -45,6 +49,13 @@ impl WorkerInput {
             Self::Reliable(line) | Self::Request { line, .. } => line,
         }
     }
+}
+
+#[derive(Debug)]
+pub struct ActiveRequest {
+    pub(super) plugin_id: String,
+    pub(super) manifest_hash: String,
+    pub(super) generation: u64,
 }
 
 /// The worker a request is for: only one launched from this manifest receives it, so a
@@ -60,6 +71,8 @@ impl std::fmt::Display for WorkerRequestError {
         match self {
             Self::NoWorker => f.write_str("no running worker"),
             Self::Timeout => f.write_str("timed out"),
+            Self::AdmissionTimeout => f.write_str("timed out before dispatch"),
+            Self::ContextGone => f.write_str("the command's Session no longer exists"),
             Self::WorkerGone => f.write_str("worker exited"),
             Self::Superseded => f.write_str("worker was launched from a different manifest"),
             Self::MethodNotFound => f.write_str("worker does not implement the method"),

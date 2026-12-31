@@ -26,7 +26,7 @@ export function pluginLinkProps(href: string) {
     href,
     target: internal ? undefined : "_blank",
     rel: internal ? undefined : "noopener noreferrer",
-    onClick: (e: MouseEvent<HTMLAnchorElement>) => {
+    onClick: (e: MouseEvent<HTMLElement>) => {
       if (!internal || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
         return;
       }

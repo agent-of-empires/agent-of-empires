@@ -1,16 +1,50 @@
 import { useState } from "react";
+import type { EstablishmentRecovery } from "../lib/acpTypes";
 
 export type RespawnState = "idle" | "retrying" | "ok" | "failed";
 
-/** A refusal's JSON `{ "error", "message" }` body by its message; any other body as sent. */
-function failureText(body: string): string {
+/** Read a structured refusal's message and code, or retain its plain text. */
+function failureDetail(body: string): { message: string; code?: string } {
   try {
-    const message: unknown = JSON.parse(body)?.message;
-    if (typeof message === "string" && message) return message;
+    const parsed = JSON.parse(body);
+    if (typeof parsed?.message === "string" && parsed.message) {
+      return { message: parsed.message, code: typeof parsed.error === "string" ? parsed.error : undefined };
+    }
   } catch {
     // Plain text.
   }
-  return body;
+  return { message: body };
+}
+
+const unconfirmedRestart = "Could not confirm the agent restarted. Check the session before trying again.";
+
+function recoveryFailure(message: string, code?: string): string {
+  switch (code) {
+    case "restart_recovery_refused":
+    case "sandbox_required":
+    case "worker_capacity_full":
+    case "agent_not_allowed":
+    case "registry_busy":
+      return message;
+    case undefined: {
+      // These older responses carry a plain-text code, optionally followed by details.
+      const separator = message.indexOf(":");
+      switch (separator === -1 ? message : message.slice(0, separator)) {
+        case "worker_not_stopped":
+          return "The previous agent has not finished stopping. Try again shortly.";
+        case "restart_in_progress":
+          return "An agent restart is already in progress. Wait for it to finish.";
+        case "switch_in_progress":
+          return "An agent switch is already in progress. Wait for it to finish.";
+        case "purge_in_progress":
+          return "This session is being permanently deleted. The agent cannot restart.";
+        case "spawn_cancelled":
+          return "A stop request cancelled the agent restart.";
+      }
+      break;
+    }
+  }
+  return unconfirmedRestart;
 }
 
 interface RespawnSnapshot {
@@ -29,10 +63,10 @@ export function useRespawnSession(
     restart = false,
     onFailed,
   }: {
-    /** Restart instead: stop the Worker or its start in progress, then start a replacement. */
-    restart?: boolean;
+    /** Restart the worker. Recovery requires its own success and displays plain-language failures. */
+    restart?: boolean | "recovery";
     /** Called with the failure's HTTP status, or null when the request never got one, and its full detail. */
-    onFailed?: (status: number | null, error: string, detail: string) => void;
+    onFailed?: (status: number | null, error: string, detail: string, code?: string) => void;
   } = {},
 ) {
   const [snapshot, setSnapshot] = useState<RespawnSnapshot>({
@@ -50,7 +84,7 @@ export function useRespawnSession(
   const error = isCurrent ? snapshot.error : null;
   const detail = isCurrent ? snapshot.detail : null;
 
-  const respawn = async (): Promise<boolean> => {
+  const respawn = async (recovery?: EstablishmentRecovery): Promise<boolean> => {
     const activeResetKey = resetKey;
     const activeIncident = snapshot.incident;
     // A request can outlive its incident; don't let it write into the next one.
@@ -65,26 +99,30 @@ export function useRespawnSession(
       const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/acp/${restart ? "restart" : "spawn"}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
+        body: recovery ? JSON.stringify({ recovery }) : "{}",
       });
       if (res.ok) {
         settle("ok", null);
         return true;
       }
-      const body = failureText(await res.text().catch(() => ""));
-      // Another Device's restart is already doing this one's job.
-      if (restart && res.status === 409 && body.startsWith("restart_in_progress")) {
+      const { message: body, code } = failureDetail(await res.text().catch(() => ""));
+      // Ordinary restarts may join another device's restart; recovery cannot confirm its choice that way.
+      if (!recovery && restart === true && res.status === 409 && body.startsWith("restart_in_progress")) {
         settle("ok", null);
         return true;
       }
-      const error = `Server returned ${res.status}. ${body.slice(0, 200)}`.trim();
+      const error =
+        restart === "recovery"
+          ? recoveryFailure(body, code)
+          : `Server returned ${res.status}. ${body.slice(0, 200)}`.trim();
       settle("failed", error, body);
-      onFailed?.(res.status, error, body || error);
+      onFailed?.(res.status, error, body || error, code);
       return false;
     } catch (e) {
-      const error = e instanceof Error ? e.message : String(e);
-      settle("failed", error);
-      onFailed?.(null, error, error);
+      const detail = e instanceof Error ? e.message : String(e);
+      const error = restart === "recovery" ? unconfirmedRestart : detail;
+      settle("failed", error, detail);
+      onFailed?.(null, error, detail);
       return false;
     }
   };

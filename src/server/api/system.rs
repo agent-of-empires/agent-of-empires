@@ -78,7 +78,7 @@ pub struct AgentInfo {
     pub host_only: bool,
     /// The agent always runs in Yolo mode in a terminal session, so the wizard locks the switch on.
     pub always_yolo: bool,
-    /// The same for a structured session, which can run a custom agent's own adapter instead.
+    /// The same for a structured session, judged by the adapter it launches.
     pub acp_always_yolo: bool,
     pub installed: bool,
     pub install_hint: String,
@@ -428,7 +428,12 @@ pub async fn list_agents(
                     binary: a.binary.to_string(),
                     host_only: a.host_only,
                     always_yolo: crate::agents::is_always_yolo(a.name),
-                    acp_always_yolo: crate::agents::is_always_yolo(a.name),
+                    acp_always_yolo: crate::acp::runs_always_yolo(
+                        a.name,
+                        crate::session::View::Structured,
+                        agent_acp_cmd,
+                        agent_detect_as,
+                    ),
                     installed: available.iter().any(|s| s == a.name),
                     install_hint: a.install_hint.to_string(),
                     oneshot_capable: a.oneshot_flag.is_some(),
@@ -567,6 +572,14 @@ pub async fn list_agents(
                 create_environment.as_deref().unwrap_or(&host_environment),
                 &hooks_apply,
             );
+            if let Some(repo) = create_config.as_ref() {
+                agent.acp_always_yolo = crate::acp::runs_always_yolo(
+                    &agent.name,
+                    crate::session::View::Structured,
+                    &repo.session.agent_acp_cmd,
+                    &repo.session.agent_detect_as,
+                );
+            }
         }
         // After the adapter checks, so a held agent stays unready for a structured create too.
         let held =
@@ -805,7 +818,18 @@ fn apply_machine_patch(
                 targets.clone()
             };
         }
-        let updated: crate::session::Config = serde_json::from_value(current)?;
+        let mut updated: crate::session::Config = serde_json::from_value(current)?;
+        if patch.pointer("/serve/remote").is_some() {
+            updated.serve.tunnel_opt_in = updated.serve.remote;
+        }
+        if patch.pointer("/serve/enabled").is_some()
+            && !updated.serve.enabled
+            && updated.serve.bootstrap.take().is_some()
+            && patch.pointer("/serve/remote").is_none()
+        {
+            updated.serve.remote = false;
+            updated.serve.tunnel_opt_in = false;
+        }
         let logging_changed = config.logging.default_level != updated.logging.default_level
             || config.logging.targets != updated.logging.targets;
         *config = updated;
@@ -907,7 +931,8 @@ pub async fn update_settings(
         SettingsLayer::Profile(name) => Some(name),
         SettingsLayer::Machine => None,
     };
-    save_settings_patch(
+    let unused_sessions = patch.0.pointer("/session/unused_sessions").is_some();
+    let response = save_settings_patch(
         state.clone(),
         namespace,
         profile,
@@ -916,7 +941,55 @@ pub async fn update_settings(
         loopback,
         WriteStamp::from_headers(&headers),
     )
-    .await
+    .await;
+    if unused_sessions {
+        // So the list a Client reads next has the marks this setting gives. A tmux that hangs
+        // doesn't hold up the answer.
+        let look = crate::server::unused::look(&state);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), look).await;
+    }
+    response
+}
+
+/// Stage an exposure change that must outlive the Daemon serving this request.
+pub(crate) async fn update_serve_settings(
+    State(state): State<Arc<AppState>>,
+    principal: Option<Extension<Principal>>,
+    Json(change): Json<crate::cli::serve::ServeSettingsChange>,
+) -> axum::response::Response {
+    use crate::daemon::{lifecycle::TransactionBusy, ApiErrorCode};
+
+    if let Some(response) = super::cityhall_block(&state) {
+        return response;
+    }
+    if state.read_only {
+        return super::read_only_response();
+    }
+    if !principal.is_some_and(|Extension(principal)| principal.is_local_peer()) {
+        return super::api_error_with_code_header(
+            ApiErrorCode::LocalOwnerRequired,
+            "Web serving settings require the local Daemon owner",
+        );
+    }
+
+    match tokio::task::spawn_blocking(move || crate::cli::serve::stage_serve_settings(change)).await
+    {
+        Ok(Ok((id, child))) => {
+            tokio::spawn(crate::cli::serve::reap_serve_settings_helper(id, child));
+            (StatusCode::ACCEPTED, Json(id)).into_response()
+        }
+        Ok(Err(error)) if error.is::<TransactionBusy>() => {
+            super::api_error_with_code_header(ApiErrorCode::LifecycleLocked, error.to_string())
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(target: "http.api.system", "Web serving settings handoff refused: {error:#}");
+            super::api_error_with_code_header(ApiErrorCode::DaemonRestartFailed, error.to_string())
+        }
+        Err(error) => {
+            tracing::error!(target: "http.api.system", "Web serving settings handoff failed: {error}");
+            internal_error()
+        }
+    }
 }
 
 /// Removes `telemetry.enabled` from a machine patch, dropping an emptied section. A null
@@ -1100,6 +1173,9 @@ async fn save_settings_patch(
                 })
                 .await;
             if let Ok((Ok((config, changed)), _)) = &ran {
+                if !config.voice.enabled {
+                    crate::server::voice::session::VoiceRegistry::instance().end_all();
+                }
                 // No-op and restart-only edits preserve temporary runtime filters.
                 if *changed {
                     if let Ok(app_dir) = crate::session::get_app_dir() {
@@ -1395,7 +1471,9 @@ pub async fn apply_cityhall_bundle(
         }
     };
     if bundle.plugins.is_empty() {
+        let writing = state.acp_supervisor.mcp_write();
         let applied = tokio::task::spawn_blocking(move || {
+            let _writing = writing;
             crate::session::cityhall_bundle::apply_base(&bundle)
         })
         .await;
@@ -3513,6 +3591,9 @@ pub async fn get_session_agent_default_model(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> axum::response::Response {
+    if let Some(resp) = super::sessions::cityhall_block_non_structured(&state, &id).await {
+        return resp;
+    }
     let Some(instance) = super::find_instance(&state, &id).await else {
         return super::session_not_found();
     };
@@ -3810,7 +3891,7 @@ mod tests {
         let dir = home.path().to_str().unwrap();
         let mut a = Instance::new("worker", dir);
         a.source_profile = "source".into();
-        a.view = View::Structured;
+        a.runtime = View::Structured;
         a.status = Status::Running;
         let mut b = Instance::new("receiver", dir);
         b.source_profile = "default".into();
@@ -4165,7 +4246,7 @@ mod tests {
         let storage = crate::session::Storage::new_unwatched("source")?;
         let mut row = crate::session::Instance::new("rename producer", "/tmp");
         row.source_profile = "source".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         let id = row.id.clone();
         storage.update(|rows, _| {
             rows.push(row.clone());
@@ -4739,6 +4820,56 @@ mod tests {
             panic!("an unknown profile must not list agents");
         };
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn builtin_agent_reports_acp_always_yolo_from_effective_adapter() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::config::update_config(|config| {
+            config
+                .session
+                .agent_detect_as
+                .insert("copilot".into(), "pi".into());
+            config
+                .session
+                .agent_detect_as
+                .insert("claude".into(), "pi".into());
+        })
+        .unwrap();
+        let state = crate::server::test_support::build_test_app_state(Vec::new());
+        let Ok(Json(agents)) = list_agents(State(state.clone()), Default::default()).await else {
+            panic!("list_agents failed");
+        };
+        let copilot = agents.iter().find(|a| a.name == "copilot").unwrap();
+        assert_eq!(
+            (copilot.always_yolo, copilot.acp_always_yolo),
+            (false, true)
+        );
+        let claude = agents.iter().find(|a| a.name == "claude").unwrap();
+        assert_eq!((claude.always_yolo, claude.acp_always_yolo), (false, false));
+
+        // A repository config alias overrides the profile for that project's structured create.
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".agent-of-empires")).unwrap();
+        std::fs::write(
+            repo.path().join(".agent-of-empires/config.toml"),
+            "[session.agent_detect_as]\ncopilot = \"claude\"\n",
+        )
+        .unwrap();
+        let query = AgentsQuery {
+            path: Some(repo.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let Ok(Json(repo_agents)) = list_agents(State(state), axum::extract::Query(query)).await
+        else {
+            panic!("list_agents with repo failed");
+        };
+        let copilot_in_repo = repo_agents.iter().find(|a| a.name == "copilot").unwrap();
+        assert_eq!(
+            (copilot_in_repo.always_yolo, copilot_in_repo.acp_always_yolo),
+            (false, false)
+        );
     }
 
     #[tokio::test]

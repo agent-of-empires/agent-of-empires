@@ -30,9 +30,23 @@ pub(super) fn session_selector(
     words: &[String],
 ) -> Option<String> {
     let strategy = agent.session_support.as_ref()?.resume;
+    // The word after a value option is its value, whatever it looks like.
+    let value_options = agent.managed_argv_table().value_options;
+    let mut is_value = false;
+    let options: Vec<&String> = words
+        .iter()
+        .skip(1)
+        .filter(|word| {
+            if std::mem::take(&mut is_value) {
+                return false;
+            }
+            is_value = value_options.contains(&word.as_str());
+            true
+        })
+        .collect();
     let flag_present = |flag: &str| {
-        words.iter().skip(1).any(|word| {
-            word == flag
+        options.iter().any(|word| {
+            word.as_str() == flag
                 || word
                     .strip_prefix(flag)
                     .is_some_and(|rest| rest.starts_with('='))
@@ -253,10 +267,10 @@ impl Instance {
                     });
             // An unwritten Claude pin can be created under the same ID. Uncertain reads preserve resume;
             // a container's store counts only when it is a host directory. The built-in reader also
-            // answers a plugin launch while no plugin is on record as the last one to launch the tool.
+            // answers a plugin launch unless the last launch ran under a plugin's capture.
             let recorded_by = if backend
                 == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar)
-                && self.launch_declaration.is_none()
+                && !self.plugin_captures_last_launch()
             {
                 crate::plugin::bundled_agents::definition(&self.tool)
                     .and_then(|agent| agent.session_support?.capture)
@@ -456,6 +470,16 @@ impl Instance {
                 .is_some_and(|parent| parent.session_id != binding.session_id))
         .then_some(binding.session_id.as_str())
     }
+    /// A store fork writes its child before the launch starts, so the launch
+    /// must open that child with a resume selector. Without one it would start
+    /// a fresh conversation after the store already minted and recorded the
+    /// child.
+    fn store_fork_can_open_child(&self, agent: &crate::agents::AgentDef) -> bool {
+        self.launch_invokes_resolved_agent_directly(agent)
+            && self.managed_user_argv(agent).is_ok()
+            && agent.session_support.is_some()
+    }
+
     /// A store fork runs `opencode serve` against the launch's own store, so it
     /// needs a host launch that invokes the resolved binary directly and shares
     /// no container store with it. "Directly" is the launch's own command
@@ -472,8 +496,8 @@ impl Instance {
                     && execution.inputs.container.is_none()
                     && execution
                         .agent
-                        .builtin()
-                        .is_some_and(|agent| self.launch_invokes_resolved_agent_directly(agent))
+                        .with_definition(|agent| self.launch_invokes_resolved_agent_directly(agent))
+                        .unwrap_or(false)
             }
             None => false,
         }
@@ -839,7 +863,7 @@ impl Instance {
     }
 
     /// Why such a launch is refused and both ways out, for a Session named by `session_id`.
-    pub(crate) fn command_selector_remedy(session_id: &str) -> String {
+    pub fn command_selector_remedy(session_id: &str) -> String {
         format!(
             "its command picks a conversation with its own session flag, and AoE holds one for it too. Restart the Session with the session flag removed from its command or arguments, or run `aoe session set-session-id {session_id} \"\"` and restart it to run its command as written."
         )
@@ -970,10 +994,15 @@ impl Instance {
             );
             anyhow::ensure!(
                 agent.can_fork_in(self.is_sandboxed()),
-                "{} mints the forked conversation id, and AoE can capture that id only in a sandbox",
+                "{} mints the forked conversation id, and AoE can't capture that id where this session runs",
                 agent.name
             );
             if matches!(fork_strategy, crate::agents::ForkStrategy::ServeFork) {
+                anyhow::ensure!(
+                    self.store_fork_can_open_child(agent),
+                    "{} cannot open the forked conversation because this launch has no usable resume option; the fork was refused rather than started as a new conversation",
+                    agent.name
+                );
                 if self.stored_fork_child().is_none() {
                     self.fork_session_in_store(execution, &from, expected)
                         .with_context(|| format!("{} could not fork this conversation, so the fork was refused rather than started as a fresh session", agent.name))?;
@@ -1000,7 +1029,7 @@ impl Instance {
                 }
                 None => anyhow::bail!("fork child seed is missing"),
             };
-            let fork_part = build_fork_flags(agent.name, &from, child_id, generation);
+            let fork_part = build_fork_flags(agent, &from, child_id, generation);
             anyhow::ensure!(
                 !fork_part.is_empty(),
                 "native agent cannot execute this fork"
@@ -1449,6 +1478,37 @@ mod tests {
         assert_eq!(inst.stored_fork_child(), None);
     }
 
+    /// A launch-only OpenCode takeover inherits the store fork but has no
+    /// resume selector, so the fork must be refused before minting and
+    /// recording a child the launch could not open.
+    #[test]
+    fn store_fork_refuses_a_launch_without_a_resume_selector() {
+        let opencode = crate::agents::get_agent("opencode").unwrap().clone();
+        let mut launch_only = opencode.clone();
+        launch_only.session_support = None;
+        let parent = "ses_parent00000000000000000000000";
+        let mut inst = tool_instance("opencode", "/tmp/test");
+        inst.resume_intent = ResumeIntent::Fork {
+            from: parent.to_string(),
+        };
+        let mut cmd = "opencode".to_string();
+        let context = super::super::execution::AgentLaunchContext::resolved(
+            crate::agents::AgentGeneration::Current,
+        );
+        let error = inst
+            .apply_session_flags(
+                &mut cmd,
+                Some(&launch_only),
+                None,
+                &context,
+                &mut inst.conversation_state(),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no usable resume option"), "{error}");
+        assert_eq!(cmd, "opencode", "a refused fork must not alter the launch");
+    }
+
     /// Prime mints the child id, so the fork carries only the parent, and only a
     /// sandbox can capture what it mints.
     #[test]
@@ -1658,6 +1718,62 @@ mod tests {
                 "{command}"
             );
             assert_eq!(bare_cmd, format!("{command} resume {sid}"));
+        }
+    }
+
+    #[test]
+    fn an_option_value_is_not_read_as_a_session_selector() {
+        let claude = crate::agents::native_definition("claude").unwrap();
+        for (args, selector) in [
+            ("--system-prompt --continue", None),
+            ("--append-system-prompt --resume", None),
+            ("--system-prompt '--agent' --continue", Some("--continue")),
+            ("--system-prompt x --continue", Some("--continue")),
+            ("--system-prompt=x --resume y", Some("--resume")),
+        ] {
+            let words = shell_words::split(&format!("claude {args}")).unwrap();
+            assert_eq!(
+                super::session_selector(claude, &words).as_deref(),
+                selector,
+                "{args}"
+            );
+        }
+    }
+
+    /// A plugin's declared selector follows the same rule as a bundled one.
+    #[test]
+    fn an_option_value_is_not_read_as_a_declared_selector() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::plugin::install_test_registry(vec![crate::plugin::LoadedPlugin {
+            manifest: toml::from_str(
+                "id = \"aoe.zeta\"\nname = \"P\"\nversion = \"1.0.0\"\napi_version = 75\n\
+                 [[agent_integrations]]\ntool = \"zeta\"\ncommand = \"zeta\"\n\
+                 [agent_integrations.launch.resume]\nkind = \"flag\"\nflag = \"--pick\"\n\
+                 [agent_integrations.launch.capture]\nbackend = \"extension_sidecar\"\n\
+                 host = \"pane_scoped\"\nsandbox = \"unsupported\"\n",
+            )
+            .unwrap(),
+            enabled: true,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: crate::plugin::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }]);
+        let declared = crate::plugin::agent_integration::declared_agent(
+            crate::plugin::registry(),
+            "zeta",
+            std::iter::empty(),
+        )
+        .unwrap();
+        for (args, selector) in [
+            ("--system-prompt --pick", None),
+            ("--system-prompt x --pick y", Some("--pick")),
+        ] {
+            let words = shell_words::split(&format!("zeta {args}")).unwrap();
+            let found = declared.with_definition(|agent| super::session_selector(agent, &words));
+            assert_eq!(found.unwrap().as_deref(), selector, "{args}");
         }
     }
 

@@ -18,7 +18,7 @@ use aoe_plugin_api::UiSlot;
 use ansi_to_tui::IntoText;
 use rattles::presets::prelude as spinners;
 
-use super::input::{Focus, Intent};
+use super::input::{Focus, Intent, PAGE_SCROLL_LINES};
 use super::reducer::{
     AcpTranscript, NoteKind, PendingApproval, ToolCallRow, ToolCompletion, ToolOutcome,
 };
@@ -34,6 +34,7 @@ use crate::acp::state::{
 };
 use crate::acp::transcript::{TranscriptRow, TranscriptRowKind};
 use crate::tui::components::hover::paint_hover_bg;
+use crate::tui::components::text::truncate_to_width;
 use crate::tui::message_time::MessageClock;
 use crate::tui::plugin_ui;
 use crate::tui::styles::Theme;
@@ -214,8 +215,16 @@ fn render_choice_picker(
     // Padded to the reserved height so the option rows keep their position.
     detail.resize(detail_rows, Line::default());
     lines.extend(detail);
-    let drawn = render_popup_above(frame, composer_area, theme, picker.title.clone(), lines);
-    record_picker(state, PickerKind::Choice, drawn, first, rows, context_rows);
+    let accepts_choice = state.can_accept_choice();
+    let title = if accepts_choice {
+        picker.title.clone()
+    } else {
+        " The agent is not ready for an answer · Esc dismiss ".into()
+    };
+    let drawn = render_popup_above(frame, composer_area, theme, title, lines);
+    if accepts_choice {
+        record_picker(state, PickerKind::Choice, drawn, first, rows, context_rows);
+    }
 }
 
 pub(super) const LINK_CLIPPED_HINT: &str =
@@ -536,10 +545,7 @@ fn integration_lost_lines(
             .map(|span| span.content.as_ref())
             .collect();
         lines.truncate(INTEGRATION_LOST_MAX_ROWS);
-        let clipped = crate::tui::components::text::truncate_to_width(
-            &format!("{last}\u{2026}"),
-            width as usize,
-        );
+        let clipped = truncate_to_width(&format!("{last}\u{2026}"), width as usize);
         lines[INTEGRATION_LOST_MAX_ROWS - 1] = Line::from(Span::styled(clipped, hint));
     }
     lines
@@ -724,8 +730,12 @@ fn render_approval_shelf(
         height: 1.min(inner.height),
         ..inner
     };
-    let (actions, spans) =
-        approval_actions_line(theme, active, row.choice && !row.options.is_empty());
+    let (actions, spans) = approval_actions_line(
+        theme,
+        active,
+        row.choice && !row.options.is_empty(),
+        state.can_decide(&row.nonce),
+    );
     frame.render_widget(Paragraph::new(actions), actions_area);
     // An open choice picker owns the keyboard, so the decision buttons go
     // inert with their keys.
@@ -928,9 +938,19 @@ fn approval_actions_line(
     theme: &Theme,
     active: bool,
     choice: bool,
+    native_available: bool,
 ) -> (Line<'static>, Vec<(u16, u16, Intent)>) {
     use crate::acp::protocol::ApprovalDecisionWire as Decision;
 
+    if !native_available {
+        return (
+            Line::from(Span::styled(
+                "Cannot send an answer to the agent",
+                Style::default().fg(theme.hint),
+            )),
+            Vec::new(),
+        );
+    }
     if !active {
         let hint = Span::styled("Enter to respond", Style::default().fg(theme.hint));
         return (Line::from(hint), Vec::new());
@@ -1045,7 +1065,8 @@ fn render_mention_picker(
     let mut first = 0;
     let mut rows = 0;
     let lines = match &state.file_index {
-        FileIndex::Unloaded | FileIndex::Loading => placeholder("  loading files…".into(), dim),
+        FileIndex::Unloaded => placeholder("  keep typing to list files".into(), dim),
+        FileIndex::Loading => placeholder("  loading files…".into(), dim),
         FileIndex::Failed(err) => placeholder(
             format!("  file list unavailable: {err}"),
             Style::default().fg(theme.error),
@@ -1145,7 +1166,8 @@ fn render_transcript(
         }
     };
 
-    let (plan_area, text_area) = if state.transcript.current_plan.is_empty() || body.height < 2 {
+    let (plan_area, mut text_area) = if state.transcript.current_plan.is_empty() || body.height < 2
+    {
         (Rect::default(), body)
     } else {
         let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(body);
@@ -1179,6 +1201,31 @@ fn render_transcript(
         pane_top_row(&text.lines, &groups, first as usize, height),
         pane_top_row(&text.lines, &groups, 0, height),
     );
+    // In a lower pane, a page scrolls by more lines than would show below the prompt.
+    let prompt = prompt_above(state.transcript.rows(), &text.lines, &groups, first)
+        .filter(|_| i32::from(text_area.height) > PAGE_SCROLL_LINES);
+    state
+        .prompt_above
+        .set(prompt.as_ref().map(|(line, _)| *line));
+    if let Some((_, prompt)) = prompt {
+        let row = Rect {
+            height: 1,
+            ..text_area
+        };
+        let marker = Style::default()
+            .fg(theme.title)
+            .add_modifier(Modifier::BOLD);
+        let prompt = truncate_to_width(&prompt, row.width.saturating_sub(2) as usize);
+        let line = Line::from(vec![
+            Span::styled("› ", marker),
+            Span::styled(prompt, Style::default().fg(theme.hint)),
+        ]);
+        frame.render_widget(Paragraph::new(line), row);
+        // It covers a line, so that no other one moves when it comes or goes.
+        text_area.y += 1;
+        text_area.height -= 1;
+        first += 1;
+    }
     let para = Paragraph::new(text).scroll((first, 0));
     frame.render_widget(para, text_area);
     TranscriptGeometry {
@@ -1186,6 +1233,63 @@ fn render_transcript(
         first_line: first as usize,
         total_lines: total as usize,
     }
+}
+
+/// The prompt of the Turn being read, while all of it is above the pane that starts at `first`:
+/// the line where it starts, and its first line of text.
+fn prompt_above(
+    rows: &[TranscriptRow],
+    lines: &[Line<'static>],
+    groups: &[Option<String>],
+    first: u16,
+) -> Option<(u16, String)> {
+    let covered = groups.get(first as usize)?.as_deref();
+    let mut prompts: HashMap<String, &TranscriptRow> = HashMap::new();
+    for row in rows.iter().filter(|row| is_prompt(row)) {
+        let key = group_key(row);
+        if !was_refused(row) {
+            prompts.insert(key, row);
+        } else if covered == Some(key.as_str()) {
+            // The rest of it would seem to belong to the prompt in the row.
+            let (start, end) = group_bounds(groups, &key)?;
+            if last_content_row(lines, start, end) >= first as usize {
+                return None;
+            }
+        }
+    }
+    // The prompt's row covers the line at `first`, so the next one says which Turn that is.
+    let key = groups
+        .iter()
+        .take(first as usize + 2)
+        .rev()
+        .flatten()
+        .find(|key| prompts.contains_key(key.as_str()))?;
+    let (start, end) = group_bounds(groups, key)?;
+    if last_content_row(lines, start, end) >= first as usize {
+        return None;
+    }
+    let text = prompt_text(prompts[key.as_str()]);
+    let text = text.trim_start().lines().next().unwrap_or_default();
+    Some((start as u16, text.to_string()))
+}
+
+/// A prompt, but not an answer to the agent's own question.
+fn is_prompt(row: &TranscriptRow) -> bool {
+    matches!(
+        row.kind,
+        TranscriptRowKind::UserPrompt | TranscriptRowKind::UserDiffComments
+    )
+}
+
+pub(super) fn is_sent_prompt(row: &TranscriptRow) -> bool {
+    is_prompt(row) && !was_refused(row)
+}
+
+/// Whether the agent never got the prompt.
+fn was_refused(row: &TranscriptRow) -> bool {
+    row.handoff_failure
+        .as_ref()
+        .is_some_and(|failure| failure.outcome == PromptHandoffOutcome::Refused)
 }
 
 /// The topmost row with content in a pane starting at `first`: a blank separator
@@ -1986,20 +2090,38 @@ fn render_status(
             Style::default().fg(color),
         ));
     }
-    if state.is_working() {
-        let banner = state.transcript.status_text.as_deref().unwrap_or("working");
-        spans.push(Span::styled(
-            format!("· {} {banner} ", working_glyph()),
-            Style::default().fg(theme.running),
-        ));
-    } else if state.ws.is_none() {
+    if state.ws.is_none() {
         spans.push(Span::styled(
             "· ○ Disconnected ",
             Style::default().fg(theme.error),
         ));
-    } else {
+    } else if state.transcript.connection_unavailable.is_some() {
+        spans.push(Span::styled(
+            "· ○ Cannot send to agent ",
+            Style::default().fg(theme.error),
+        ));
+    } else if state.host_prompt_intent().is_some() && !state.transcript.turn_active {
+        spans.push(Span::styled(
+            "· ○ Sending your message ",
+            Style::default().fg(theme.hint),
+        ));
+    } else if !state.native_input_available() {
+        let label = if state.can_submit_prompt_intent() {
+            "· ○ Agent asleep, send to wake it "
+        } else {
+            "· ○ Waiting for agent "
+        };
+        spans.push(Span::styled(label, Style::default().fg(theme.hint)));
+    } else if !state.is_working() {
         spans.push(Span::styled(
             "· ● Ready ",
+            Style::default().fg(theme.running),
+        ));
+    }
+    if state.is_working() {
+        let banner = state.transcript.status_text.as_deref().unwrap_or("working");
+        spans.push(Span::styled(
+            format!("· {} {banner} ", working_glyph()),
             Style::default().fg(theme.running),
         ));
     }
@@ -2072,14 +2194,33 @@ fn render_status(
             );
         }
     }
-    let hint = if active {
+    let hint = if state.choice.is_some() && !state.can_accept_choice() {
+        " The agent is not ready for an answer · Esc dismiss · Ctrl+Q exit "
+    } else if active
+        && state.host_prompt_intent().is_some()
+        && matches!(state.focus, Focus::Composer | Focus::Transcript)
+    {
+        " Ctrl+C stops pending message · Ctrl+Q exit "
+    } else if active {
         help_hint(
             state.focus,
             selected_approval_is_choice(state),
             state.visible_notices().next().is_some(),
+            if state.focus == Focus::Approval {
+                state
+                    .selected_approval
+                    .as_deref()
+                    .is_some_and(|nonce| state.can_decide(nonce))
+            } else {
+                state.native_input_available()
+            },
+            state.can_submit_prompt_intent(),
+            state.prompt_above.get().is_some(),
         )
-    } else {
+    } else if state.can_submit_prompt_intent() {
         " Enter reply · wheel history "
+    } else {
+        " Enter view · wheel history "
     };
     let hint_width = hint.chars().count() as u16;
     if left_area.width > hint_width.saturating_add(24) {
@@ -2273,6 +2414,23 @@ fn render_composer(
     }
 }
 
+/// A prompt's text, with where it came from.
+fn prompt_text(row: &TranscriptRow) -> String {
+    let text = match (&row.origin_plugin, &row.origin_session) {
+        (Some(plugin), _) => format!("[plugin {plugin}] {}", row.text),
+        (None, Some(session)) => {
+            let short: String = session.chars().take(8).collect();
+            format!("[session {short}] {}", row.text)
+        }
+        (None, None) => row.text.clone(),
+    };
+    if row.attachments.is_empty() {
+        return text;
+    }
+    // So an image-only prompt doesn't look empty.
+    format!("{text} [{} attachment(s)]", row.attachments.len())
+}
+
 fn user_message_lines<'a>(text: &str, theme: &Theme) -> Vec<Line<'a>> {
     text.split('\n')
         .enumerate()
@@ -2338,9 +2496,7 @@ fn is_user_turn_row(kind: TranscriptRowKind) -> bool {
 /// A visible top-level agent reply row.
 fn is_agent_reply_row(row: &TranscriptRow, starts: &HashSet<&str>) -> bool {
     match row.kind {
-        TranscriptRowKind::Message
-        | TranscriptRowKind::Thinking
-        | TranscriptRowKind::EmptyOutput => true,
+        TranscriptRowKind::Message | TranscriptRowKind::Thinking => true,
         TranscriptRowKind::ToolStart => in_window_parent(row, starts).is_none(),
         _ => false,
     }
@@ -2463,19 +2619,7 @@ fn transcript_lines(
                 continue;
             }
             TranscriptRowKind::UserPrompt => {
-                // Note attachments so an image-only prompt doesn't look empty.
-                let mut text = match (&row.origin_plugin, &row.origin_session) {
-                    (Some(plugin), _) => format!("[plugin {plugin}] {}", row.text),
-                    (None, Some(session)) => {
-                        let short: String = session.chars().take(8).collect();
-                        format!("[session {short}] {}", row.text)
-                    }
-                    (None, None) => row.text.clone(),
-                };
-                if !row.attachments.is_empty() {
-                    text = format!("{text} [{} attachment(s)]", row.attachments.len());
-                }
-                out.extend(user_message_lines(&text, theme));
+                out.extend(user_message_lines(&prompt_text(row), theme));
                 if let Some(failure) = &row.handoff_failure {
                     let (label, color) = match failure.outcome {
                         PromptHandoffOutcome::Refused => ("Not sent", theme.error),
@@ -2528,8 +2672,7 @@ fn transcript_lines(
                     out.push(Line::default());
                 }
             }
-            TranscriptRowKind::EmptyOutput
-            | TranscriptRowKind::ContextReset
+            TranscriptRowKind::ContextReset
             | TranscriptRowKind::SessionCleared
             | TranscriptRowKind::Compacted
             | TranscriptRowKind::Summary
@@ -2572,11 +2715,13 @@ fn transcript_lines(
 }
 
 /// The identity a transcript row's lines belong to: the group its chunks share,
-/// so one bubble stays one anchor, or the row's own id.
+/// so one bubble stays one anchor, or the row's own id, which a Client may have chosen.
 fn group_key(row: &TranscriptRow) -> String {
     match row.kind {
-        TranscriptRowKind::Message | TranscriptRowKind::Thinking => row.group_id.clone(),
-        _ => row.id.clone(),
+        TranscriptRowKind::Message | TranscriptRowKind::Thinking => {
+            format!("group {}", row.group_id)
+        }
+        _ => format!("row {}", row.id),
     }
 }
 
@@ -2631,6 +2776,7 @@ impl ToolBlocks<'_> {
                                 _ => ToolOutcome::Ok,
                             },
                             content: String::new(),
+                            output_redacted: false,
                         });
                     }
                     _ => {}
@@ -2774,6 +2920,9 @@ fn retained_tool_lines(
     if let Some(completion) = completion {
         if completion.async_subagent {
             lines.push(Line::from("runs in background"));
+            if completion.output_redacted {
+                lines.extend(styled_output_lines(&completion.text));
+            }
         } else if completion.output.is_empty() {
             lines.extend(styled_output_lines(&completion.text));
         } else {
@@ -2833,6 +2982,7 @@ fn tool_completion_from_row(term: &TranscriptRow) -> ToolCompletion {
             _ => ToolOutcome::Error,
         },
         content,
+        output_redacted: term.output_redacted,
     }
 }
 
@@ -2971,6 +3121,12 @@ fn compact_tool_line(
     for chip in presentation(tool).into_iter().flat_map(|p| &p.chips) {
         spans.push(Span::styled(
             format!(" [{chip}]"),
+            Style::default().fg(theme.dimmed),
+        ));
+    }
+    if tool.completed.as_ref().is_some_and(|c| c.output_redacted) {
+        spans.push(Span::styled(
+            " [reply withheld]",
             Style::default().fg(theme.dimmed),
         ));
     }
@@ -3330,13 +3486,26 @@ fn selected_approval_is_choice(state: &StructuredViewState) -> bool {
         .any(|pending| pending.nonce == selected && pending.choice && !pending.options.is_empty())
 }
 
-fn help_hint(focus: Focus, approval_is_choice: bool, has_notices: bool) -> &'static str {
+fn help_hint(
+    focus: Focus,
+    approval_is_choice: bool,
+    has_notices: bool,
+    native_available: bool,
+    prompt_eligible: bool,
+    prompt_above: bool,
+) -> &'static str {
     match focus {
+        Focus::Composer if !prompt_eligible => " Agent not ready, draft kept · Ctrl+Q to exit ",
+        Focus::Composer if !native_available => {
+            " Enter to wake the agent and send · Ctrl+Q to exit "
+        }
         Focus::Composer => " Enter to send · Ctrl+Q to exit ",
         // `render_status` drops the hint unless it has `len + 24` spare columns,
         // so keep these short.
         Focus::Transcript if has_notices => " x dismiss · scroll · p pane · Ctrl+Q exit ",
+        Focus::Transcript if prompt_above => " u prompt · p pane · Ctrl+Q exit ",
         Focus::Transcript => " scroll · p pane · Ctrl+Q exit ",
+        Focus::Approval if !native_available => " Cannot answer · Ctrl+Q exit ",
         Focus::Approval if approval_is_choice => " a answer · d deny · Esc stop ",
         Focus::Approval => " a allow · A always · d deny · Esc stop ",
         Focus::Pane => " scroll to read · Esc to close ",
@@ -3401,13 +3570,45 @@ mod tests {
         geometry.expect("geometry")
     }
 
-    /// Server transcript rows folded from events, as the daemon ships them.
     fn server_rows(events: &[Event]) -> Vec<TranscriptRow> {
-        let mut m = crate::acp::transcript::TranscriptModel::new();
-        for (i, e) in events.iter().enumerate() {
-            m.apply_event(i as u64 + 1, e);
+        let mut model = crate::acp::transcript::TranscriptModel::new();
+        let metadata = crate::acp::event_sender::EventMetadata::history();
+        for (index, event) in events.iter().enumerate() {
+            model.apply_scoped_event(index as u64 + 1, event, &metadata);
         }
-        m.rows().to_vec()
+        model.rows().to_vec()
+    }
+
+    #[test]
+    fn certified_clear_keeps_new_prefix_after_marker_without_hiding_history() {
+        let message = |text: &str| Event::AgentMessageChunk {
+            text: text.into(),
+            message_id: Some(text.into()),
+        };
+        for cut in [Some(1), None] {
+            let mut rows = server_rows(&[
+                message("old history"),
+                message("new handshake prefix"),
+                Event::SessionCleared,
+                message("new followup"),
+            ]);
+            rows[2].clear_after_seq = cut;
+            let prefix_id = rows[1].id.clone();
+            let mut state = test_state();
+            state.transcript.merge_server_rows(rows.clone());
+            state.transcript.merge_server_rows(rows);
+            let out = render_dump(&state, 100, 30);
+            let clear = out.find("Conversation cleared").unwrap();
+            let prefix = out.find("new handshake prefix").unwrap();
+            assert!(out.find("old history").unwrap() < clear, "{out}");
+            assert_eq!(clear < prefix, cut.is_some(), "{out}");
+            assert!(prefix < out.find("new followup").unwrap(), "{out}");
+            assert_eq!(out.matches("new handshake prefix").count(), 1);
+            assert_eq!(
+                state.transcript.rows()[if cut.is_some() { 2 } else { 1 }].id,
+                prefix_id
+            );
+        }
     }
 
     #[test]
@@ -3435,6 +3636,69 @@ mod tests {
             let rendered = project(&state, ToolOutputMode::Compact);
             assert!(rendered.contains(&format!("› do it\n{want}")), "{rendered}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_prompt_being_answered_stays_in_view() {
+        use crate::acp::state::{test_support::prompt, PromptHandoffFailure};
+        use crossterm::event::{Event as TerminalEvent, KeyCode};
+        let answer = |id: &str| Event::AgentMessageChunk {
+            text: "Working on it.\n\n".repeat(10),
+            message_id: Some(id.into()),
+        };
+        let row_id = "user-seq-3".to_string();
+        let failure = PromptHandoffFailure {
+            outcome: PromptHandoffOutcome::Refused,
+            reason: "worker gone".into(),
+            attempt: 3,
+        };
+        let mut state = test_state();
+        state.transcript.set_rows(server_rows(&[
+            prompt("Fix the build\nand the tests"),
+            answer("a-1"),
+            prompt("Never sent"),
+            Event::PromptHandoffFailed { row_id, failure },
+            answer("a-2"),
+            prompt("Write it down"),
+            answer("a-3"),
+        ]));
+
+        // The row right above the transcript, each time that it changes on the way down.
+        let mut above = Vec::new();
+        render_geometry(&state, 60, 24);
+        for line in 0..=state.last_scroll_max.get() {
+            state.scroll_offset.set(line);
+            let view = render_geometry(&state, 60, 24);
+            let top = view.text_area.y as usize;
+            assert_eq!(view.first_line - line as usize, top - 7, "a line moved");
+            let row = render_rows(&state, 60, 24, true).swap_remove(top - 1);
+            if above.last().is_none_or(|(_, last)| *last != row) {
+                above.push((line, row));
+            }
+        }
+        let above = above.iter().map(|(line, row)| (*line, row.trim()));
+        let want = [
+            (0, ""),
+            (2, "› Fix the build"),
+            // Else "Not sent" would stand below that.
+            (23, ""),
+            (25, "› Fix the build"),
+            (45, ""),
+            (47, "› Write it down"),
+        ];
+        assert_eq!(above.collect::<Vec<_>>(), want);
+
+        state.focus = Focus::Transcript;
+        let key = TerminalEvent::Key(KeyCode::Char('u').into());
+        super::super::handle_terminal_event(&mut state, key, &mut None)
+            .await
+            .unwrap();
+        assert_eq!(state.scroll_offset.get(), 46);
+
+        // A page of a lower pane would skip the line under the row.
+        state.scroll_offset.set(10);
+        render_geometry(&state, 60, 20);
+        assert_eq!(state.prompt_above.get(), None);
     }
 
     #[test]
@@ -3476,7 +3740,7 @@ mod tests {
                 ],
             ),
         ] {
-            let (line, buttons) = approval_actions_line(&Theme::default(), true, choice);
+            let (line, buttons) = approval_actions_line(&Theme::default(), true, choice, true);
             let text = line_text(&line);
             assert!(
                 !text.contains('[') && !text.contains(']'),
@@ -3498,12 +3762,15 @@ mod tests {
             assert_eq!(got, want, "choice={choice}");
         }
         // The preview shelf has no keyboard, so nothing is clickable.
-        assert!(approval_actions_line(&Theme::default(), false, false)
+        assert!(approval_actions_line(&Theme::default(), false, false, true)
             .1
             .is_empty());
-        assert!(help_hint(Focus::Approval, true, false).contains("a answer"));
-        assert!(!help_hint(Focus::Approval, true, false).contains("always"));
-        assert!(help_hint(Focus::Approval, false, false).contains("A always"));
+        assert!(approval_actions_line(&Theme::default(), true, false, false)
+            .1
+            .is_empty());
+        assert!(help_hint(Focus::Approval, true, false, true, true, false).contains("a answer"));
+        assert!(!help_hint(Focus::Approval, true, false, true, true, false).contains("always"));
+        assert!(help_hint(Focus::Approval, false, false, true, true, false).contains("A always"));
     }
 
     /// The wrapped transcript is cached across frames, so it must never serve
@@ -3555,6 +3822,7 @@ mod tests {
             cancel_capable: true,
             model: None,
             background: false,
+            provenance: None,
             runs: 0,
         };
         let mut state = test_state();
@@ -3651,9 +3919,10 @@ mod tests {
 
     /// The approval shelf has to show the request itself: the tool name and an
     /// elided target in the title are not enough to decide on a command.
-    #[test]
-    fn approval_shelf_shows_the_request_payload() {
+    #[tokio::test]
+    async fn approval_shelf_shows_the_request_payload() {
         let mut state = test_state();
+        state.mark_native_ready_for_test();
         state.transcript.pending_approvals = vec![PendingApproval {
             nonce: "n-1".into(),
             title: "Bash".into(),
@@ -3792,9 +4061,8 @@ mod tests {
         );
     }
 
-    /// A prompt, an answer to the agent's question, and each agent turn after them,
-    /// including one with no output and one the agent started, carry one time;
-    /// dates show when it isn't today.
+    /// Prompts, answers, and visible agent turns carry one time each.
+    /// A stop without output adds no label.
     #[test]
     fn message_times_label_each_prompt_and_turn_once() {
         use crate::acp::approvals::Nonce;
@@ -3826,7 +4094,12 @@ mod tests {
         {
             let at = format!("2001-02-03T04:{:02}:00Z", seq + 5);
             let at = crate::time::Timestamp::parse_rfc3339(&at).ok();
-            model.apply_recorded_event(seq as u64 + 1, event, at);
+            model.apply_recorded_event(
+                seq as u64 + 1,
+                event,
+                at,
+                &crate::acp::event_sender::EventMetadata::history(),
+            );
         }
         let mut state = test_state();
         let mut imported = model.into_rows();
@@ -3839,7 +4112,7 @@ mod tests {
             .collect();
         assert_eq!(
             labels,
-            ["04:05", "04:06", "04:09", "04:10", "04:12", "04:13", "04:14"],
+            ["04:05", "04:06", "04:09", "04:10", "04:12", "04:14"],
             "{rows:?}"
         );
 
@@ -4105,17 +4378,21 @@ mod tests {
             completed: Some(ToolCompletion {
                 outcome: ToolOutcome::Ok,
                 content: String::new(),
+                output_redacted: true,
             }),
         };
         let memo = RefCell::new(DiffMemo::default());
         let line = compact_tool_line(&tool, &Theme::default(), None, &memo);
-        assert_eq!(line_text(&line), "✓ Search · needle [3 hits]");
+        assert_eq!(
+            line_text(&line),
+            "✓ Search · needle [3 hits] [reply withheld]"
+        );
         let edit = ToolCallRow {
             kind: "edit".into(),
             ..tool
         };
         let line = compact_tool_line(&edit, &Theme::default(), None, &memo);
-        assert_eq!(line_text(&line), "✓ mcp__x__do");
+        assert_eq!(line_text(&line), "✓ mcp__x__do [reply withheld]");
     }
 
     fn tool_event(id: &str, name: &str, parent: Option<&str>) -> Event {
@@ -4316,6 +4593,8 @@ mod tests {
     fn bench_row(id: usize, group: usize, kind: TranscriptRowKind, text: String) -> TranscriptRow {
         TranscriptRow {
             id: format!("r-{id}"),
+            seq: id as u64,
+            clear_after_seq: None,
             group_id: format!("g-{group}"),
             kind,
             at: crate::time::Timestamp::now(),
@@ -4332,9 +4611,27 @@ mod tests {
             diff_comments: None,
             elicitation_answers: Vec::new(),
             async_subagent: false,
+            output_redacted: false,
             message_start: false,
             unprompted_turn: None,
             imported: false,
+        }
+    }
+
+    #[test]
+    fn a_retained_async_launch_says_its_reply_was_withheld() {
+        let start = bench_row(0, 0, TranscriptRowKind::ToolStart, "Task".into());
+        let mut done = bench_row(1, 0, TranscriptRowKind::ToolComplete, "not shared".into());
+        done.async_subagent = true;
+        for redacted in [false, true] {
+            done.output_redacted = redacted;
+            let text = retained_tool_lines(&start, Some(&done), &Theme::default(), None)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("runs in background"), "{text}");
+            assert_eq!(text.contains("not shared"), redacted, "{text}");
         }
     }
 

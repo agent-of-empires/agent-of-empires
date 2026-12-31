@@ -10,7 +10,14 @@ import { useIsWideViewport } from "../../hooks/useIsWideViewport";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { useWebSettings } from "../../hooks/useWebSettings";
 import { lastClearIndex } from "../../lib/acpHistoryWindow";
-import { visibleSessionNotices, type ElicitationResolution } from "../../lib/acpTypes";
+import {
+  canDecideRequest,
+  canSubmitPromptIntent,
+  nativeInputAvailable,
+  visibleSessionNotices,
+  type ElicitationResolution,
+} from "../../lib/acpTypes";
+import { requestComposerPrefill } from "../../lib/composerPrefill";
 import { useAgentDisplayNames } from "../../lib/agentDisplayName";
 import { connectionRetriesExhausted, isNewSessionStarting, notRunningCopy } from "./startupWait";
 import { AgentProfileProvider, useAgentProfile } from "../../lib/agentProfileContext";
@@ -51,6 +58,7 @@ import { PromptBlockedNote } from "../PromptBlockedNote";
 import { composerBlockedReason, containerGoneRemedy } from "./containerGone";
 import { sessionState, type SessionState } from "./sessionState";
 import { OfflineCard, StartFailedLine, StoppedCard } from "./StateCard";
+import { useSandboxRequired } from "../../hooks/useSandboxRequired";
 import { useRespawnSession } from "../../hooks/useRespawnSession";
 import { pickWorkerStoppedVariant } from "./workerStoppedBanner";
 import { useServerDown } from "../../lib/connectionState";
@@ -70,7 +78,6 @@ import { ToolExpansionProvider } from "./ToolExpansion";
 import { ToolDensityToggle, ToolDisplayModeProvider, useToolDensityPref } from "./ToolDisplayMode";
 import { unansweredPromptId } from "./signInSteps";
 import { useTranscriptScroll } from "./useTranscriptScroll";
-import { VoiceMode } from "./VoiceMode";
 import { WorkingSpinner } from "./WorkingSpinner";
 import type { ShellMode } from "../PairedTerminal";
 
@@ -118,6 +125,8 @@ interface Props {
   acpAgent: string | null;
   /** `hasStartedBefore(session)`. */
   startedBefore?: boolean;
+  /** A durable Session stop from the list row. */
+  sessionStopped?: boolean;
   acpProvider: string | null;
   /** Start this Session, for a queued row's "Start and send". */
   onStartSession?: () => void;
@@ -290,11 +299,14 @@ function AcpChrome({
   const notRunning = feedOnly ? null : notRunningCopy(state, agentName(state.agent ?? acpAgent));
   // Neither can start until restored or unarchived, so nothing here may send (#4116).
   const readOnly = !!view.trashedAt || !!view.archivedAt;
+  const nativeReady = status === "open" && nativeInputAvailable(state);
+  const canDecide = (nonce: string) =>
+    !readOnly && !view.serverReadOnly && status === "open" && canDecideRequest(state, nonce);
   // Rows before the latest `/clear` divider are the hidden history.
   const hiddenCount = lastClearIndex(state.activity);
   const [primerPrefill, setPrimerPrefill] = useState<Prefill>(null);
   // The usage-limit banner covers a cap park while the limit is still known.
-  const exhaustedWithoutLimit = state.rateLimitRetriesExhausted && !state.rateLimit;
+  const exhaustedWithoutLimit = state.rateLimitRetriesExhausted === true && !state.rateLimit;
   // Phone-width only: fold the composer away for reading.
   const composerCollapsible = !useIsWideViewport();
   const serverDown = useServerDown();
@@ -310,21 +322,25 @@ function AcpChrome({
   const start = useRespawnSession(sessionId, `${sessionId}:${state.startupRecoveries}:${state.startupError !== null}`);
   // Until the offline card says otherwise; it reports when its Reconnect leaves or enters the screen.
   const [offlineCardInView, setOfflineCardInView] = useState(true);
+  // Only a stop is known to need a launch: an absent Worker may be one the Daemon has yet to reattach.
+  const hostRefused = useSandboxRequired(workerDown && state.workerStopped && view.isSandboxed === false);
   const session = sessionState({
     agent: agentName(state.agent ?? acpAgent),
-    incompatible: state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
+    incompatible: !nativeReady && state.incompatibleAgent ? `${adapterFix(state.incompatibleAgent)} to send.` : null,
     // A send would start the Session, which rebuilds the container without Recreate's warning.
     containerGone:
-      state.startupError && state.startupCause?.kind === "container_missing"
+      !nativeReady && state.startupError && state.startupCause?.kind === "container_missing"
         ? composerBlockedReason(containerGoneRemedy(!!view.canRestartAgent, view.recreateContainer.block))
         : null,
     readOnly: !!view.serverReadOnly,
+    conversationUnresolved: state.establishmentRevision !== null && !nativeReady && !state.promptWakeEligible,
     serverDown,
     // The app's Daemon-down banner speaks for every Session while it shows.
     offline: !serverDown && connectionRetriesExhausted(ctx),
     waitingFor: startingAgent,
     workerStarting,
     workerDown,
+    hostRefused,
     stopped:
       pickWorkerStoppedVariant({
         workerStopped: state.workerStopped,
@@ -360,7 +376,7 @@ function AcpChrome({
     () => focusAfterCard(document.getElementById(`conversation-composer-${sessionId}`), viewportRef.current, isCoarse),
     [sessionId, viewportRef, isCoarse],
   );
-  // Jump to latest goes away at the end, and its focus with it.
+  // Jump to latest goes away at the end, and Start once refused, each with its focus.
   const keepFocus = useCallback(
     (button: HTMLButtonElement) => () => {
       if (document.activeElement === button) focusAfterLeaving();
@@ -402,6 +418,7 @@ function AcpChrome({
           tool={view.tool}
           state={state}
           acpWorkerState={acpWorkerState}
+          sessionStopped={view.sessionStopped}
           trashedAt={view.trashedAt}
           archivedAt={view.archivedAt}
           snoozedUntil={view.snoozedUntil}
@@ -550,26 +567,45 @@ function AcpChrome({
                 <ApprovalCard
                   key={approval.nonce}
                   approval={approval}
-                  onResolve={(decision, optionId) => ctx.resolveApproval(approval.nonce, decision, optionId)}
+                  canDecide={canDecide(approval.nonce)}
+                  onResolve={(decision, optionId) => {
+                    if (!canDecide(approval.nonce))
+                      return Promise.reject(
+                        new Error("The agent is not ready for an answer. Try again when it is ready."),
+                      );
+                    return ctx.resolveApproval(approval.nonce, decision, optionId);
+                  }}
                 />
               ))}
 
               {state.pendingElicitations.map((elicitation) => {
-                const onResolve = (resolution: ElicitationResolution) =>
-                  ctx.resolveElicitation(elicitation.nonce, resolution);
+                const allowed = canDecide(elicitation.nonce);
+                const onResolve = (resolution: ElicitationResolution) => {
+                  if (!allowed)
+                    return Promise.reject(
+                      new Error("The agent is not ready for an answer. Try again when it is ready."),
+                    );
+                  return ctx.resolveElicitation(elicitation.nonce, resolution);
+                };
                 switch (elicitation.mode) {
                   case "form":
                     return (
-                      <AskUserQuestionCard key={elicitation.nonce} elicitation={elicitation} onResolve={onResolve} />
+                      <AskUserQuestionCard
+                        key={elicitation.nonce}
+                        elicitation={elicitation}
+                        canDecide={allowed}
+                        onResolve={onResolve}
+                      />
                     );
                   case "url":
                     return (
-                      <UrlElicitationCard
-                        key={elicitation.nonce}
-                        elicitation={elicitation}
-                        stale={!ctx.snapshotSeen}
-                        onResolve={onResolve}
-                      />
+                      <fieldset key={elicitation.nonce} className="contents" disabled={!allowed}>
+                        <UrlElicitationCard
+                          elicitation={elicitation}
+                          stale={!ctx.snapshotSeen || !allowed}
+                          onResolve={onResolve}
+                        />
+                      </fieldset>
                     );
                 }
               })}
@@ -611,7 +647,9 @@ function AcpChrome({
                   agent={agentName(state.agent ?? acpAgent)}
                   restartFailure={state.restartFailure}
                   canRestart={!!view.canRestartAgent}
-                  canSend={!view.serverReadOnly && !serverDown}
+                  canSend={!view.serverReadOnly && !serverDown && status === "open" && canSubmitPromptIntent(state)}
+                  hostRefused={hostRefused}
+                  startRef={keepFocus}
                 />
               )}
             </div>
@@ -638,6 +676,7 @@ function AcpChrome({
             <ComposerDock
               view={view}
               ctx={ctx}
+              canDecide={canDecide}
               primerPrefill={primerPrefill}
               setPrimerPrefill={setPrimerPrefill}
               collapsible={composerCollapsible}
@@ -663,6 +702,7 @@ function AcpChrome({
 function ComposerDock({
   view,
   ctx,
+  canDecide,
   primerPrefill,
   setPrimerPrefill,
   collapsible,
@@ -678,6 +718,7 @@ function ComposerDock({
 }: {
   view: Props;
   ctx: AcpContext;
+  canDecide: (nonce: string) => boolean;
   primerPrefill: Prefill;
   setPrimerPrefill: (prefill: Prefill) => void;
   collapsible: boolean;
@@ -699,7 +740,6 @@ function ComposerDock({
     acpWorkerState === "running" && status !== "open" && !state.workerStopped && !state.workerRestarting;
   const agentName = useAgentDisplayNames();
   const signInAgent = state.agent ?? acpAgent ?? view.tool;
-  const [voiceOpen, setVoiceOpen] = useState(false);
   const { clear_aliases: clearAliases, compact_aliases: compactAliases } = useAgentProfile();
   // The Daemon's solo commands: they run as their own turn, never steered into one.
   const soloAliases = useMemo(() => [...clearAliases, ...compactAliases], [clearAliases, compactAliases]);
@@ -717,6 +757,7 @@ function ComposerDock({
   const serverDown = useServerDown();
   const { reason } = session;
   const blockedReason = reason?.blocking ? reason.text : null;
+  const canSubmit = !blockedReason && status === "open" && canSubmitPromptIntent(state);
   // The composer's Send is off for an unconfirmed Clear, so the other ways to send are off too.
   const clearPaused = ctx.queueClearState !== null && ctx.queueClearState !== "pending";
   // Keep planning hands the reply to the composer, opening it first when a phone has it folded away. It expands
@@ -729,127 +770,105 @@ function ComposerDock({
   };
   return (
     <>
-      <UsageLimitSection
-        sessionId={sessionId}
-        currentTool={view.tool ?? ""}
-        authStatus={state.authStatus}
-        agent={state.agent ?? acpAgent}
-        rateLimit={state.rateLimit}
-        autoResume={view.rateLimitAutoResume}
-        failoverTo={view.rateLimitFailoverTo}
-        poolExhausted={view.rateLimitPoolExhausted}
-        retriesExhausted={state.rateLimitRetriesExhausted}
-        settingsHref={view.settingsHref ?? null}
-        onPrefill={(text) => setPrimerPrefill({ id: `rate-limit-recovery-${Date.now()}`, text })}
-      />
-
-      <QueuedPromptsStrip
-        queued={state.queuedPrompts}
-        onRemove={ctx.removeQueuedPrompt}
-        onEdit={ctx.editQueuedPrompt}
-        onClear={ctx.clearQueue}
-        clearing={ctx.queueClearState !== null}
-        unresolvedRemovals={state.unresolvedRemovals}
-        onSendNow={ctx.sendQueuedNow}
-        canSendNow={ctx.canSendQueuedNow}
-        reason={queuedReason({
-          agent,
-          online: status === "open",
-          anyPending: state.queuedPrompts.some((q) => q.pending && !q.waiting),
-          waitingFor: startingAgent,
-          rateLimitParked: state.rateLimitParked,
-          rateLimit: state.rateLimit,
-          rateLimitAutoResume: view.rateLimitAutoResume,
-          workerDown,
-          workerStarting,
-          cancelling: state.cancelling,
-          compacting: state.compacting,
-          turnActive: state.turnActive,
-          steerable: !ctx.sendNowInterruptsTurn,
-          firstText: state.queuedPrompts[0]?.text,
-          soloAliases,
-        })}
-        onStartAndSend={view.onStartSession}
-        onStopTurn={ctx.stopTurn}
-        blockedReason={blockedReason}
-        soloAliases={soloAliases}
-        agent={agent}
-        onEmptiedWithFocus={onQueueEmptiedWithFocus}
-      />
-
-      <ScheduledPromptRows
-        {...scheduled}
-        turnActive={state.turnActive}
-        readOnly={!!blockedReason}
-        rateLimitParked={state.rateLimitParked}
-        sendingPaused={clearPaused}
-      />
-
-      <RejectedPromptsStrip
-        rejected={state.rejectedPrompts}
-        onRetry={ctx.retryRejectedPrompt}
-        onDismiss={ctx.dismissRejectedPrompt}
-        disabled={
-          state.workerRestarting || state.workerStopped || Boolean(state.startupError) || Boolean(state.integrationLost)
-        }
-      />
-
-      <SessionNoticesStrip notices={visibleSessionNotices(state)} onDismiss={ctx.dismissSessionNotice} />
-
-      <ModeSwitchFailedNotice failure={state.modeSwitchFailed} onDismiss={ctx.dismissModeSwitchFailed} />
-
-      <ConfigOptionSwitchFailedNotice
-        failure={state.configOptionSwitchFailed}
-        configOptions={state.configOptions}
-        onDismiss={ctx.dismissConfigOptionSwitchFailed}
-      />
-
-      <ContextPrimerBanner
-        sessionId={sessionId}
-        available={state.contextPrimerAvailable}
-        onInsertPrimer={(text) =>
-          setPrimerPrefill({ id: `primer-${state.contextPrimerAvailable?.resetSeq ?? 0}-${Date.now()}`, text })
-        }
-        onDismiss={ctx.dismissPrimer}
-      />
-
-      {!blockedReason && !clearPaused && (
-        <CompactionReminderBanner
-          state={state}
-          onCompact={() => ctx.sendPrompt("/compact")}
-          onDismiss={ctx.dismissCompactionReminder}
-        />
-      )}
-
-      {voiceOpen && (
-        <VoiceMode
+      {/* A wide window has no line above the message box, so its distance to a notice comes from here. A dialog in
+          here covers the page and takes no room. */}
+      <div className="md:has-[>:not([role=dialog])]:pb-3">
+        <UsageLimitSection
           sessionId={sessionId}
-          activity={state.activity}
-          turnActive={state.turnActive}
-          active={view.active !== false}
-          sessionError={state.lastError}
-          disabledReason={
-            status !== "open" || state.workerStopped || state.workerRestarting
-              ? "This session is offline. Reconnect before using voice."
-              : view.serverReadOnly
-                ? "This dashboard is read-only, so it cannot send a command."
-                : clearPaused
-                  ? "Clear is unconfirmed. Sending is paused."
-                  : blockedReason
-          }
-          onSend={(text) => {
-            // The banner on screen belongs to an earlier send, so a refusal of this one
-            // has to read as this turn's failure rather than the one already shown.
-            ctx.dismissError();
-            return ctx.sendPrompt(text);
-          }}
-          onClose={() => setVoiceOpen(false)}
+          sessionTitle={view.sessionTitle?.(sessionId)}
+          currentTool={view.tool ?? ""}
+          authStatus={state.authStatus}
+          agent={state.agent ?? acpAgent}
+          rateLimit={state.rateLimit}
+          autoResume={view.rateLimitAutoResume}
+          failoverTo={view.rateLimitFailoverTo}
+          poolExhausted={view.rateLimitPoolExhausted}
+          retriesExhausted={state.rateLimitRetriesExhausted === true}
+          settingsHref={view.settingsHref ?? null}
+          onPrefill={(text) => requestComposerPrefill(sessionId, text, "before")}
         />
-      )}
+
+        <QueuedPromptsStrip
+          queued={state.queuedPrompts}
+          onRemove={ctx.removeQueuedPrompt}
+          onEdit={ctx.editQueuedPrompt}
+          onClear={ctx.clearQueue}
+          clearing={ctx.queueClearState !== null}
+          unresolvedRemovals={state.unresolvedRemovals}
+          onSendNow={ctx.sendQueuedNow}
+          canSendNow={ctx.canSendQueuedNow}
+          reason={queuedReason({
+            agent,
+            online: status === "open",
+            anyPending: state.queuedPrompts.some((q) => q.pending && !q.waiting),
+            waitingFor: startingAgent,
+            rateLimitParked: state.rateLimitParked === true,
+            rateLimit: state.rateLimit,
+            rateLimitAutoResume: view.rateLimitAutoResume,
+            workerDown,
+            workerStarting,
+            cancelling: state.cancelling,
+            compacting: state.compacting,
+            turnActive: state.turnActive,
+            steerable: !ctx.sendNowInterruptsTurn,
+            firstText: state.queuedPrompts[0]?.text,
+            soloAliases,
+          })}
+          onStartAndSend={view.onStartSession}
+          onStopTurn={ctx.stopTurn}
+          blockedReason={blockedReason}
+          soloAliases={soloAliases}
+          agent={agent}
+          onEmptiedWithFocus={onQueueEmptiedWithFocus}
+        />
+
+        <ScheduledPromptRows
+          {...scheduled}
+          turnActive={state.turnActive}
+          readOnly={!!blockedReason}
+          rateLimitParked={state.rateLimitParked === true}
+          sendingPaused={clearPaused}
+        />
+
+        <RejectedPromptsStrip
+          rejected={state.rejectedPrompts}
+          onRetry={ctx.retryRejectedPrompt}
+          onDismiss={ctx.dismissRejectedPrompt}
+          disabled={!canSubmit || clearPaused || Boolean(state.integrationLost)}
+        />
+
+        <SessionNoticesStrip notices={visibleSessionNotices(state)} onDismiss={ctx.dismissSessionNotice} />
+
+        <ModeSwitchFailedNotice failure={state.modeSwitchFailed} onDismiss={ctx.dismissModeSwitchFailed} />
+
+        <ConfigOptionSwitchFailedNotice
+          failure={state.configOptionSwitchFailed}
+          configOptions={state.configOptions}
+          onDismiss={ctx.dismissConfigOptionSwitchFailed}
+        />
+
+        <ContextPrimerBanner
+          sessionId={sessionId}
+          available={state.contextPrimerAvailable}
+          onInsertPrimer={(text) =>
+            setPrimerPrefill({ id: `primer-${state.contextPrimerAvailable?.resetSeq ?? 0}-${Date.now()}`, text })
+          }
+          onDismiss={ctx.dismissPrimer}
+        />
+
+        {canSubmit && !clearPaused && (
+          <CompactionReminderBanner
+            state={state}
+            onCompact={() => ctx.sendPrompt("/compact")}
+            onDismiss={ctx.dismissCompactionReminder}
+          />
+        )}
+      </div>
 
       {collapsible && (
         <NeedsYouBar
           ctx={ctx}
+          canDecide={canDecide}
           onKeepPlanning={focusComposer}
           onEmptied={() =>
             document.querySelector<HTMLElement>(`[aria-controls="conversation-composer-${sessionId}"]`)?.focus()
@@ -896,7 +915,16 @@ function ComposerDock({
             unansweredPromptId: unansweredPromptId(state),
           }}
           availableCommands={state.availableCommands}
-          connected={status === "open" && !state.workerStopped && !state.workerRestarting}
+          connected={status === "open" && nativeInputAvailable(state)}
+          canCancelHostIntent={
+            status === "open" &&
+            state.nativeSnapshotSeq != null &&
+            state.connectionUnavailable === null &&
+            state.hostPromptIntent != null
+          }
+          canForceEndTurn={ctx.canForceEndTurn}
+          stopTurn={ctx.stopTurn}
+          canSubmit={canSubmit}
           turnActive={state.turnActive}
           enqueuePrompt={ctx.sendPrompt}
           queueClearState={ctx.queueClearState}
@@ -905,13 +933,13 @@ function ComposerDock({
           pendingAttachments={ctx.pendingAttachments}
           composerFieldRef={ctx.composerFieldRef}
           setPendingAttachments={ctx.setPendingAttachments}
+          clearSentAttachments={ctx.clearSentAttachments}
           primerPrefill={primerPrefill}
           queuedPrompts={state.queuedPrompts}
           editQueuedPrompt={ctx.editQueuedPrompt}
           scheduled={scheduled}
           modelDefault={modelDefault}
-          onOpenVoice={() => setVoiceOpen(true)}
-          dictationOff={voiceOpen || (collapsible && collapsed)}
+          dictationOff={collapsible && collapsed}
           sessionTitle={view.sessionTitle?.(sessionId)}
         />
       </CollapsibleRegion>

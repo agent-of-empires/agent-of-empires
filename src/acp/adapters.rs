@@ -796,10 +796,11 @@ fn build_version(
     prepend_dir_to_path(&mut cmd, node.path.parent());
     let status = match timeout {
         // The Daemon's install: npm's output goes to the aoe log, not the Daemon's stdio.
-        Some(limit) => crate::process::run_until_cancelled_process_group(
+        Some(limit) => crate::process::run_until_cancelled_process_group_keeping_tail(
             &mut cmd,
             limit,
             &tokio_util::sync::CancellationToken::new(),
+            None,
         )
         .map(|output| {
             let output = output.ok_or(AdapterError::NpmTimedOut(limit))?;

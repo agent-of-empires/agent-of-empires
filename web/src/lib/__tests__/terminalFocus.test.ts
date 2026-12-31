@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   FOCUS_TERMINAL_EVENT,
   consumePendingTerminalFocus,
+  cancelPendingSessionInputFocus,
+  focusSidebarFallback,
   requestSessionInputFocus,
   setPendingTerminalFocus,
   type FocusTerminalDetail,
@@ -54,4 +56,29 @@ describe("requestSessionInputFocus", () => {
       }
     },
   );
+});
+
+it("a synchronous redirect from the fallback still cancels the selected terminal's intent", () => {
+  const fallback = document.createElement("button");
+  const other = document.createElement("button");
+  document.body.append(fallback, other);
+  try {
+    fallback.addEventListener("focus", () => other.focus(), { once: true });
+    requestSessionInputFocus({ id: "picked", view: "terminal" }, false);
+    focusSidebarFallback(fallback);
+    expect(document.activeElement).toBe(other);
+    expect(consumePendingTerminalFocus("agent", undefined, "picked")).toBe(false);
+  } finally {
+    fallback.remove();
+    other.remove();
+  }
+});
+
+it("settles only the failed selected Session's own pending terminal intent", () => {
+  requestSessionInputFocus({ id: "picked", view: "terminal" }, false);
+  cancelPendingSessionInputFocus("outgoing");
+  expect(consumePendingTerminalFocus("agent", undefined, "picked")).toBe(true);
+  requestSessionInputFocus({ id: "picked", view: "terminal" }, false);
+  cancelPendingSessionInputFocus("picked");
+  expect(consumePendingTerminalFocus("agent", undefined, "picked")).toBe(false);
 });

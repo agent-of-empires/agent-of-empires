@@ -3,7 +3,7 @@
 //! Consumes the same daemon HTTP / WebSocket surface as the web frontend; the
 //! per-frame reducer mirrors the activity semantics of `web/src/hooks/useAcp.ts`.
 
-mod dashboard_href;
+pub(crate) mod dashboard_href;
 pub mod embedded;
 pub mod input;
 pub mod mention;
@@ -25,6 +25,7 @@ use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::sync::mpsc::error::TryRecvError;
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use self::dashboard_href::resolve_href;
@@ -34,7 +35,7 @@ use self::state::{
     ToastBanner, ToastKind,
 };
 use crate::acp::client::{
-    ws_connect_with, HttpClient, HttpError, ManagerError, PluginCommandView, WsMessage,
+    ws_connect_with, HttpClient, HttpError, ManagerError, PluginCommandView, WsHandle, WsMessage,
     REPLAY_PAGE_SIZE,
 };
 use crate::acp::elicitations::ElicitationResolution;
@@ -42,7 +43,7 @@ use crate::acp::protocol::ApprovalDecisionWire;
 use crate::acp::state::ConfigOptionSwitchFailure;
 use crate::acp::transcript::TranscriptRow;
 use crate::cli::daemon_start::ensure_daemon;
-use crate::daemon::{DaemonEndpoint, QueuedPromptView, WsError};
+use crate::daemon::{DaemonClientError, DaemonEndpoint, QueuedPromptView, WsError};
 use crate::plugin::ui_state::{Tone, UiSnapshot};
 use crate::session::config::{resolve_theme_name, resolve_theme_palette_mode};
 use crate::tui::styles::Theme;
@@ -279,7 +280,7 @@ async fn setup_view(endpoint: DaemonEndpoint, session_id: &str) -> Result<ViewSe
     // paints history instead of blank; the WS snapshot reconciles by id. Capture
     // the error rather than toasting, so a shared root cause folds into one
     // message with the WS error below.
-    let replay_err = load_tail_rows(&mut state).await;
+    let replay_err = load_newest_turn(&mut state).await;
     // `reconcile_selection` also focus-grabs a pending approval (modal). A
     // pending elicitation is auto-presented by the caller.
     state.reconcile_selection();
@@ -377,6 +378,7 @@ pub async fn run_for_endpoint(
         mut plugin_rx,
         mut session_info_rx,
     } = setup_view(endpoint, session_id).await?;
+    state.set_opened(true);
 
     let mut toast_deadline: Option<Instant> = None;
     if let Some(text) = startup_toast {
@@ -428,21 +430,18 @@ pub async fn run_for_endpoint(
                 }
                 redraw(terminal, theme, &mut state)?;
             }
-            ws_msg = recv_ws(&mut state) => {
-                match ws_msg {
-                    Some(msg) => {
+            event = next_socket_event(&mut state) => {
+                match event {
+                    SocketEvent::Message(Some(msg)) => {
                         apply_ws_burst(&mut state, &mut toast_deadline, msg).await;
-                        redraw(terminal, theme, &mut state)?;
                     }
-                    // The channel closed: drop the handle so the arm pends. Turn
-                    // boundaries are unobservable now, so drop the lock too.
-                    None => {
-                        state.ws = None;
-                        state.snapshot_fresh = false;
-                        state.in_flight = false;
-                        redraw(terminal, theme, &mut state)?;
+                    SocketEvent::Message(None) => state.disconnect_management(),
+                    SocketEvent::Reconnected(result) => {
+                        apply_reconnect(&mut state, &mut toast_deadline, result);
                     }
+                    SocketEvent::Queue(entries) => state.set_queue_snapshot(entries),
                 }
+                redraw(terminal, theme, &mut state)?;
             }
             Some(poll) = plugin_rx.recv() => {
                 if let Some(commands) = poll.commands {
@@ -496,15 +495,13 @@ pub(crate) fn apply_side_info(state: &mut StructuredViewState, side: ViewSideInf
 }
 
 /// Apply one WebSocket message to the view state: reduce a frame (with turn-edge
-/// queue draining), rehydrate from /replay on Lagged, or run the bounded-backoff
-/// reconnect. Shared with the embedded variant; callers redraw afterwards.
-/// Returns true when the message ended a turn.
+/// queue draining), rehydrate from /replay on Lagged, or start the reconnect.
+/// Shared with the embedded variant; callers redraw afterwards.
 async fn apply_ws_message(
     state: &mut StructuredViewState,
     toast_deadline: &mut Option<Instant>,
     msg: Result<WsMessage, WsError>,
-) -> bool {
-    let mut turn_ended = false;
+) {
     match msg {
         // The view renders the two server-folded projections, so the only raw
         // frames it asks for are failed handoffs.
@@ -514,8 +511,8 @@ async fn apply_ws_message(
             state: reduced,
             unchanged,
         }) => {
-            state.snapshot_fresh = true;
             let was_active = state.transcript.turn_active;
+            let prior_host_intent = state.transcript.host_prompt_intent;
             let prior_failure = state.transcript.config_option_switch_failed.clone();
             state
                 .transcript
@@ -529,12 +526,13 @@ async fn apply_ws_message(
             if !was_active && now_active {
                 // Turn started; the optimistic lock has served its purpose.
                 state.in_flight = false;
-            } else if was_active && !now_active {
-                // Turn ended: release the lock and pull the post-drain queue
-                // snapshot, since the daemon drains server-side at this edge.
+            } else if (was_active && !now_active)
+                || (prior_host_intent.is_some() && state.transcript.host_prompt_intent.is_none())
+            {
+                // A Native turn ended or a host-only intent settled without opening one.
+                // Release the submit lock and pull the authoritative queue snapshot.
                 state.in_flight = false;
-                turn_ended = true;
-                refresh_queue(state).await;
+                spawn_queue_refresh(state);
             }
         }
         Ok(WsMessage::TranscriptSnapshot {
@@ -591,7 +589,7 @@ async fn apply_ws_message(
             // The daemon evicted events we never saw. It repairs its control
             // fold at the source, but the row buffer still needs rebuilding and
             // no reconnect happens on a lag.
-            state.snapshot_fresh = false;
+            state.transcript.revoke_native_authority();
             state.transcript.drop_rows();
             if let Some(e) = load_tail_rows(state).await {
                 set_toast(
@@ -607,12 +605,9 @@ async fn apply_ws_message(
             // The optimistic lock no longer reflects anything observable.
             // Resync the queue mirror too.
             state.in_flight = false;
-            refresh_queue(state).await;
+            spawn_queue_refresh(state);
         }
         Err(e) => {
-            // WS dropped; show a banner and reconnect from the held rows with
-            // bounded backoff, so a brief daemon bounce survives without paging
-            // the user and a dead daemon doesn't pin a worker retrying.
             tracing::warn!(target: "acp.tui.ws", "ws disconnect: {e}");
             set_toast(
                 state,
@@ -620,38 +615,63 @@ async fn apply_ws_message(
                 format!("ws disconnected: {e}; reconnecting…"),
                 ToastKind::Error,
             );
-            state.ws = None;
-            state.snapshot_fresh = false;
-            // Turn boundaries are unobservable while the socket is down: drop
-            // the lock so a stuck send doesn't wedge the composer, and queue new
-            // prompts (is_busy() is true while ws is None).
-            state.in_flight = false;
+            state.disconnect_management();
+            let endpoint = state.endpoint.clone();
+            let session_id = state.session_id.clone();
             let since = state.transcript.rows_seq;
-            match reconnect_with_backoff(&state.endpoint, &state.session_id, since).await {
-                Ok(handle) => {
-                    state.ws = Some(handle);
-                    set_toast(
-                        state,
-                        toast_deadline,
-                        "ws reconnected".into(),
-                        ToastKind::Info,
-                    );
-                    // Resync the queue after the gap: the daemon may have
-                    // drained entries while the socket was down.
-                    refresh_queue(state).await;
-                }
-                Err(e) => {
-                    set_toast(
-                        state,
-                        toast_deadline,
-                        format!("ws reconnect failed: {e}"),
-                        ToastKind::Error,
-                    );
-                }
-            }
+            state
+                .reconnect
+                .spawn(async move { reconnect_with_backoff(&endpoint, &session_id, since).await });
         }
     }
-    turn_ended
+}
+
+fn apply_reconnect(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+    result: Result<WsHandle, WsError>,
+) {
+    match result {
+        Ok(handle) => {
+            state.ws = Some(handle);
+            // A new stream counts as a preview.
+            let opened = state.opened;
+            let missed = std::mem::take(&mut state.opened_offline);
+            if opened || missed {
+                state.set_opened(true);
+            }
+            if missed && !opened {
+                state.set_opened(false);
+            }
+            // A prompt sent while disconnected may have no turn edge left to
+            // release its lock.
+            state.in_flight = false;
+            // An `@` typed while disconnected may have failed to list files.
+            if matches!(state.file_index, FileIndex::Failed(_)) {
+                state.file_index = FileIndex::Unloaded;
+            }
+            set_toast(
+                state,
+                toast_deadline,
+                "ws reconnected".into(),
+                ToastKind::Info,
+            );
+            // The daemon may have drained entries while the socket was down.
+            spawn_queue_refresh(state);
+        }
+        Err(e) => {
+            let reason = match e {
+                WsError::Daemon(DaemonClientError::Timeout) => "the Daemon did not answer".into(),
+                e => e.to_string(),
+            };
+            set_toast(
+                state,
+                toast_deadline,
+                format!("ws reconnect failed: {reason}"),
+                ToastKind::Error,
+            );
+        }
+    }
 }
 
 /// Show the next buffered plugin notification as a toast, but only when no toast
@@ -718,6 +738,7 @@ async fn handle_terminal_event(
                 slash_picker_open: state.slash_picker_open(),
                 mention_picker_open: state.mention.is_some(),
                 caret_at_origin: state.caret_at_origin(),
+                prompt_above: state.prompt_above.get().is_some(),
                 browsing_queue: state.browsing_queue(),
                 queue_len: state.queue.len(),
                 choice_picker_open: state.choice.is_some(),
@@ -728,12 +749,11 @@ async fn handle_terminal_event(
                 has_modes: !state.transcript.available_modes.is_empty(),
                 has_toggles: state.transcript.toggles().next().is_some(),
                 has_notices: state.visible_notices().next().is_some(),
-                // Esc-to-cancel and other action gates read this: it must
-                // track only the main turn, not a display-only background
-                // sub-agent signal (see `AcpTranscript.background_agent_active`),
-                // or Esc stops being inert while the main turn is genuinely
-                // idle (#4001).
-                agent_busy: state.transcript.turn_active || state.in_flight,
+                // Native work and an exact pending host identity have distinct authority.
+                // Neither background display nor a pending host message grants Native input.
+                agent_busy: state.host_prompt_intent().is_some()
+                    || (state.native_input_available()
+                        && (state.transcript.turn_active || state.in_flight)),
             };
             let intent = input::dispatch(state.focus, &key, ctx);
             // Plugin keybinds are a fallback: consulted only for a key the view
@@ -776,6 +796,50 @@ async fn handle_terminal_event(
         // Resize needs no bookkeeping: the next frame recomputes the layout.
         _ => return Ok(false),
     };
+    apply_intent(state, toast_deadline, intent).await
+}
+
+/// One admission boundary for keyboard, mouse and already-open native pickers.
+async fn apply_intent(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+    intent: Intent,
+) -> Result<bool> {
+    let has_pending = !state.transcript.pending_approvals.is_empty();
+    // Check before taking composer/recall text or a native picker's selection.
+    // Editing an existing queued row is management, not delivery of new intent.
+    let admitted = match &intent {
+        Intent::SubmitPrompt => {
+            state
+                .composer
+                .lines()
+                .iter()
+                .all(|line| line.trim().is_empty())
+                || state
+                    .recall
+                    .as_ref()
+                    .is_some_and(|recall| state.queue.id_at(recall.index).is_some())
+                || state.can_submit_prompt_intent()
+        }
+        Intent::ResolveApproval(_) => state
+            .selected_approval
+            .as_deref()
+            .is_some_and(|nonce| state.can_decide(nonce)),
+        Intent::SkipElicitation | Intent::CancelElicitation | Intent::AnswerElicitation => state
+            .transcript
+            .pending_elicitations
+            .first()
+            .is_some_and(|pending| state.can_decide(&pending.nonce)),
+        Intent::CancelInFlight => {
+            state.host_prompt_intent().is_some() || state.native_input_available()
+        }
+        Intent::ChoicePick(_) | Intent::ChoiceAccept => state.can_accept_choice(),
+        _ => true,
+    };
+    if !admitted {
+        native_input_refused(state, toast_deadline, false);
+        return Ok(false);
+    }
     match intent {
         Intent::Ignore => Ok(false),
         Intent::Exit => Ok(true),
@@ -890,8 +954,7 @@ async fn handle_terminal_event(
                 }
                 return Ok(false);
             }
-            // Double-submit lock covering only the window between our POST and
-            // its response; the daemon decides send vs. steer vs. queue.
+            // Double-submit lock; the daemon decides send vs. steer vs. queue.
             if state.in_flight {
                 state.set_composer_text(&text);
                 return Ok(false);
@@ -931,6 +994,12 @@ async fn handle_terminal_event(
                 if delta < 0 && state.scroll_offset.get() == 0 && state.transcript.has_more_older {
                     load_older_rows(state, toast_deadline).await;
                 }
+            }
+            Ok(false)
+        }
+        Intent::GoToPrompt => {
+            if let Some(line) = state.prompt_above.get() {
+                state.scroll_offset.set(line);
             }
             Ok(false)
         }
@@ -1035,7 +1104,11 @@ async fn handle_terminal_event(
             Ok(false)
         }
         Intent::CancelInFlight => {
-            match state.http.cancel(&state.session_id, None).await {
+            match state
+                .http
+                .cancel_host_prompt(&state.session_id, state.host_prompt_intent())
+                .await
+            {
                 Ok(_) => set_toast(state, toast_deadline, "cancel sent".into(), ToastKind::Info),
                 Err(e) => set_toast(
                     state,
@@ -1264,22 +1337,20 @@ fn repaint_due(prev: Option<Instant>, now: Instant) -> bool {
 /// Messages applied per redraw after the one that woke the loop.
 const WS_COALESCE_MAX: usize = 64;
 
-/// Apply the message that woke the loop, then the queued ones unless it ended
-/// a turn. Shared with the embedded variant.
+/// Apply the message that woke the loop, then the queued ones. Shared with the
+/// embedded variant.
 async fn apply_ws_burst(
     state: &mut StructuredViewState,
     toast_deadline: &mut Option<Instant>,
     first: Result<WsMessage, WsError>,
 ) {
-    if !apply_ws_message(state, toast_deadline, first).await {
-        apply_ready_ws_messages(state, toast_deadline).await;
-    }
+    apply_ws_message(state, toast_deadline, first).await;
+    apply_ready_ws_messages(state, toast_deadline).await;
 }
 
 /// Apply the WS messages already queued, up to [`WS_COALESCE_MAX`], so a burst
-/// costs one redraw. Stops after a turn end, whose queue refresh awaits the
-/// daemon, so input is serviced before the rest. Returns true when the queue
-/// was seen empty or the channel closed, false when it stopped early.
+/// costs one redraw. Returns true when the queue was seen empty or the channel
+/// closed, false at the cap.
 async fn apply_ready_ws_messages(
     state: &mut StructuredViewState,
     toast_deadline: &mut Option<Instant>,
@@ -1292,42 +1363,66 @@ async fn apply_ready_ws_messages(
             Ok(msg) => msg,
             Err(TryRecvError::Empty) => return true,
             Err(TryRecvError::Disconnected) => {
-                state.ws = None;
-                state.snapshot_fresh = false;
-                state.in_flight = false;
+                state.disconnect_management();
                 return true;
             }
         };
-        if apply_ws_message(state, toast_deadline, msg).await {
-            return false;
-        }
+        apply_ws_message(state, toast_deadline, msg).await;
     }
     false
 }
 
-/// Async pull from the structured view WebSocket. Pends forever with no ws
-/// handle attached, so only the other select arms wake the loop.
-async fn recv_ws(state: &mut StructuredViewState) -> Option<Result<WsMessage, WsError>> {
-    match state.ws.as_mut() {
-        Some(ws) => ws.recv().await,
-        None => std::future::pending().await,
+pub enum SocketEvent {
+    /// A WebSocket message, or `None` when the ws channel closed.
+    Message(Option<Result<WsMessage, WsError>>),
+    Reconnected(Result<WsHandle, WsError>),
+    Queue(Vec<QueuedPromptView>),
+}
+
+/// Await the socket, the reconnect replacing it, or a queue refresh. Pends
+/// forever with none of them. Cancel-safe.
+async fn next_socket_event(state: &mut StructuredViewState) -> SocketEvent {
+    let StructuredViewState {
+        ws,
+        reconnect,
+        queue_refresh,
+        ..
+    } = state;
+    let socket = async {
+        if let Some(ws) = ws.as_mut() {
+            return SocketEvent::Message(ws.recv().await);
+        }
+        let Some(result) = reconnect.join_next().await else {
+            return std::future::pending().await;
+        };
+        SocketEvent::Reconnected(result.unwrap_or_else(|e| {
+            tracing::warn!(target: "acp.tui.ws", "ws reconnect task failed: {e}");
+            Err(WsError::Transport)
+        }))
+    };
+    tokio::select! {
+        event = socket => event,
+        Some(Ok(Ok(entries))) = queue_refresh.join_next() => SocketEvent::Queue(entries),
     }
 }
 
-/// Reconnect with three attempts and 250ms / 500ms / 1000ms backoff: enough for
-/// a local daemon restart, not enough to pin a worker on a dead remote one.
+/// Three attempts, 500ms and 1000ms apart: enough for a local daemon restart,
+/// not enough to pin a worker on a dead remote one.
 async fn reconnect_with_backoff(
     endpoint: &DaemonEndpoint,
     session_id: &str,
     since: u64,
-) -> Result<crate::acp::client::WsHandle, WsError> {
-    const BACKOFFS_MS: &[u64] = &[250, 500, 1000];
+) -> Result<WsHandle, WsError> {
+    const PAUSES_MS: &[u64] = &[0, 500, 1000];
+    const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
     let mut last_err: Option<WsError> = None;
-    for (i, &delay) in BACKOFFS_MS.iter().enumerate() {
-        if i > 0 {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-        }
-        match ws_connect_projections_only(endpoint, session_id, since).await {
+    for (i, &pause) in PAUSES_MS.iter().enumerate() {
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+        let attempt = ws_connect_projections_only(endpoint, session_id, since);
+        match tokio::time::timeout(ATTEMPT_TIMEOUT, attempt)
+            .await
+            .unwrap_or_else(|_| Err(WsError::Daemon(DaemonClientError::Timeout)))
+        {
             Ok(handle) => return Ok(handle),
             Err(e) => {
                 tracing::debug!(
@@ -1715,7 +1810,7 @@ async fn accept_choice(state: &mut StructuredViewState, toast_deadline: &mut Opt
         if !url_open_selected(state) {
             return;
         }
-        if !settled || !state.snapshot_fresh {
+        if !settled || !state.can_accept_choice() {
             set_toast(
                 state,
                 toast_deadline,
@@ -2203,6 +2298,19 @@ fn set_toast(
     *deadline = Some(Instant::now() + TOAST_TTL);
 }
 
+fn native_input_refused(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+    draft_retained: bool,
+) {
+    let message = if draft_retained {
+        "Cannot send to the agent right now. Your draft is still here."
+    } else {
+        "Cannot send to the agent right now."
+    };
+    set_toast(state, toast_deadline, message.into(), ToastKind::Info);
+}
+
 /// Submit a draft and keep its ID if the composer restores it for a retry.
 async fn send_prompt_now(
     state: &mut StructuredViewState,
@@ -2210,6 +2318,11 @@ async fn send_prompt_now(
     text: &str,
 ) {
     use crate::acp::client::http::{PromptDispositionWire, PromptReplayOutcome};
+    if !state.can_submit_prompt_intent() {
+        state.set_composer_text(text);
+        native_input_refused(state, toast_deadline, true);
+        return;
+    }
     // A test submit stands in for a `Sent` response: accepted, with the submit
     // lock still held until the turn-start echo arrives.
     #[cfg(test)]
@@ -2313,6 +2426,9 @@ async fn edit_queued_prompt(
     match http.queue_edit(&session_id, id, text).await {
         Ok(()) => {
             state.queue.set_text(id, text);
+            if !state.queue_refresh.is_empty() {
+                spawn_queue_refresh(state);
+            }
             set_toast(
                 state,
                 toast_deadline,
@@ -2415,6 +2531,26 @@ fn reconcile_snapshot_rows(
     t.has_more_older = base_seq > 0;
 }
 
+/// On opening, load the newest page of rows, and older ones until a prompt is there, so that a long
+/// answer comes with its own. The dashboard stops after as many pages. A slow daemon doesn't hold
+/// up the view for them.
+async fn load_newest_turn(state: &mut StructuredViewState) -> Option<String> {
+    let error = load_tail_rows(state).await;
+    let older = async {
+        for _ in 0..5 {
+            let has_prompt = state.transcript.rows().iter().any(render::is_sent_prompt);
+            if has_prompt
+                || !state.transcript.has_more_older
+                || load_older_page(state).await.is_err()
+            {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), older).await;
+    error
+}
+
 /// Load the newest page of server-folded rows via `?view=rows&before=` and
 /// reconcile it into the row buffer; older rows page in on scroll. Used on
 /// open, after a lag and on a bounded reset.
@@ -2446,40 +2582,56 @@ async fn load_tail_rows(state: &mut StructuredViewState) -> Option<String> {
     }
 }
 
-/// Page the next older batch of rows in front of the ones held. The row at the
-/// top of the pane is anchored first, so the next frame keeps the reader on it
-/// instead of letting the new rows push it down.
 async fn load_older_rows(state: &mut StructuredViewState, toast_deadline: &mut Option<Instant>) {
-    let before = state.transcript.oldest_seq;
-    match state
-        .http
-        .replay_rows_before(&state.session_id, before, REPLAY_PAGE_SIZE)
-        .await
-    {
-        Ok(page) => {
-            let next = page.next_cursor.unwrap_or(before);
-            if state.scroll_offset.get() != u16::MAX {
-                state.anchor_scroll_to_top_line();
-            }
-            state
-                .transcript
-                .prepend_older_rows(page.rows.unwrap_or_default());
-            state.transcript.oldest_seq = next;
-            state.transcript.has_more_older = page.has_more && next < before;
-        }
-        Err(e) => set_toast(
+    if let Err(e) = load_older_page(state).await {
+        set_toast(
             state,
             toast_deadline,
             format!("older history failed: {e}"),
             ToastKind::Error,
-        ),
+        );
     }
+}
+
+/// Page the next older batch of rows in front of the ones held. The row at the
+/// top of the pane is anchored first, so the next frame keeps the reader on it
+/// instead of letting the new rows push it down.
+async fn load_older_page(state: &mut StructuredViewState) -> Result<(), HttpError> {
+    let before = state.transcript.oldest_seq;
+    let page = state
+        .http
+        .replay_rows_before(&state.session_id, before, REPLAY_PAGE_SIZE)
+        .await?;
+    let next = page.next_cursor.unwrap_or(before);
+    if state.scroll_offset.get() != u16::MAX {
+        state.anchor_scroll_to_top_line();
+    }
+    state
+        .transcript
+        .prepend_older_rows(page.rows.unwrap_or_default());
+    state.transcript.oldest_seq = next;
+    state.transcript.has_more_older = page.has_more && next < before;
+    Ok(())
+}
+
+fn spawn_queue_refresh(state: &mut StructuredViewState) {
+    let http = state.http.clone();
+    let session_id = state.session_id.clone();
+    state.queue_refresh = JoinSet::new();
+    state
+        .queue_refresh
+        .spawn(async move {
+            http.queue_list(&session_id).await.inspect_err(|e| {
+                tracing::warn!(target: "acp.tui", "queue refresh failed; keeping last snapshot: {e}")
+            })
+        });
 }
 
 /// Pull a fresh daemon queue snapshot into the mirror, preserving an active
 /// recall browse. Best-effort: a transient failure keeps the last snapshot
 /// rather than blanking the strip.
 async fn refresh_queue(state: &mut StructuredViewState) {
+    state.queue_refresh = JoinSet::new();
     let http = state.http.clone();
     let session_id = state.session_id.clone();
     match http.queue_list(&session_id).await {
@@ -2538,11 +2690,724 @@ async fn wait_for_dismiss(event_stream: &mut EventStream) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::embedded::{EmbeddedEvent, EmbeddedView};
     use super::*;
     use crate::acp::state::{ConfigOptionCategory, ConfigOptionChoice, ConfigOptionDescriptor};
     use crate::daemon::Source;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use futures_util::FutureExt;
     use state::ScrollAnchor;
+
+    struct NativeInputFixture {
+        view: StructuredViewState,
+        wire: tokio::sync::broadcast::Sender<String>,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+        prompt_disposition: std::sync::Arc<std::sync::Mutex<&'static str>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for NativeInputFixture {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    impl NativeInputFixture {
+        async fn new() -> Self {
+            use axum::extract::ws::{Message, WebSocketUpgrade};
+            use axum::response::IntoResponse;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = DaemonEndpoint::new(
+                format!("http://{}", listener.local_addr().unwrap()),
+                None,
+                Source::Env,
+            );
+            let (wire, _) = tokio::sync::broadcast::channel::<String>(16);
+            let messages = wire.clone();
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let received = requests.clone();
+            let prompt_disposition = std::sync::Arc::new(std::sync::Mutex::new("queued"));
+            let dispatch = prompt_disposition.clone();
+            let app = axum::Router::new()
+                .route("/sessions/{id}/acp/ws", axum::routing::get(move |upgrade: WebSocketUpgrade| {
+                    let mut messages = messages.subscribe();
+                    async move {
+                        upgrade.on_upgrade(move |mut socket| async move {
+                            let hello = serde_json::json!({
+                                "kind": "protocol",
+                                "version": crate::daemon::RUNTIME_PROTOCOL_VERSION,
+                            });
+                            socket.send(Message::Text(hello.to_string().into())).await.unwrap();
+                            loop {
+                                tokio::select! {
+                                    message = messages.recv() => {
+                                        let Ok(message) = message else { break };
+                                        if socket.send(Message::Text(message.into())).await.is_err() { break; }
+                                    }
+                                    message = socket.recv() => {
+                                        if matches!(message, None | Some(Err(_)) | Some(Ok(Message::Close(_)))) { break; }
+                                    }
+                                }
+                            }
+                        })
+                    }
+                }))
+                .fallback(move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| {
+                    let received = received.clone();
+                    let dispatch = dispatch.clone();
+                    async move {
+                        if method != axum::http::Method::GET {
+                            received.lock().unwrap().push((
+                                format!("{method} {}", uri.path()),
+                                serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+                            ));
+                        }
+                        if uri.path().ends_with("/queue") && method == axum::http::Method::GET {
+                            axum::Json(serde_json::json!([])).into_response()
+                        } else if uri.path().ends_with("/acp/prompt") {
+                            if *dispatch.lock().unwrap() == "sent" {
+                                axum::Json(serde_json::json!({"disposition":"sent"})).into_response()
+                            } else {
+                                axum::Json(serde_json::json!({"disposition":"queued","queued_id":"accepted"})).into_response()
+                            }
+                        } else {
+                            axum::http::StatusCode::NO_CONTENT.into_response()
+                        }
+                    }
+                });
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let ws = ws_connect_projections_only(&endpoint, "s-1", 0)
+                .await
+                .unwrap();
+            let http = HttpClient::new(endpoint.clone()).unwrap();
+            Self {
+                view: StructuredViewState::new("s-1".into(), endpoint, http, Some(ws)),
+                wire,
+                requests,
+                prompt_disposition,
+                server,
+            }
+        }
+
+        async fn ingest(&mut self, message: serde_json::Value) {
+            self.wire.send(message.to_string()).unwrap();
+            let socket = self.view.ws.as_mut().expect("fixture websocket connected");
+            let message = tokio::time::timeout(Duration::from_secs(5), socket.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            apply_ws_message(&mut self.view, &mut None, Ok(message)).await;
+        }
+
+        async fn snapshot(
+            &mut self,
+            seq: u64,
+            state: crate::acp::state::AcpState,
+            wake: Option<serde_json::Value>,
+        ) {
+            let mut state = serde_json::to_value(state).unwrap();
+            if let Some(wake) = wake {
+                state["prompt_wake_eligible"] = wake;
+            }
+            self.ingest(serde_json::json!({
+                "kind":"reduced_state", "session_id":"s-1", "seq":seq, "state":state,
+            }))
+            .await;
+        }
+
+        async fn act(&mut self, intent: Intent) {
+            assert!(!apply_intent(&mut self.view, &mut None, intent)
+                .await
+                .unwrap());
+        }
+
+        fn native_requests(&self) -> Vec<(String, serde_json::Value)> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(path, _)| path.contains("/acp/"))
+                .cloned()
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn live_host_intent_stop_is_exact_without_native_authority_or_cached_revival() {
+        let mut fixture = NativeInputFixture::new().await;
+        let original = uuid::Uuid::parse_str("5fdcc941-9be3-4f26-ab31-21b612084392").unwrap();
+        let replacement = uuid::Uuid::parse_str("a48a9426-dc57-4b54-bca3-8d415e9188bb").unwrap();
+        let mut cached = native_snapshot(false, None);
+        cached.host_prompt_intent = Some(original);
+        assert!(serde_json::to_value(&cached)
+            .unwrap()
+            .get("host_prompt_intent")
+            .is_none());
+        fixture.snapshot(0, cached, None).await;
+        fixture.act(Intent::CancelInFlight).await;
+        assert!(fixture.native_requests().is_empty());
+        *fixture.prompt_disposition.lock().unwrap() = "sent";
+        fixture
+            .snapshot(
+                1,
+                native_snapshot(false, None),
+                Some(serde_json::json!(true)),
+            )
+            .await;
+        send_prompt_now(&mut fixture.view, &mut None, "retain this pending message").await;
+        assert!(fixture.view.in_flight);
+        assert_eq!(fixture.native_requests().len(), 1);
+        assert_eq!(
+            fixture.native_requests()[0].0,
+            "POST /api/sessions/s-1/acp/prompt"
+        );
+
+        let live = |seq, intent: Option<uuid::Uuid>| {
+            let mut state = serde_json::to_value(native_snapshot(false, None)).unwrap();
+            state["host_prompt_intent"] = serde_json::json!(intent);
+            serde_json::json!({
+                "kind": "reduced_state", "session_id": "s-1", "seq": seq, "state": state,
+            })
+        };
+        fixture.ingest(live(2, Some(original))).await;
+        assert_eq!(fixture.view.host_prompt_intent(), Some(original));
+        assert!(!fixture.view.native_input_available());
+        assert!(!fixture.view.transcript.turn_active);
+        assert!(fixture.view.in_flight);
+        let footer = native_footer(&fixture.view);
+        assert!(footer.contains("Sending your message"));
+        assert!(!footer.contains("● Ready"));
+        fixture.view.choice = Some(native_mode_choice());
+        fixture.act(Intent::ChoiceAccept).await;
+        assert_eq!(fixture.native_requests().len(), 1);
+        fixture.view.choice = None;
+        fixture.act(Intent::CancelInFlight).await;
+        assert_eq!(
+            fixture.native_requests()[1..],
+            [(
+                "POST /api/sessions/s-1/acp/cancel".to_owned(),
+                serde_json::json!({"host_prompt_intent": original}),
+            )]
+        );
+
+        fixture.ingest(live(3, Some(replacement))).await;
+        fixture.ingest(live(2, Some(original))).await;
+        assert_eq!(fixture.view.host_prompt_intent(), Some(replacement));
+        fixture.act(Intent::CancelInFlight).await;
+        assert_eq!(
+            fixture.native_requests().last().unwrap().1,
+            serde_json::json!({"host_prompt_intent": replacement})
+        );
+        fixture.ingest(live(4, None)).await;
+        fixture.ingest(live(3, Some(replacement))).await;
+        assert_eq!(fixture.view.host_prompt_intent(), None);
+        assert!(!fixture.view.native_input_available());
+        assert!(!fixture.view.in_flight);
+        fixture.act(Intent::CancelInFlight).await;
+        assert_eq!(fixture.native_requests().len(), 3);
+
+        fixture.ingest(live(5, Some(replacement))).await;
+        fixture.view.disconnect_management();
+        assert_eq!(fixture.view.host_prompt_intent(), None);
+        assert_eq!(fixture.view.transcript.host_prompt_intent, None);
+        fixture.act(Intent::CancelInFlight).await;
+        assert_eq!(fixture.native_requests().len(), 3);
+    }
+
+    fn native_snapshot(
+        ready: bool,
+        unavailable: Option<crate::acp::state::AcpConnectionUnavailability>,
+    ) -> crate::acp::state::AcpState {
+        let mut state = crate::acp::state::AcpState::new(
+            crate::acp::state::AcpSessionId("s-1".into()),
+            crate::acp::state::AgentName("claude".into()),
+            None,
+        );
+        state.connection_ready = ready;
+        state.connection_unavailable = unavailable;
+        state.available_modes = vec![
+            crate::acp::state::ModeInfo {
+                id: "default".into(),
+                name: "Default".into(),
+                description: None,
+            },
+            crate::acp::state::ModeInfo {
+                id: "plan".into(),
+                name: "Plan".into(),
+                description: None,
+            },
+        ];
+        state
+    }
+
+    fn original_pending_snapshot() -> crate::acp::state::AcpState {
+        use crate::acp::approvals::Nonce;
+        let mut snapshot = native_snapshot(false, None);
+        let mut approval = crate::acp::permissions::build_approval(
+            crate::acp::state::ToolCall {
+                id: "original-plan".into(),
+                name: "Pick a plan".into(),
+                kind: "other".into(),
+                args_preview: "{}".into(),
+                prompt: None,
+                started_at: crate::time::Timestamp::now(),
+                parent_tool_call_id: None,
+                memory_recall: None,
+                tool_presentation: None,
+                diffs: Vec::new(),
+            },
+            answer_options(ApprovalOptionKind::AllowOnce),
+        );
+        approval.nonce = Nonce("original-plan".into());
+        approval.choice = true;
+        let mut unrelated = approval.clone();
+        unrelated.nonce = Nonce("unrelated".into());
+        snapshot.pending_approvals = vec![approval, unrelated];
+        snapshot.pending_elicitations = vec![crate::acp::elicitations::Elicitation {
+            nonce: Nonce("original-question".into()),
+            message: "Choose".into(),
+            title: None,
+            description: None,
+            tool_call_id: None,
+            kind: crate::acp::elicitations::ElicitationKind::Form {
+                questions: vec![select_question("answer", "Proceed?", true, &["Yes", "No"])],
+            },
+            requested_at: crate::time::Timestamp::now(),
+            resolved: None,
+        }];
+        snapshot.original_decision_nonces = vec![
+            Nonce("original-plan".into()),
+            Nonce("original-question".into()),
+        ];
+        snapshot
+    }
+
+    #[tokio::test]
+    async fn original_plan_decision_before_applied_is_exact_and_revokes_during_choice() {
+        let mut fixture = NativeInputFixture::new().await;
+        fixture.snapshot(1, original_pending_snapshot(), None).await;
+        assert!(!fixture.view.native_input_available());
+        fixture.view.set_composer_text("retained main input");
+        fixture.act(Intent::SubmitPrompt).await;
+        fixture.act(Intent::CancelInFlight).await;
+        fixture.view.choice = Some(native_mode_choice());
+        fixture.act(Intent::ChoiceAccept).await;
+        assert!(matches!(
+            fixture.view.choice.as_ref().unwrap().purpose,
+            ChoicePurpose::Mode
+        ));
+        fixture.view.choice = None;
+        fixture.view.selected_approval = Some("unrelated".into());
+        let _ = native_footer(&fixture.view);
+        assert!(fixture.view.mouse_targets.borrow().buttons.is_empty());
+        fixture
+            .act(Intent::ResolveApproval(ApprovalDecisionWire::Allow))
+            .await;
+        assert!(fixture.view.choice.is_none());
+        assert!(fixture.native_requests().is_empty());
+        assert_eq!(
+            fixture.view.composer.lines().join("\n"),
+            "retained main input"
+        );
+
+        fixture.view.selected_approval = Some("original-plan".into());
+        let _ = native_footer(&fixture.view);
+        assert!(!fixture.view.mouse_targets.borrow().buttons.is_empty());
+        fixture
+            .act(Intent::ResolveApproval(ApprovalDecisionWire::Allow))
+            .await;
+        assert!(fixture.view.can_accept_choice());
+        let mut revoked = original_pending_snapshot();
+        revoked.original_decision_nonces.clear();
+        fixture.snapshot(2, revoked, None).await;
+        fixture.act(Intent::ChoicePick(1)).await;
+        assert_eq!(fixture.view.choice.as_ref().unwrap().selected, 0);
+        assert!(!fixture.view.can_accept_choice());
+        let _ = native_footer(&fixture.view);
+        assert!(fixture.view.mouse_targets.borrow().picker.is_none());
+        fixture.snapshot(1, original_pending_snapshot(), None).await;
+        fixture.act(Intent::ChoiceAccept).await;
+        assert!(
+            fixture.native_requests().is_empty(),
+            "stale snapshot cannot revive a choice"
+        );
+        fixture.snapshot(3, original_pending_snapshot(), None).await;
+        fixture.act(Intent::ChoicePick(1)).await;
+        let requests = fixture.native_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].0.ends_with("/approvals/original-plan"));
+        assert_eq!(requests[0].1["option_id"], "choice-1");
+        assert!(!fixture.view.native_input_available());
+    }
+
+    #[tokio::test]
+    async fn original_elicitation_send_skip_cancel_require_live_exact_nonce() {
+        for intent in [
+            Intent::ChoiceAccept,
+            Intent::SkipElicitation,
+            Intent::CancelElicitation,
+        ] {
+            let mut fixture = NativeInputFixture::new().await;
+            let mut snapshot = original_pending_snapshot();
+            snapshot.pending_approvals.clear();
+            fixture.snapshot(1, snapshot.clone(), None).await;
+            assert!(fixture.view.can_accept_choice());
+            let mut revoked = snapshot.clone();
+            revoked.original_decision_nonces.clear();
+            fixture.snapshot(2, revoked, None).await;
+            fixture.act(Intent::ChoiceAccept).await;
+            fixture.act(Intent::SkipElicitation).await;
+            fixture.act(Intent::CancelElicitation).await;
+            assert!(fixture.native_requests().is_empty());
+            assert!(
+                fixture.view.choice.is_some(),
+                "revocation retains unfinished answer"
+            );
+            fixture.snapshot(3, snapshot.clone(), None).await;
+            fixture.view.disconnect_management();
+            fixture.act(Intent::ChoiceAccept).await;
+            assert!(fixture.native_requests().is_empty());
+            fixture.view.ws = Some(
+                ws_connect_projections_only(&fixture.view.endpoint, "s-1", 3)
+                    .await
+                    .unwrap(),
+            );
+            fixture.act(Intent::ChoiceAccept).await;
+            assert!(
+                fixture.native_requests().is_empty(),
+                "transport alone grants no decision"
+            );
+            fixture.snapshot(4, snapshot, None).await;
+            let action = match &intent {
+                Intent::ChoiceAccept => "accept",
+                Intent::SkipElicitation => "decline",
+                Intent::CancelElicitation => "cancel",
+                _ => unreachable!(),
+            };
+            fixture.act(intent).await;
+            let requests = fixture.native_requests();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].0.ends_with("/elicitations/original-question"));
+            assert_eq!(requests[0].1["action"], action);
+            if action == "accept" {
+                assert_eq!(requests[0].1["answers"]["answer"], "Yes");
+            }
+            assert!(fixture.view.transcript.pending_elicitations.is_empty());
+            assert!(!fixture.view.native_input_available());
+        }
+    }
+
+    fn native_mode_choice() -> ChoicePicker {
+        ChoicePicker {
+            title: "Mode".into(),
+            options: vec![
+                ("default".into(), "Default".into()),
+                ("plan".into(), "Plan".into()),
+            ],
+            selected: 1,
+            context: None,
+            details: Vec::new(),
+            purpose: ChoicePurpose::Mode,
+        }
+    }
+
+    fn native_footer(view: &StructuredViewState) -> String {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(200, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                render::render(frame, frame.area(), &Theme::default(), view, true);
+            })
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn live_native_receipts_gate_intent_without_consuming_drafts_or_replaying_history() {
+        use crate::acp::state::Event;
+        let mut fixture = NativeInputFixture::new().await;
+        fixture.view.set_composer_text("retained draft");
+        fixture.ingest(serde_json::json!({
+            "session_id":"s-1", "seq":100,
+            "scope":"history_only",
+            "event":{"AcpSessionAssigned":{"acp_session_id":"historical","connection_ready":true}},
+        })).await;
+        fixture.act(Intent::SubmitPrompt).await;
+        assert!(fixture.native_requests().is_empty());
+        assert_eq!(fixture.view.composer.lines().join("\n"), "retained draft");
+        assert!(!native_footer(&fixture.view).contains("● Ready"));
+        assert!(!native_footer(&fixture.view).contains("Enter to send"));
+
+        // Serialization cannot preserve a wake grant into saved/history data.
+        let mut cached = native_snapshot(false, None);
+        cached.prompt_wake_eligible = Some(true);
+        fixture.snapshot(0, cached, None).await;
+        fixture.act(Intent::SubmitPrompt).await;
+        fixture
+            .snapshot(
+                0,
+                native_snapshot(false, None),
+                Some(serde_json::Value::Null),
+            )
+            .await;
+        fixture.act(Intent::SubmitPrompt).await;
+        assert!(fixture.native_requests().is_empty());
+        assert_eq!(fixture.view.composer.lines().join("\n"), "retained draft");
+
+        fixture
+            .snapshot(
+                0,
+                native_snapshot(false, None),
+                Some(serde_json::json!(true)),
+            )
+            .await;
+        assert!(!native_footer(&fixture.view).contains("● Ready"));
+        fixture.view.set_composer_text("one governed wake intent");
+        fixture.act(Intent::SubmitPrompt).await;
+        assert_eq!(fixture.native_requests().len(), 1);
+        assert!(fixture.view.composer.lines().join("\n").is_empty());
+
+        fixture
+            .snapshot(1, native_snapshot(false, None), None)
+            .await;
+        fixture.snapshot(0, native_snapshot(true, None), None).await;
+        fixture.view.set_composer_text("still retained");
+        fixture.act(Intent::SubmitPrompt).await;
+        assert_eq!(
+            fixture.native_requests().len(),
+            1,
+            "stale readiness cannot grant delivery"
+        );
+        assert_eq!(fixture.view.composer.lines().join("\n"), "still retained");
+
+        let mut healthy_failure = native_snapshot(true, None);
+        healthy_failure
+            .apply_scoped_event(
+                2,
+                &Event::PromptRuntimeError {
+                    message: "ordinary request failed".into(),
+                    evidence: None,
+                    native_subject: None,
+                },
+                &crate::acp::event_sender::EventMetadata::history(),
+            )
+            .unwrap();
+        fixture.snapshot(2, healthy_failure, None).await;
+        fixture.view.set_composer_text("healthy retry");
+        fixture.act(Intent::SubmitPrompt).await;
+        assert_eq!(fixture.native_requests().len(), 2);
+
+        fixture.view.disconnect_management();
+        fixture.view.ws = Some(
+            ws_connect_projections_only(
+                &fixture.view.endpoint,
+                "s-1",
+                fixture.view.transcript.last_seq,
+            )
+            .await
+            .unwrap(),
+        );
+        fixture.view.set_composer_text("after reconnect");
+        fixture.act(Intent::SubmitPrompt).await;
+        assert_eq!(
+            fixture.native_requests().len(),
+            2,
+            "open transport cannot restore an old receipt"
+        );
+        assert_eq!(fixture.view.composer.lines().join("\n"), "after reconnect");
+        fixture.snapshot(2, native_snapshot(true, None), None).await;
+        fixture.act(Intent::SubmitPrompt).await;
+        let texts: Vec<_> = fixture
+            .native_requests()
+            .into_iter()
+            .map(|(_, body)| body["text"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "one governed wake intent",
+                "healthy retry",
+                "after reconnect"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn native_controls_require_current_ready_even_when_work_or_wake_intent_is_retained() {
+        use crate::acp::state::{
+            AcpConnectionCause, AcpConnectionPhase, AcpConnectionSource,
+            AcpConnectionUnavailability, Event, ToolCall,
+        };
+        for case in [
+            "unknown",
+            "wake",
+            "native loss",
+            "management refusal",
+            "healthy request failure",
+        ] {
+            let mut fixture = NativeInputFixture::new().await;
+            let unavailable = match case {
+                "native loss" => Some(AcpConnectionUnavailability {
+                    source: AcpConnectionSource::Native,
+                    cause: AcpConnectionCause::StdoutEof,
+                    phase: AcpConnectionPhase::Established,
+                }),
+                "management refusal" => Some(AcpConnectionUnavailability {
+                    source: AcpConnectionSource::RunnerRecord,
+                    cause: AcpConnectionCause::ControlProtocolUnknown,
+                    phase: AcpConnectionPhase::Establishing,
+                }),
+                _ => None,
+            };
+            let healthy = case == "healthy request failure";
+            let mut snapshot = native_snapshot(healthy || case == "native loss", unavailable);
+            snapshot
+                .pending_approvals
+                .push(crate::acp::permissions::build_approval(
+                    ToolCall {
+                        prompt: None,
+                        id: "pending".into(),
+                        name: "read".into(),
+                        kind: "read".into(),
+                        args_preview: "{}".into(),
+                        started_at: crate::time::Timestamp::now(),
+                        parent_tool_call_id: None,
+                        memory_recall: None,
+                        tool_presentation: None,
+                        diffs: Vec::new(),
+                    },
+                    Vec::new(),
+                ));
+            snapshot
+                .pending_elicitations
+                .push(crate::acp::elicitations::Elicitation {
+                    nonce: crate::acp::approvals::Nonce("question".into()),
+                    message: "Choose".into(),
+                    title: None,
+                    description: None,
+                    tool_call_id: None,
+                    kind: crate::acp::elicitations::ElicitationKind::Form {
+                        questions: Vec::new(),
+                    },
+                    requested_at: crate::time::Timestamp::now(),
+                    resolved: None,
+                });
+            if healthy {
+                snapshot
+                    .apply_scoped_event(
+                        1,
+                        &Event::PromptRuntimeError {
+                            message: "request failed, channel healthy".into(),
+                            evidence: None,
+                            native_subject: None,
+                        },
+                        &crate::acp::event_sender::EventMetadata::history(),
+                    )
+                    .unwrap();
+            }
+            snapshot.turn_active = case == "management refusal";
+            fixture
+                .snapshot(0, snapshot, Some(serde_json::json!(case != "unknown")))
+                .await;
+            fixture.view.choice = Some(native_mode_choice());
+            fixture.view.set_composer_text("do not consume this");
+            if !healthy {
+                fixture.act(Intent::ChoicePick(0)).await;
+                fixture.act(Intent::ChoiceAccept).await;
+                fixture.act(Intent::CancelElicitation).await;
+                let picker = fixture.view.choice.as_ref().unwrap();
+                assert_eq!(
+                    picker.selected, 1,
+                    "{case}: a refused action must retain its selection"
+                );
+                assert!(matches!(&picker.purpose, ChoicePurpose::Mode));
+                // Inspecting already-announced choices is local; accepting one
+                // still requires a genuine current native receipt.
+                fixture.view.choice = None;
+                fixture.act(Intent::OpenModePicker).await;
+                let selected = fixture.view.choice.as_ref().unwrap().selected;
+                fixture.act(Intent::ChoiceAccept).await;
+                assert_eq!(fixture.view.choice.as_ref().unwrap().selected, selected);
+                assert!(fixture.native_requests().is_empty());
+            } else {
+                fixture.act(Intent::ChoiceAccept).await;
+                assert!(fixture.view.choice.is_none());
+            }
+            fixture.act(Intent::CancelInFlight).await;
+            fixture
+                .act(Intent::ResolveApproval(
+                    crate::acp::protocol::ApprovalDecisionWire::Allow,
+                ))
+                .await;
+            fixture.act(Intent::SkipElicitation).await;
+            assert_eq!(
+                fixture.view.composer.lines().join("\n"),
+                "do not consume this"
+            );
+            let requests = fixture.native_requests();
+            if healthy {
+                assert_eq!(
+                    requests.len(),
+                    4,
+                    "healthy request failure must leave real controls usable"
+                );
+                assert!(fixture.view.transcript.pending_approvals.is_empty());
+                assert!(fixture.view.transcript.pending_elicitations.is_empty());
+                assert!(native_footer(&fixture.view).contains("● Ready"));
+                assert!(native_footer(&fixture.view).contains("Enter to send"));
+            } else {
+                assert!(requests.is_empty(), "{case}: no native request may be sent");
+                assert_eq!(fixture.view.transcript.pending_approvals.len(), 1);
+                assert_eq!(fixture.view.transcript.pending_elicitations.len(), 1);
+                assert!(!native_footer(&fixture.view).contains("● Ready"));
+                assert!(!native_footer(&fixture.view).contains("Enter to send"));
+                if case == "management refusal" {
+                    assert!(
+                        fixture.view.transcript.turn_active,
+                        "unavailable controls do not finish retained native work"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_queue_edit_is_management_but_stale_recall_cannot_create_new_intent() {
+        let mut fixture = NativeInputFixture::new().await;
+        fixture.view.queue.push("existing intent".into());
+        fixture.view.set_composer_text("stashed draft");
+        fixture.view.recall_step(-1);
+        fixture.view.set_composer_text("edited existing intent");
+        fixture.act(Intent::SubmitPrompt).await;
+        assert_eq!(
+            fixture.view.queue.text_at(0),
+            Some("edited existing intent")
+        );
+        assert!(fixture.native_requests().is_empty());
+        fixture.act(Intent::ClearQueue).await;
+        assert!(fixture.view.queue.is_empty());
+        fixture.view.queue.push("draining intent".into());
+        fixture.view.set_composer_text("original draft");
+        fixture.view.recall_step(-1);
+        fixture.view.set_composer_text("edited after drain");
+        fixture.view.queue.clear();
+        let before = fixture.requests.lock().unwrap().len();
+        fixture.act(Intent::SubmitPrompt).await;
+        assert_eq!(fixture.requests.lock().unwrap().len(), before);
+        assert!(fixture.view.browsing_queue());
+        assert_eq!(
+            fixture.view.composer.lines().join("\n"),
+            "edited after drain"
+        );
+    }
 
     fn test_state() -> StructuredViewState {
         let endpoint = DaemonEndpoint::new("http://127.0.0.1:8080".into(), None, Source::Env);
@@ -2552,6 +3417,19 @@ mod tests {
 
     fn composer_text(state: &StructuredViewState) -> String {
         state.composer.lines().join("\n")
+    }
+
+    async fn served_state(app: axum::Router) -> (StructuredViewState, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = DaemonEndpoint::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            Source::Env,
+        );
+        let http = HttpClient::new(endpoint.clone()).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = StructuredViewState::new("s-1".into(), endpoint, http, None);
+        (state, server)
     }
 
     #[tokio::test]
@@ -2640,14 +3518,7 @@ mod tests {
         use axum::{body::Body, http::StatusCode, routing, Json, Router};
         use crossterm::event::{KeyCode, KeyEvent};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = DaemonEndpoint::new(
-            format!("http://{}", listener.local_addr().unwrap()),
-            None,
-            Source::Env,
-        );
-        let http = HttpClient::new(endpoint.clone()).unwrap();
-        let mut state = StructuredViewState::new("s-1".into(), endpoint, http, None);
+        let _env = crate::session::test_support::EnvGuard::unset(&["AOE_DAEMON_PASSPHRASE"]);
         let (submissions, mut observed) = tokio::sync::mpsc::unbounded_channel();
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let post = move |Json(req): Json<crate::acp::protocol::PromptRequest>| {
@@ -2679,7 +3550,8 @@ mod tests {
                 "/api/sessions/s-1/queue",
                 routing::get(|| async { Json(Vec::<QueuedPromptView>::new()) }),
             );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let (mut state, server) = served_state(app).await;
+        state.mark_native_ready_for_test();
         let mut deadline = None;
         let key = |code| CrosstermEvent::Key(KeyEvent::new(code, KeyModifiers::NONE));
         let enter = key(KeyCode::Enter);
@@ -2735,6 +3607,56 @@ mod tests {
         let edited = observed.try_recv().unwrap();
         assert_eq!(edited.text, "retry this");
         assert_ne!(edited.prompt_id.unwrap(), fresh);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_reconnected_socket_cannot_send_a_draft_until_a_fresh_snapshot() {
+        use axum::{routing, Json, Router};
+
+        let _env = crate::session::test_support::EnvGuard::unset(&["AOE_DAEMON_PASSPHRASE"]);
+        let (requests, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new()
+            .route(
+                "/api/sessions/s-1/acp/prompt",
+                routing::post(
+                    move |Json(req): Json<crate::acp::protocol::PromptRequest>| {
+                        requests.send(req.text).unwrap();
+                        async { Json(serde_json::json!({ "disposition": "sent" })) }
+                    },
+                ),
+            )
+            .route(
+                "/api/sessions/s-1/queue",
+                routing::get(|| async { Json(Vec::<QueuedPromptView>::new()) }),
+            );
+        let (mut state, server) = served_state(app).await;
+        state.mark_native_ready_for_test();
+        state.in_flight = true;
+        state.set_composer_text("keep this");
+        state.disconnect_management();
+
+        let mut deadline = None;
+        let enter = CrosstermEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        handle_terminal_event(&mut state, enter.clone(), &mut deadline)
+            .await
+            .unwrap();
+        assert!(observed.try_recv().is_err());
+        assert_eq!(composer_text(&state), "keep this");
+
+        apply_reconnect(&mut state, &mut deadline, Ok(WsHandle::for_test()));
+        handle_terminal_event(&mut state, enter.clone(), &mut deadline)
+            .await
+            .unwrap();
+        assert!(observed.try_recv().is_err());
+        assert_eq!(composer_text(&state), "keep this");
+
+        apply_ws_message(&mut state, &mut deadline, reduced_state_frame()).await;
+        handle_terminal_event(&mut state, enter, &mut deadline)
+            .await
+            .unwrap();
+        assert_eq!(observed.try_recv().unwrap(), "keep this");
+        assert!(composer_text(&state).is_empty());
         server.abort();
     }
 
@@ -2884,22 +3806,16 @@ mod tests {
     /// arrives on a later frame: one error toast, value display untouched.
     #[tokio::test]
     async fn a_rejected_toggle_pick_toasts_once_and_keeps_the_confirmed_value() {
-        use crate::acp::state::{AcpSessionId, AcpState, AgentName, Event};
+        use crate::acp::state::{AcpSessionId, AcpState, AgentName};
         let model_config = ConfigOptionCategory::Other("model_config".into());
         let mut acp = AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
-        acp.apply_event(
-            1,
-            Event::ConfigOptionsUpdated {
-                options: vec![config_option(
-                    "ultracode",
-                    "Ultracode",
-                    model_config,
-                    "off",
-                    &["on", "off"],
-                )],
-            },
-        )
-        .unwrap();
+        acp.config_options = vec![config_option(
+            "ultracode",
+            "Ultracode",
+            model_config,
+            "off",
+            &["on", "off"],
+        )];
         let frame = |acp: &AcpState, seq| {
             Ok(WsMessage::ReducedState {
                 seq,
@@ -2912,15 +3828,11 @@ mod tests {
         apply_ws_message(&mut state, &mut deadline, frame(&acp, 1)).await;
         assert!(state.toast.is_none());
 
-        acp.apply_event(
-            2,
-            Event::ConfigOptionSwitchFailed {
-                config_id: "ultracode".into(),
-                value: "on".into(),
-                reason: "not on this model".into(),
-            },
-        )
-        .unwrap();
+        acp.config_option_switch_failed = Some(crate::acp::state::ConfigOptionSwitchFailure {
+            config_id: "ultracode".into(),
+            value: "on".into(),
+            reason: "not on this model".into(),
+        });
         apply_ws_message(&mut state, &mut deadline, frame(&acp, 2)).await;
         let toast = state.toast.take().expect("rejection toasted");
         assert!(matches!(toast.kind, ToastKind::Error));
@@ -2964,6 +3876,7 @@ mod tests {
             minimum: None,
             maximum: None,
             default: None,
+            other_for: None,
         }
     }
 
@@ -3127,11 +4040,12 @@ mod tests {
         use crate::acp::state::{AcpSessionId, AcpState, AgentName};
         Ok(WsMessage::ReducedState {
             seq: 1,
-            state: Box::new(AcpState::new(
-                AcpSessionId("s-1".into()),
-                AgentName("claude".into()),
-                None,
-            )),
+            state: Box::new({
+                let mut state =
+                    AcpState::new(AcpSessionId("s-1".into()), AgentName("claude".into()), None);
+                state.connection_ready = true;
+                state
+            }),
             unchanged: Vec::new(),
         })
     }
@@ -3161,7 +4075,6 @@ mod tests {
     /// Spends tokio's per-poll budget without yielding, so a ready `recv()`
     /// polled once reports pending, as it can mid-burst.
     async fn exhaust_coop_budget() {
-        use futures_util::FutureExt;
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         // try_send spends no budget; the awaited recv does.
         tx.try_send(()).unwrap();
@@ -3190,6 +4103,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hook = OpenHook::new(&dir);
         let mut state = offline_state();
+        state.mark_native_ready_for_test();
         apply_ws_message(&mut state, &mut None, reduced_state_frame()).await;
         open_url_picker(&mut state);
         press_open(&mut state).await;
@@ -3213,14 +4127,14 @@ mod tests {
             let mut state = offline_state();
             state.ws = Some(crate::acp::client::WsHandle::for_test_with(rx));
             apply_ws_message(&mut state, &mut None, reduced_state_frame()).await;
-            assert!(state.snapshot_fresh);
+            assert!(state.native_input_available());
             open_url_picker(&mut state);
 
             // Queued before Enter, as the biased loop leaves it.
             tx.send(queued).await.unwrap();
             exhaust_coop_budget().await;
             press_open(&mut state).await;
-            assert!(!state.snapshot_fresh);
+            assert!(!state.native_input_available());
             assert_open_refused(&state, &hook);
         }
     }
@@ -3482,7 +4396,11 @@ mod tests {
                     let low = (high + 1).saturating_sub(limit).max(1);
                     let mut model = TranscriptModel::new();
                     for seq in low..=high {
-                        model.apply_event(seq, &event(seq));
+                        model.apply_scoped_event(
+                            seq,
+                            &event(seq),
+                            &crate::acp::event_sender::EventMetadata::history(),
+                        );
                     }
                     Json(ReplayResponse {
                         frames: Vec::new(),
@@ -3498,19 +4416,8 @@ mod tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = DaemonEndpoint::new(
-            format!("http://{}", listener.local_addr().unwrap()),
-            None,
-            Source::Env,
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let http = HttpClient::new(endpoint.clone()).unwrap();
-        (
-            StructuredViewState::new("s-1".into(), endpoint, http, None),
-            queries,
-            server,
-        )
+        let (state, server) = served_state(app).await;
+        (state, queries, server)
     }
 
     fn row_ids(state: &StructuredViewState) -> Vec<String> {
@@ -3524,12 +4431,13 @@ mod tests {
 
     fn chunk_row(seq: u64) -> crate::acp::transcript::TranscriptRow {
         let mut model = crate::acp::transcript::TranscriptModel::new();
-        model.apply_event(
+        model.apply_scoped_event(
             seq,
             &crate::acp::state::Event::AgentMessageChunk {
                 text: format!("m{seq}"),
                 message_id: None,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         );
         model.rows()[0].clone()
     }
@@ -3603,6 +4511,22 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn a_long_answer_opens_with_its_prompt() {
+        use crate::acp::state::test_support;
+        let event = |seq| match seq {
+            301 => test_support::prompt("Fix the build"),
+            1301 => test_support::prompt("Not sent"),
+            1302 => test_support::handoff_failed(1301),
+            _ => chunk_event(seq),
+        };
+        let (mut state, queries, server) = history_server_of(2300, event).await;
+        assert_eq!(load_newest_turn(&mut state).await, None);
+        assert!(state.transcript.rows().iter().any(render::is_sent_prompt));
+        assert_eq!(queries.lock().unwrap().len(), 2, "no page more than needed");
+        server.abort();
+    }
+
     /// After a reconnect the snapshot starts past a prompt already on screen.
     #[tokio::test]
     async fn a_raw_failed_handoff_labels_a_held_prompt_for_its_own_attempt() {
@@ -3618,14 +4542,18 @@ mod tests {
                 *row_id = "user-seq-1".into();
             }
             Ok(WsMessage::Frame(std::sync::Arc::new(
-                crate::acp::protocol::AcpBroadcastFrame {
-                    session_id: "s-1".into(),
+                crate::acp::protocol::AcpBroadcastFrame::from_qualified(
+                    "s-1".into(),
                     seq,
-                    event: std::sync::Arc::new(event),
-                    worker_generation: None,
-                    sidebar_status: None,
-                    recorded_at: None,
-                },
+                    std::sync::Arc::new(event),
+                    &crate::acp::event_sender::EventMetadata {
+                        host_action: true,
+                        ..crate::acp::event_sender::EventMetadata::history()
+                    },
+                    None,
+                    None,
+                    None,
+                ),
             )))
         };
         let labelled =
@@ -3659,6 +4587,7 @@ mod tests {
             ws::{Message, WebSocketUpgrade},
             RawQuery,
         };
+        let _env = crate::session::test_support::EnvGuard::unset(&["AOE_DAEMON_PASSPHRASE"]);
         let mut prompt = test_support::prompt("lost");
         if let Event::UserPromptSent { prompt_id, .. } = &mut prompt {
             *prompt_id = Some("p1".into());
@@ -3669,6 +4598,7 @@ mod tests {
         }
         let log = [prompt.clone(), failed, prompt];
         let served = log.clone();
+        let (heard_tx, mut heard) = tokio::sync::mpsc::unbounded_channel();
         let app = axum::Router::new().route(
             "/sessions/{id}/acp/ws",
             axum::routing::get(move |RawQuery(query): RawQuery, ws: WebSocketUpgrade| {
@@ -3680,7 +4610,11 @@ mod tests {
                 let mut model = TranscriptModel::new();
                 for (seq, event) in (1..).zip(&served) {
                     if seq <= since {
-                        model.observe_prior(seq, event);
+                        model.observe_prior(
+                            seq,
+                            event,
+                            &crate::acp::event_sender::EventMetadata::history(),
+                        );
                     } else {
                         model.apply_event(seq, event);
                     }
@@ -3696,25 +4630,27 @@ mod tests {
                     "base_seq": since,
                     "has_more_history": false,
                 });
+                let heard_tx = heard_tx.clone();
                 async move {
                     ws.on_upgrade(move |mut socket| async move {
                         for frame in [hello, snapshot] {
                             let _ = socket.send(Message::Text(frame.to_string().into())).await;
                         }
-                        let _ = socket.recv().await;
+                        while let Some(Ok(Message::Text(text))) = socket.recv().await {
+                            let _ = heard_tx.send(text.contains("true"));
+                        }
                     })
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = DaemonEndpoint::new(
-            format!("http://{}", listener.local_addr().unwrap()),
-            None,
-            Source::Env,
+        let mut remote = queue::QueueMirror::default();
+        remote.push("queued while away".into());
+        let queued = axum::Json(remote.entries().to_vec());
+        let app = app.route(
+            "/api/sessions/s-1/queue",
+            axum::routing::get(|| async { queued }),
         );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let http = HttpClient::new(endpoint.clone()).unwrap();
-        let mut state = StructuredViewState::new("s-1".into(), endpoint, http, None);
+        let (mut state, server) = served_state(app).await;
         state.transcript.oldest_seq = 1;
 
         let mut model = TranscriptModel::new();
@@ -3733,19 +4669,135 @@ mod tests {
         }
         apply_ws_message(&mut state, &mut None, control).await;
         apply_ws_message(&mut state, &mut None, Err(WsError::Transport)).await;
-        let snapshot = state
-            .ws
-            .as_mut()
-            .expect("reconnected")
-            .recv()
-            .await
-            .unwrap();
-        apply_ws_message(&mut state, &mut None, snapshot).await;
+        assert!(state.ws.is_none(), "the drop waited for the reconnect");
+        state.set_opened(true);
+        state.set_opened(false);
+        state.in_flight = true;
+        state.file_index = FileIndex::Failed("connection refused".into());
+        let mut view = EmbeddedView::over(state);
+        assert!(view.next_event().now_or_never().is_none());
+        turn_until(&mut view, |state| {
+            state.transcript.rows()[0].prompt_seq == Some(3) && !state.queue.is_empty()
+        })
+        .await;
 
-        assert_eq!(row_ids(&state), ["p1"]);
+        let state = view.state();
+        assert!(state.ws.is_some());
+        assert!(!state.in_flight);
+        assert!(matches!(state.file_index, FileIndex::Unloaded));
+        assert_eq!(row_ids(state), ["p1"]);
         assert_eq!(state.transcript.rows()[0].prompt_seq, Some(3));
         assert_eq!(state.transcript.rows()[0].handoff_failure, None);
+        let told = async { [heard.recv().await, heard.recv().await] };
+        let told = tokio::time::timeout(Duration::from_secs(5), told).await;
+        assert_eq!(told, Ok([Some(true), Some(false)]), "the visit meanwhile");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_turn_end_or_lag_does_not_wait_for_the_queue() {
+        let _env = crate::session::test_support::EnvGuard::unset(&["AOE_DAEMON_PASSPHRASE"]);
+        for (case, message) in [
+            ("turn end", reduced_state_frame()),
+            ("lag", Ok(WsMessage::Lagged)),
+        ] {
+            let mut remote = queue::QueueMirror::default();
+            remote.push("still queued".into());
+            let rows = axum::Json(remote.entries().to_vec());
+            let answer = std::sync::Arc::new(tokio::sync::Notify::new());
+            let held = answer.clone();
+            let app = axum::Router::new().route(
+                "/api/sessions/s-1/queue",
+                axum::routing::get(|| async move {
+                    held.notified().await;
+                    rows
+                }),
+            );
+            let (mut state, server) = served_state(app).await;
+            state.transcript.turn_active = true;
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                apply_ws_message(&mut state, &mut None, message),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{case}: waited for the queue"));
+            assert!(state.queue.is_empty(), "{case}");
+
+            answer.notify_one();
+            turn_until(&mut EmbeddedView::over(state), |state| {
+                !state.queue.is_empty()
+            })
+            .await;
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_newer_queue_read_discards_the_refresh_a_reconnect_started() {
+        let _env = crate::session::test_support::EnvGuard::unset(&["AOE_DAEMON_PASSPHRASE"]);
+        let mut remote = queue::QueueMirror::default();
+        remote.push("older".into());
+        let older = remote.entries().to_vec();
+        remote.push("newer".into());
+        let rows = axum::Json(remote.entries().to_vec());
+        let app = axum::Router::new().route(
+            "/api/sessions/s-1/queue",
+            axum::routing::get(|| async { rows }),
+        );
+        let (mut state, server) = served_state(app).await;
+        state.queue_refresh.spawn(async { Ok(older) });
+
+        refresh_queue(&mut state).await;
+
+        assert!(next_socket_event(&mut state).now_or_never().is_none());
+        assert_eq!(state.queue.len(), 2);
+        server.abort();
+    }
+
+    async fn turn_until(view: &mut EmbeddedView, done: impl Fn(&StructuredViewState) -> bool) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !done(view.state()) {
+                let event = view.next_event().await;
+                view.apply_event(event).await;
+            }
+        })
+        .await
+        .expect("the view never got there");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_the_daemon_never_answers_gives_up_after_three_five_second_attempts() {
+        let _env = crate::session::test_support::EnvGuard::unset(&["AOE_DAEMON_PASSPHRASE"]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut state = test_state();
+        state.endpoint = DaemonEndpoint::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            Source::Env,
+        );
+        let mut view = EmbeddedView::over(state);
+
+        let dropped = Instant::now();
+        view.apply_event(EmbeddedEvent::Socket(SocketEvent::Message(Some(Err(
+            WsError::Transport,
+        )))))
+        .await;
+        turn_until(&mut view, |state| {
+            state
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.starts_with("ws reconnect failed"))
+        })
+        .await;
+
+        let elapsed = dropped.elapsed();
+        assert!(view.state().ws.is_none());
+        assert!(view.next_event().now_or_never().is_none());
+        assert!(
+            (Duration::from_secs(16)..Duration::from_secs(20)).contains(&elapsed),
+            "gave up after {elapsed:?}"
+        );
     }
 
     #[tokio::test]

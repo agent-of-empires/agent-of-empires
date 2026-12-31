@@ -612,7 +612,7 @@ impl App {
             || self.home.handle_sidebar_collapse_click(col, row)
             || self.home.handle_diagnostics_click(col, row)
             || self.home.handle_suggestions_pane_click(col, row)
-            || self.home.handle_telemetry_ask_click(col, row)
+            || self.home.handle_home_ask_click(col, row)
             || self.home.handle_setting_notice_click(col, row)
     }
 
@@ -1459,6 +1459,7 @@ impl App {
             // Drag scrolling uses diffed repaint, not a full terminal clear.
             needs_full_refresh |= self.home.tick_preview_autoscroll();
             needs_full_refresh |= self.home.tick_hover_preview(std::time::Instant::now());
+            needs_full_refresh |= self.home.tick_palette_search(std::time::Instant::now());
             if self.home.tick_unread_dwell(std::time::Instant::now()) {
                 refresh_needed = true;
             }
@@ -1486,6 +1487,7 @@ impl App {
             }
 
             needs_full_refresh |= self.home.apply_session_feed();
+            needs_full_refresh |= self.home.poll_diff_scan();
             needs_full_refresh |= self.poll_dashboard_launch();
             needs_full_refresh |= self.poll_dashboard_stop();
             needs_full_refresh |= self.poll_daemon_restart();
@@ -2886,8 +2888,17 @@ impl App {
     /// Deliver paste buffered for the row whose in-flight mount just took the
     /// screen for Enter; `poll_structured_mount` names that row.
     async fn drain_structured_paste(&mut self) {
-        if let Some(sid) = self.structured_paste_drain.take() {
-            self.drain_pending_paste_for_structured_view(&sid).await;
+        let Some(sid) = self.structured_paste_drain.as_deref() else {
+            return;
+        };
+        match self.home.structured_preview.as_ref() {
+            Some(view) if view.session_id() == sid && !view.can_submit_prompt_intent() => {}
+            Some(view) if view.session_id() == sid => {
+                if let Some(sid) = self.structured_paste_drain.take() {
+                    self.drain_pending_paste_for_structured_view(&sid).await;
+                }
+            }
+            _ => self.structured_paste_drain = None,
         }
     }
 
@@ -3803,7 +3814,8 @@ impl App {
         // terminal, and re-assert preview geometry afterwards.
         tmux_session.reset_size_to_latest_client();
         self.home.clear_preview_pane_sync(session_id);
-        let attach_result = self.with_raw_mode_disabled(terminal, || tmux_session.attach())?;
+        let attach_result =
+            self.with_raw_mode_disabled(terminal, || tmux_session.attach_if(true, || Ok(())))?;
 
         self.needs_redraw = true;
         crate::tmux::refresh_session_cache();
@@ -3885,8 +3897,10 @@ impl App {
     ) -> Result<()> {
         self.home
             .clear_preview_pane_sync(session.unwrap_or(tmux_name));
-        let attach_result =
-            self.with_raw_mode_disabled(terminal, || hand_over(tmux_name, pane.as_ref(), &lease))?;
+        let guard_environment = session.is_some();
+        let attach_result = self.with_raw_mode_disabled(terminal, || {
+            hand_over(tmux_name, pane.as_ref(), &lease, guard_environment)
+        })?;
         self.needs_redraw = true;
         self.home.apply_session_feed_before_input();
         if let Some(id) = session {
@@ -3960,9 +3974,7 @@ impl App {
         self.needs_redraw = true;
 
         if let Some(ref mut diff_view) = self.home.diff_view {
-            if let Err(e) = diff_view.refresh_files() {
-                tracing::warn!(target: "tui.input", "Failed to refresh diff after edit: {}", e);
-            }
+            diff_view.refresh_files();
         }
 
         if let Err(e) = status {
@@ -3979,6 +3991,7 @@ pub(in crate::tui) fn hand_over(
     tmux_name: &str,
     pane: Option<&crate::session::LegacyToolObservation>,
     lease: &crate::tui::session_feed::NativeLease,
+    guard_environment: bool,
 ) -> Result<()> {
     // Whether tmux confirmed the pane. The permission comes last, as it can be revoked while tmux
     // answers.
@@ -4005,7 +4018,7 @@ pub(in crate::tui) fn hand_over(
     };
     let target = crate::tmux::Session::from_name(target);
     target.reset_size_to_latest_client();
-    target.attach_if(|| check().map(drop))
+    target.attach_if(guard_environment, || check().map(drop))
 }
 
 fn spawn_background_tool(
@@ -4147,7 +4160,7 @@ mod tests {
         for title in ["first", "second"] {
             let cwd = std::env::temp_dir().join(title);
             let mut inst = Instance::new(title, &cwd.to_string_lossy());
-            inst.view = View::Structured;
+            inst.runtime = View::Structured;
             inst.source_profile = "test".into();
             rows.push(inst);
         }
@@ -6484,6 +6497,7 @@ mod tests {
                     text: "OLD-RETAINED\n\n".repeat(80),
                     message_id: None,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         let router = Router::new()
@@ -6642,6 +6656,7 @@ mod tests {
                     text: "NEW-RETAINED".into(),
                     message_id: Some("next".into()),
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         tokio::time::timeout(Duration::from_secs(8), async {

@@ -125,6 +125,17 @@ function confirmDrafts(affected: [string, FileDraft][]): boolean {
   return true;
 }
 
+let askingOthers = false;
+
+/** Whether leaving would lose something besides file edits. A navigation inside the page asks only about those. */
+export function hasOtherUnsavedChanges(): boolean {
+  const leaving = new Event("beforeunload", { cancelable: true });
+  askingOthers = true;
+  window.dispatchEvent(leaving);
+  askingOthers = false;
+  return leaving.defaultPrevented;
+}
+
 let previousLocation: { index: number | undefined; state: unknown; url: string } | null = null;
 let restoringHistory = false;
 let installed = false;
@@ -143,7 +154,7 @@ export function installFileEditGuards(): void {
   if (installed) return;
   installed = true;
   window.addEventListener("beforeunload", (event) => {
-    if (![...drafts.values()].some(isUnsaved)) return;
+    if (askingOthers || ![...drafts.values()].some(isUnsaved)) return;
     event.preventDefault();
     event.returnValue = "";
   });

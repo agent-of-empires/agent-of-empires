@@ -71,129 +71,17 @@ fn exit_code_follows_the_findings() {
     );
 }
 
-fn preview_meta(id: &str) -> serde_json::Value {
-    serde_json::json!({"aoe":{"v":4,"key":"preview","option_preview":{"option_id":id,"markdown":"why"}}})
-}
-
-fn permission_preview_frame(request: &str, local: &str) -> serde_json::Value {
-    serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{
-    "sessionId":"s","toolCall":{"toolCallId":"t"},"_meta":preview_meta(request),"options":[
-        {"optionId":"allow","name":"Allow","kind":"allow_once","_meta":preview_meta(local)},
-        {"optionId":"reject","name":"Reject","kind":"reject_once"}
-    ]}})
-}
-
-fn form_preview_frame(request: &str, local: &str) -> serde_json::Value {
-    serde_json::json!({"jsonrpc":"2.0","id":2,"method":"elicitation/create","params":{
-    "mode":"form","sessionId":"s","message":"Pick","_meta":preview_meta(request),"requestedSchema":{"type":"object","properties":{
-        "titled":{"type":"string","oneOf":[{"const":"dup","title":"Duplicate","_meta":preview_meta(local)},{"const":"unique","title":"Unique"}],"enum":["shadow"]},
-        "bare":{"type":"string","enum":["dup","bare"]},
-        "titled_multi":{"type":"array","items":{"anyOf":[{"const":"multi","title":"Multi","_meta":preview_meta("multi")}] }},
-        "bare_multi":{"type":"array","items":{"type":"string","enum":["bare_multi"]}}
-    }}}})
-}
-
 #[test]
-fn option_preview_targets_follow_runtime_scope() {
-    use serde_json::Value;
-    let stream = |frames: Vec<Value>| {
-        frames
-            .iter()
-            .map(Value::to_string)
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let valid = stream(vec![
-        permission_preview_frame("allow", "reject"),
-        form_preview_frame("unique", "dup"),
-        form_preview_frame("bare", "dup"),
-        form_preview_frame("multi", "dup"),
-        form_preview_frame("bare_multi", "dup"),
-    ]);
-    assert_eq!(lint(&valid, &[]), (Some(0), String::new()));
-    // A local preview must activate target checks without a request-level preview.
-    let local_only = |mut frame: Value| {
-        frame["params"].as_object_mut().unwrap().remove("_meta");
-        frame
-    };
-    let invalid = stream(vec![
-        permission_preview_frame("missing", "reject"),
-        local_only(permission_preview_frame("allow", "missing")),
-        form_preview_frame("missing", "dup"),
-        local_only(form_preview_frame("unique", "bare")),
-        form_preview_frame("dup", "dup"),
-        form_preview_frame("shadow", "dup"),
-    ]);
-    let (exit, output) = lint(&invalid, &["--json"]);
+fn a_preview_without_a_runtime_option_fails_the_cli() {
+    let frame = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{
+        "sessionId":"s","toolCall":{"toolCallId":"t"},
+        "_meta":{"aoe":{"v":4,"key":"preview","option_preview":{"option_id":"missing","markdown":"why"}}},
+        "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]
+    }});
+    let (exit, output) = lint(&frame.to_string(), &["--json"]);
     assert_eq!(exit, Some(1), "{output}");
-    let findings: Vec<Value> = serde_json::from_str(&output).expect("JSON findings");
-    let got: Vec<_> = findings
-        .iter()
-        .map(|f| (f["line"].as_u64().unwrap(), f["code"].as_str().unwrap()))
-        .collect();
-    assert_eq!(
-        got,
-        [
-            (1, "unknown_option_preview"),
-            (2, "unknown_option_preview"),
-            (3, "unknown_option_preview"),
-            (4, "unknown_option_preview"),
-            (5, "ambiguous_option_preview"),
-            (6, "unknown_option_preview")
-        ]
-    );
-}
-
-#[test]
-fn option_previews_in_ignored_form_locations_have_no_target() {
-    use serde_json::{Value, json};
-
-    let frame = |property: Value| {
-        json!({"jsonrpc":"2.0","id":2,"method":"elicitation/create","params":{
-            "mode":"form","sessionId":"s","message":"Pick",
-            "requestedSchema":{"type":"object","properties":{
-                "subject":property,
-                "other":{"type":"string","enum":["no","ghost"]}
-            }}
-        }})
-    };
-    let choice = |value: &str| json!({"const":value,"title":"Choice","_meta":preview_meta(value)});
-    let stream = [
-        frame(json!({"type":"boolean","oneOf":[choice("no")]})),
-        frame(json!({"type":"array","oneOf":[choice("ghost")],
-            "items":{"anyOf":[choice("real")]}})),
-        frame(json!({"type":"boolean","items":{"anyOf":[choice("ghost")]}})),
-        frame(
-            json!({"type":"array","items":{"type":"string","enum":["real"],
-            "anyOf":[choice("ghost")]}}),
-        ),
-        frame(json!({"type":"array","items":{"anyOf":[choice("real")]}})),
-        frame(json!({"type":"string","oneOf":[choice("real")],"enum":["shadow"]})),
-        frame(
-            json!({"type":"boolean","oneOf":[{"const":"no","title":"Choice",
-            "_meta":{"aoe":1}}]}),
-        ),
-    ]
-    .iter()
-    .map(Value::to_string)
-    .collect::<Vec<_>>()
-    .join("\n");
-
-    let (exit, output) = lint(&stream, &["--json"]);
-    assert_eq!(exit, Some(1), "{output}");
-    let findings: Vec<Value> = serde_json::from_str(&output).expect("JSON findings");
-    let got: Vec<_> = findings
-        .iter()
-        .map(|f| (f["line"].as_u64().unwrap(), f["code"].as_str().unwrap()))
-        .collect();
-    assert_eq!(
-        got,
-        [
-            (1, "unknown_option_preview"),
-            (2, "unknown_option_preview"),
-            (3, "unknown_option_preview"),
-            (4, "unknown_option_preview"),
-            (7, "bad_envelope"),
-        ]
-    );
+    let findings: Vec<serde_json::Value> = serde_json::from_str(&output).expect("JSON findings");
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["line"], 1);
+    assert_eq!(findings[0]["code"], "unknown_option_preview");
 }

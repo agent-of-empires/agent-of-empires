@@ -91,7 +91,12 @@ async fn purge_session_artifacts_inner(
     if body.drop_failed || abandon_attach {
         let _retirement_admission = (abandon_attach && instance.is_structured())
             .then(|| state.acp_supervisor.fence_spawn_admission(id));
-        let retirement = state.acp_supervisor.capture_retirement(id)?;
+        let retirement = super::lifecycle::await_retirement_capture(
+            id,
+            super::lifecycle::retirement_capture_deadline(),
+            || Ok(state.acp_supervisor.capture_retirement(id)?),
+        )
+        .await?;
         let worker_state = state.clone();
         let status_id = id.to_owned();
         let worker_profile = profile.clone();
@@ -154,15 +159,17 @@ async fn purge_session_artifacts_inner(
     }
     // A later admission must not replace the construction frozen for this purge.
     let (_retirement_admission, retirement) = if instance.is_structured() {
-        let capture_retirement = || {
-            #[cfg(test)]
-            if let Some(observe) = observe {
-                observe(PurgeCheckpoint::CaptureRetirement);
-            }
-            state.acp_supervisor.capture_retirement(id)
-        };
         let admission = state.acp_supervisor.fence_spawn_admission(id);
-        let retirement = capture_retirement()?;
+        #[cfg(test)]
+        if let Some(observe) = observe {
+            observe(PurgeCheckpoint::CaptureRetirement);
+        }
+        let retirement = super::lifecycle::await_retirement_capture(
+            id,
+            super::lifecycle::retirement_capture_deadline(),
+            || Ok(state.acp_supervisor.capture_retirement(id)?),
+        )
+        .await?;
         (Some(admission), Some(retirement))
     } else {
         (None, None)
@@ -244,31 +251,38 @@ async fn purge_session_artifacts_inner(
         .await?
         {
             Err(result) => *result,
-            Ok(mut committed) => {
+            Ok(committed) => {
                 // Commit removal before destroying a transcript that cannot be restored.
                 let shutdown = match committed.ensure_retirement_target(&mut retirement) {
-                    Ok(()) => match finish_structured_purge(state, id, &retirement).await {
-                        Ok(()) => committed.complete_retirement(&retirement).and_then(|()| {
-                            state
-                                .acp_supervisor
-                                .acknowledge_retirement(&retirement)
-                                .map_err(Into::into)
-                        }),
-                        Err(error) => Err(error),
-                    },
+                    Ok(()) => finish_structured_purge(state, id, &retirement).await,
                     Err(error) => Err(error),
+                };
+                let retired = match shutdown {
+                    Ok(()) => committed
+                        .complete_retirement(retirement.clone())
+                        .await
+                        .and_then(|committed| {
+                            state.acp_supervisor.acknowledge_retirement(&retirement)?;
+                            Ok(committed)
+                        }),
+                    Err(error) => {
+                        drop(committed);
+                        Err(error)
+                    }
                 };
                 // Both paths removed the row; neither may retain its prompt lock.
                 release_removed_session_locks(state, id, &profile).await?;
-                if let Err(error) = shutdown {
-                    // Dropping CommittedPurge releases exclusion, never its durable journal owner.
-                    // Recovery will prove structured exit before retrying resource teardown.
-                    drop(committed);
-                    return Ok(PurgeOutcome::Deleted {
-                        messages: retained_worktree.into_iter().collect(),
-                        cleanup_errors: vec![format!("Session removed, but resources retained because structured shutdown is unproven: {error}")],
-                    });
-                }
+                let committed = match retired {
+                    Ok(committed) => committed,
+                    Err(error) => {
+                        // A failed worker, checkpoint or ACK drops only the handle.
+                        // The durable owner retains resource cleanup debt for recovery.
+                        return Ok(PurgeOutcome::Deleted {
+                            messages: retained_worktree.into_iter().collect(),
+                            cleanup_errors: vec![format!("Session removed, but resources retained because structured shutdown is unproven: {error}")],
+                        });
+                    }
+                };
                 finish_committed_purge(state.clone(), committed).await?
             }
         }
@@ -414,6 +428,7 @@ pub(super) async fn finish_committed_purge<S: crate::session::SessionStore + 'st
             // A pane Session holds no supervisor state, but a plugin may have recorded its
             // turns, so its rows go too. A failure keeps the journal owner, which retries.
             state.acp_event_store.delete_session_checked(id)?;
+            crate::acp::mcp_stamp::McpStamp::forget(id)?;
             prune_unused_session_locks(&state, id);
             Ok(())
         })
@@ -581,11 +596,14 @@ pub(crate) async fn recover_pending_purges(state: &Arc<AppState>) {
                 tracing::warn!(target: "session.purge_recovery", session_id = %id, %error, "structured shutdown unproven; purge retained");
                 continue;
             }
-            if let Err(error) = committed.complete_retirement(&retirement) {
-                attempted.insert(token);
-                tracing::warn!(target: "session.purge_recovery", session_id = %id, %error, "producer settlement capture failed; purge retained");
-                continue;
-            }
+            committed = match committed.complete_retirement(retirement.clone()).await {
+                Ok(committed) => committed,
+                Err(error) => {
+                    attempted.insert(token);
+                    tracing::warn!(target: "session.purge_recovery", session_id = %id, %error, "producer settlement capture failed; purge retained");
+                    continue;
+                }
+            };
             if let Err(error) = state.acp_supervisor.acknowledge_retirement(&retirement) {
                 attempted.insert(token);
                 tracing::warn!(target: "session.purge_recovery", session_id = %id, %error, "producer acknowledgement refused; purge retained");
@@ -1021,19 +1039,14 @@ pub async fn delete_session(
                 }
                 tracing::error!(target: "http.api.sessions", session = %id, %error, "purge failed");
                 return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "deletion_failed", "message": error.to_string()})),
-            )
-                .into_response();
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": "deletion_failed", "message": error.to_string()})),
+                )
+                    .into_response();
             }
         };
         if matches!(outcome, PurgeOutcome::Deleted { .. }) {
-            let state = state.clone();
-            let id = id.clone();
-            let work = state.runtime.work.clone();
-            work.spawn("server.push_clear_session", async move {
-                crate::server::push::fire_clear_push(state, &format!("session-{}", id), &id).await;
-            });
+            crate::server::push::clear_session_pushes(&state, &id);
         }
         let snapshot = match state.runtime.publish(&state).await {
             Ok(snapshot) => snapshot,
@@ -1244,7 +1257,13 @@ pub async fn abandon_purge(
         };
         row.source_profile.clone()
     };
-    let retirement = match state.acp_supervisor.capture_retirement(&id) {
+    let capture = super::lifecycle::await_retirement_capture(
+        &id,
+        super::lifecycle::retirement_capture_deadline(),
+        || Ok(state.acp_supervisor.capture_retirement(&id)?),
+    )
+    .await;
+    let retirement = match capture {
         Ok(retirement) => retirement,
         Err(error) => {
             tracing::warn!(target: "http.api.sessions", session = %id, %error, "purge abandon retirement capture failed");
@@ -1766,7 +1785,7 @@ mod tests {
         crate::tmux::tool_retirement::initialize(&app_dir)?;
         let project = tempfile::tempdir()?;
         let mut row = Instance::new("purge admission", project.path().to_str().unwrap());
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.source_profile = "default".into();
         let id = row.id.clone();
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);

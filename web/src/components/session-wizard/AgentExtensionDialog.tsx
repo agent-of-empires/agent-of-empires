@@ -60,7 +60,7 @@ export function AgentExtensionDialog({ offer, notice, onInstall, onSkip }: Props
           : "Skipping it changes nothing else, and AoE does not ask again for this agent."}
       </p>
       {notice && (
-        <p role="alert" data-testid="agent-extension-notice" className="text-meta text-status-warning">
+        <p role="alert" data-testid="agent-extension-notice" className="text-meta text-status-warning-text">
           {notice}
         </p>
       )}

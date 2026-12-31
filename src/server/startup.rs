@@ -201,7 +201,7 @@ impl RemoteServeUrl {
     /// without the marker that says why.
     async fn publish(&self, tokens: &TokenManager) {
         let _write = self.write.lock().await;
-        let token = tokens.current_token().await;
+        let token = tokens.url_token().await;
         let reach = self.reach();
         let Ok(app_dir) = crate::session::get_app_dir() else {
             return;
@@ -379,6 +379,7 @@ pub(crate) struct ServerConfig<'a> {
     /// `--auth=none` (no gate) and refuse to bind when the requested
     /// mode's gate is missing. See #3843.
     pub auth_mode: AuthMode,
+    pub host_token: Option<String>,
     pub read_only: bool,
     pub remote: bool,
     pub tunnel_name: Option<&'a str>,
@@ -583,6 +584,7 @@ pub(crate) async fn start_server(
         core_only,
         read_acquisition,
         auth_mode,
+        host_token,
         read_only,
         remote,
         tunnel_name,
@@ -664,11 +666,6 @@ pub(crate) async fn start_server(
         }
     };
 
-    // Only `--auth=token` issues a URL token.
-    let auth_token = match auth_mode {
-        AuthMode::Token => Some(load_or_generate_token().await?),
-        AuthMode::Passphrase | AuthMode::None => None,
-    };
     if matches!(auth_mode, AuthMode::None) && !core_only {
         eprintln!(
             "WARNING: Running without authentication. \
@@ -676,15 +673,23 @@ pub(crate) async fn start_server(
         );
     }
 
-    let token_lifetime =
-        test_token_lifetime_override().unwrap_or_else(|| dashboard_token_lifetime(remote, tailnet));
+    let test_lifetime = test_token_lifetime_override();
+    let token_lifetime = test_lifetime.unwrap_or_else(|| dashboard_token_lifetime(remote, tailnet));
     let token_grace = test_token_grace_override().unwrap_or(DEFAULT_TOKEN_GRACE);
-
-    let token_manager = Arc::new(TokenManager::with_grace(
-        auth_token.clone(),
-        token_lifetime,
-        token_grace,
-    ));
+    let pinned = matches!(auth_mode, AuthMode::Token) && host_token.is_some();
+    let token_manager = Arc::new(match (auth_mode, host_token) {
+        (AuthMode::Token, Some(token)) => TokenManager::pinned(token, token_lifetime, token_grace),
+        (AuthMode::Token, None) => TokenManager::with_grace(
+            Some(load_or_generate_token().await?),
+            token_lifetime,
+            token_grace,
+        ),
+        (AuthMode::Passphrase | AuthMode::None, _) => {
+            TokenManager::with_grace(None, token_lifetime, token_grace)
+        }
+    });
+    let token_gate = !token_manager.is_no_auth().await;
+    let url_token = token_manager.url_token().await;
     super::token::register_daemon_tokens(Arc::clone(&token_manager));
     let config = crate::session::config::profile_config::resolve_config_or_warn(profile);
     // Feed the unread-feature gate from this daemon's resolved config.
@@ -715,7 +720,7 @@ pub(crate) async fn start_server(
     let rate_limiter = Arc::new(RateLimiter::new());
 
     // Fail closed before anything binds.
-    check_auth_gate(auth_mode, auth_token.is_some(), login_manager.is_enabled())?;
+    check_auth_gate(auth_mode, token_gate, login_manager.is_enabled())?;
 
     if matches!(auth_mode, AuthMode::Passphrase) {
         eprintln!(
@@ -739,7 +744,10 @@ pub(crate) async fn start_server(
     let push_state = if push_enabled {
         match crate::session::get_app_dir() {
             Ok(dir) => match PushState::init(&dir) {
-                Ok(s) => Some(Arc::new(s)),
+                Ok(mut s) => {
+                    s.expo.shutdown = shutdown.clone();
+                    Some(Arc::new(s))
+                }
                 Err(e) => {
                     tracing::warn!(target: "http.middleware",
                         "Push notifications disabled: failed to init VAPID/state: {}",
@@ -773,11 +781,15 @@ pub(crate) async fn start_server(
         let app_dir = crate::session::get_app_dir().context("acp event store: resolve app dir")?;
         let db_path = app_dir.join("acp_events.db");
         Arc::new(
-            crate::acp::event_store::EventStore::open(&db_path, config.acp.replay_events as usize)
-                .context("acp event store: open")?,
+            crate::acp::event_store::EventStore::open(
+                &db_path,
+                config.acp.replay_events as usize,
+                Default::default(),
+            )
+            .context("acp event store: open")?,
         )
     };
-    let acp_control_cache = Arc::new(crate::acp::control_cache::ControlStateCache::new());
+    let acp_control_cache = Arc::clone(acp_event_store.control_cache());
     let acp_supervisor = {
         // Approval pushes are dispatched from `acp_event_listener`, which subscribes to the
         // broadcast that ChannelSink::publish feeds and has `Arc<AppState>` in scope
@@ -785,7 +797,6 @@ pub(crate) async fn start_server(
         let sink = std::sync::Arc::new(crate::acp::supervisor::ChannelSink::new(
             acp_events_tx.clone(),
             acp_event_store.clone(),
-            acp_control_cache.clone(),
         ));
         let supervisor = std::sync::Arc::new(
             crate::acp::supervisor::Supervisor::with_capacity(
@@ -794,9 +805,7 @@ pub(crate) async fn start_server(
             )
             .with_native_admission(),
         );
-        // Seed the seq counter from disk so fresh publishes don't collide with restored
-        // history.
-        supervisor.hydrate_seqs(acp_event_store.all_session_seqs());
+        supervisor.hydrate_seqs(acp_event_store.all_session_seqs()?);
         supervisor
     };
     let cityhall_mode = std::env::var_os("AOE_CITYHALL_MODE").is_some();
@@ -953,13 +962,6 @@ pub(crate) async fn start_server(
         }))
         .await?;
 
-        let tunnel_url_with_token = if let Some(ref token) = auth_token {
-            format!("{}/?token={}", handle.url, token)
-        } else {
-            handle.url.clone()
-        };
-
-        // Print QR code unless running as daemon
         if !is_daemon {
             eprintln!(
                 "Remote access via {} (URL is {}).",
@@ -975,7 +977,11 @@ pub(crate) async fn start_server(
                     "temporary; rotates on restart"
                 }
             );
-            tunnel::print_qr_code(&tunnel_url_with_token);
+            if let Some(token) = url_token.as_deref() {
+                tunnel::print_qr_code(&format!("{}/?token={token}", handle.url));
+            } else {
+                tunnel::print_qr_code(&handle.url);
+            }
             if !handle.is_stable_origin() {
                 eprintln!(
                     "\nNote: this Cloudflare quick tunnel URL changes on every restart.\n\
@@ -1028,7 +1034,7 @@ pub(crate) async fn start_server(
         }
         None
     } else {
-        let make_url = |h: &str| dashboard_url(h, local_port, auth_token.as_deref());
+        let make_url = |h: &str| dashboard_url(h, local_port, url_token.as_deref());
 
         // Collect labeled URLs in preference order (Tailscale > LAN > localhost).
         // When bound to 0.0.0.0 we're reachable on all three; on a specific
@@ -1054,7 +1060,7 @@ pub(crate) async fn start_server(
             for (_, u) in &labeled_urls {
                 println!("  {}", u);
             }
-            if auth_token.is_some() && cfg!(feature = "web") {
+            if url_token.is_some() && cfg!(feature = "web") {
                 println!();
                 if allow_plaintext_remote {
                     println!(
@@ -1284,6 +1290,7 @@ pub(crate) async fn start_server(
         web_config: config.web.clone(),
         mcp_config: config.mcp.clone(),
         web_presence: std::sync::Mutex::new(std::collections::HashMap::new()),
+        unused: Default::default(),
         sleep_inhibit_snapshot: std::sync::atomic::AtomicU8::new(0),
         telemetry_usage_seen: crate::telemetry::usage_signals::UsageSeenCounters::new(),
         telemetry_web_clients: FormFactorCounters::default(),
@@ -1377,6 +1384,26 @@ pub(crate) async fn start_server(
                     }
                 }
             });
+    }
+
+    if !state.read_only {
+        let work = &state.runtime.work;
+        work.spawn("server.unused", super::unused::watch(state.clone()));
+        work.spawn("server.dead_worker_logs", async {
+            let removed =
+                tokio::task::spawn_blocking(crate::process::worker_registry::remove_dead_logs)
+                    .await
+                    .unwrap_or_else(|error| Err(error.into()));
+            match removed {
+                Ok(0) => {}
+                Ok(removed) => {
+                    tracing::info!(target: "acp.registry", removed, "deleted logs of deleted sessions");
+                }
+                Err(error) => {
+                    tracing::warn!(target: "acp.registry", "failed to delete logs of deleted sessions: {error:#}");
+                }
+            }
+        });
     }
 
     // Trash retention sweep.
@@ -1528,6 +1555,7 @@ pub(crate) async fn start_server(
     push::spawn_consumer(state.clone()).await;
     push::spawn_login_required_consumer(state.clone(), login_notices).await;
     super::plugin_push::spawn_consumer(state.clone());
+    super::push_expo::spawn_receipts(state.clone());
     {
         let profile = state.served_profile().clone();
         let scopes = login_helper_scopes(&state).await;
@@ -1602,18 +1630,17 @@ pub(crate) async fn start_server(
                 serve_url.follow_funnel(state.token_manager.clone(), state.shutdown.clone()),
             );
         }
-        if dashboard_token_rotates(remote, tailnet) {
+        if !pinned && dashboard_token_rotates(remote, tailnet) {
             state.runtime.work.spawn(
                 "server.token_rotation",
                 remote_rotation_loop(
                     state.token_manager.clone(),
-                    state.push.clone(),
                     state.shutdown.clone(),
                     remote_serve_url,
                 ),
             );
         }
-    } else if test_token_lifetime_override().is_some() && auth_token.is_some() {
+    } else if !pinned && test_lifetime.is_some() && token_gate {
         // Debug-build test path.
         token_manager.spawn_rotation_task();
     }
@@ -1693,12 +1720,12 @@ pub(crate) async fn start_server(
     let signal_task = tokio::spawn(shutdown_signal);
     let unix_shutdown = state.shutdown.clone();
     let tcp_shutdown = state.shutdown.clone();
-    let tcp_app = app.clone();
+    let unix_app = app.clone();
     let serve_result = tokio::try_join!(
         async {
             axum::serve(
                 unix_listener,
-                app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
+                unix_app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
             )
             .with_graceful_shutdown(unix_shutdown.cancelled_owned())
             .await
@@ -1707,7 +1734,7 @@ pub(crate) async fn start_server(
             if let Some(listener) = listener {
                 axum::serve(
                     listener,
-                    tcp_app.into_make_service_with_connect_info::<SocketAddr>(),
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
                 )
                 .with_graceful_shutdown(tcp_shutdown.cancelled_owned())
                 .await
@@ -1866,16 +1893,13 @@ fn dashboard_token_lifetime(remote: bool, tailnet: bool) -> Duration {
 }
 
 /// The `--remote` token rotation loop: wait one lifetime, rotate, then wait out
-/// the grace window before clearing the previous token and dropping the push
-/// subscriptions bound only to its hash.
+/// the grace window before clearing the previous token.
 ///
 /// Runs here rather than in `TokenManager::spawn_rotation_task` so rotation can
-/// also refresh `serve.url` and prune the push store. Both deadlines come from
-/// the manager, so the previous token's state and its subscriptions cannot
-/// outlive the window `validate` accepts it in.
+/// also refresh `serve.url`. The deadline comes from the manager, so the previous
+/// token cannot outlive the window `validate` accepts it in.
 async fn remote_rotation_loop(
     token_manager: Arc<TokenManager>,
-    push: Option<Arc<PushState>>,
     shutdown: CancellationToken,
     serve_url: Option<Arc<RemoteServeUrl>>,
 ) {
@@ -1886,43 +1910,14 @@ async fn remote_rotation_loop(
             _ = shutdown.cancelled() => break,
         }
 
-        // Capture the hashes of the current and (about-to-be) previous tokens BEFORE
-        // rotating, so we know which owner-hashes are still valid in the store.
-        let pre_rotate_current = token_manager.current_token().await;
-        let grace_expires = token_manager.rotate().await;
-        let post_rotate_current = token_manager.current_token().await;
+        let Some(grace_expires) = token_manager.rotate().await else {
+            break;
+        };
 
         // Refresh `serve.url` so the TUI display and the QR-code URL stay in sync with the
         // rotated token.
-        if let (Some(serve_url), Some(_)) = (serve_url.as_ref(), post_rotate_current.as_ref()) {
+        if let Some(serve_url) = serve_url.as_ref() {
             serve_url.publish(&token_manager).await;
-        }
-
-        if let Some(push) = push.as_ref() {
-            let mut valid_hashes: Vec<[u8; 32]> = Vec::new();
-            if let Some(t) = &post_rotate_current {
-                valid_hashes.push(push::sha256_token(t));
-            }
-            if let Some(t) = &pre_rotate_current {
-                // The old token is still inside the grace window, so devices
-                // that have not picked up the new one keep receiving pushes.
-                valid_hashes.push(push::sha256_token(t));
-            }
-            // In no-auth mode the token is None and we use a zero hash;
-            // preserve that so zero-hash subs survive.
-            if valid_hashes.is_empty() {
-                valid_hashes.push([0u8; 32]);
-            }
-            match push.store.retain_owners(&valid_hashes).await {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(target: "http.middleware",
-                    removed = n,
-                    "push: dropped subscriptions whose owner-hash is no longer valid after rotation"
-                ),
-                Err(e) => {
-                    tracing::warn!(target: "http.middleware", error = %e, "push: retain_owners failed")
-                }
-            }
         }
 
         tokio::select! {
@@ -1932,19 +1927,6 @@ async fn remote_rotation_loop(
             _ = shutdown.cancelled() => break,
         }
         token_manager.clear_previous().await;
-
-        if let Some(push) = push.as_ref() {
-            let mut valid_hashes: Vec<[u8; 32]> = Vec::new();
-            if let Some(t) = token_manager.current_token().await {
-                valid_hashes.push(push::sha256_token(&t));
-            }
-            if valid_hashes.is_empty() {
-                valid_hashes.push([0u8; 32]);
-            }
-            if let Err(e) = push.store.retain_owners(&valid_hashes).await {
-                tracing::warn!(target: "http.middleware", error = %e, "push: retain_owners failed");
-            }
-        }
     }
 }
 
@@ -2698,7 +2680,7 @@ mod tests {
         assert!(!read().contains("ts.net"), "{}", read());
         assert_eq!(marker().as_deref(), Some("lost\n"));
 
-        tokens.rotate().await;
+        tokens.rotate().await.unwrap();
         url.publish(&tokens).await;
         assert!(!read().contains("ts.net"), "{}", read());
         let rotated = tokens.current_token().await.unwrap();
@@ -2793,6 +2775,35 @@ mod tests {
         assert_eq!(resolve_auth_mode(&no_token, &no_passphrase).await, "none");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn pinned_token_stays_accepted_and_unpublished_past_rotation() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let app = crate::session::get_app_dir().unwrap();
+        let token = "a".repeat(64);
+        let lifetime = Duration::from_secs(60);
+        let grace = Duration::from_secs(8);
+        let manager = Arc::new(TokenManager::pinned(token.clone(), lifetime, grace));
+        let url = Arc::new(RemoteServeUrl::new(
+            "https://aoe.example.test".to_owned(),
+            8080,
+            None,
+            FunnelReach::Ours,
+        ));
+        url.publish(&manager).await;
+        tokio::time::timeout(
+            lifetime + grace,
+            remote_rotation_loop(manager.clone(), CancellationToken::new(), Some(url)),
+        )
+        .await
+        .expect("rotation must stop without replacing the host bearer");
+        assert_eq!(manager.accepted_tokens().await, [token]);
+        assert!(!app.join("serve.token").exists());
+        assert_eq!(
+            std::fs::read_to_string(app.join("serve.url")).unwrap(),
+            "https://aoe.example.test/\nlocalhost\thttp://127.0.0.1:8080/\n"
+        );
+    }
+
     /// Post-rotation cleanup runs at the deadline `rotate()` set, the one
     /// `validate` enforces: on the configured grace rather than a default, and
     /// however long the work after rotating takes (#3731).
@@ -2808,49 +2819,31 @@ mod tests {
             grace,
         ));
 
-        let dir = tempfile::tempdir().unwrap();
-        let push = Arc::new(PushState::init(dir.path()).unwrap());
-        push.store
-            .upsert(push::Subscription {
-                endpoint: "https://push.example.test/old".to_string(),
-                p256dh: "pk".into(),
-                auth: "auth".into(),
-                owner_token_hash: push::sha256_token("old_token"),
-                user_agent: "UA".into(),
-                created_at: crate::time::Timestamp::now(),
-                generation: 0,
-                origin: "https://aoe.example.test".into(),
-                login_session: None,
-                registration: String::new(),
-                client: None,
-            })
-            .await
-            .unwrap();
-
-        // Stands in for slow push-store I/O.
-        let store_lock = push.store.hold_for_test().await;
+        // Stands in for a slow write of `serve.url`.
+        let base_url = "https://aoe.example.test".to_string();
+        let url = RemoteServeUrl::new(base_url, 8080, None, FunnelReach::Ours);
+        let url = Arc::new(url);
+        let slow_write = url.write.lock().await;
         let deadline = tokio::time::Instant::now() + lifetime + grace;
         let shutdown = CancellationToken::new();
         let rotation = tokio::spawn(remote_rotation_loop(
             manager.clone(),
-            Some(push.clone()),
             shutdown.clone(),
-            None,
+            Some(url.clone()),
         ));
 
         tokio::time::sleep(lifetime + stall).await;
         assert!(manager.holds_previous().await, "rotation has happened");
-        drop(store_lock);
+        drop(slow_write);
 
         // Just before the deadline.
         tokio::time::sleep_until(deadline - Duration::from_secs(1)).await;
         assert!(manager.validate("old_token").await.0);
         assert!(manager.holds_previous().await);
-        assert_eq!(push.store.snapshot().await.len(), 1);
 
         // Validation and cleanup agree.
         tokio::time::timeout_at(deadline + stall / 2, async {
-            while manager.holds_previous().await || !push.store.snapshot().await.is_empty() {
+            while manager.holds_previous().await {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

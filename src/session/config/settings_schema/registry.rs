@@ -3,8 +3,8 @@
 use super::FieldDescriptor;
 use crate::session::config::{
     AcpConfig, AuthConfig, DiffConfig, LoggingConfig, McpConfig, SandboxConfig, ServeConfig,
-    SessionConfig, SkillsConfig, SystemdSettings, TelemetryConfig, ThemeConfig, TmuxConfig,
-    UpdatesConfig, WebConfig, WorktreeConfig,
+    SessionConfig, SkillsConfig, SpeechConfig, SystemdSettings, TelemetryConfig, ThemeConfig,
+    TmuxConfig, UpdatesConfig, VoiceConfig, WebConfig, WorktreeConfig,
 };
 use crate::sound::SoundConfig;
 use crate::status_hooks::StatusHookConfig;
@@ -39,6 +39,8 @@ fn build_schema() -> Vec<FieldDescriptor> {
     out.extend(AcpConfig::settings_descriptors());
     out.extend(DiffConfig::settings_descriptors());
     out.extend(SkillsConfig::settings_descriptors());
+    out.extend(SpeechConfig::settings_descriptors());
+    out.extend(VoiceConfig::settings_descriptors());
     out.extend(LoggingConfig::settings_descriptors());
     out
 }
@@ -133,12 +135,7 @@ mod tests {
                 Some(Z::Off),
                 Some(5),
             ),
-            (
-                "systemd.tasks_max",
-                U::Processes,
-                Some(Z::Default),
-                Some(4096),
-            ),
+            ("systemd.tasks_max", U::Tasks, Some(Z::Default), Some(4096)),
             ("session.narrow_breakpoint", U::Columns, None, None),
             (
                 "session.split_terminal_height_percent",

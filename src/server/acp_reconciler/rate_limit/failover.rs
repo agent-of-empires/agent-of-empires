@@ -16,7 +16,7 @@ use tokio::sync::Semaphore;
 
 use crate::acp::acp_client::FIVE_HOUR_WINDOW_SECS;
 use crate::acp::event_store::{AccountState, WindowLimit};
-use crate::acp::state::RateLimitInfo;
+use crate::acp::state::{RateLimitInfo, StartupCause};
 use crate::server::api::sessions::FailoverError;
 use crate::server::AppState;
 use crate::session::Instance;
@@ -569,16 +569,20 @@ fn record_auth_failure(
     id: &str,
     since_ms: i64,
 ) {
-    let Some((message, at_ms, _)) = store.unassigned_startup_error(id) else {
+    let Some((message, at_ms, cause)) = store.unassigned_startup_error(id) else {
         return;
     };
-    if at_ms >= since_ms && is_auth_failure(&message) {
+    if at_ms >= since_ms && is_auth_failure(&message, cause.as_ref()) {
         store.record_account_unusable(key, at_ms + AUTH_FAILED_RETRY_MS, at_ms);
     }
 }
 
-fn is_auth_failure(message: &str) -> bool {
-    crate::acp::acp_client::is_authentication_failure(message)
+/// The text decides only for an error stored or published without a cause.
+fn is_auth_failure(message: &str, cause: Option<&StartupCause>) -> bool {
+    match cause {
+        Some(cause) => *cause == StartupCause::AuthRequired,
+        None => crate::acp::acp_client::is_authentication_failure(message),
+    }
 }
 
 struct InFlight(String);
@@ -651,7 +655,9 @@ fn note_served_turns(store: &crate::acp::event_store::EventStore, rows: &[Instan
             continue;
         }
         seen.insert(row.id.clone());
-        let newest = store.highest_seq(&row.id);
+        let Ok(newest) = store.highest_seq(&row.id) else {
+            continue;
+        };
         let served = watched
             .get(&row.id)
             .filter(|(watched_key, _)| *watched_key == key)
@@ -816,36 +822,38 @@ pub(crate) fn pool_exhausted(
     })
 }
 
-/// `None` when there is no account other than the current one, or one has headroom or cannot
-/// be read.
+/// `None` when an alternative has headroom or its state cannot be read.
 fn exhausted(
     pool: &[PoolAccount],
     current_key: &str,
     now_ms: i64,
     state_of: impl Fn(&str) -> rusqlite::Result<Option<AccountState>>,
 ) -> Option<crate::daemon::PoolExhausted> {
-    let mut limited = Vec::new();
+    let mut no_other_account = true;
+    let mut earliest = None;
     for account in pool.iter().filter(|account| account.key != current_key) {
+        no_other_account = false;
         let state = state_of(&account.key).ok()??;
         if state.has_headroom(now_ms) {
             return None;
         }
-        limited.push((account, state));
+        if let Some(until_ms) = state
+            .free_at_ms(now_ms)
+            .filter(|&until_ms| earliest.is_none_or(|(_, earliest_ms)| until_ms < earliest_ms))
+        {
+            earliest = Some((account, until_ms));
+        }
     }
-    if limited.is_empty() {
-        return None;
-    }
-    let next_free = limited
-        .iter()
-        .filter_map(|(account, state)| Some((account, state.free_at_ms(now_ms)?)))
-        .min_by_key(|(_, until_ms)| *until_ms)
-        .and_then(|(account, until_ms)| {
-            Some(crate::daemon::NextFreeAccount {
-                account: account.tool.clone(),
-                free_at: Timestamp::from_millis(until_ms)?.to_rfc3339(),
-            })
-        });
-    Some(crate::daemon::PoolExhausted { next_free })
+    let next_free = earliest.and_then(|(account, until_ms)| {
+        Some(crate::daemon::NextFreeAccount {
+            account: account.tool.clone(),
+            free_at: Timestamp::from_millis(until_ms)?.to_rfc3339(),
+        })
+    });
+    Some(crate::daemon::PoolExhausted {
+        no_other_account,
+        next_free,
+    })
 }
 
 /// Starts a failover for the parked `row` when the pool has an account with headroom.
@@ -951,6 +959,15 @@ mod tests {
             tool: tool.into(),
             key: key.into(),
         }
+    }
+
+    #[test]
+    fn a_typed_cause_decides_a_failed_login() {
+        let auth = StartupCause::AuthRequired;
+        assert!(is_auth_failure("sign in first", Some(&auth)));
+        let other = StartupCause::ContainerMissing;
+        assert!(!is_auth_failure("authentication required", Some(&other)));
+        assert!(is_auth_failure("Authentication required", None));
     }
 
     fn state(limited_until_ms: i64, unusable_until_ms: i64) -> AccountState {
@@ -1084,8 +1101,12 @@ mod tests {
     #[test]
     fn a_login_failure_the_launch_reported_sends_the_next_pass_to_the_next_account() {
         let dir = tempfile::tempdir().unwrap();
-        let store =
-            crate::acp::event_store::EventStore::open(&dir.path().join("events.db"), 100).unwrap();
+        let store = crate::acp::event_store::EventStore::open(
+            &dir.path().join("events.db"),
+            100,
+            Default::default(),
+        )
+        .unwrap();
         let pool = [account("b", "/b"), account("c", "/c")];
         let now = Timestamp::now().as_millis();
         let pick = || {
@@ -1114,8 +1135,12 @@ mod tests {
     #[test]
     fn a_rate_limit_the_launch_reported_is_recorded_against_the_target() {
         let dir = tempfile::tempdir().unwrap();
-        let store =
-            crate::acp::event_store::EventStore::open(&dir.path().join("events.db"), 100).unwrap();
+        let store = crate::acp::event_store::EventStore::open(
+            &dir.path().join("events.db"),
+            100,
+            Default::default(),
+        )
+        .unwrap();
         let pool = [account("b", "/b"), account("c", "/c")];
         let now = Timestamp::now().as_millis();
         let limited = |kind: &str, resets_in_ms: Option<i64>| FailoverError {
@@ -1188,6 +1213,61 @@ mod tests {
             path_key(&through_parent),
             "creating the `..` root must not rekey the account"
         );
+    }
+
+    #[test]
+    fn pool_exhaustion_distinguishes_no_alternative_from_limited_or_unknown_alternatives() {
+        let now = 1_000;
+        let current_alias = account("current-alias", "/current");
+        let alternative = account("alternative", "/alternative");
+        let only_current = std::slice::from_ref(&current_alias);
+        let no_other = exhausted(only_current, "/current", now, |_| {
+            panic!("current account must not be queried")
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(no_other).unwrap(),
+            serde_json::json!({"no_other_account": true})
+        );
+
+        let pool = [current_alias, alternative];
+        let known_limit = |until| AccountState {
+            windows: vec![win("usage", until, now)],
+            ..Default::default()
+        };
+        let login_failed = AccountState {
+            unusable_until_ms: now + 5_000,
+            ..Default::default()
+        };
+        let exhausted_without_deadline =
+            exhausted(&pool, "/current", now, |_| Ok(Some(login_failed.clone()))).unwrap();
+        assert_eq!(
+            serde_json::to_value(&exhausted_without_deadline).unwrap(),
+            serde_json::json!({})
+        );
+        assert_eq!(
+            serde_json::from_value::<crate::daemon::PoolExhausted>(serde_json::json!({})).unwrap(),
+            exhausted_without_deadline
+        );
+
+        let deadline = now + 2_000;
+        let limited =
+            exhausted(&pool, "/current", now, |_| Ok(Some(known_limit(deadline)))).unwrap();
+        assert_eq!(
+            serde_json::to_value(limited).unwrap(),
+            serde_json::json!({
+                "next_free": {
+                    "account": "alternative",
+                    "free_at": Timestamp::from_millis(deadline).unwrap().to_rfc3339(),
+                }
+            })
+        );
+        assert!(exhausted(&pool, "/current", now, |_| Err(
+            rusqlite::Error::InvalidQuery
+        ))
+        .is_none());
+        assert!(exhausted(&pool, "/current", now, |_| Ok(None)).is_none());
+        assert!(exhausted(&pool, "/current", now, |_| Ok(Some(known_limit(now)))).is_none());
     }
 
     fn win(kind: &str, until_ms: i64, observed_at_ms: i64) -> WindowLimit {

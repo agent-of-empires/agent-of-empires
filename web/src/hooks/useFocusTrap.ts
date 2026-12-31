@@ -1,4 +1,5 @@
 import { useEffect, useEffectEvent, useState } from "react";
+import { flushSync } from "react-dom";
 
 const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -24,10 +25,23 @@ export function tabStops(root: HTMLElement): HTMLElement[] {
 }
 
 /** The modals on screen, in document order. A folded sheet stays mounted, hidden and inert, so it is left out. */
-export function shownModals(): Element[] {
-  return Array.from(document.querySelectorAll('[aria-modal="true"]')).filter(
-    (modal) => !modal.closest("[hidden], [inert]"),
-  );
+export function shownModals(selector = '[aria-modal="true"]'): Element[] {
+  return Array.from(document.querySelectorAll(selector)).filter((modal) => !modal.closest("[hidden], [inert]"));
+}
+
+/** Closes the menus and modals from the top down, as Escape does, except one that `stays`. False once one refuses. */
+export function closeModals(stays?: string): boolean {
+  const top = () => shownModals('[aria-modal="true"], [role="menu"]').findLast((el) => !stays || !el.closest(stays));
+  // Some take more than one: the first ends a dictation, for example.
+  for (let presses = 0; presses < 10; presses++) {
+    const modal = top();
+    if (!modal) return true;
+    const before = modal.outerHTML;
+    const escape = new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true });
+    flushSync(() => modal.dispatchEvent(escape));
+    if (top() === modal && modal.outerHTML === before) return false;
+  }
+  return !top();
 }
 
 /** Wraps a Tab at either end of `root`, and brings a Tab from outside it back in. */

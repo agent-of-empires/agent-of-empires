@@ -35,15 +35,17 @@ mod suggestions;
 pub(crate) mod suggestions_tests;
 pub(crate) mod system;
 mod telemetry;
+mod voice;
 
 pub(crate) use acp::PaneApprovals;
 pub use acp::{
     acp_attachment, acp_cancel, acp_cancel_subagent, acp_cancel_turn, acp_context_primer,
     acp_disable, acp_enable, acp_files, acp_force_end_turn, acp_prompt, acp_prompt_diff_comments,
     acp_replay, acp_set_config_option, acp_set_mode, acp_task_output, acp_terminal_check,
-    acp_worker_log, agent_install_info, apply_quickstart, get_option_catalog, install_agent,
-    list_acp_agents, list_importable_sessions, resolve_approval, resolve_elicitation, restart_acp,
-    shutdown_acp, spawn_acp, stop_acp_worker, switch_acp_agent, switch_acp_provider,
+    acp_worker_log, agent_install_info, apply_acp_prune, apply_quickstart, get_option_catalog,
+    install_agent, list_acp_agents, list_acp_launches, list_importable_sessions, plan_acp_prune,
+    resolve_approval, resolve_elicitation, restart_acp, shutdown_acp, spawn_acp, stop_acp_worker,
+    switch_acp_agent, switch_acp_provider,
 };
 pub(crate) use acp::{
     admit_startup_error, publish_startup_error_if_current,
@@ -62,6 +64,8 @@ pub use groups::{collapse_group, create_group, delete_group, hide_group, move_gr
 pub use home_terminal::{close_home_terminal, list_home_terminals, open_home_terminal};
 pub use log_level::{get_log_level, patch_log_level};
 pub use logs::get_logs;
+#[cfg(test)]
+pub(crate) use mcp::run_write;
 pub use mcp::{
     create_mcp_server, delete_mcp_server, drop_mcp_server, edit_mcp_server, get_mcp_servers,
     get_mcp_toggles, keep_mcp_server, put_mcp_toggle, resolve_mcp_conflict,
@@ -77,8 +81,8 @@ pub use plugins::{
     invoke_plugin_provider_call, list_plugins, mint_plugin_page_ticket, open_plugin_page_terminal,
     plugin_commands, plugin_details, plugin_discover, plugin_job_status, plugin_pane,
     plugin_sessions, plugin_ui_state, plugin_update_preview, plugin_updates,
-    preview_plugin_install, restart_plugin_worker, serve_plugin_icon, serve_plugin_page,
-    set_plugin_enabled, start_plugin_install, start_plugin_uninstall,
+    preview_plugin_install, restart_plugin_worker, search_plugin_page, serve_plugin_icon,
+    serve_plugin_page, set_plugin_enabled, start_plugin_install, start_plugin_uninstall,
 };
 pub use projects::{create_project, delete_project, list_projects, update_project};
 pub use replaced_binary::{report_replaced_binary, restart_daemon};
@@ -95,28 +99,33 @@ pub use sandbox_login::{
     cancel_sandbox_login, get_sandbox_login, get_sandbox_login_outcome, leave_sandbox_login,
     start_sandbox_login, submit_sandbox_login_code,
 };
+#[cfg(test)]
+pub(crate) use sessions::set_session_id_for_test;
 pub use sessions::{
-    abandon_purge, attach_session_project, cancel_creation, create_session, create_session_entry,
+    abandon_purge, apply_session_import, apply_worktree_cleanup, archive_unused_sessions,
+    attach_session_project, cancel_creation, create_session, create_session_entry,
     create_session_progress, creation_outcome, delete_session, delete_session_entry,
     delete_workspace, empty_trash, ensure_container_terminal, ensure_session, ensure_terminal,
-    ensure_tool, force_smart_rename, get_recent_projects, kill_terminal, list_session_dir,
-    list_sessions, move_session_entry, paste_image, preview_volume_ignores_globs, read_output,
-    reclaim_session_ownership, recreate_container, remove_session_link, rename_session,
-    resolve_access_request, resolve_plugin_prompt, restart_all_sessions, restart_session,
-    restore_session, review_creation_trust, save_session_file, search_sessions,
-    select_session_diff_base, send_message, serve_session_artifact, session_account_targets,
-    session_diff_file, session_diff_file_raw, session_diff_files, session_file, session_file_raw,
-    session_surfaces, set_session_diff_base, set_worktree_name, start_session, stop_auxiliary,
-    stop_session, stop_terminal_session, summarize_session, touch_session_access, trash_session,
-    update_session_archive, update_session_diff_base, update_session_group, update_session_hidden,
-    update_session_ignored, update_session_mcp_access, update_session_notifications,
-    update_session_pin, update_session_snooze, update_session_unread, update_sidebar_view,
-    update_workspace_ordering, OutputQuery, SendMessageRequest,
+    ensure_tool, force_smart_rename, get_recent_projects, kill_terminal, launch_session_import,
+    list_session_dir, list_sessions, move_session_entry, paste_image, plan_session_import,
+    plan_worktree_cleanup, preview_volume_ignores_globs, read_output, reclaim_session_ownership,
+    recreate_container, remove_session_link, rename_session, resolve_access_request,
+    resolve_plugin_prompt, restart_all_sessions, restart_session, restore_session,
+    review_creation_trust, save_session_file, search_sessions, select_session_diff_base,
+    send_message, serve_session_artifact, session_account_targets, session_diff_file,
+    session_diff_file_raw, session_diff_files, session_file, session_file_raw, session_surfaces,
+    set_resume_target, set_session_diff_base, set_worktree_name, start_session, stop_auxiliary,
+    stop_session, stop_terminal_session, summarize_session, terminal_attach_target,
+    touch_session_access, trash_session, update_session_archive, update_session_diff_base,
+    update_session_group, update_session_hidden, update_session_ignored, update_session_mcp_access,
+    update_session_notifications, update_session_pin, update_session_snooze, update_session_unread,
+    update_sidebar_view, update_workspace_ordering, OutputQuery, SendMessageRequest,
 };
 pub(crate) use sessions::{
     lifecycle_rejection, persist_session_update, purge_expired_trash, reconcile_trashed_worktrees,
     reconcile_worktree_paths, trash_sweep_interval,
 };
+pub(in crate::server) use sessions::{CleanupPlan, ImportPlan};
 pub use setup::{approve_agent_hooks, get_setup, patch_setup};
 pub use skills::{
     adopt_skill, create_skill, delete_skill, edit_skill, list_skills, read_skill, sync_skills,
@@ -133,9 +142,11 @@ pub use suggestions::{
 pub(crate) use suggestions::{push_agent_suggestion, spawn_auto_start};
 
 pub use speech::{
-    delete_speech, delete_speech_word, get_speech, get_speech_models, get_speech_words, put_speech,
+    delete_speech, delete_speech_word, get_speech, get_speech_models, get_speech_suggestions,
+    get_speech_words, patch_speech_suggestions, post_speech_suggestions, put_speech,
     put_speech_word, transcribe_speech,
 };
+pub(crate) use system::update_serve_settings;
 pub use system::{
     apply_cityhall_bundle, browse_filesystem, create_profile, default_profile, delete_profile,
     dismiss_update, docker_status, filesystem_home, get_about, get_agent_default_model,
@@ -150,6 +161,10 @@ pub use telemetry::{
     get_telemetry_status, post_telemetry_feature_use, post_telemetry_seen,
     post_telemetry_structured_interaction, reset_telemetry_id, set_telemetry_consent,
     TelemetryMutation,
+};
+pub use voice::{
+    delete_voice, get_voice, get_voice_session, post_voice_end, post_voice_sdp, post_voice_session,
+    put_voice, voice_call_ws,
 };
 
 /// A clone of the live instance with this id.
@@ -290,9 +305,10 @@ pub(crate) fn sandbox_policy_response(error: &anyhow::Error) -> Response {
 pub(crate) fn sandbox_required_response(
     required: &crate::session::config::SandboxRequired,
 ) -> Response {
+    tracing::debug!(target: "http.api", %required, "sandbox policy refused a launch");
     api_error_with_code_header(
         crate::daemon::ApiErrorCode::SandboxRequired,
-        required.to_string(),
+        "This server only runs agents in a sandbox. Create a session with the sandbox enabled.",
     )
 }
 
@@ -589,9 +605,29 @@ mod tests {
             ],
         ),
         (
+            "sessions/archive_unused.rs",
+            include_str!("sessions/archive_unused.rs"),
+            &["archive_unused_sessions"],
+        ),
+        (
             "sessions/restart_all.rs",
             include_str!("sessions/restart_all.rs"),
             &["restart_all_sessions"],
+        ),
+        (
+            "sessions/import.rs",
+            include_str!("sessions/import.rs"),
+            &["apply_session_import", "launch_session_import"],
+        ),
+        (
+            "sessions/resume_target.rs",
+            include_str!("sessions/resume_target.rs"),
+            &["set_resume_target"],
+        ),
+        (
+            "sessions/worktree_cleanup.rs",
+            include_str!("sessions/worktree_cleanup.rs"),
+            &["apply_worktree_cleanup"],
         ),
         (
             "sessions/rename.rs",
@@ -753,6 +789,7 @@ mod tests {
                 "set_agent_default_model",
                 "set_show_tips",
                 "update_profile_settings",
+                "update_serve_settings",
                 "update_settings",
                 "update_theme",
             ],
@@ -801,12 +838,7 @@ mod tests {
         (
             "push.rs",
             include_str!("../push.rs"),
-            &[
-                "push::action",
-                "push::subscribe",
-                "push::test",
-                "push::unsubscribe",
-            ],
+            &["push::action", "push::subscribe", "push::test"],
         ),
         (
             "telemetry.rs",
@@ -884,9 +916,22 @@ mod tests {
             &[
                 "delete_speech",
                 "delete_speech_word",
+                "patch_speech_suggestions",
+                "post_speech_suggestions",
                 "put_speech",
                 "put_speech_word",
                 "transcribe_speech",
+            ],
+        ),
+        (
+            "voice.rs",
+            include_str!("voice.rs"),
+            &[
+                "delete_voice",
+                "post_voice_end",
+                "post_voice_sdp",
+                "post_voice_session",
+                "put_voice",
             ],
         ),
         (
@@ -922,6 +967,11 @@ mod tests {
             include_str!("acp/install.rs"),
             &["install_agent"],
         ),
+        (
+            "acp/prune.rs",
+            include_str!("acp/prune.rs"),
+            &["apply_acp_prune"],
+        ),
     ];
 
     const MUTATION_AUDIT_HELPERS: &[(&str, &str, &[&str])] = &[
@@ -945,6 +995,30 @@ mod tests {
             "/api/sessions/orphan-cleanup/plan",
             "super::orphan_session_cleanup::plan_orphan_sessions",
             "Preview reads Session rows; read-only Daemons cannot issue an applicable plan.",
+        ),
+        (
+            "POST",
+            "/api/sessions/import/plan",
+            "api::plan_session_import",
+            "Read-only Daemons allow local peer previews, but cannot issue an applicable plan.",
+        ),
+        (
+            "POST",
+            "/api/sessions/worktree-cleanup/plan",
+            "api::plan_worktree_cleanup",
+            "Preview reads Session rows and checkouts; read-only Daemons cannot issue an applicable plan.",
+        ),
+        (
+            "POST",
+            "/api/acp/prune/plan",
+            "api::plan_acp_prune",
+            "Preview counts events and reads file sizes; the cleanup it tries is rolled back.",
+        ),
+        (
+            "POST",
+            "/api/push/unsubscribe",
+            "push::unsubscribe",
+            "Only ends notifications to the caller's own device.",
         ),
         (
             "POST",
@@ -1978,6 +2052,7 @@ mod tests {
             ("POST", "/api/projects"),
             ("PATCH", "/api/projects/work"),
             ("PATCH", "/api/settings"),
+            ("PATCH", "/api/settings/serve"),
             ("POST", "/api/tips/show"),
             ("POST", "/api/app-state/tip-seen"),
             ("POST", "/api/suggestions/refresh"),
@@ -2001,7 +2076,6 @@ mod tests {
             ("PATCH", "/api/app-state/web-ui-state"),
             ("PATCH", "/api/theme"),
             ("POST", "/api/push/subscribe"),
-            ("POST", "/api/push/unsubscribe"),
             ("POST", "/api/push/test"),
             ("PATCH", "/api/log-level"),
             ("POST", "/api/telemetry/consent"),
@@ -2022,6 +2096,7 @@ mod tests {
             ("PATCH", "/api/sessions/missing/queue/p1"),
             ("POST", "/api/sessions/missing/acp/approvals/n1"),
             ("POST", "/api/sessions/missing/acp/elicitations/n1"),
+            ("POST", "/api/acp/prune/apply"),
         ];
         // Body-less writes sharing those routes, which already refuse in the handler.
         const BODYLESS: &[(&str, &str)] = &[
@@ -2128,6 +2203,7 @@ mod tests {
         // Read-only Ensure answers the existing agent target, and prepare mutates nothing.
         for (path, body) in [
             ("/api/sessions/missing/ensure", "{}"),
+            ("/api/acp/prune/plan", r#"{"before_ms":0}"#),
             (
                 "/api/suggestions/prepare",
                 r#"{"provider_id":"p","id":"i"}"#,
@@ -2236,6 +2312,7 @@ mod tests {
             (Method::POST, "/api/sessions/missing/trash"),
             (Method::POST, "/api/plugins/commands/missing/invoke"),
             (Method::POST, "/api/sessions/empty-trash"),
+            (Method::POST, "/api/sessions/archive-unused"),
             (Method::POST, "/api/sessions/orphan-cleanup/apply"),
             (Method::POST, "/api/sessions/restart-all"),
             (Method::POST, "/api/groups"),
@@ -2605,12 +2682,18 @@ mod tests {
                 |state| {
                     async move {
                         let body = serde_json::from_value(serde_json::json!({
-                            "agent": "claude", "winner": "aoe", "fingerprint": "f",
+                            "agent": "claude", "store": "s", "winner": "aoe", "fingerprint": "f",
                         }))
                         .unwrap();
-                        mcp::resolve_mcp_conflict(State(state), Path("srv".into()), Ok(Json(body)))
-                            .await
-                            .into_response()
+                        mcp::resolve_mcp_conflict(
+                            State(state),
+                            Path("srv".into()),
+                            None,
+                            None,
+                            Ok(Json(body)),
+                        )
+                        .await
+                        .into_response()
                     }
                     .boxed()
                 },

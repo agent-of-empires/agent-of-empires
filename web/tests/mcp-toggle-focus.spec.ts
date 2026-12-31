@@ -37,6 +37,7 @@ test("keyboard toggling keeps focus on the managed row across same-named native 
           disabled: off ? [stdio("docs", "global")] : [],
           conflicts: [],
           driftPaused: false,
+          nativeStore: "/h/.claude.json",
         },
       }),
   );
