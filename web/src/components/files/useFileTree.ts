@@ -150,9 +150,9 @@ export function useFileTree(sessionId: string) {
     [openNow, load, saveExpanded],
   );
 
-  // A change reloads only the folders a tree listed: a typed path through a link to a folder would list that
-  // folder under the link's name, which no draft is keyed by.
-  const reload = (path: string) => (path === "" || folders.has(path)) && load(path);
+  // A change reloads only the folders a tree listed or is listing: a typed path through a link to a folder would
+  // list that folder under the link's name, which no draft is keyed by.
+  const reload = (path: string) => (path === "" || folders.has(path) || requests.current.has(path)) && load(path);
   const updates = useRef<TreeUpdates>({ load: reload, relocate, refresh });
   useEffect(() => {
     updates.current = { load: reload, relocate, refresh };

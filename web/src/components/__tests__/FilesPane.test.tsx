@@ -373,6 +373,30 @@ describe("FilesPane", () => {
     await waitFor(() => expect(screen.queryByRole("button", { name: ".env" })).toBeNull());
   });
 
+  it("reloads an open folder whose first listing the remounted tree still waits for when a change lands", async () => {
+    editingOn();
+    let settle!: (result: { ok: boolean }) => void;
+    vi.spyOn(api, "deleteSessionEntry").mockReturnValue(new Promise((r) => (settle = r)));
+    const { unmount } = render(<FilesPane sessionId="s35" onOpenFile={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "src" }));
+    fireEvent.keyDown(await screen.findByRole("button", { name: "main.rs" }), { key: "Delete" });
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete" }));
+
+    // Reopened while the Daemon deletes, the new tree's listing of src is from before the delete.
+    unmount();
+    const base = vi.mocked(api.listSessionDir).getMockImplementation()!;
+    let before!: (listing: api.DirListing) => void;
+    vi.mocked(api.listSessionDir)
+      .mockImplementationOnce(base)
+      .mockImplementationOnce(() => new Promise((r) => (before = r)))
+      .mockImplementation(async (id, path) => (path === "src" ? listing([]) : base(id, path)));
+    render(<FilesPane sessionId="s35" onOpenFile={vi.fn()} />);
+    await screen.findByRole("button", { name: "src" });
+    await act(async () => settle({ ok: true }));
+    await act(async () => before(listing([{ name: "main.rs", kind: "file" }])));
+    expect(screen.queryByRole("button", { name: "main.rs" })).toBeNull();
+  });
+
   it("reloads the remounted pane's project index when a move lands", async () => {
     editingOn();
     let settle!: (result: { ok: boolean }) => void;
