@@ -363,7 +363,7 @@ fn held_work_leaves_keys_clicks_ticks_and_render_usable() {
                 Held::Open => view.request(Job::Open, PendingJob::Open),
                 Held::Picker => {
                     view.begin_stop();
-                    view.finish_stop(Ok(()));
+                    view.finish_stop(Ok(None));
                 }
                 Held::Active => {
                     view.tick();
@@ -792,7 +792,21 @@ impl TestDaemon {
 
     fn publish(&mut self) -> TuiControlTarget {
         let app = crate::session::get_app_dir().unwrap();
-        std::fs::write(app.join("serve.pid"), self.child.id().to_string()).unwrap();
+        let pid = self.child.id();
+        std::fs::write(
+            app.join("serve.pid"),
+            serde_json::to_vec(
+                &crate::daemon::status::ServePid::here(
+                    pid,
+                    crate::process::process_birth_identity(pid)
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
         crate::cli::serve::wait_for_test_daemon(&mut self.child)
     }
 
@@ -987,6 +1001,12 @@ fn funnel_reset_rediscovers_repaired_identity_without_replaying_the_mutation() {
 async fn stop_retains_the_original_retry_completion() {
     let _home = crate::session::test_support::isolate_app_dir();
     let _tools = FunnelFixture::new();
+    // A systemd service without a unit name cannot be asked, so every stop warns.
+    crate::daemon::serve_files::record_service(Some(crate::process::Service {
+        manager: crate::process::ServiceManager::SystemdUser,
+        name: None,
+    }))
+    .unwrap();
     for outcome in ["stopped", "refused", "worker-closed"] {
         let mut original = TestDaemon::new();
         let target = original.publish();
@@ -1044,6 +1064,24 @@ async fn stop_retains_the_original_retry_completion() {
             assert!(successor.child.try_wait().unwrap().is_none());
         }
         assert!(reopened.pending_launch.is_none());
+        // Only Linux has a systemd to ask.
+        if outcome == "stopped" && cfg!(target_os = "linux") {
+            let note = stopped.unwrap();
+            assert!(note
+                .as_deref()
+                .is_some_and(|note| note.contains("did not confirm")));
+            reopened.begin_stop();
+            reopened.finish_stop(Ok(note));
+            wait_for(&mut reopened, |view| {
+                matches!(view.state, ServeViewState::ModePicker { .. })
+            });
+            let buffer = crate::tui::dialogs::test_render::draw(110, 40, |frame, theme| {
+                reopened.render(frame, frame.area(), theme)
+            });
+            let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+            assert!(text.contains("did not confirm"));
+            assert!(text.contains("stop its service there."));
+        }
         remove_app_file("serve.pid");
     }
 }

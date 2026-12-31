@@ -483,11 +483,9 @@ fn assert_prepared_retry_after_daemon_exit(route: PreparedRetryRoute) {
     assert!(attempt.is_string());
     assert!(pending["attempt"]["producer"].is_string());
 
-    let daemon_pid: i32 = std::fs::read_to_string(app.join("serve.pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let raw_pid = std::fs::read_to_string(app.join("serve.pid")).unwrap();
+    let daemon_pid =
+        agent_of_empires::daemon::status::parse_positive_pid(&raw_pid).expect("valid serve.pid");
     assert!(daemon_pid > 1);
     nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(daemon_pid),

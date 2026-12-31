@@ -192,8 +192,9 @@ pub fn mark_recovery_attempted(ids: &[String]) {
             .append(true)
             .open(&path)?;
         use std::io::Write;
+        // One write per id: recovery workers append at the same time.
         for id in ids {
-            writeln!(file, "{id}")?;
+            file.write_all(format!("{id}\n").as_bytes())?;
         }
         Ok(())
     })();

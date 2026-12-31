@@ -97,6 +97,7 @@ export const HOST_STATE_VARS = new Set([
   "DBUS_SESSION_BUS_ADDRESS",
   "INVOCATION_ID",
   "NOTIFY_SOCKET", // the host service manager's notification endpoint
+  "MANAGERPID", // the host systemd user manager, which would mark a child as supervised
   "XPC_SERVICE_NAME", // names a host launchd job, which keeps `aoe serve` in the foreground
   // Re-pinned to the private socket by spawnAoeServe.
   "DBUS_SESSION_BUS_ADDRESS",

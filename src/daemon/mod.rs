@@ -138,6 +138,18 @@ pub async fn local_runtime_ready(
     Ok(info)
 }
 
+/// Whether the socket peer `pid` is this app directory's Daemon. Stopping it needs no shared
+/// protocol, so an older build's Daemon qualifies.
+pub async fn local_daemon_identity(
+    client: &DaemonClient,
+    pid: u32,
+) -> Result<bool, DaemonClientError> {
+    Ok(matches_local_identity(
+        client,
+        &client.runtime_info_for_peer(pid).await?,
+    ))
+}
+
 pub async fn local_daemon_ready(
     client: &DaemonClient,
     pid: u32,

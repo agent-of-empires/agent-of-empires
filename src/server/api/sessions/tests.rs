@@ -8303,6 +8303,75 @@ mod open_file {
     }
 }
 
+/// The attempt counts only once the admitted restart is stored, so a stop or a failed write during
+/// admission leaves it to the next Daemon of this boot.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial]
+async fn a_recovery_that_is_not_admitted_keeps_the_attempt() -> anyhow::Result<()> {
+    use crate::server::startup_recovery::{
+        daemon_startup_recovery_cascade, daemon_startup_recovery_mark,
+    };
+    if !crate::tmux::is_tmux_available() {
+        crate::test_require::skip_or_fail("tmux not available");
+        return Ok(());
+    }
+    let _home = crate::session::test_support::isolate_app_dir();
+    let ledger = tempfile::tempdir()?;
+    let bin = tempfile::tempdir()?;
+    let agent = bin.path().join("claude");
+    std::fs::write(&agent, "#!/bin/sh\nexec sleep 60\n")?;
+    std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    let path = std::env::var("PATH")?;
+    let path = format!("{}:{path}", bin.path().display());
+    let _env = crate::session::test_support::EnvGuard::set(&[
+        (
+            crate::session::recovery::RECOVERY_ATTEMPT_DIR_ENV,
+            ledger.path().as_os_str(),
+        ),
+        ("PATH", path.as_ref()),
+    ]);
+    for (stopped, unwritable) in [(true, false), (false, true), (false, false)] {
+        let admitted = !stopped && !unwritable;
+        let mut row = Instance::new("recovered", "/tmp");
+        row.source_profile = "default".into();
+        row.agent_session_id = Some(uuid::Uuid::new_v4().to_string());
+        crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
+        let state = crate::server::test_support::build_test_app_state(vec![row.clone()]);
+        crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+        let (entered, release) = lifecycle::launch_hook_gate::arm(
+            &row.id,
+            lifecycle::launch_hook_gate::Stage::BeforeLocks,
+        );
+        let (lock, candidates) = daemon_startup_recovery_mark(state.clone(), &Default::default())
+            .await
+            .expect("the session needs recovery");
+        let pending = tokio::spawn(daemon_startup_recovery_cascade(
+            state.clone(),
+            lock,
+            candidates,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered).await??;
+        let attempted =
+            || crate::session::recovery::recovery_attempted_this_boot().contains(&row.id);
+        assert!(!attempted(), "admission is still pending");
+        if stopped {
+            state.shutdown.cancel();
+        }
+        let failing = unwritable
+            .then(|| crate::server::test_support::fail_session_writes_for_test("default"));
+        release.send(()).unwrap();
+        pending.await?;
+        drop(failing);
+        assert_eq!(attempted(), admitted);
+        let rows = crate::session::Storage::new_unwatched("default")?.load()?;
+        let launched = rows[0].lifecycle_generation != row.lifecycle_generation;
+        assert_eq!(launched, admitted);
+        let _ = row.kill_all_tmux_sessions_locked();
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn queued_send_refuses_a_durable_command_edit_before_ensure() -> anyhow::Result<()> {

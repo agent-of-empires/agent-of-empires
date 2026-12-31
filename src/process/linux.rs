@@ -18,6 +18,112 @@ pub(super) fn supervisor_signals() -> super::SupervisorSignals {
     }
 }
 
+pub(super) fn own_service(by_user_manager: bool) -> Option<super::Service> {
+    super::systemd::notify::requested().then(|| super::Service {
+        manager: if by_user_manager {
+            super::ServiceManager::SystemdUser
+        } else {
+            super::ServiceManager::SystemdSystem
+        },
+        name: fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|cgroup| super::systemd::unit_from_cgroup(&cgroup)),
+    })
+}
+
+pub(super) fn has_service_manager(manager: super::ServiceManager) -> bool {
+    manager != super::ServiceManager::Launchd
+}
+
+fn systemctl(manager: super::ServiceManager) -> Command {
+    let mut command = Command::new("systemctl");
+    if manager == super::ServiceManager::SystemdUser {
+        command.arg("--user");
+    }
+    command.stdin(Stdio::null());
+    command
+}
+
+/// Queue a stop only while systemd still associates the unit with the captured daemon, or the
+/// unit has no main process and is already inactive. Success confirms acceptance, not completion.
+pub(super) fn request_stop(service: &super::Service, pid: u32) -> bool {
+    let Some(unit) = service.name.as_deref() else {
+        return false;
+    };
+    let mut query = systemctl(service.manager);
+    query.args([
+        "show",
+        "-p",
+        "LoadState",
+        "-p",
+        "MainPID",
+        "-p",
+        "ActiveState",
+    ]);
+    query.args(["-p", "SubState", "-p", "ExecMainPID", "--", unit]);
+    let Ok(Some(output)) = super::run_with_timeout(&mut query, super::SERVICE_QUERY_TIMEOUT) else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let output = String::from_utf8_lossy(&output.stdout);
+    let property = |name: &str| {
+        let mut lines = output.lines();
+        lines.find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+    };
+    if property("LoadState") != Some("loaded") {
+        return false;
+    }
+    let (Some(main_pid), Some(state)) = (
+        property("MainPID").and_then(|pid| pid.parse::<u32>().ok()),
+        property("ActiveState"),
+    ) else {
+        return false;
+    };
+    // Never stop a successor, even if systemd already calls it active or inactive.
+    if main_pid != pid && main_pid != 0 {
+        return false;
+    }
+    let sub_state = property("SubState");
+    // ExecStop can be this command, invoked by `systemctl restart`. Don't cancel its start job.
+    if sub_state == Some("stop") {
+        return false;
+    }
+    // Without a main process, the unit can be about to restart the daemon that just exited.
+    if main_pid == 0 {
+        let settled = matches!(state, "inactive" | "failed")
+            && sub_state.is_some_and(|sub_state| !sub_state.ends_with("-before-auto-restart"));
+        let last_main_pid = property("ExecMainPID").and_then(|pid| pid.parse::<u32>().ok());
+        if !settled && last_main_pid != Some(pid) {
+            return false;
+        }
+    }
+    let mut stop = systemctl(service.manager);
+    // It succeeds once systemd has queued the stop, which also cancels a restart.
+    stop.args(["--no-ask-password", "--no-block", "stop", "--", unit]);
+    super::run_with_timeout(&mut stop, super::SERVICE_QUERY_TIMEOUT)
+        .is_ok_and(|output| output.is_some_and(|output| output.status.success()))
+}
+
+pub(super) fn service_state(manager: super::ServiceManager, unit: &str) -> super::ServiceState {
+    let user = manager == super::ServiceManager::SystemdUser;
+    let mut query = systemctl(manager);
+    query.args(["show", "-p", "LoadState", "--value", "--", unit]);
+    let output = match super::run_with_timeout(&mut query, super::SERVICE_QUERY_TIMEOUT) {
+        Ok(Some(output)) if output.status.success() => output.stdout,
+        _ => return super::ServiceState::Unknown,
+    };
+    let dashes = if unit.starts_with('-') { "-- " } else { "" };
+    let unit = shell_words::quote(unit);
+    match String::from_utf8_lossy(&output).trim() {
+        "" => super::ServiceState::Unknown,
+        "not-found" => super::ServiceState::NotLoaded,
+        _ if user => super::ServiceState::Loaded(format!("systemctl --user start {dashes}{unit}")),
+        _ => super::ServiceState::Loaded(format!("sudo systemctl start {dashes}{unit}")),
+    }
+}
+
 /// Mount points of this mount namespace; an error when `/proc` is unavailable.
 pub(crate) fn mount_points() -> std::io::Result<std::collections::HashSet<std::path::PathBuf>> {
     read_mount_points(Path::new("/proc/self/mountinfo"))
@@ -84,6 +190,14 @@ pub(super) struct StagingVolume {
 pub(crate) struct StagingRecoveryScope {
     machine: Option<String>,
     pid_namespace: (u64, u64),
+}
+
+/// Without a machine ID, the boot stands in for the machine.
+pub(super) fn host_scope() -> Option<String> {
+    let scope = StagingRecoveryScope::capture().ok()?;
+    let machine = scope.machine.or_else(boot_id)?;
+    let (dev, ino) = scope.pid_namespace;
+    Some(format!("{machine}:{dev}:{ino}"))
 }
 
 impl StagingRecoveryScope {

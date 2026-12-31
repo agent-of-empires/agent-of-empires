@@ -279,6 +279,111 @@ where
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
+/// How long a start may take to notice a signal. Leaves the tunnel its cleanup time before a
+/// launcher kills this process, `UNREADY_DAEMON_GRACE` after its SIGTERM.
+const STARTUP_STOP_GRACE: Duration = Duration::from_secs(3);
+
+/// Ends a start that a signal cannot reach, because one of its steps blocks. A step that owns
+/// the tunnel holds `tunnel`, so its own cleanup finishes first. `tunnel` is weak because a
+/// start that fails removes its route by dropping the handle. Returns only if the normal shutdown
+/// takes over, `serving`, before the grace ends.
+async fn force_startup_exit(
+    terminated: CancellationToken,
+    serving: CancellationToken,
+    tunnel: std::sync::Weak<tokio::sync::Mutex<Option<tunnel::TunnelHandle>>>,
+    plugin_host: Arc<std::sync::OnceLock<Arc<crate::plugin::host::PluginHost>>>,
+) {
+    let overdue = async {
+        terminated.cancelled().await;
+        tokio::time::sleep(STARTUP_STOP_GRACE).await;
+    };
+    tokio::select! {
+        biased;
+        () = serving.cancelled() => return,
+        () = overdue => {}
+    }
+    tracing::warn!(target: "serve.shutdown", "startup did not stop within the grace window, forcing exit");
+    let reap_plugins = async {
+        if let Some(host) = plugin_host.get() {
+            let _ = tokio::time::timeout(SHUTDOWN_GRACE * 4 / 5, host.shutdown()).await;
+        }
+    };
+    let remove_tunnel = async {
+        let Some(tunnel) = tunnel.upgrade() else {
+            return;
+        };
+        let tunnel = tokio::time::timeout(2 * tunnel::FUNNEL_OFF_TIMEOUT, tunnel.lock()).await;
+        // Its route outlives this process, and the next start refuses a port that has one.
+        if let Some(handle) = tunnel.ok().and_then(|mut tunnel| tunnel.take()) {
+            handle.shutdown().await;
+        }
+    };
+    tokio::join!(reap_plugins, remove_tunnel);
+    if let Ok(app_dir) = crate::session::get_app_dir() {
+        remove_passphrase_file(&app_dir.join("serve.passphrase")).await;
+    }
+    std::process::exit(0);
+}
+
+/// How long a stop that reached this start may take to signal it: the service manager answers
+/// it first, and takes an earlier exit for a failure.
+const STOP_SIGNAL_LIMIT: Duration = Duration::from_secs(15);
+
+/// Sends READY, then drops `held` to let waiting Clients in. Returns `held` if a signal or a stop
+/// of the start `attempt` came first: they must wait for the next Daemon, and the service manager
+/// must not see this one as ready.
+async fn hand_off<T>(
+    termination: &Termination,
+    attempt: &str,
+    held: T,
+    mut try_ready: impl FnMut() -> std::io::Result<()>,
+) -> Option<T> {
+    let mut ready_deadline = None;
+    loop {
+        let stopped = {
+            // A signal counts either before the check or after the release. Nothing here waits, so
+            // a signal never waits long for this lock.
+            let _ordered = termination.order();
+            if termination.token.is_cancelled() {
+                return Some(held);
+            }
+            match crate::daemon::lifecycle::try_admit(attempt) {
+                None => false,
+                Some(None) => true,
+                Some(Some(_admission)) => match try_ready() {
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && tokio::time::Instant::now()
+                                < *ready_deadline.get_or_insert_with(|| {
+                                    tokio::time::Instant::now() + READY_SEND_LIMIT
+                                }) =>
+                    {
+                        false
+                    }
+                    sent => {
+                        drop(held);
+                        if let Err(error) = sent {
+                            tracing::warn!(target: "serve.lifecycle", %error, "sd_notify READY failed");
+                        }
+                        return None;
+                    }
+                },
+            }
+        };
+        if !stopped {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        } else if tokio::time::timeout(STOP_SIGNAL_LIMIT, termination.token.cancelled())
+            .await
+            .is_err()
+        {
+            termination.signal();
+        }
+    }
+}
+
+/// How long a service manager that reads nothing can delay a start.
+const READY_SEND_LIMIT: Duration = Duration::from_secs(1);
+
 /// Post-signal shutdown: cancel the shared token, arm the force-exit
 /// deadline, then reap plugin workers within four fifths of the window,
 /// leaving the rest for the caller's own cleanup.
@@ -474,15 +579,14 @@ async fn remove_passphrase_file(path: &std::path::Path) {
 
 /// systemd `Type=notify` readiness. No-op unless `NOTIFY_SOCKET` is set.
 #[cfg(unix)]
-async fn notify_ready(addr: &str) {
-    let message = format!("READY=1\nSTATUS=listening on {addr}\n");
-    if let Err(e) = crate::process::systemd::notify::send(message).await {
-        tracing::warn!(target: "serve.lifecycle", "sd_notify READY failed: {e}");
-    }
+fn try_notify_ready() -> std::io::Result<()> {
+    crate::process::systemd::notify::try_send(b"READY=1\nSTATUS=listening on daemon ready\n")
 }
 
 #[cfg(not(unix))]
-async fn notify_ready(_status: &str) {}
+fn try_notify_ready() -> std::io::Result<()> {
+    Ok(())
+}
 
 #[cfg(unix)]
 async fn notify_stopping() {
@@ -526,11 +630,32 @@ async fn until_terminated<T>(
     }
 }
 
-/// Cancelled by the first SIGINT, SIGTERM or SIGHUP. Registered up front so a signal during
-/// startup stops it, rather than killing the process with no `Drop` run.
-fn watch_termination_signals() -> CancellationToken {
-    let token = CancellationToken::new();
-    let cancel = token.clone();
+/// The first SIGINT, SIGTERM or SIGHUP cancels `token`.
+#[derive(Clone, Default)]
+pub(crate) struct Termination {
+    pub(crate) token: CancellationToken,
+    handoff: Arc<std::sync::Mutex<()>>,
+}
+
+impl Termination {
+    /// Held by whichever of the signal and the readiness handoff comes first.
+    fn order(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.handoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn signal(&self) {
+        let _ordered = self.order();
+        self.token.cancel();
+    }
+}
+
+/// Registered up front so a signal during startup stops it, rather than killing the process with
+/// no `Drop` run and a status that makes a service manager start it again.
+pub(crate) fn watch_termination_signals() -> Termination {
+    let termination = Termination::default();
+    let cancel = termination.clone();
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -541,11 +666,12 @@ fn watch_termination_signals() -> CancellationToken {
                 })
                 .ok()
         };
+        let mut sigint = register(SignalKind::interrupt(), "SIGINT");
         let mut sigterm = register(SignalKind::terminate(), "SIGTERM");
         let mut sighup = register(SignalKind::hangup(), "SIGHUP");
         tokio::spawn(async move {
             tokio::select! {
-                _ = async { if tokio::signal::ctrl_c().await.is_err() { std::future::pending().await } } => {
+                _ = async { match sigint { Some(ref mut s) => { s.recv().await; } None => std::future::pending().await } } => {
                     tracing::info!(target: "serve.shutdown", signal = "SIGINT", "received signal, shutting down");
                 }
                 _ = async { match sigterm { Some(ref mut s) => { s.recv().await; } None => std::future::pending().await } } => {
@@ -555,7 +681,7 @@ fn watch_termination_signals() -> CancellationToken {
                     tracing::info!(target: "serve.shutdown", signal = "SIGHUP", "received signal, shutting down");
                 }
             }
-            cancel.cancel();
+            cancel.signal();
         });
     }
     #[cfg(not(unix))]
@@ -564,9 +690,68 @@ fn watch_termination_signals() -> CancellationToken {
             return;
         }
         tracing::info!(target: "serve.shutdown", "received ctrl-c, shutting down");
-        cancel.cancel();
+        cancel.signal();
     });
-    token
+    termination
+}
+
+type RecoveryInputs = (
+    crate::session::recovery::RecoveryLock,
+    Vec<crate::session::Instance>,
+);
+
+/// Repairs the stored sessions that serving depends on. `None` once a signal ends the start.
+async fn prepare_sessions(
+    state: &Arc<AppState>,
+) -> Option<(Option<Vec<(String, String)>>, Option<RecoveryInputs>)> {
+    let next = || {
+        crate::daemon::lifecycle::startup_row();
+        (!state.shutdown.is_cancelled()).then_some(())
+    };
+    next()?;
+    // Seed structured sessions' status before workers start; quiet sessions
+    // without a usable checkpoint finish in the background, then the connect
+    // seeds warm, so the boot fold of a session is not repeated.
+    let boot_seed = seed_acp_statuses(state.clone()).await;
+    next()?;
+    crate::task_util::spawn_supervised(
+        "acp.warm_connect_seeds",
+        crate::task_util::PanicPolicy::Log,
+        {
+            let state = state.clone();
+            async move {
+                let _ = boot_seed.await;
+                super::acp_ws::warm_connect_seeds(state).await;
+            }
+        },
+    );
+    let mut pending_tool_retirements = super::pane::initial_tool_retirement_inventory(state).await;
+    let mut failed_repairs = std::collections::HashSet::new();
+    if !state.read_only {
+        if pending_tool_retirements.is_some() {
+            crate::server::api::sessions::recover_pending_purges(state).await;
+            next()?;
+            failed_repairs.extend(crate::server::api::reconcile_trashed_worktrees(state).await);
+            next()?;
+            super::attach_project::recover_pending_moves(state).await;
+            next()?;
+            failed_repairs.extend(crate::server::api::reconcile_worktree_paths(state).await);
+            next()?;
+            crate::server::api::recover_pending_terminal_handoffs(
+                state,
+                crate::server::api::HandoffRecovery::Startup,
+            )
+            .await;
+            next()?;
+            pending_tool_retirements = super::pane::initial_tool_retirement_inventory(state).await;
+        }
+        super::startup_recovery::publish_startup_identity(state).await;
+    }
+    next()?;
+    // Mark recovery before status polling can observe missing recovering panes.
+    let recovery_inputs = daemon_startup_recovery_mark(state.clone(), &failed_repairs).await;
+    next()?;
+    Some((pending_tool_retirements, recovery_inputs))
 }
 
 /// Retain lifecycle ownership until runtime publication, then release it before
@@ -574,8 +759,23 @@ fn watch_termination_signals() -> CancellationToken {
 pub(crate) async fn start_server(
     config: ServerConfig<'_>,
     transaction: crate::daemon::lifecycle::Transaction,
+    progress: crate::daemon::lifecycle::StartupProgress,
+    termination: Termination,
 ) -> anyhow::Result<()> {
-    let terminated = watch_termination_signals();
+    // A start that ends early keeps the lock until the process exits, so that a waiting Client does
+    // not take the stopping Daemon for a running one.
+    let transaction = std::mem::ManuallyDrop::new(transaction);
+    let terminated = termination.token.clone();
+    let tunnel_handle = Arc::new(tokio::sync::Mutex::new(None));
+    let serving = CancellationToken::new();
+    let started_plugin_host = Arc::new(std::sync::OnceLock::new());
+    let forced_exit = tokio::spawn(force_startup_exit(
+        terminated.clone(),
+        serving.clone(),
+        Arc::downgrade(&tunnel_handle),
+        started_plugin_host.clone(),
+    ));
+    progress.step();
     let tunnel_deadline = tokio::time::Instant::now() + TUNNEL_STARTUP_DEADLINE;
     let ServerConfig {
         profile,
@@ -615,7 +815,8 @@ pub(crate) async fn start_server(
     // Single live `FileWatchService` per daemon. The token is the one
     // `state.shutdown.cancel()` fires, created here so the dispatcher can
     // watch it before `SessionService` exists.
-    let shutdown = CancellationToken::new();
+    // A termination signal cancels it too, so a startup loop needs only this token.
+    let shutdown = terminated.child_token();
     let file_watch = FileWatchService::new_with_shutdown(shutdown.clone()).unwrap_or_else(|e| {
         tracing::warn!(
             target: "server.file_watch",
@@ -641,7 +842,9 @@ pub(crate) async fn start_server(
     } else {
         Ok(())
     };
+    progress.step();
     let (loaded, metadata) = super::reload::load_profiles_for_reload(&file_watch);
+    progress.step();
     let metadata = metadata.and_then(|metadata| {
         ownership_repair
             .map(|()| metadata)
@@ -894,6 +1097,7 @@ pub(crate) async fn start_server(
     };
 
     install_mcp_rewriter(plugin_host.clone());
+    progress.step();
 
     // Telemetry (opt-in, no-op otherwise).
     crate::telemetry::spawn_process_start(crate::telemetry::Surface::Serve);
@@ -916,7 +1120,8 @@ pub(crate) async fn start_server(
     let (unix_listener, _socket_lease) = super::peer::bind_private(&socket_path).await?;
 
     let mut remote_serve_url: Option<Arc<RemoteServeUrl>> = None;
-    let tunnel_handle = if remote || tailnet {
+    if remote || tailnet {
+        let mut started_tunnel = tunnel_handle.lock().await;
         // Choosing and starting the tunnel is the part that can hang, so it shares one deadline.
         let handle = until_terminated(&terminated, within_tunnel_deadline(tunnel_deadline, async {
             if tailnet {
@@ -962,27 +1167,35 @@ pub(crate) async fn start_server(
         }))
         .await?;
 
+        let url = handle.url.clone();
+        let mode_label = handle.mode_label();
+        let stable_origin = handle.is_stable_origin();
+        let funnel_reach = handle.funnel_reach();
+        handle.spawn_health_monitor();
+        // Give the exit watcher custody before publishing the route.
+        *started_tunnel = Some(handle);
+        drop(started_tunnel);
         if !is_daemon {
             eprintln!(
                 "Remote access via {} (URL is {}).",
-                match handle.mode_label() {
+                match mode_label {
                     "tailscale" => "Tailscale Funnel",
                     "tailnet" => "Tailscale Serve (tailnet only)",
                     "tunnel" => "Cloudflare tunnel",
                     other => other,
                 },
-                if handle.is_stable_origin() {
+                if stable_origin {
                     "stable across restarts"
                 } else {
                     "temporary; rotates on restart"
                 }
             );
             if let Some(token) = url_token.as_deref() {
-                tunnel::print_qr_code(&format!("{}/?token={token}", handle.url));
+                tunnel::print_qr_code(&format!("{url}/?token={token}"));
             } else {
-                tunnel::print_qr_code(&handle.url);
+                tunnel::print_qr_code(&url);
             }
-            if !handle.is_stable_origin() {
+            if !stable_origin {
                 eprintln!(
                     "\nNote: this Cloudflare quick tunnel URL changes on every restart.\n\
                  Installed PWAs (home-screen apps) break when the URL changes.\n\
@@ -997,7 +1210,7 @@ pub(crate) async fn start_server(
             // Written before the first publish so `--status` words its notice for this mode.
             // serve.mode lets the TUI reattach to a running daemon and render the right
             // transport label.
-            let mode = format!("{}\n", handle.mode_label());
+            let mode = format!("{}\n", mode_label);
             if let Err(e) = tokio::fs::write(app_dir.join("serve.mode"), mode).await {
                 tracing::debug!(target: "http.middleware", "Failed to write serve.mode: {e}");
             }
@@ -1007,10 +1220,10 @@ pub(crate) async fn start_server(
         // plus a loopback alternate so same-host clients do not round-trip
         // through the tunnel and hit the passphrase wall.
         let serve_url = Arc::new(RemoteServeUrl::new(
-            handle.url.clone(),
+            url.clone(),
             local_port,
-            handle.funnel_reach(),
-            if handle.mode_label() == "tailnet" {
+            funnel_reach,
+            if mode_label == "tailnet" {
                 FunnelReach::Tailnet
             } else {
                 FunnelReach::Ours
@@ -1018,11 +1231,6 @@ pub(crate) async fn start_server(
         ));
         serve_url.publish(&token_manager).await;
         remote_serve_url = Some(serve_url);
-
-        // Start health monitor (uses CancellationToken internally)
-        handle.spawn_health_monitor();
-
-        Some(handle)
     } else if core_only {
         println!("aoe core daemon listening on {}", socket_path.display());
         let app_dir = crate::session::get_app_dir()?;
@@ -1032,7 +1240,6 @@ pub(crate) async fn start_server(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        None
     } else {
         let make_url = |h: &str| dashboard_url(h, local_port, url_token.as_deref());
 
@@ -1109,21 +1316,25 @@ pub(crate) async fn start_server(
                 tracing::debug!(target: "http.middleware", "Failed to write serve.mode: {e}");
             }
         }
-
-        None
-    };
+    }
 
     // Coarse exposure label for telemetry, read straight from the resolved transport so it
     // cannot drift from what was actually spawned.
-    let serve_mode: &'static str = tunnel_handle
+    let started_tunnel = tunnel_handle.lock().await;
+    let serve_mode: &'static str = started_tunnel
         .as_ref()
         .map(|h| h.mode_label())
         .unwrap_or("local");
 
     // DNS-rebinding gate.
-    let tunnel_host: Option<String> = tunnel_handle
+    let tunnel_host: Option<String> = started_tunnel
         .as_ref()
         .and_then(|h| authority_from_url(&h.url));
+    let trust_cf_header = started_tunnel
+        .as_ref()
+        .is_some_and(tunnel::TunnelHandle::sets_cf_connecting_ip);
+    let tunnel_url = started_tunnel.as_ref().map(|handle| handle.url.clone());
+    drop(started_tunnel);
     let (allowed_hosts, allowed_origins) = resolve_access_policy(
         host,
         local_port,
@@ -1221,9 +1432,7 @@ pub(crate) async fn start_server(
         passkey_manager,
         rate_limiter: Arc::clone(&rate_limiter),
         behind_tunnel: remote || tailnet || behind_proxy,
-        trust_cf_header: tunnel_handle
-            .as_ref()
-            .is_some_and(tunnel::TunnelHandle::sets_cf_connecting_ip),
+        trust_cf_header,
         allow_plaintext_remote,
         auth_mode,
         serve_mode,
@@ -1275,7 +1484,7 @@ pub(crate) async fn start_server(
         plugin_host: plugin_host.clone(),
         mcp_auth,
         mcp_callback_base: mcp_callback_base(
-            tunnel_handle.as_ref().map(|handle| handle.url.as_str()),
+            tunnel_url.as_deref(),
             &extra_allowed_origins,
             &extra_allowed_hosts,
             host,
@@ -1313,41 +1522,20 @@ pub(crate) async fn start_server(
 
     // Maintenance starts persisted ACP workers, including later CLI additions.
 
-    // Seed structured sessions' status before workers start; quiet sessions
-    // without a usable checkpoint finish in the background, then the connect
-    // seeds warm, so the boot fold of a session is not repeated.
-    let boot_seed = seed_acp_statuses(state.clone()).await;
-    crate::task_util::spawn_supervised(
-        "acp.warm_connect_seeds",
-        crate::task_util::PanicPolicy::Log,
-        {
-            let state = state.clone();
-            async move {
-                let _ = boot_seed.await;
-                super::acp_ws::warm_connect_seeds(state).await;
-            }
-        },
-    );
-    let mut pending_tool_retirements = super::pane::initial_tool_retirement_inventory(&state).await;
-    let mut failed_repairs = std::collections::HashSet::new();
-    if !state.read_only {
-        if pending_tool_retirements.is_some() {
-            crate::server::api::sessions::recover_pending_purges(&state).await;
-            failed_repairs.extend(crate::server::api::reconcile_trashed_worktrees(&state).await);
-            super::attach_project::recover_pending_moves(&state).await;
-            failed_repairs.extend(crate::server::api::reconcile_worktree_paths(&state).await);
-            crate::server::api::recover_pending_terminal_handoffs(
-                &state,
-                crate::server::api::HandoffRecovery::Startup,
-            )
-            .await;
-            pending_tool_retirements = super::pane::initial_tool_retirement_inventory(&state).await;
+    let Some((pending_tool_retirements, recovery_inputs)) =
+        progress.rows(prepare_sessions(&state)).await
+    else {
+        // No worker or listener runs yet; the tunnel and the passphrase are all there is to undo.
+        if let Some(handle) = tunnel_handle.lock().await.take() {
+            handle.shutdown().await;
         }
-        super::startup_recovery::publish_startup_identity(&state).await;
-    }
-
-    // Mark recovery before status polling can observe missing recovering panes.
-    let recovery_inputs = daemon_startup_recovery_mark(state.clone(), &failed_repairs).await;
+        if let Ok(app_dir) = crate::session::get_app_dir() {
+            remove_passphrase_file(&app_dir.join("serve.passphrase")).await;
+        }
+        state.runtime.work.drain().await;
+        tracing::info!(target: "serve.shutdown", "stopped by a signal before startup finished");
+        return Ok(());
+    };
     super::pane::seed_initial_observations(&state, pending_tool_retirements.as_deref()).await?;
     state.runtime.publish(&state).await?;
     {
@@ -1360,6 +1548,7 @@ pub(crate) async fn start_server(
             });
     }
 
+    progress.step();
     spawn_serve_snapshot_loop(state.clone()).await;
     let plugin_socket = serve_plugin_socket(&state, plugin_socket);
 
@@ -1411,7 +1600,7 @@ pub(crate) async fn start_server(
         let sweep_state = state.clone();
         let shutdown = state.shutdown.clone();
         state.runtime.work.spawn("server.trash_retention_sweep", async move {
-            loop {
+            while !shutdown.is_cancelled() {
                 let swept_at = tokio::time::Instant::now();
                 crate::server::api::purge_expired_trash(&sweep_state).await;
                 // Q5: reclaim attachment bytes buffered for a queued prompt that
@@ -1522,6 +1711,7 @@ pub(crate) async fn start_server(
     // rely solely on the 2s polling fallback. Per-profile subscribe errors
     // are still logged and skipped; polling stays canonical when a watch
     // cannot be installed.
+    progress.step();
     init_disk_watch_subscriptions(state.clone()).await;
     if let Ok(app_dir) = crate::session::get_app_dir() {
         let file_watch = state.file_watch.clone();
@@ -1577,9 +1767,6 @@ pub(crate) async fn start_server(
         .as_ref()
         .map(|_| state.lifecycle.install_commit_observer());
 
-    // Launch plugin workers for every active plugin that declares a runtime.
-    // Non-blocking: each worker runs in its own supervised task. A daemon with
-    // no community plugin workers (the common case) does nothing here.
     if let Some(host) = state.plugin_host.clone() {
         // Record the sessions on disk before a worker can list them, so a change made after
         // its list is reported against that baseline instead of being absorbed into it.
@@ -1595,7 +1782,14 @@ pub(crate) async fn start_server(
         }
         // Subscribe before any worker can register, or a transition published meanwhile has no
         // forwarder to carry it.
-        plugin_status::spawn_forwarder(state.clone(), host.clone());
+        plugin_status::spawn_forwarder(state.clone(), host);
+        progress.step();
+    }
+    // Launch plugin workers for every active plugin that declares a runtime.
+    // Non-blocking: each worker runs in its own supervised task. A daemon with
+    // no community plugin workers (the common case) does nothing here.
+    if let Some(host) = &state.plugin_host {
+        let _ = started_plugin_host.set(host.clone());
         host.start(&crate::plugin::registry()).await;
         api::spawn_auto_start(&state);
     }
@@ -1645,15 +1839,14 @@ pub(crate) async fn start_server(
         token_manager.spawn_rotation_task();
     }
 
-    let tunnel_handle = Arc::new(tokio::sync::Mutex::new(tunnel_handle));
     let signal_tunnel = Arc::clone(&tunnel_handle);
     // Both listeners drain on the same cancellation signal and deadline.
     let shutdown_state = state.clone();
+    let (handed_off, handoff) = tokio::sync::oneshot::channel::<()>();
     let shutdown_signal = async move {
-        tokio::select! {
-            _ = shutdown_state.shutdown.cancelled() => {}
-            _ = terminated.cancelled() => {}
-        }
+        shutdown_state.shutdown.cancelled().await;
+        // So that STOPPING does not overtake READY. The handoff ends at once after a signal.
+        let _ = handoff.await;
         notify_stopping().await;
         let plugin_host = shutdown_state.plugin_host.clone();
         let sandbox_login = shutdown_state.session_service.sandbox_login.clone();
@@ -1683,67 +1876,100 @@ pub(crate) async fn start_server(
         .await;
     };
 
-    tracing::info!(
-        target: "serve.lifecycle",
-        host,
-        port = local_port,
-        socket = %socket_path.display(),
-        auth_mode = ?auth_mode,
-        remote,
-        core_only,
-        "daemon ready"
-    );
-    notify_ready("daemon ready").await;
-    // Provision startup-bundle plugins after readiness, under the plugin lifecycle admission, so a
-    // slow first install never holds the readiness deadline. The job waits out the auto-update
-    // sweep itself, so the daemon is not blocked while plugins download/build.
-    if !cityhall_plugins.is_empty() {
-        let started = super::api::plugins::start_bundle_plugins_job(
-            state.clone(),
-            cityhall_plugins,
-            crate::session::cityhall_bundle::PluginApproval::Publisher,
-            crate::session::cityhall_bundle::ApplyReport::default(),
-            None,
-            Some(auto_update_complete_rx),
-        );
-        if !started {
-            tracing::warn!(
-                target: "serve.cityhall",
-                "another plugin operation is running; CityHall bundle plugins were not provisioned"
-            );
-        }
-    }
-    // Publish counts after readiness so its initial status cannot overwrite them.
-    super::systemd_reconcile::push_status(&state).await;
-
-    drop(transaction);
     let signal_task = tokio::spawn(shutdown_signal);
-    let unix_shutdown = state.shutdown.clone();
-    let tcp_shutdown = state.shutdown.clone();
-    let unix_app = app.clone();
-    let serve_result = tokio::try_join!(
-        async {
-            axum::serve(
-                unix_listener,
-                unix_app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
-            )
-            .with_graceful_shutdown(unix_shutdown.cancelled_owned())
-            .await
-        },
-        async {
-            if let Some(listener) = listener {
-                axum::serve(
-                    listener,
-                    app.into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .with_graceful_shutdown(tcp_shutdown.cancelled_owned())
-                .await
-            } else {
-                tcp_shutdown.cancelled().await;
-                Ok(())
+    serving.cancel();
+    // A forced exit that has already begun finishes its cleanup and ends the process here, so
+    // nothing below can announce a Daemon that never serves.
+    let _ = forced_exit.await;
+    // After a signal this Daemon answers no Client and keeps the lock through its shutdown, so a
+    // waiting Client selects the next one.
+    // In this order, so the report is gone before the next Daemon can write its own.
+    let transaction = std::mem::ManuallyDrop::into_inner(transaction);
+    let attempt = progress.attempt().to_owned();
+    let held = (progress, transaction);
+    let retained = hand_off(&termination, &attempt, held, try_notify_ready)
+        .await
+        .map(|(progress, transaction)| {
+            // Only the process exit releases it, after the PID file is gone.
+            std::mem::forget(transaction);
+            progress
+        });
+    let _ = handed_off.send(());
+    if retained.is_none() {
+        tracing::info!(
+            target: "serve.lifecycle",
+            host,
+            port = local_port,
+            socket = %socket_path.display(),
+            auth_mode = ?auth_mode,
+            remote,
+            core_only,
+            "daemon ready"
+        );
+        // Provision startup-bundle plugins after readiness, under the plugin lifecycle admission, so a
+        // slow first install never holds the readiness deadline. The job waits out the auto-update
+        // sweep itself, so the daemon is not blocked while plugins download/build.
+        if !cityhall_plugins.is_empty() {
+            let started = super::api::plugins::start_bundle_plugins_job(
+                state.clone(),
+                cityhall_plugins,
+                crate::session::cityhall_bundle::PluginApproval::Publisher,
+                crate::session::cityhall_bundle::ApplyReport::default(),
+                None,
+                Some(auto_update_complete_rx),
+            );
+            if !started {
+                tracing::warn!(
+                    target: "serve.cityhall",
+                    "another plugin operation is running; CityHall bundle plugins were not provisioned"
+                );
             }
         }
-    );
+        // Publish counts after readiness so its initial status cannot overwrite them.
+        // Its send can wait, and Clients can connect from here on.
+        let status_state = state.clone();
+        state
+            .runtime
+            .work
+            .spawn("server.systemd_status", async move {
+                super::systemd_reconcile::push_status(&status_state).await;
+            });
+    }
+    let unix_shutdown = state.shutdown.clone();
+    let tcp_shutdown = state.shutdown.clone();
+    let tcp_app = app.clone();
+    let serve = async {
+        tokio::try_join!(
+            async {
+                axum::serve(
+                    unix_listener,
+                    app.into_make_service_with_connect_info::<super::peer::ConnectionPeer>(),
+                )
+                .with_graceful_shutdown(unix_shutdown.cancelled_owned())
+                .await
+            },
+            async {
+                if let Some(listener) = listener {
+                    axum::serve(
+                        listener,
+                        tcp_app.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(tcp_shutdown.cancelled_owned())
+                    .await
+                } else {
+                    tcp_shutdown.cancelled().await;
+                    Ok(())
+                }
+            }
+        )
+    };
+    let serve_result = if retained.is_some() {
+        // Closes the listeners, and with them a readiness probe that already waits there.
+        drop(serve);
+        Ok(((), ()))
+    } else {
+        serve.await
+    };
     let shutdown_started = std::time::Instant::now();
     state.shutdown.cancel();
     if let Err(error) = signal_task.await {
@@ -1991,6 +2217,118 @@ fn record_daemon_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Neither systemd nor a waiting client may take a daemon that got a signal for a ready one.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_signal_before_ready_is_delivered_withholds_it_and_keeps_the_lock() {
+        use crate::daemon::lifecycle::Transaction;
+        use std::os::unix::net::UnixDatagram;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify.sock");
+        let systemd = UnixDatagram::bind(&path).unwrap();
+        systemd.set_nonblocking(true).unwrap();
+        let _env =
+            crate::session::test_support::EnvGuard::set(&[("NOTIFY_SOCKET", path.as_os_str())]);
+        for signalled in [true, false] {
+            while crate::process::systemd::notify::try_send(b"occupied").is_ok() {}
+            let termination = Termination::default();
+            let transaction = Transaction::try_acquire().unwrap();
+            let mut client = tokio::spawn(Transaction::acquire());
+            let (tried, mut full) = tokio::sync::mpsc::unbounded_channel();
+            let signal = termination.clone();
+            let handoff = tokio::spawn(async move {
+                let try_ready = || try_notify_ready().inspect_err(|_| tried.send(()).unwrap());
+                hand_off(&termination, "", transaction, try_ready).await
+            });
+            full.recv().await.unwrap();
+            if signalled {
+                signal.signal();
+            }
+            let mut buf = [0; 64];
+            while systemd.recv(&mut buf).is_ok() {}
+            let retained = handoff.await.unwrap();
+            assert_eq!(retained.is_some(), signalled);
+            assert_eq!(systemd.recv(&mut buf).is_err(), signalled);
+            if signalled {
+                let waited = tokio::time::timeout(Duration::from_millis(200), &mut client).await;
+                assert!(waited.is_err(), "a client got in before the daemon exited");
+                assert!(
+                    systemd.recv(&mut buf).is_err(),
+                    "READY came after the signal"
+                );
+            }
+            drop(retained);
+            client.await.unwrap().unwrap();
+        }
+    }
+
+    /// The signal of `--stop` can come after the start is ready to say so.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn a_stop_that_has_not_signalled_yet_withholds_ready() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let progress = crate::daemon::lifecycle::StartupProgress::begin();
+        assert!(crate::daemon::lifecycle::stop_starting_process().is_some());
+        let termination = Termination::default();
+        let attempt = progress.attempt().to_owned();
+        let retained = hand_off(&termination, &attempt, progress, || {
+            panic!("READY after the stop")
+        })
+        .await;
+        assert!(retained.is_some());
+        assert!(termination.token.is_cancelled());
+    }
+
+    /// A signal on another thread must not land between the check and the lock release.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_signal_cannot_count_between_the_ready_attempt_and_the_release() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        struct Held(Termination);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                assert!(self.0.handoff.try_lock().is_err(), "released out of order");
+            }
+        }
+        let termination = Termination::default();
+        let retained = hand_off(&termination, "", Held(termination.clone()), || {
+            assert!(termination.handoff.try_lock().is_err(), "sent out of order");
+            Ok(())
+        })
+        .await;
+        assert!(retained.is_none());
+    }
+
+    /// A suspended `--stop` can hold the start report for as long as it likes.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_held_start_report_does_not_keep_a_signal_from_the_handoff() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        // Creates the lock file.
+        drop(crate::daemon::lifecycle::try_admit(""));
+        let socket = crate::daemon::host_transport::local_socket_path().unwrap();
+        let lock = std::fs::File::open(socket.with_file_name("startup.lock")).unwrap();
+        fs2::FileExt::lock_exclusive(&lock).unwrap();
+        // Bounds the failure: a handoff that blocks on the lock gets it and sends READY.
+        let (done, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _ = released.recv_timeout(Duration::from_secs(10));
+            drop(lock);
+        });
+        let termination = Termination::default();
+        let (retained, ()) = tokio::join!(
+            hand_off(&termination, "", (), || panic!(
+                "READY while the report is held"
+            )),
+            async { termination.signal() },
+        );
+        assert!(retained.is_some());
+        drop(done);
+        holder.join().unwrap();
+    }
 
     #[test]
     fn dashboard_url_brackets_ipv6_hosts() {
@@ -2299,10 +2637,10 @@ mod tests {
                 "NOTIFY_SOCKET",
                 destination.as_os_str(),
             )]);
-            notify_ready("127.0.0.1:1").await;
+            try_notify_ready().unwrap();
             let mut buf = [0u8; 256];
             let n = socket.recv(&mut buf).unwrap();
-            assert_eq!(&buf[..n], b"READY=1\nSTATUS=listening on 127.0.0.1:1\n");
+            assert_eq!(&buf[..n], b"READY=1\nSTATUS=listening on daemon ready\n");
             notify_stopping().await;
             let n = socket.recv(&mut buf).unwrap();
             assert_eq!(&buf[..n], b"STOPPING=1\n");

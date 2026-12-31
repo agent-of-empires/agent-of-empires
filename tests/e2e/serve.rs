@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use serial_test::parallel;
 
 use crate::harness::{
-    app_dir_in, bind_saved_port, pick_free_port, pid_alive, require_node, require_tmux,
-    wait_for_port, wait_until, TuiTestHarness,
+    app_dir_in, bind_saved_port, pick_free_port, pid_alive, require_node, require_python3,
+    require_tmux, wait_for_port, wait_until, TuiTestHarness,
 };
 
 #[cfg(unix)]
@@ -1023,11 +1023,8 @@ fn daemon_launch_path(h: &TuiTestHarness) -> PathBuf {
 }
 
 fn daemon_pid(h: &TuiTestHarness) -> Option<u32> {
-    std::fs::read_to_string(daemon_pid_path(h))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+    let raw = std::fs::read_to_string(daemon_pid_path(h)).ok()?;
+    agent_of_empires::daemon::status::parse_positive_pid(&raw).map(|pid| pid as u32)
 }
 
 /// Primary URL published by the running daemon, token included.
@@ -2560,11 +2557,10 @@ fn cli_serve_daemon_starts_and_stops_cleanly() {
             std::fs::read_to_string(pid_path.with_file_name("debug.log")).unwrap_or_default(),
         );
 
-        let pid: i32 = std::fs::read_to_string(&pid_path)
-            .expect("serve.pid should exist after daemon starts")
-            .trim()
-            .parse()
-            .expect("serve.pid should contain a valid integer");
+        let raw =
+            std::fs::read_to_string(&pid_path).expect("serve.pid should exist after daemon starts");
+        let pid = agent_of_empires::daemon::status::parse_positive_pid(&raw)
+            .expect("serve.pid should contain a valid PID");
         assert!(
             pid_alive(pid),
             "child PID {} not alive after port bind",
@@ -2954,11 +2950,10 @@ fn cli_serve_replay_rejects_missing_or_unbound_passphrases() {
         String::from_utf8_lossy(&start.stderr)
     );
     let pid_path = daemon_pid_path(&h);
-    let pid: i32 = std::fs::read_to_string(&pid_path)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let pid = agent_of_empires::daemon::status::parse_positive_pid(
+        &std::fs::read_to_string(&pid_path).unwrap(),
+    )
+    .unwrap();
     let launch_path = daemon_launch_path(&h);
     let original = std::fs::read(&launch_path).unwrap();
     let mut unbound: serde_json::Value = serde_json::from_slice(&original).unwrap();
@@ -3125,12 +3120,9 @@ fn cli_serve_restart_replays_the_recorded_passphrase_gate() {
     assert_original_passphrase_login(&h, "e2e-cli-restart-gate");
 }
 
-/// #7909: a foreign route on :443 refuses the restart while the predecessor keeps running.
-#[test]
-#[parallel]
-fn cli_tailnet_restart_with_a_foreign_route_keeps_the_daemon_running() {
-    let mut h = TuiTestHarness::new("serve_tailnet_restart_refused");
-    h.stop_daemon_on_drop();
+/// A `tailscale` whose Serve config is the returned file. With `AOE_TEST_SERVE_GO` set, adding a
+/// route returns once that file exists. With `AOE_TEST_SERVE_OFF_HANGS` set, removing one hangs.
+fn fake_tailnet(h: &mut TuiTestHarness) -> std::path::PathBuf {
     let bin = h.home_path().join("fake-bin");
     std::fs::create_dir_all(&bin).unwrap();
     crate::harness::write_executable(
@@ -3140,14 +3132,28 @@ route() { printf '{"TCP":{"443":{"HTTPS":true}},"Web":{"fixture.tailnet.ts.net:4
 case "$*" in
   "status --json") echo '{"Self":{"DNSName":"fixture.tailnet.ts.net."}}' ;;
   "serve status --json") cat "$AOE_TEST_SERVE_STATE" 2>/dev/null || echo '{}' ;;
-  "serve --bg "*) route "$4" > "$AOE_TEST_SERVE_STATE" ;;
-  "serve --https=443 off") echo '{}' > "$AOE_TEST_SERVE_STATE" ;;
+  "serve --bg "*)
+    route "$4" > "$AOE_TEST_SERVE_STATE"
+    until test -z "$AOE_TEST_SERVE_GO" || test -f "$AOE_TEST_SERVE_GO"; do sleep 0.05; done ;;
+  "serve --https=443 off")
+    test -z "$AOE_TEST_SERVE_OFF_HANGS" || exec sleep 10
+    echo '{}' > "$AOE_TEST_SERVE_STATE" ;;
 esac
 "#,
     );
     h.add_path_dir(&bin);
     let state = h.home_path().join("serve.json");
     h.set_env("AOE_TEST_SERVE_STATE", &state);
+    state
+}
+
+/// #7909: a foreign route on :443 refuses the restart while the predecessor keeps running.
+#[test]
+#[parallel]
+fn cli_tailnet_restart_with_a_foreign_route_keeps_the_daemon_running() {
+    let mut h = TuiTestHarness::new("serve_tailnet_restart_refused");
+    h.stop_daemon_on_drop();
+    let state = fake_tailnet(&mut h);
     let port = pick_free_port();
     h.run_cli_ok(&["serve", "--tailnet", "--port", &port.to_string()]);
     let before = daemon_pid(&h).expect("serve.pid missing");
@@ -3163,6 +3169,134 @@ esac
     assert!(stderr.contains("left untouched"), "{stderr}");
     assert_eq!(daemon_pid(&h), Some(before));
     assert!(wait_for_port(port, Duration::from_secs(10)));
+}
+
+/// A route left on :443 makes every later `--tailnet` start refuse.
+#[test]
+#[parallel]
+fn a_signal_during_a_blocked_start_removes_the_tailnet_route() {
+    use agent_of_empires::session::{Instance, WorktreeInfo};
+    let mut h = TuiTestHarness::new_in_tmp("serve_tailnet_blocked_start");
+    let state = fake_tailnet(&mut h);
+    let go = h.home_path().join("serve.go");
+    h.set_env("AOE_TEST_SERVE_GO", &go);
+    let app = app_dir_in(h.home_path());
+    // The startup repair takes the identity lock for a session whose checkout is gone.
+    let mut row = Instance::new("gone", "/nonexistent/checkout");
+    row.worktree_info = Some(WorktreeInfo {
+        branch: "gone".into(),
+        main_repo_path: h.project_path().to_string_lossy().into_owned(),
+        managed_by_aoe: true,
+        created_at: agent_of_empires::time::Timestamp::now(),
+        base_branch: None,
+    });
+    let rows = serde_json::to_vec(&[row]).unwrap();
+    std::fs::write(app.join("profiles/default/sessions.json"), rows).unwrap();
+
+    let port = pick_free_port().to_string();
+    let mut daemon = h
+        .cli_command(&["serve", "--foreground", "--tailnet", "--port", &port])
+        .spawn()
+        .unwrap();
+    let wait_for_file = |path: &std::path::Path, text: &str| {
+        wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+            let found = std::fs::read_to_string(path).unwrap_or_default();
+            found.contains(text).then_some(()).ok_or(found)
+        });
+    };
+    wait_for_file(&state, "Proxy");
+    let identity = std::fs::File::create(app.join(".title-mutation.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&identity).unwrap();
+    std::fs::write(&go, "").unwrap();
+    wait_for_file(&app.join("serve.mode"), "tailnet");
+    // Reports stop once the start blocks on the lock. A signal before that must remove the
+    // route too, so a slow machine cannot fail this test.
+    let mut seen = (String::new(), std::time::Instant::now());
+    wait_until(Duration::from_secs(60), Duration::from_millis(50), || {
+        let step = std::fs::read_to_string(app.join("daemon/startup.progress")).unwrap();
+        if step != seen.0 {
+            seen = (step, std::time::Instant::now());
+        }
+        let blocked = seen.1.elapsed() > Duration::from_secs(1);
+        blocked.then_some(()).ok_or_else(|| seen.0.clone())
+    });
+    let pid = nix::unistd::Pid::from_raw(daemon.id() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+    wait_until(Duration::from_secs(20), Duration::from_millis(50), || {
+        let exited = daemon.try_wait().unwrap();
+        exited.ok_or_else(|| "still starting".to_string())
+    });
+    assert_eq!(std::fs::read_to_string(&state).unwrap().trim(), "{}");
+}
+
+/// The plugin host starts last, after the route, and its start can wait on the plugin database.
+/// Whether that step ends before the forced exit begins, during its cleanup or never, a start that
+/// got a signal must not say that it is ready.
+#[test]
+#[parallel]
+fn a_signal_ends_a_start_that_blocks_in_the_plugin_host() {
+    use std::io::{Read, Write};
+    for unblocked in ["never", "at once", "during the forced exit"] {
+        let mut h = TuiTestHarness::new_in_tmp("serve_plugin_blocked_start");
+        h.append_config("[logging]\nfile_path = \"start.log\"\nrotation = \"never\"");
+        h.set_env("AOE_LOG_LEVEL", "info");
+        let state = fake_tailnet(&mut h);
+        let go = h.home_path().join("serve.go");
+        h.set_env("AOE_TEST_SERVE_GO", &go);
+        if unblocked == "during the forced exit" {
+            h.set_env("AOE_TEST_SERVE_OFF_HANGS", "1");
+        }
+        let app = app_dir_in(h.home_path());
+        // Each owed cleanup waits out SQLite's 5 s busy timeout, so together they outlast this test.
+        let owed = app.join("suggestions-cleanup-pending");
+        std::fs::create_dir_all(&owed).unwrap();
+        for n in 0..12 {
+            std::fs::write(owed.join(format!("acme.gone{n}")), "").unwrap();
+        }
+        let port = pick_free_port().to_string();
+        let mut daemon = h
+            .cli_command(&["serve", "--foreground", "--tailnet", "--port", &port])
+            .spawn()
+            .unwrap();
+        let wait_for_file = |path: &std::path::Path, text: &str| {
+            wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+                let found = std::fs::read_to_string(path).unwrap_or_default();
+                found.contains(text).then_some(()).ok_or(found)
+            });
+        };
+        wait_for_file(&state, "Proxy");
+        // The host has opened its database by now, and does not write to it before it starts.
+        let db = rusqlite::Connection::open(app.join("plugin_events.db")).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::fs::write(&go, "").unwrap();
+        let log = app.join("start.log");
+        wait_for_file(&log, "could not clear published suggestions");
+
+        let mut probe =
+            std::net::TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect probe");
+        write!(probe, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+
+        let pid = nix::unistd::Pid::from_raw(daemon.id() as i32);
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+        if unblocked == "during the forced exit" {
+            wait_for_file(&log, "forcing exit");
+        }
+        if unblocked != "never" {
+            db.execute_batch("ROLLBACK").unwrap();
+        }
+        wait_until(Duration::from_secs(20), Duration::from_millis(50), || {
+            let exited = daemon.try_wait().unwrap();
+            exited.ok_or_else(|| "still starting".to_string())
+        });
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(!log.contains("daemon ready"), "{unblocked}: {log}");
+        let mut answer = Vec::new();
+        let _ = probe.read_to_end(&mut answer);
+        assert!(answer.is_empty(), "{unblocked}: the probe got an answer");
+        if unblocked != "during the forced exit" {
+            assert_eq!(std::fs::read_to_string(&state).unwrap().trim(), "{}");
+        }
+    }
 }
 
 /// Answer one CityHall bundle request and report its head.
@@ -4335,6 +4469,15 @@ fn hold_lock_across_daemon_exit(lock: &str) -> HeldLock {
     }
 
     let app = app_dir_in(target.home_path());
+    // This fixture admits that exact process into the target namespace to isolate lock release.
+    let mut record: agent_of_empires::daemon::status::ServePid =
+        serde_json::from_slice(&std::fs::read(daemon_pid_path(&target)).unwrap()).unwrap();
+    record.namespace = agent_of_empires::daemon::serve_files::namespace_scope(&app).unwrap();
+    std::fs::write(
+        daemon_pid_path(&target),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
     std::fs::create_dir_all(app.join("daemon")).expect("create the target daemon directory");
     std::fs::set_permissions(app.join("daemon"), std::fs::Permissions::from_mode(0o700))
         .expect("restrict the target daemon directory");
@@ -4437,6 +4580,112 @@ fn restart_waits_for_locks_released_shortly_after_the_exit() {
         assert_ne!(successor, held.daemon, "{lock}");
         assert!(pid_alive(successor as i32), "{lock}");
     }
+}
+
+#[test]
+#[parallel]
+fn a_numeric_predecessor_requires_a_native_peer_before_retaining_rollback() {
+    let mut h = TuiTestHarness::new_in_tmp("legacy_upgrade_authority");
+    h.stop_daemon_on_drop();
+    h.run_cli_ok(&["serve", "--core-only"]);
+    let app = app_dir_in(h.home_path());
+    let predecessor = daemon_pid(&h).unwrap();
+    let pid_path = daemon_pid_path(&h);
+    let proof = std::fs::read(&pid_path).unwrap();
+    std::fs::write(&pid_path, predecessor.to_string()).unwrap();
+    // Reconciliation would write both files for a launch that predates the current schema.
+    let retained = br#"{"schema":1,"pid":1,"core_only":true}"#;
+    let pair = [
+        (app.join("serve.rollback.launch"), retained.as_slice()),
+        (
+            app.join("serve.rollback.passphrase"),
+            b"prior credential".as_slice(),
+        ),
+    ];
+    for (path, old) in &pair {
+        std::fs::write(path, old).unwrap();
+    }
+    let socket = app.join("daemon/api.sock");
+    let hidden = socket.with_extension("hidden");
+    std::fs::rename(&socket, &hidden).unwrap();
+    let refused = h.run_cli(&["serve", "--restart"]);
+    std::fs::rename(&hidden, &socket).unwrap();
+    // Restore the complete record before assertions so a failure can still clean up.
+    std::fs::write(&pid_path, &proof).unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        error.contains("Stop the old daemon through its service manager"),
+        "{error}"
+    );
+    assert!(pid_alive(predecessor as i32));
+    for (path, old) in &pair {
+        assert_eq!(&std::fs::read(path).unwrap(), old);
+    }
+
+    std::fs::write(&pid_path, predecessor.to_string()).unwrap();
+    h.run_cli_ok(&["serve", "--restart"]);
+    assert_ne!(daemon_pid(&h), Some(predecessor));
+    h.run_cli_ok(&["--no-autostart", "list", "--json"]);
+}
+
+/// A Daemon from before the upgrade speaks an older runtime protocol and recorded a bare PID.
+#[cfg(target_os = "linux")]
+#[test]
+#[parallel]
+fn a_daemon_with_an_older_runtime_protocol_can_be_stopped() {
+    use std::io::BufRead as _;
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::os::unix::process::CommandExt as _;
+    require_python3!();
+
+    let h = TuiTestHarness::new_in_tmp("older_protocol_stop");
+    let app = app_dir_in(h.home_path()).canonicalize().unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(app.join("daemon"))
+        .unwrap();
+    // Run as `aoe serve`: the interpreter reads the file `serve`. The reply has the fields of
+    // v1.30.0, which spoke protocol 7.
+    let script = r#"
+import json, socket, sys
+app = sys.argv[1]
+body = json.dumps(dict(protocol_version=7, epoch="old", namespace=app, tmux_socket=None,
+    local_owner=True, profiles=[], read_only=False, cityhall_mode=False,
+    health=dict(state="healthy"),
+    interaction_capabilities=dict(mutations=True, native_interaction=True))).encode()
+server = socket.socket(socket.AF_UNIX)
+server.bind(app + "/daemon/api.sock")
+server.listen()
+print("ready", flush=True)
+while True:
+    peer, _ = server.accept()
+    peer.recv(65536)
+    peer.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: %d\r\n\r\n" % len(body) + body)
+"#;
+    std::fs::write(h.home_path().join("serve"), script).unwrap();
+    let mut daemon = std::process::Command::new("python3")
+        .arg0("aoe")
+        .arg("serve")
+        .arg(&app)
+        .current_dir(h.home_path())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    std::io::BufReader::new(daemon.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    std::fs::write(daemon_pid_path(&h), daemon.id().to_string()).unwrap();
+
+    let stopped = h.run_cli(&["serve", "--stop"]);
+    let exited = daemon.try_wait().unwrap();
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    assert_eq!(ready, "ready\n");
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert!(exited.is_some(), "the old Daemon is still running");
+    assert!(!daemon_pid_path(&h).exists());
 }
 
 /// Nothing may be signalled for a stop or restart that could not finish afterwards, and the

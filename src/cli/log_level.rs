@@ -1,6 +1,6 @@
 //! `aoe log-level` — get or change the running daemon's tracing filter.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use clap::Args;
 
 #[derive(Args)]
@@ -23,8 +23,13 @@ pub struct LogLevelArgs {
 
 #[tracing::instrument(target = "cli.log_level", skip_all)]
 pub async fn run(args: LogLevelArgs) -> Result<()> {
-    let endpoint = crate::acp::client::discovery::discover_local()
-        .context("No aoe serve daemon is running.")?;
+    let endpoint = match crate::acp::client::discovery::discover_local() {
+        Err(crate::acp::client::DiscoveryError::NoLocalDaemon) => bail!(
+            "No aoe serve daemon is running; {}",
+            crate::daemon::serve_files::asked_start_advice()
+        ),
+        located => located?,
+    };
     let client = crate::acp::client::HttpClient::new(endpoint)?;
 
     let patch = match (args.level.as_deref(), args.filter.as_deref()) {

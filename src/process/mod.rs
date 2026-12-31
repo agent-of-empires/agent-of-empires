@@ -93,6 +93,15 @@ pub(super) struct SupervisorSignals {
     pub(super) xpc_service_name: Option<std::ffi::OsString>,
 }
 
+impl SupervisorSignals {
+    fn is_launchd_job(&self) -> bool {
+        self.xpc_service_name.as_deref().is_some_and(|name| {
+            let name = name.to_string_lossy();
+            !name.is_empty() && name != "0" && !name.starts_with("application.")
+        })
+    }
+}
+
 /// Whether reading stdin's terminal won't stop this process with SIGTTIN: it is in the
 /// terminal's foreground process group. False when stdin is no terminal.
 pub fn stdin_terminal_is_foreground() -> bool {
@@ -138,12 +147,100 @@ pub fn read_stdin_chunk() -> std::io::Result<Vec<u8>> {
 /// The service manager or container init that owns this process, if any, so a
 /// server must stay in the foreground rather than detach from it.
 pub fn supervisor() -> Option<&'static str> {
+    supervised_by(&supervisor_signals())
+}
+
+/// The service that started this process and starts it again once it exits. Every shell and
+/// tmux pane under a service inherits its markers, so only a direct child counts.
+pub fn own_service() -> Option<Service> {
+    #[cfg(unix)]
+    {
+        let parent = std::os::unix::process::parent_id();
+        let user_manager = std::env::var("MANAGERPID").ok();
+        let by_user_manager = user_manager.and_then(|pid| pid.parse().ok()) == Some(parent);
+        (parent == 1 || by_user_manager)
+            .then(|| platform::own_service(by_user_manager))
+            .flatten()
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Service {
+    pub manager: ServiceManager,
+    /// The launchd label or systemd unit, when it is known.
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ServiceManager {
+    Launchd,
+    SystemdUser,
+    SystemdSystem,
+}
+
+impl ServiceManager {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Launchd => "launchd",
+            Self::SystemdUser | Self::SystemdSystem => "systemd",
+        }
+    }
+
+    pub fn is_on_this_os(self) -> bool {
+        platform::has_service_manager(self)
+    }
+}
+
+/// What a service manager says about one of its services.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceState {
+    /// Holds the command that starts it.
+    Loaded(String),
+    NotLoaded,
+    /// The manager gave no clear answer.
+    Unknown,
+}
+
+impl Service {
+    /// Asks the service manager, so it can take a few seconds.
+    pub fn state(&self) -> ServiceState {
+        match self.name.as_deref() {
+            Some(name) if self.manager.is_on_this_os() => {
+                platform::service_state(self.manager, name)
+            }
+            _ => ServiceState::Unknown,
+        }
+    }
+
+    /// Requests a nonblocking stop of the service associated with the captured daemon `pid`.
+    /// True only when the manager accepts the request, not proof that the service has stopped.
+    pub fn request_stop(&self, pid: u32) -> bool {
+        self.manager.is_on_this_os() && platform::request_stop(self, pid)
+    }
+}
+
+/// Whether the name has only the characters that systemd allows in a unit name, which include the
+/// backslash of an escape such as `\x2d`. Quote it in a command that a user or an agent runs.
+pub fn is_service_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('@')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-@:\\".contains(c))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const SERVICE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn supervisor_signals() -> SupervisorSignals {
     let mut signals = platform::supervisor_signals();
     #[cfg(unix)]
     {
         signals.notify_socket = systemd::notify::requested();
     }
-    supervised_by(&signals)
+    signals
 }
 
 /// The inherited env [`supervisor`] reads, for a child the user started by hand that
@@ -151,15 +248,11 @@ pub fn supervisor() -> Option<&'static str> {
 pub const SUPERVISOR_ENV_MARKERS: &[&str] = &["NOTIFY_SOCKET", "XPC_SERVICE_NAME"];
 
 fn supervised_by(signals: &SupervisorSignals) -> Option<&'static str> {
-    let launchd_job = signals.xpc_service_name.as_deref().is_some_and(|name| {
-        let name = name.to_string_lossy();
-        !name.is_empty() && name != "0" && !name.starts_with("application.")
-    });
     if signals.notify_socket {
         Some("NOTIFY_SOCKET is set")
     } else if signals.container_init {
         Some("it runs as PID 1")
-    } else if launchd_job {
+    } else if signals.is_launchd_job() {
         Some("XPC_SERVICE_NAME names a launchd job")
     } else {
         None
@@ -174,6 +267,35 @@ use macos as platform;
 mod platform {
     pub(super) fn supervisor_signals() -> super::SupervisorSignals {
         super::SupervisorSignals::default()
+    }
+
+    #[cfg(unix)]
+    pub(super) fn own_service(_: bool) -> Option<super::Service> {
+        None
+    }
+
+    pub(super) fn host_scope() -> Option<String> {
+        None
+    }
+
+    #[cfg(unix)]
+    pub(super) fn connect_systemd_socket(
+        socket: &std::os::unix::net::UnixDatagram,
+        destination: &std::ffi::OsStr,
+    ) -> std::io::Result<()> {
+        socket.connect(destination)
+    }
+
+    pub(super) fn has_service_manager(_: super::ServiceManager) -> bool {
+        false
+    }
+
+    pub(super) fn service_state(_: super::ServiceManager, _: &str) -> super::ServiceState {
+        super::ServiceState::Unknown
+    }
+
+    pub(super) fn request_stop(_: &super::Service, _: u32) -> bool {
+        false
     }
 
     pub(super) fn configure_process_group(_: &mut std::process::Command) {}
@@ -3140,6 +3262,13 @@ pub(crate) fn runner_group_identities(group: u32) -> anyhow::Result<Vec<PrimePro
         anyhow::bail!("runner group inspection unsupported on this platform")
     }
 }
+
+/// Names this machine, and on Linux its PID namespace. It survives a reboot, except on a Linux
+/// machine without a machine ID. Do not store it as it is: the app dir can be synced.
+pub fn host_scope() -> Option<String> {
+    platform::host_scope()
+}
+
 pub fn boot_id() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -4073,6 +4202,16 @@ mod tests {
                 xpc_service_name: xpc.map(Into::into),
             };
             assert_eq!(supervised_by(&signals).is_some(), want, "{signals:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_characters_of_a_unit_name_are_a_service_name() {
+        for name in ["com.example.aoe", r"aoe@my\x2dapp.service", "-aoe.service"] {
+            assert!(is_service_name(name), "{name}");
+        }
+        for name in ["", "@a.service", "a b", "a;reboot", "$(id)", "a`b`"] {
+            assert!(!is_service_name(name), "{name}");
         }
     }
 

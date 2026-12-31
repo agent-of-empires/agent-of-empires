@@ -58,7 +58,7 @@ pub(super) fn render(view: &ServeView, frame: &mut Frame, area: Rect, theme: &Th
                 &mut mouse,
                 (*selected, *local_available, *tunnel_available),
                 &view.local_primary,
-                flash_text(flash),
+                notice_text(flash, &view.stop_note),
             ),
             ServeViewState::Confirm {
                 selected,
@@ -72,7 +72,7 @@ pub(super) fn render(view: &ServeView, frame: &mut Frame, area: Rect, theme: &Th
                 &mut mouse,
                 *selected,
                 (*tailscale, *cloudflare),
-                flash_text(flash),
+                notice_text(flash, &view.stop_note),
             ),
             ServeViewState::Checking { .. } => render_pending(
                 frame,
@@ -147,6 +147,24 @@ fn flash_text(flash: &Flash) -> &str {
     flash.as_ref().map_or("", |(m, _)| m.as_str())
 }
 
+/// A live flash, else the last stop's warning.
+fn notice_text<'a>(flash: &'a Flash, stop_note: &'a Option<String>) -> &'a str {
+    match flash_text(flash) {
+        "" => stop_note.as_deref().unwrap_or_default(),
+        flash => flash,
+    }
+}
+
+fn render_notice(frame: &mut Frame, area: Rect, theme: &Theme, text: &str) {
+    frame.render_widget(
+        Paragraph::new(text)
+            .wrap(Wrap { trim: true })
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(theme.error).bold()),
+        area,
+    );
+}
+
 /// The view's name, matching the footer's web entry. A build without the dashboard bundle
 /// serves the API only.
 fn view_title() -> &'static str {
@@ -217,12 +235,26 @@ fn card_page(
     (width, height): (u16, u16),
     head: u16,
     min_cards: u16,
+    notice: &str,
 ) -> (Rect, [Rect; 2], Rect, Rect) {
-    let content = centered_rect(inner, width, height);
+    // Reserve the same visual rows that the notice's wrapped Paragraph draws, including
+    // long record paths and explicit line breaks, at the clamped content width.
+    let notice_rows = notice
+        .split('\n')
+        .map(|line| {
+            crate::tui::components::text::wrapped_line_count(
+                &Line::raw(line),
+                width.min(inner.width),
+            )
+        })
+        .sum::<usize>()
+        .max(1);
+    let notice_rows = u16::try_from(notice_rows).unwrap_or(u16::MAX);
+    let content = centered_rect(inner, width, height.saturating_add(notice_rows - 1));
     let [head_area, cards, flash, keys] = Layout::vertical([
         Constraint::Length(head),
         Constraint::Min(min_cards),
-        Constraint::Length(1),
+        Constraint::Length(notice_rows),
         Constraint::Length(1),
     ])
     .areas(content);
@@ -247,7 +279,7 @@ fn render_mode_picker(
     let title = format!(" {} ", view_title());
     let inner = render_page(frame, area, &title, theme.accent, theme.accent);
     // The head is the question plus a spacer row.
-    let (question, [local, tunnel], flash_area, keys) = card_page(inner, (72, 13), 2, 7);
+    let (question, [local, tunnel], flash_area, keys) = card_page(inner, (72, 13), 2, 7, flash);
     centered_line(
         frame,
         question,
@@ -312,12 +344,7 @@ fn render_mode_picker(
         frame.render_widget(Paragraph::new(lines), card_inner);
     }
 
-    centered_line(
-        frame,
-        flash_area,
-        flash,
-        Style::default().fg(theme.error).bold(),
-    );
+    render_notice(frame, flash_area, theme, flash);
     centered_line(
         frame,
         keys,
@@ -343,7 +370,7 @@ fn render_confirm(
         theme.accent,
         theme.accent,
     );
-    let (head, [ts_area, cf_area], flash_area, keys) = card_page(inner, (88, 19), 7, 8);
+    let (head, [ts_area, cf_area], flash_area, keys) = card_page(inner, (88, 19), 7, 8, flash);
     let [risk_area, pick_area] =
         Layout::vertical([Constraint::Length(6), Constraint::Length(1)]).areas(head);
 
@@ -444,12 +471,7 @@ fn render_confirm(
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), card_inner);
     }
 
-    centered_line(
-        frame,
-        flash_area,
-        flash,
-        Style::default().fg(theme.error).bold(),
-    );
+    render_notice(frame, flash_area, theme, flash);
     centered_line(
         frame,
         keys,
@@ -1595,6 +1617,61 @@ mod tests {
             assert!(screen.contains(notice), "at {width}: {screen}");
             assert!(screen.contains(loopback), "at {width}: {screen}");
             assert!(!draws_qr(&buf), "at {width}: a QR for the loopback URL");
+        }
+    }
+
+    #[test]
+    fn picker_shows_the_full_unreadable_record_remedy_above_its_controls() {
+        let path = std::path::Path::new(
+            "/home/使用者/agent-of-empires/another-long-application-directory/serve.supervisor.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        );
+        let note = crate::daemon::serve_files::unreadable_record(path);
+        let mut view = view(ServeViewState::ModePicker {
+            selected: ServeMode::Local,
+            tunnel_available: true,
+            local_available: true,
+            flash: None,
+        });
+        view.stop_note = Some(note.clone());
+        for width in [74, 60] {
+            let buf = crate::tui::dialogs::test_render::draw(width, 24, |f, _| {
+                render(&view, f, f.area(), &Theme::default())
+            });
+            let mouse = view.mouse.borrow();
+            let cards_bottom = mouse.keys[..2]
+                .iter()
+                .map(|(_, rect)| rect.bottom())
+                .max()
+                .unwrap();
+            let footer = mouse.keys[2..]
+                .iter()
+                .find(|(key, _)| key.code == KeyCode::Enter)
+                .map(|(_, rect)| *rect)
+                .expect("continue hint remains visible");
+            let notice = text_in(
+                &buf,
+                Rect::new(1, cards_bottom, width - 2, footer.y - cards_bottom),
+            );
+            // Long path components can wrap mid-word; compare their painted characters,
+            // not the whitespace the buffer reader inserts between visual rows.
+            let compact = |text: &str| {
+                text.chars()
+                    .filter(|ch| !ch.is_whitespace())
+                    .collect::<String>()
+            };
+            assert_eq!(compact(&notice), compact(&note), "at {width}: {notice}");
+            assert!(notice.contains("Your Sessions are saved."), "{notice}");
+            assert!(
+                notice.contains("delete the file and try again."),
+                "{notice}"
+            );
+            assert!(text_in(&buf, mouse.keys[0].1).contains("Local network"));
+            assert!(text_in(&buf, mouse.keys[1].1).contains("Internet (HTTPS)"));
+            drop(mouse);
+            assert_eq!(
+                view.handle_click(footer.x, footer.y).map(|key| key.code),
+                Some(KeyCode::Enter)
+            );
         }
     }
 

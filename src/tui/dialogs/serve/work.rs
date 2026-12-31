@@ -68,8 +68,10 @@ pub(super) enum JobResult {
         tailscale: TransportStatus,
         cloudflare: TransportStatus,
         target: TuiControlTarget,
+        /// What the stop before this retry has to tell the user.
+        note: Option<String>,
     },
-    Stopped,
+    Stopped(Option<String>),
     Reset {
         port: Option<u16>,
         result: Result<(), String>,
@@ -226,7 +228,7 @@ pub(super) fn run_job(job: Job, control: &Control, runtime: &tokio::runtime::Run
             });
             control.finish_mutation();
             match stopped {
-                Ok(()) => JobResult::Stopped,
+                Ok(note) => JobResult::Stopped(note),
                 Err(error) => {
                     tracing::warn!(target: "tui.dialog", %error, "Serve stop did not complete");
                     JobResult::Failed(format!(
@@ -239,17 +241,18 @@ pub(super) fn run_job(job: Job, control: &Control, runtime: &tokio::runtime::Run
             let stopped = runtime.block_on(async {
                 let lease = TuiControlLease::prepare(target, cancel).await?;
                 anyhow::ensure!(control.admit(), "Serve retry cancelled before admission");
-                lease.stop().await?;
-                crate::cli::serve::tui_control_target()
+                let note = lease.stop().await?;
+                anyhow::Ok((note, crate::cli::serve::tui_control_target()?))
             });
             control.finish_mutation();
             match stopped {
-                Ok(target) => {
+                Ok((note, target)) => {
                     let (tailscale, cloudflare) = assess_transports(cancel);
                     JobResult::Retried {
                         tailscale,
                         cloudflare,
                         target,
+                        note,
                     }
                 }
                 Err(error) => {

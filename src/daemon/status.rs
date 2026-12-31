@@ -187,8 +187,38 @@ pub fn command_mentions_aoe_executable(command: &[u8]) -> bool {
             .any(|window| window == b"agent-of-empires ")
 }
 
+/// Published atomically with the PID, independent of a later startup report.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ServePid {
+    pub pid: u32,
+    pub birth: crate::process::ProcessBirthIdentity,
+    pub namespace: String,
+}
+
+impl ServePid {
+    pub fn here(pid: u32, birth: crate::process::ProcessBirthIdentity) -> anyhow::Result<Self> {
+        Ok(Self {
+            pid,
+            birth,
+            namespace: super::serve_files::namespace_scope(&crate::session::get_app_dir()?)?,
+        })
+    }
+
+    pub fn belongs_here(&self) -> anyhow::Result<bool> {
+        Ok(self.namespace == super::serve_files::namespace_scope(&crate::session::get_app_dir()?)?)
+    }
+}
+
 pub fn parse_positive_pid(raw: &str) -> Option<i32> {
-    raw.trim().parse().ok().filter(|pid| *pid > 0)
+    raw.trim()
+        .parse()
+        .ok()
+        .or_else(|| {
+            serde_json::from_str::<ServePid>(raw)
+                .ok()
+                .and_then(|record| record.pid.try_into().ok())
+        })
+        .filter(|pid| *pid > 0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,6 +266,17 @@ pub fn daemon_status() -> DaemonStatus {
     )
 }
 
+/// Whether the recorded incarnation is certainly gone. An unreadable birth proves nothing: macOS
+/// hides another user's, and the probe and inspection still tell that process apart.
+fn recorded_process_gone(
+    recorded: &crate::process::ProcessBirthIdentity,
+    boot_id: Option<&str>,
+    live: anyhow::Result<Option<crate::process::ProcessBirthIdentity>>,
+) -> bool {
+    boot_id.is_some_and(|boot_id| boot_id != recorded.boot_id)
+        || live.is_ok_and(|live| live.as_ref() != Some(recorded))
+}
+
 pub fn daemon_status_with(
     probe: impl FnOnce(i32) -> DaemonProbeDisposition,
     inspect: impl FnOnce(i32) -> DaemonProcessIdentity,
@@ -248,6 +289,20 @@ pub fn daemon_status_with(
     let Some(pid) = parse_positive_pid(&pid_str) else {
         return DaemonStatus::Unverified;
     };
+    if let Ok(record) = serde_json::from_str::<ServePid>(&pid_str) {
+        match record.belongs_here() {
+            Ok(false) => return DaemonStatus::Absent,
+            Err(_) => return DaemonStatus::Unverified,
+            Ok(true) => {}
+        }
+        if recorded_process_gone(
+            &record.birth,
+            crate::process::boot_id().as_deref(),
+            crate::process::process_birth_identity(record.pid),
+        ) {
+            return DaemonStatus::Absent;
+        }
+    }
 
     match probe(pid) {
         DaemonProbeDisposition::VerifyIdentity => match inspect(pid) {
@@ -272,5 +327,32 @@ pub fn daemon_pid() -> Option<u32> {
     match daemon_status() {
         DaemonStatus::Verified(pid) => Some(pid),
         DaemonStatus::Absent | DaemonStatus::Unverified => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::ProcessBirthIdentity;
+
+    /// macOS refuses the birth of another user's process, which can hold a stale recorded PID.
+    #[test]
+    fn an_unreadable_birth_is_left_to_the_probe_unless_the_machine_restarted() {
+        let birth = |start: &str| ProcessBirthIdentity {
+            boot_id: "boot".into(),
+            start_id: start.into(),
+        };
+        let recorded = birth("1");
+        let unreadable = || Err(anyhow::anyhow!("no audit token"));
+        for (boot, live, gone) in [
+            (Some("boot"), unreadable(), false),
+            (None, unreadable(), false),
+            (Some("later boot"), unreadable(), true),
+            (Some("boot"), Ok(None), true),
+            (Some("boot"), Ok(Some(birth("2"))), true),
+            (Some("boot"), Ok(Some(birth("1"))), false),
+        ] {
+            assert_eq!(recorded_process_gone(&recorded, boot, live), gone);
+        }
     }
 }

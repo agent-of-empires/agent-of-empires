@@ -10,16 +10,29 @@ pub(crate) fn requested() -> bool {
     socket().is_some()
 }
 
+fn connect(destination: &std::ffi::OsStr) -> std::io::Result<std::os::unix::net::UnixDatagram> {
+    let socket = std::os::unix::net::UnixDatagram::unbound()?;
+    crate::process::platform::connect_systemd_socket(&socket, destination)?;
+    Ok(socket)
+}
+
+/// Fails with `WouldBlock` instead of waiting for a full receiver, so nothing is sent after it
+/// returns.
+pub fn try_send(message: &[u8]) -> std::io::Result<()> {
+    let Some(destination) = socket() else {
+        return Ok(());
+    };
+    let socket = connect(&destination)?;
+    socket.set_nonblocking(true)?;
+    socket.send(message).map(drop)
+}
+
 pub async fn send(message: impl AsRef<[u8]> + Send + 'static) -> std::io::Result<()> {
     let Some(destination) = socket() else {
         return Ok(());
     };
     tokio::task::spawn_blocking(move || {
-        let socket = std::os::unix::net::UnixDatagram::unbound()?;
-        #[cfg(target_os = "linux")]
-        crate::process::platform::connect_systemd_socket(&socket, &destination)?;
-        #[cfg(not(target_os = "linux"))]
-        socket.connect(&destination)?;
+        let socket = connect(&destination)?;
         socket.set_write_timeout(Some(std::time::Duration::from_secs(1)))?;
         socket.send(message.as_ref()).map(|_| ())
     })

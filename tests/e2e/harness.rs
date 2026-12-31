@@ -14,6 +14,7 @@
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Mutex, OnceLock};
@@ -192,21 +193,42 @@ pub fn pick_free_port() -> u16 {
     panic!("could not find an unissued ephemeral port after 64 attempts");
 }
 
-/// Binds a port accepted by `serve.last_port` and keeps it reserved in this process.
+/// Binds a port accepted by `serve.last_port` that no other test process gets, even after the
+/// listener is dropped. The range is above Linux's ephemeral ports, which the kernel hands out.
 pub fn bind_saved_port(host: Ipv4Addr) -> TcpListener {
-    const MIN_PORT: u16 = 49152;
-    let mut issued = issued_ports().lock().expect("issued ports mutex");
+    const MIN_PORT: u16 = 61000;
+    static CLAIMS: Mutex<Vec<std::fs::File>> = Mutex::new(Vec::new());
+    let mut claims = CLAIMS.lock().expect("port claims mutex");
+    let uid = nix::unistd::geteuid();
 
     for port in MIN_PORT..=u16::MAX {
-        if issued.contains(&port) {
+        // In /tmp because CI jobs on one Mac each have their own TMPDIR. Never follow or truncate
+        // what another user put there.
+        let claim = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(format!("/tmp/aoe-e2e-port-{uid}-{port}"));
+        let Ok(claim) = claim else { continue };
+        // Held until this process exits.
+        if fs2::FileExt::try_lock_exclusive(&claim).is_err() {
+            continue;
+        }
+        if !issued_ports()
+            .lock()
+            .expect("issued ports mutex")
+            .insert(port)
+        {
             continue;
         }
         if let Ok(listener) = TcpListener::bind((host, port)) {
-            issued.insert(port);
+            claims.push(claim);
             return listener;
         }
     }
-    panic!("could not bind an unissued saved port on {host}");
+    panic!("could not bind an unclaimed saved port on {host}");
 }
 
 fn issued_ports() -> &'static Mutex<HashSet<u16>> {

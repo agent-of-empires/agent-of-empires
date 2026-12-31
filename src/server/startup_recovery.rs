@@ -277,12 +277,6 @@ pub(super) async fn daemon_startup_recovery_mark(
         return None;
     }
 
-    // Record the attempt *before* any worker runs `tmux new-session`, so a
-    // mid-pass crash fails toward "already attempted" for the next pass.
-    crate::session::recovery::mark_recovery_attempted(
-        &candidates.iter().map(|i| i.id.clone()).collect::<Vec<_>>(),
-    );
-
     for inst in &candidates {
         crate::session::recovery::mark_recently_restarted(&state.recently_restarted, &inst.id);
     }
@@ -378,7 +372,7 @@ pub(super) async fn daemon_startup_recovery_cascade(
                     })
                     .await
                     .unwrap_or(true);
-                    (!alive).then_some(generation)
+                    (!alive && !inst_state.shutdown.is_cancelled()).then_some(generation)
                 }
                 None => None,
             };
@@ -961,19 +955,23 @@ mod tests {
             "precondition: the fixture must be a recovery candidate",
         );
 
-        // Pass 1: no orphan, id_a unattempted -> included (and now marked).
+        // Pass 1: no orphan, id_a unattempted -> included, and still unattempted until it launches.
         {
             let state = test_support::build_test_app_state(vec![inst_a.clone()]);
-            let picked =
-                daemon_startup_recovery_mark(state, &std::collections::HashSet::new()).await;
-            let candidates = picked.map(|(_lock, c)| c).unwrap_or_default();
-            assert!(
-                candidates.iter().any(|c| c.id == id_a),
-                "an unattempted, non-orphaned missing session must be a candidate",
-            );
+            let (lock, candidates) =
+                daemon_startup_recovery_mark(state.clone(), &std::collections::HashSet::new())
+                    .await
+                    .expect("an unattempted, non-orphaned missing session must be a candidate");
+            assert!(candidates.iter().any(|c| c.id == id_a));
+            // A shutdown before its turn leaves the attempt to the next Daemon.
+            state.shutdown.cancel();
+            daemon_startup_recovery_cascade(state, lock, candidates).await;
         }
 
+        assert!(!crate::session::recovery::recovery_attempted_this_boot().contains(&id_a));
+
         // Ledger case.
+        crate::session::recovery::mark_recovery_attempted(std::slice::from_ref(&id_a));
         let ledger_active =
             crate::session::recovery::recovery_attempted_this_boot().contains(&id_a);
         if ledger_active {

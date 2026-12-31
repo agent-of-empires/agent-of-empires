@@ -18,10 +18,18 @@ pub enum ManagerError {
     EnvOverrideUnauthorized,
     #[error("local daemon unavailable: {0}")]
     NoDaemonRunning(#[from] DiscoveryError),
-    #[error(
-        "could not start a local aoe daemon: {0}\n\nStart one by hand with `aoe serve --core-only`, or attach to an existing remote daemon with:\n  AOE_DAEMON_URL=<url> AOE_DAEMON_TOKEN=<token> aoe …"
-    )]
+    #[error("could not start a local aoe daemon: {0}{advice}", advice = autostart_advice())]
     AutostartFailed(String),
+    /// The text already says how to recover without starting an unmanaged Daemon.
+    #[error("{0}")]
+    ServiceDown(String),
+}
+
+fn autostart_advice() -> String {
+    if let Some(advice) = crate::daemon::serve_files::failed_service_advice() {
+        return format!("\n\n{advice}");
+    }
+    "\n\nStart one by hand with `aoe serve --core-only`, or attach to an existing remote daemon with:\n  AOE_DAEMON_URL=<url> AOE_DAEMON_TOKEN=<token> aoe …".into()
 }
 
 /// Check the selected endpoint without spawning or changing exposure.

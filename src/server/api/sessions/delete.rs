@@ -546,6 +546,10 @@ pub(crate) async fn recover_pending_purges(state: &Arc<AppState>) {
     let _namespace = state.profile_namespace.read().await;
     let mut attempted: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
+        if state.shutdown.is_cancelled() {
+            break;
+        }
+        crate::daemon::lifecycle::startup_row();
         let selection = match tokio::task::spawn_blocking(move || {
             let mut attempted = attempted;
             let committed = crate::session::deletion::recover_committed_purge(&mut attempted);
@@ -657,6 +661,10 @@ pub(crate) async fn reconcile_worktree_paths(
         .map(|row| row.id.clone())
         .collect();
     for id in candidates {
+        if state.shutdown.is_cancelled() {
+            break;
+        }
+        crate::daemon::lifecycle::startup_row();
         let lock = state.instance_lock(&id).await;
         let _guard = lock.lock().await;
         let profile = {
@@ -733,6 +741,10 @@ pub(crate) async fn reconcile_trashed_worktrees(
         .map(|row| row.id.clone())
         .collect();
     for id in candidates {
+        if state.shutdown.is_cancelled() {
+            break;
+        }
+        crate::daemon::lifecycle::startup_row();
         let lock = state.instance_lock(&id).await;
         let _guard = lock.lock().await;
         let profile = {

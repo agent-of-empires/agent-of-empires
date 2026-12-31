@@ -6292,6 +6292,7 @@ async fn prepare_agent_session_inner(
         .or(expected_generation);
     let worker_restart = restart.clone();
     let explicit_restart = matches!(restart_origin, RestartOrigin::Explicit);
+    let startup_recovery = matches!(restart_origin, RestartOrigin::StartupRecovery);
     let worker_state = state.clone();
     let worker_claim = failover_claim.clone();
     let worker_send = send_admission.clone();
@@ -6697,6 +6698,10 @@ async fn prepare_agent_session_inner(
                         launched,
                         batch_generation.is_some(),
                     )?;
+                    // A Daemon that is stopping leaves the attempt to the next one.
+                    if startup_recovery && worker_state.shutdown.is_cancelled() {
+                        return Err(LifecycleTargetError::Busy.into());
+                    }
                     row.rebase_acp_generation(native.storage())?;
                     if parks_conversation {
                         prepare_swapped_structured_selection(row, native.storage())?;
@@ -6768,6 +6773,11 @@ async fn prepare_agent_session_inner(
         let Some(mut started) = started.take() else {
             return Ok(None);
         };
+        if startup_recovery {
+            // After the row is stored and before anything launches: a failed write must not use
+            // up the attempt, and a crash in between repeats an admission that launched nothing.
+            crate::session::recovery::mark_recovery_attempted(std::slice::from_ref(&started.id));
+        }
         let restart_admission = restart_before.map(|before| (before, Box::new(started.clone())));
         if let Some(claim) = &worker_claim {
             claim.owned_generation.store(

@@ -182,7 +182,7 @@ pub struct App {
     pending_smart_rename: Option<String>,
     daemon_restart: Option<DaemonRestart>,
     dashboard_stop_request: Option<DashboardStopRequest>,
-    dashboard_stop: Option<tokio::sync::oneshot::Receiver<Result<(), String>>>,
+    dashboard_stop: Option<tokio::sync::oneshot::Receiver<Result<Option<String>, String>>>,
     dashboard_launch: Option<
         tokio::sync::oneshot::Receiver<
             Result<crate::cli::serve::TuiDashboardLaunch, crate::tui::dialogs::ServeLaunchFailure>,
@@ -3545,16 +3545,17 @@ impl App {
         true
     }
 
-    fn finish_dashboard_stop(&mut self, result: Result<(), String>) {
+    fn finish_dashboard_stop(&mut self, result: Result<Option<String>, String>) {
         self.dashboard_stop = None;
         self.dashboard_stop_request = None;
         self.home.dashboard_stop = None;
         if let Some(serve) = &mut self.home.serve_view {
             serve.finish_stop(result.clone());
         }
-        let message = result.err().unwrap_or_else(|| {
-            "Daemon stopped by this TUI. Reconnect explicitly to start a local runtime.".to_owned()
-        });
+        let message = result.map_or_else(
+            |error| error,
+            |note| note.unwrap_or_else(|| "Daemon stopped by this TUI.".to_owned()),
+        );
         self.home.set_sidebar_source(
             crate::tui::session_feed::SidebarSource::Disconnected,
             Some(&message),
@@ -7261,6 +7262,60 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn dashboard_stop_recovery_guidance_reaches_offline_takeover() {
+        use crate::tui::dialogs::test_render;
+        use crate::tui::session_feed::SidebarSource;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        crate::session::get_profile_dir("test").unwrap();
+        let mut app = App::new(
+            "test",
+            AvailableTools::with_tools(&[]),
+            true,
+            false,
+            crate::file_watch::FileWatchService::noop(),
+        )
+        .unwrap();
+        for note in [
+            Some(
+                "AoE's service manager accepted the stop request. Start it through its service manager before reconnecting.",
+            ),
+            Some(
+                "Note: launchd did not confirm that aoe stays stopped. If aoe starts again, stop \
+                 its service there.",
+            ),
+            None,
+        ] {
+            app.home.session_feed.suspend_for_dashboard();
+            app.home.set_sidebar_source(SidebarSource::Connecting, None);
+            let (done, result) = tokio::sync::oneshot::channel();
+            app.dashboard_stop = Some(result);
+            assert!(done.send(Ok(note.map(str::to_owned))).is_ok());
+            assert!(app.poll_dashboard_stop());
+            assert!(
+                !app.poll_dashboard_stop(),
+                "the completion is consumed once"
+            );
+            assert_eq!(app.home.sidebar_source, SidebarSource::Disconnected);
+
+            let screen = test_render::text(&test_render::draw(110, 40, |frame, theme| {
+                app.home.render(frame, frame.area(), theme, None)
+            }));
+            let screen = screen.replace('│', " ");
+            let screen = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                screen.contains(note.unwrap_or("Daemon stopped by this TUI.")),
+                "{screen}"
+            );
+            assert!(!screen.contains("start a local runtime"), "{screen}");
+            if note.is_some() {
+                assert!(!screen.contains("Daemon stopped by this TUI."), "{screen}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn dashboard_stop_preserves_the_observed_incarnation() {
         use std::os::unix::process::CommandExt;
 
@@ -7310,7 +7365,20 @@ mod tests {
         ] {
             let mut original = spawn();
             let pid = crate::session::get_app_dir().unwrap().join("serve.pid");
-            std::fs::write(&pid, original.0.id().to_string()).unwrap();
+            std::fs::write(
+                &pid,
+                serde_json::to_vec(
+                    &crate::daemon::status::ServePid::here(
+                        original.0.id(),
+                        crate::process::process_birth_identity(original.0.id())
+                            .unwrap()
+                            .unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
             let observed = crate::cli::serve::wait_for_test_daemon(&mut original.0);
             let mut app = App::new(
                 "test",
@@ -7393,7 +7461,20 @@ mod tests {
                 original.0.kill().unwrap();
                 original.0.wait().unwrap();
                 let mut successor = spawn();
-                std::fs::write(&pid, successor.0.id().to_string()).unwrap();
+                std::fs::write(
+                    &pid,
+                    serde_json::to_vec(
+                        &crate::daemon::status::ServePid::here(
+                            successor.0.id(),
+                            crate::process::process_birth_identity(successor.0.id())
+                                .unwrap()
+                                .unwrap(),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
                 crate::cli::serve::wait_for_test_daemon(&mut successor.0);
                 Some(successor)
             } else {
@@ -7437,8 +7518,10 @@ mod tests {
                     "S from {state} must not redirect authority to an unowned Daemon"
                 );
                 assert_eq!(
-                    std::fs::read_to_string(&pid).unwrap(),
-                    survivor.0.id().to_string()
+                    crate::daemon::status::parse_positive_pid(
+                        &std::fs::read_to_string(&pid).unwrap(),
+                    ),
+                    Some(survivor.0.id() as i32)
                 );
             }
             let view = app.home.serve_view.as_mut().unwrap();

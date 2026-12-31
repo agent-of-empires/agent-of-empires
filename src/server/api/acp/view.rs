@@ -2829,6 +2829,10 @@ pub(crate) async fn recover_pending_terminal_handoffs(
             .collect::<Vec<_>>(),
     );
     for (id, profile, intent_id) in pending {
+        if state.shutdown.is_cancelled() {
+            break;
+        }
+        crate::daemon::lifecycle::startup_row();
         if !startup && !handoff_backoff::due(intent_id, std::time::Instant::now()) {
             continue;
         }

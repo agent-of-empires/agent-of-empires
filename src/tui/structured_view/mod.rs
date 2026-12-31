@@ -142,7 +142,7 @@ pub async fn run(
     theme: &Theme,
     session_id: &str,
 ) -> Result<()> {
-    let endpoint = match ensure_daemon().await {
+    let endpoint = match ensure_daemon(false).await {
         Ok((e, _)) => e,
         Err(ManagerError::EnvOverrideUnreachable) => {
             render_error_screen(
@@ -162,7 +162,11 @@ pub async fn run(
             wait_for_dismiss(event_stream).await?;
             return Ok(());
         }
-        Err(e @ (ManagerError::NoDaemonRunning(_) | ManagerError::AutostartFailed(_))) => {
+        Err(
+            e @ (ManagerError::NoDaemonRunning(_)
+            | ManagerError::AutostartFailed(_)
+            | ManagerError::ServiceDown(_)),
+        ) => {
             render_error_screen(
                 terminal,
                 theme,

@@ -1985,6 +1985,10 @@ pub(crate) async fn seed_acp_statuses(state: Arc<AppState>) -> tokio::task::Join
         .unwrap_or_default();
     let mut deferred = Vec::new();
     for (id, boot_row) in rows {
+        if state.shutdown.is_cancelled() {
+            break;
+        }
+        crate::daemon::lifecycle::startup_row();
         let usable = heads
             .get(&id)
             .filter(|h| h.fold_version == FOLD_VERSION && h.last_seq <= h.head_seq);
