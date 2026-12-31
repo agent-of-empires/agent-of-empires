@@ -786,6 +786,15 @@ impl EventStore {
                 last_seq += 1;
                 let json = serde_json::to_string(event)?;
                 events::insert_event(&tx, &self.schema, session_id, last_seq, &json, now_ms)?;
+                if self.max_events_per_session == 0 {
+                    transcript_grouping::record(
+                        &tx,
+                        session_id,
+                        last_seq,
+                        event,
+                        &crate::acp::event_sender::EventMetadata::history(),
+                    )?;
+                }
             }
             // With the turn's rows, so the identity cannot be recorded for a block that rolled back.
             tx.execute(

@@ -1474,6 +1474,138 @@ done
     }
 
     #[tokio::test]
+    async fn a_rows_page_matches_the_fold_across_a_provider_turn() {
+        use crate::acp::event_store::TurnAppend;
+        let worker = vec![
+            prompt("go"),
+            agent_message("worker text", Some("m-worker")),
+            Event::Stopped {
+                reason: "end_turn".into(),
+                initiator: None,
+            },
+        ];
+        let provider_turn = |turn: &str| {
+            vec![
+                agent_message("first", Some(&format!("{turn}#0"))),
+                agent_message("second", Some(&format!("{turn}#1"))),
+                Event::Stopped {
+                    reason: "prompt_complete".into(),
+                    initiator: None,
+                },
+            ]
+        };
+        for mixed in [false, true] {
+            let (state, id) =
+                state_with_log(&numbered(if mixed { worker.clone() } else { Vec::new() }));
+            let mut log = if mixed { worker.clone() } else { Vec::new() };
+            for (index, turn) in ["turn-1", "turn-2"].into_iter().enumerate() {
+                let events = provider_turn(turn);
+                let first = state.acp_event_store.highest_seq(&id).unwrap() + 1;
+                let appended = state
+                    .acp_event_store
+                    .append_provider_turn(&id, turn, first, &events)
+                    .unwrap();
+                assert!(
+                    matches!(appended, TurnAppend::Appended { first_seq, .. } if first_seq == first),
+                    "provider turn {index} appended"
+                );
+                log.extend(events);
+            }
+            let log = numbered(log);
+            let fold = folded(&log);
+            let last = log.len() as u64;
+            for seq in 1..=last {
+                for cursor in [Cursor::Since(seq - 1), Cursor::Before(seq + 1)] {
+                    let rows = rows_page(&state, &id, cursor, Some(1)).await;
+                    assert_follows_fold(
+                        &rows,
+                        &fold,
+                        &format!("mixed={mixed} seq={seq} {cursor:?}"),
+                    );
+                }
+            }
+            // A re-pushed turn writes nothing and keeps the stored grouping.
+            assert_eq!(
+                state
+                    .acp_event_store
+                    .append_provider_turn(&id, "turn-1", last + 1, &provider_turn("turn-1"))
+                    .unwrap(),
+                TurnAppend::Duplicate
+            );
+            let again = rows_page(&state, &id, Cursor::Before(last + 1), Some(1)).await;
+            assert_follows_fold(&again, &fold, "after duplicate");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_already_written_provider_gap_does_not_trust_the_stale_seed() {
+        let worker = vec![
+            prompt("go"),
+            agent_message("worker text", Some("m-worker")),
+            Event::Stopped {
+                reason: "end_turn".into(),
+                initiator: None,
+            },
+        ];
+        let (state, id) = state_with_log(&numbered(worker.clone()));
+        let unindexed = vec![
+            agent_message("first", Some("old#0")),
+            agent_message("second", Some("old#1")),
+            Event::Stopped {
+                reason: "prompt_complete".into(),
+                initiator: None,
+            },
+        ];
+        let mut log = worker.clone();
+        {
+            let store = &state.acp_event_store;
+            let conn = store.hold_writer();
+            for event in &unindexed {
+                let value = serde_json::to_value(event).unwrap();
+                let discriminant = value.as_object().unwrap().keys().next().unwrap().clone();
+                let json = serde_json::to_string(event).unwrap();
+                let seq = log.len() as i64 + 1;
+                conn.execute(
+                    "INSERT INTO acp_events (session_id, seq, event_json, created_at, discriminant)
+                     VALUES (?1, ?2, ?3, 0, ?4)",
+                    rusqlite::params![id, seq, json, discriminant],
+                )
+                .unwrap();
+                log.push(event.clone());
+            }
+        }
+        assert_eq!(
+            state
+                .acp_event_store
+                .transcript_grouping_before(&id, log.len() as u64),
+            None,
+            "the old seed below the gap is not trusted"
+        );
+        // A new provider turn after the gap does not persist a state from the stale seed.
+        let next = vec![
+            agent_message("next", Some("new#0")),
+            Event::Stopped {
+                reason: "prompt_complete".into(),
+                initiator: None,
+            },
+        ];
+        let first = log.len() as u64 + 1;
+        state
+            .acp_event_store
+            .append_provider_turn(&id, "new", first, &next)
+            .unwrap();
+        log.extend(next);
+        let log = numbered(log);
+        let fold = folded(&log);
+        for seq in 4..=log.len() as u64 {
+            for cursor in [Cursor::Since(seq - 1), Cursor::Before(seq + 1)] {
+                let rows = rows_page(&state, &id, cursor, Some(1)).await;
+                assert_follows_fold(&rows, &fold, &format!("gap seq={seq} {cursor:?}"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn acp_replay_fails_when_the_event_table_cannot_be_read() {
         let _home = crate::session::test_support::isolate_app_dir();
         let state = crate::server::test_support::build_test_app_state(Vec::new());

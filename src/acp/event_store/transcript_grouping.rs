@@ -11,9 +11,17 @@ use crate::acp::event_sender::EventMetadata;
 use crate::acp::state::Event;
 use crate::acp::transcript::{TranscriptGrouping, TranscriptModel, TRANSCRIPT_FOLD_VERSION};
 
-const LOOKUP_SQL: &str = "SELECT transcript_grouping FROM acp_events
+const LOOKUP_SQL: &str = "SELECT seq, transcript_grouping FROM acp_events
      WHERE session_id = ?1 AND transcript_grouping IS NOT NULL AND seq < ?2
      ORDER BY seq DESC LIMIT 1";
+
+// Every prompt and turn end after an indexed state carries its own state. A
+// boundary without one is a gap from a writer that did not maintain grouping.
+const GAP_SQL: &str = "SELECT EXISTS(
+     SELECT 1 FROM acp_events
+     WHERE session_id = ?1 AND seq > ?2 AND seq < ?3
+       AND transcript_grouping IS NULL
+       AND discriminant IN ('Stopped', 'UserPromptSent', 'UserDiffCommentsPrompt'))";
 
 const NEWEST_SEQ_SQL: &str = "SELECT MAX(seq) FROM acp_events
      WHERE session_id = ?1 AND discriminant = ?2 AND seq < ?3";
@@ -111,19 +119,48 @@ fn decode(raw: &str) -> Option<TranscriptGrouping> {
     })
 }
 
+/// The newest stored state below `before`, with its row's seq. `None` for the
+/// state itself means it is unknown or undecodable.
 fn newest_before(
     conn: &Connection,
     session_id: &str,
     before: u64,
-) -> rusqlite::Result<Option<TranscriptGrouping>> {
-    let raw: Option<String> = conn
+) -> rusqlite::Result<Option<(i64, Option<TranscriptGrouping>)>> {
+    let row: Option<(i64, String)> = conn
         .query_row(
             LOOKUP_SQL,
             params![session_id, i64::try_from(before).unwrap_or(i64::MAX)],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    Ok(raw.as_deref().and_then(decode))
+    Ok(row.map(|(seq, raw)| (seq, decode(&raw))))
+}
+
+fn has_gap_above(
+    conn: &Connection,
+    session_id: &str,
+    seq: i64,
+    below: i64,
+) -> rusqlite::Result<bool> {
+    conn.query_row(GAP_SQL, params![session_id, seq, below], |row| row.get(0))
+}
+
+/// The state below `before` when no unindexed gap sits after it and below
+/// `gap_below`. A write checks only rows already stored, since its own row is
+/// not indexed yet.
+fn trusted_before(
+    conn: &Connection,
+    session_id: &str,
+    before: u64,
+    gap_below: i64,
+) -> rusqlite::Result<Option<TranscriptGrouping>> {
+    let Some((seq, state)) = newest_before(conn, session_id, before)? else {
+        return Ok(None);
+    };
+    if state.is_none() || has_gap_above(conn, session_id, seq, gap_below)? {
+        return Ok(None);
+    }
+    Ok(state)
 }
 
 fn is_prompt(event: &Event) -> bool {
@@ -235,7 +272,12 @@ fn write(
     event: &Event,
     metadata: &EventMetadata,
 ) -> Result<()> {
-    let previous = newest_before(conn, session_id, seq)?;
+    let previous = trusted_before(
+        conn,
+        session_id,
+        seq,
+        i64::try_from(seq).unwrap_or(i64::MAX),
+    )?;
     let mut model = match &previous {
         Some(previous) => TranscriptModel::from_grouping(previous.clone(), seq - 1),
         None if seq == 1 => TranscriptModel::new(),
@@ -414,7 +456,7 @@ impl EventStore {
         session_id: &str,
         lowest: u64,
     ) -> Option<TranscriptGrouping> {
-        newest_before(&self.reader(), session_id, lowest).unwrap_or_else(|e| {
+        trusted_before(&self.reader(), session_id, lowest, i64::MAX).unwrap_or_else(|e| {
             warn!(target: "acp.event_store", session = %session_id, "read transcript grouping: {e}");
             None
         })
