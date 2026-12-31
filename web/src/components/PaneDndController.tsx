@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   DndContext,
   DragOverlay,
@@ -16,6 +16,7 @@ import {
 } from "@dnd-kit/core";
 
 import type { DockLocation } from "../lib/panes";
+import { closeOtherContextMenus, setDragActive } from "../lib/menuBus";
 import type { PaneDisplay } from "./Dock";
 import {
   PaneDndStateContext,
@@ -62,6 +63,7 @@ export function PaneDndController({ groupsByDock, descriptorFor, onPlaceTab, chi
   const [activeTab, setActiveTab] = useState<string | null>(null);
   const [source, setSource] = useState<DragSource | null>(null);
   const [dropTarget, setDropTarget] = useState<DropTarget | null>(null);
+  const [dragOwner] = useState(() => ({}));
 
   const sensors = useSensors(
     useSensor(MouseSensor, { activationConstraint: { distance: 8 } }),
@@ -92,20 +94,30 @@ export function PaneDndController({ groupsByDock, descriptorFor, onPlaceTab, chi
     [groupsByDock],
   );
 
-  const onDragStart = useCallback((e: DragStartEvent) => {
-    const data = e.active.data.current as PaneTabData | undefined;
-    setActiveTab(String(e.active.id));
-    setSource(data ? { dock: data.dock, group: data.group } : null);
-    setDropTarget(null);
-  }, []);
+  const onDragStart = useCallback(
+    (e: DragStartEvent) => {
+      // An open menu would take the Escape that cancels the drag.
+      closeOtherContextMenus();
+      setDragActive(dragOwner, true);
+      const data = e.active.data.current as PaneTabData | undefined;
+      setActiveTab(String(e.active.id));
+      setSource(data ? { dock: data.dock, group: data.group } : null);
+      setDropTarget(null);
+    },
+    [dragOwner],
+  );
 
   const onDragOver = useCallback((e: DragOverEvent) => setDropTarget(resolveTarget(e)), [resolveTarget]);
 
   const reset = useCallback(() => {
+    setDragActive(dragOwner, false);
     setActiveTab(null);
     setSource(null);
     setDropTarget(null);
-  }, []);
+  }, [dragOwner]);
+
+  // A controller that goes away mid-drag reports neither an end nor a cancel.
+  useEffect(() => () => setDragActive(dragOwner, false), [dragOwner]);
 
   const onDragEnd = useCallback(
     (e: DragEndEvent) => {

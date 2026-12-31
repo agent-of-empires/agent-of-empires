@@ -7,7 +7,7 @@ use super::*;
 pub(super) fn split_env(structured: bool, running: bool) -> (TestEnv, String, String) {
     let mut inst = Instance::new("splitter", "/tmp/split");
     if structured {
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
     }
     let agent = crate::tmux::Session::generate_name(&inst.id, &inst.title);
     let term = crate::tmux::TerminalSession::generate_name(&inst.id, &inst.title);
