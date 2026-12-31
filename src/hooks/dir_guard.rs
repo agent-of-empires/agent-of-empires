@@ -50,6 +50,10 @@ pub fn hook_base_path() -> PathBuf {
         if let Some(p) = HOOK_BASE_OVERRIDE.with(|c| c.borrow().clone()) {
             return p;
         }
+        // A test that spawns `aoe` cannot reach the thread-local.
+        if let Some(p) = std::env::var_os("AOE_HOOK_BASE") {
+            return p.into();
+        }
     }
     PathBuf::from(format!("/tmp/aoe-hooks-{}", geteuid().as_raw()))
 }
