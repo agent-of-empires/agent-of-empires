@@ -2,7 +2,6 @@
 
 use tracing::{info, warn};
 
-use super::control_cache::ControlStateCache;
 use super::event_store::EventStore;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +21,7 @@ pub struct PruneOutcome {
 }
 
 /// Blocking.
-pub fn run(store: &EventStore, cache: &ControlStateCache, before_ms: i64) -> PruneOutcome {
+pub fn run(store: &EventStore, before_ms: i64) -> PruneOutcome {
     let bytes_before = store.size_bytes();
     let (mut events, mut sessions) = (0, 0);
     let result = 'prune: {
@@ -34,7 +33,7 @@ pub fn run(store: &EventStore, cache: &ControlStateCache, before_ms: i64) -> Pru
             }
         };
         for session_id in stored {
-            match cache.prune(store, &session_id, before_ms) {
+            match store.control_cache().prune(store, &session_id, before_ms) {
                 Ok(0) => {}
                 Ok(deleted) => {
                     events += deleted as u64;
@@ -73,6 +72,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::acp::event_sender::EventMetadata;
     use crate::acp::state::test_support::{chunk, prompt, stopped};
     use crate::acp::state::Event;
     use crate::acp::transcript::TranscriptModel;
@@ -96,14 +96,16 @@ mod tests {
                 0 => stopped("end_turn"),
                 _ => chunk("x"),
             };
-            store.record(session, seq, &event).unwrap();
+            store
+                .record(session, seq, &event, &EventMetadata::history())
+                .unwrap();
         }
     }
 
     #[test]
     fn a_pruned_session_keeps_nothing_summarised_from_deleted_rows() {
         let store = EventStore::temporary_for_test(0).unwrap();
-        let cache = ControlStateCache::new();
+        let cache = store.control_cache();
         record_turns(&store, "pruned", 2_100);
         record_turns(&store, "kept", 1_000);
         stamp_all_old(&store);
@@ -118,7 +120,7 @@ mod tests {
         std::thread::scope(|scope| {
             let build = scope.spawn(|| cache.ensure_transcript_rung(&store, "pruned").unwrap());
             let reading = store.wait_rows_read_above(read + 999, Duration::from_secs(10));
-            let prune = scope.spawn(|| run(&store, &cache, BEFORE));
+            let prune = scope.spawn(|| run(&store, BEFORE));
             // A prune outside the build flight deletes now, under the held build.
             let deadline = Instant::now() + Duration::from_millis(500);
             while store.lowest_seq("pruned") == Some(1) && Instant::now() < deadline {
@@ -141,8 +143,8 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut retained = TranscriptModel::new();
-        for (seq, event) in store.replay_through("pruned", 0, 2_000) {
-            retained.observe_prior(seq, &event);
+        for frame in store.replay_through("pruned", 0, 2_000).unwrap() {
+            retained.observe_prior(frame.seq, &frame.event, &frame.metadata);
         }
         assert_eq!(rebuilt.prefix_state(), retained.prefix_state());
     }
@@ -151,7 +153,7 @@ mod tests {
     fn bulky_store() -> (tempfile::TempDir, PathBuf, EventStore) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("acp_events.db");
-        let store = EventStore::open(&path, 0).unwrap();
+        let store = EventStore::open(&path, 0, Default::default()).unwrap();
         let mut log = vec![chunk(&"x".repeat(8_000)); 500];
         log.extend(vec![chunk("x"); 1_000]);
         store.test_record_all("s-1", &log);
@@ -176,7 +178,7 @@ mod tests {
     fn a_prune_shrinks_the_file_and_reports_both_sizes() {
         let (_dir, path, store) = bulky_store();
         let (main, total) = (main_bytes(&path), disk_bytes(&path));
-        let outcome = run(&store, &ControlStateCache::new(), BEFORE);
+        let outcome = run(&store, BEFORE);
         let expected = PruneOutcome {
             events: 500,
             sessions: 1,
@@ -202,8 +204,7 @@ mod tests {
         reader
             .query_row("SELECT COUNT(*) FROM acp_events", [], |_| Ok(()))
             .unwrap();
-        let cache = ControlStateCache::new();
-        let held = run(&store, &cache, BEFORE);
+        let held = run(&store, BEFORE);
         assert_eq!(
             (held.result, held.events, held.sessions),
             (PruneResult::NotShrunk, 500, 1)
@@ -211,7 +212,7 @@ mod tests {
         assert_eq!(store.lowest_seq("s-1"), Some(501));
 
         drop(reader);
-        let again = run(&store, &cache, BEFORE);
+        let again = run(&store, BEFORE);
         assert_eq!(
             (again.result, again.events, again.sessions),
             (PruneResult::Shrunk, 0, 0)
@@ -245,14 +246,14 @@ mod tests {
             )
             .unwrap();
 
-        let outcome = run(&store, &ControlStateCache::new(), BEFORE);
+        let outcome = run(&store, BEFORE);
         assert_eq!(
             (outcome.result, outcome.events, outcome.sessions),
             (PruneResult::DeleteFailed, 100, 1)
         );
         for (session, lowest, rows) in [("a", 101, 1_000), ("b", 1, 1_102), ("c", 1, 1_100)] {
-            let kept = store.replay_from(session, 0);
-            assert_eq!((kept[0].0, kept.len()), (lowest, rows), "{session}");
+            let kept = store.replay_from(session, 0).unwrap();
+            assert_eq!((kept[0].seq, kept.len()), (lowest, rows), "{session}");
         }
         assert!(store.unused_bytes().unwrap() > 0, "the file was shrunk");
     }

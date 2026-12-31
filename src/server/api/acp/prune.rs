@@ -63,10 +63,8 @@ pub async fn apply_acp_prune(
         return response;
     }
     let store = state.acp_event_store.clone();
-    let cache = state.acp_control_cache.clone();
     let pruned =
-        tokio::task::spawn_blocking(move || crate::acp::prune::run(&store, &cache, body.before_ms))
-            .await;
+        tokio::task::spawn_blocking(move || crate::acp::prune::run(&store, body.before_ms)).await;
     match pruned {
         Ok(outcome) => state
             .runtime

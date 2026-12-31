@@ -86,14 +86,18 @@ swift test --package-path modules/aoe-push   # opens a message made by aoe's Rus
 - The app opens the server used last. Its one list of servers opens from the dashboard's own switcher
   (`web/src/lib/phoneApp.ts`), or from a row at the top while the page has none: signing in, an older server, no answer.
   A page is covered until that is known. After 4 seconds that row shows in any case (`src/opening.ts`).
+- The app's own settings, This app, open from the first row of the dashboard's Settings. The list has a row for them only
+  while the page in front has none.
 - The app takes its colors from the dashboard in front (`src/theme.ts`). One theme can go over the servers' pages, with
-  a switch for each, under Settings in the list. `src/themePage.ts` puts its colors into each page, and each server
+  a switch for each, under This app. `src/themePage.ts` puts its colors into each page, and each server
   keeps its own theme.
-- One server can turn speech into text for the others that you switch on, under Settings in the list. The app carries
+- One server can turn speech into text for the others that you switch on, under This app. The app carries
   the sound between their pages; `src/speech.ts` holds the rules for that.
 - On a Mac, macOS shows the app at about 77 percent. There the app draws everything larger by as much (`src/Sized.tsx`),
   and Cmd +, Cmd - and Cmd 0 change the size, as does View in the menu bar from macOS 26 on. A page gets no microphone
   from its web view there, so the app records for it (`modules/page-top/ios/PageSound.m`).
+- On a Mac the list of servers, what opens from it and the screens for adding a server stand in the middle of the
+  window (`src/MacPanel.tsx`), where Esc closes them (`modules/aoe-mac/ios/EscapeView.swift`).
 - While the keyboard is open, `src/bridge.ts` makes room around the message box. It finds the box by names in the
   dashboard's code, and `src/app.test.ts` fails when one of them is gone from `web/src`.
 - `overrides` in `package.json` name newer versions of packages that only Expo's tools use while building, where the

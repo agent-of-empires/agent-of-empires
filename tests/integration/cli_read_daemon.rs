@@ -1112,7 +1112,7 @@ fn acp_prune_asks_first_and_deletes_only_with_yes() {
     let mut log = vec![event(10_000); 200];
     log.extend(vec![event(1_500); 1_000]);
     // No Session row, so the Daemon adds nothing to this log.
-    EventStore::open(&db, 0)
+    EventStore::open(&db, 0, Default::default())
         .unwrap()
         .test_record_all("old", &log);
     let sql = rusqlite::Connection::open(&db).unwrap();

@@ -21,9 +21,10 @@ import {
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { ScanScreen, type Found } from "./src/ScanScreen";
 import { askToLoad, Failed, ServerPage, type ServerPageHandle } from "./src/ServerPage";
-import { AddServer, Initial, ServerSheet, type Panel } from "./src/ServerSheet";
+import { AddServer, Initial, ServerSheet, type Panel, type Typed } from "./src/ServerSheet";
 import { Sized, SizeProvider } from "./src/Sized";
 import { ListScreen } from "./src/ListScreen";
+import { Cover } from "./src/MacPanel";
 import { listLink, readList, type SentList } from "./src/listLink.ts";
 import { keyboardState, type KeyboardState } from "./src/keyboard.ts";
 import { clearServer, coverPages, forgetMicrophone, onMac, setWindowTitle } from "./src/mac.ts";
@@ -94,14 +95,23 @@ function useKeyboard(): KeyboardState {
 /** What covers the pages while servers are added. */
 type Adding =
   | { by: "camera" }
-  | { by: "link"; found: Found }
-  | { by: "list"; list: Extract<SentList, { ok: true }>; before: { panel: Panel | null; adding: Adding | null } };
+  | { by: "link"; found: Found; typed: Typed }
+  | { by: "list"; list: Extract<SentList, { ok: true }>; before: Before };
+
+/** What Cancel of a list goes back to. */
+interface Before {
+  panel: Panel | null;
+  adding: Adding | null;
+  typed: Typed | null;
+}
 
 function Home() {
   const keyboard = useKeyboard();
   const [servers, setServers] = useState<Server[] | null>(null);
   const [states, setStates] = useState<Record<string, ServerState>>({});
   const [shells, setShells] = useState<Record<string, Shell>>({});
+  /** The servers whose page leads to the settings of the app. */
+  const [leads, setLeads] = useState<Record<string, boolean>>({});
   const [away, setAway] = useState<Record<string, boolean>>({});
   // Servers whose dashboard has its own button for the list. Kept for the next start.
   const [switchers, setSwitchers] = useState<string[]>([]);
@@ -110,10 +120,11 @@ function Home() {
   const [looks, setLooks] = useState<Record<string, Look>>({});
   const [last, setLast] = useState<string | null>(null);
   const [panel, setPanel] = useState<Panel | null>(null);
-  useEffect(() => coverPages(panel !== null), [panel]);
   const [adding, setAdding] = useState<Adding | null>(null);
   const scanning = adding !== null;
+  useEffect(() => coverPages(panel !== null || scanning), [panel, scanning]);
   const entered = useRef(0);
+  const typedBefore = useRef<Typed | null>(null);
   const [sharing, setSharing] = useState<Sharing>(EACH_ITS_OWN);
   const [theming, setTheming] = useState<Theming>(EACH_ITS_THEME);
   // Part of a page's key: the dashboard reads a code only while it loads.
@@ -233,8 +244,10 @@ function Home() {
   );
   const onShell = useCallback((origin: string, shell: Shell) => {
     setShells((all) => ({ ...all, [origin]: shell }));
+    if (shell === "loading" || shell === "started") setLeads((all) => ({ ...all, [origin]: false }));
     if (shell === "switcher") hadSwitcher(origin, true);
   }, []);
+  const onSettings = useCallback((origin: string, has: boolean) => setLeads((all) => ({ ...all, [origin]: has })), []);
   const onAway = useCallback((origin: string, is: boolean) => setAway((all) => ({ ...all, [origin]: is })), []);
   const onLook = useCallback((origin: string, look: Look) => setLooks((all) => ({ ...all, [origin]: look })), []);
   // Neither before the stored ones are read.
@@ -289,6 +302,7 @@ function Home() {
           desk.forget(server.origin);
           setStates(({ [server.origin]: _, ...rest }) => rest);
           setShells(({ [server.origin]: _, ...rest }) => rest);
+          setLeads(({ [server.origin]: _, ...rest }) => rest);
           setAway(({ [server.origin]: _, ...rest }) => rest);
           hadSwitcher(server.origin, false);
           setLooks(({ [server.origin]: _, ...rest }) => rest);
@@ -317,14 +331,14 @@ function Home() {
     setAdding(next);
   };
 
-  const openList = (sent: Extract<SentList, { ok: true }>) =>
-    startAdding({ by: "list", list: sent, before: adding?.by === "list" ? adding.before : { panel, adding } });
+  const openList = (sent: Extract<SentList, { ok: true }>, typed: Typed | null = null) =>
+    startAdding({ by: "list", list: sent, before: adding?.by === "list" ? adding.before : { panel, adding, typed } });
 
   const add = async (address: string, code: string, name: string, left: AbortSignal): Promise<string | null> => {
     const sent = readList(address, list.now());
     if (sent && !sent.ok) return sent.error;
     if (sent) {
-      openList(sent);
+      openList(sent, { address, code, name });
       return null;
     }
     const typed = readTyped(address, code, list.now(), onMac);
@@ -334,7 +348,7 @@ function Home() {
       const found = { ...typed, server: known ? server : { ...server, name: name.trim() || server.name } };
       if (code.trim()) return acceptScan(found, left);
       // It may have come from somebody else, so its address is shown first.
-      startAdding({ by: "link", found });
+      startAdding({ by: "link", found, typed: { address, code, name } });
       return null;
     }
     const parsed = parseServer(address, name, list.now());
@@ -449,10 +463,11 @@ function Home() {
 
   const scan = () => startAdding({ by: "camera" });
 
-  const openServers = () => {
+  const openPanel = (next: Panel) => {
     Keyboard.dismiss();
-    setPanel("list");
+    setPanel(next);
   };
+  const openServers = () => openPanel("list");
 
   const current = servers?.find((s) => s.origin === last) ?? servers?.[0];
   useLayoutEffect(() => {
@@ -561,7 +576,7 @@ function Home() {
           <View
             key={server.origin}
             style={[StyleSheet.absoluteFill, { zIndex: server === current ? 2 : 0 }]}
-            aria-hidden={server !== current || cover}
+            aria-hidden={server !== current || cover || scanning}
           >
             <ServerPage
               key={scans[server.origin] ?? 0}
@@ -581,6 +596,8 @@ function Home() {
               theme={themeFor(theming, server.origin, phoneIsLight)}
               onLook={onLook}
               onOpenServers={openServers}
+              onOpenSettings={() => openPanel("settings")}
+              onSettings={onSettings}
               onSwitch={show}
               onStart={(origin) => desk.pageIs(origin, "loading")}
               onSpeech={(origin, request) => desk.handle(origin, request)}
@@ -597,22 +614,24 @@ function Home() {
                 aoe
               </Text>
               <Text style={styles.welcomeText}>Add the computer your agents run on.</Text>
-              <AddServer onAdd={add} entered={entered} onScan={scan} />
+              <AddServer onAdd={add} typed={typedBefore} entered={entered} onScan={scan} />
             </ScrollView>
           </KeyboardAvoidingView>
         )}
         {/* Over the pages, not in place of them: a page that unmounts loads again. */}
         {adding && (
-          <View style={[StyleSheet.absoluteFill, styles.cover]}>
+          <Cover onClose={() => setAdding(null)}>
             {adding.by === "list" ? (
               <ListScreen
                 key={JSON.stringify(adding.list)}
                 list={adding.list}
                 onAdd={addList}
                 onCancel={() => {
+                  typedBefore.current = adding.before.typed;
                   setAdding(adding.before.adding);
                   setPanel(adding.before.panel);
                 }}
+                onClose={() => setAdding(null)}
                 onDone={listDone}
               />
             ) : (
@@ -623,22 +642,27 @@ function Home() {
                 entered={entered}
                 onAccept={acceptScan}
                 onCancel={() => {
+                  if (adding.by === "link") typedBefore.current = adding.typed;
                   setAdding(null);
                   if (current) setPanel("add");
                 }}
+                onClose={() => setAdding(null)}
               />
             )}
-          </View>
+          </Cover>
         )}
       </View>
       <ServerSheet
         panel={panel}
         onPanel={setPanel}
+        // Not while the page in front can't be used: under the app's own row, or cut off from its server.
+        settingsOnPage={!!current && !row && state !== "unreachable" && !!leads[current.origin]}
         servers={servers}
         states={states}
         open={current?.origin ?? null}
         onPick={show}
         onAdd={add}
+        typed={typedBefore}
         entered={entered}
         onScan={scan}
         onRename={(origin, name) => {

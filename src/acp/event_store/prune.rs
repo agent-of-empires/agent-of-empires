@@ -32,8 +32,37 @@ pub fn store_bytes(db_path: &Path) -> u64 {
         .sum()
 }
 
-/// The last seq a prune may delete: below the first event at or after `before_ms`, and
-/// outside the newest [`KEPT_EVENTS`].
+/// Where the newest admitted turn begins. Without it the control fold can't tell whether the
+/// session is still working.
+fn last_turn_start(
+    conn: &Connection,
+    schema: &events::Schema,
+    session_id: &str,
+) -> rusqlite::Result<Option<i64>> {
+    let newest = |kinds: &str, qualified: &str, below: i64| {
+        conn.query_row(
+            &format!(
+                "SELECT seq FROM {events}
+                 WHERE session_id = ?1 AND seq < ?2 AND discriminant IN ({kinds})
+                   AND (scope = 0 OR json_extract(qualification_json, '{qualified}') IS NOT NULL)
+                 ORDER BY seq DESC LIMIT 1",
+                events = schema.events_table()
+            ),
+            params![session_id, below],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+    };
+    let Some(admitted) = newest("'ThinkingStarted'", "$.operation", i64::MAX)? else {
+        return Ok(None);
+    };
+    let prompts = "'UserPromptSent', 'UserDiffCommentsPrompt'";
+    let prompt = newest(prompts, "$.host_action", admitted)?;
+    Ok(Some(prompt.unwrap_or(admitted)))
+}
+
+/// The last seq a prune may delete: below the first event at or after `before_ms`, outside
+/// the newest [`KEPT_EVENTS`], and before the last turn.
 fn prune_cutoff(
     conn: &Connection,
     schema: &events::Schema,
@@ -42,6 +71,10 @@ fn prune_cutoff(
 ) -> rusqlite::Result<Option<i64>> {
     let Some(floor) = events::try_retention_cutoff(conn, schema, session_id, KEPT_EVENTS)? else {
         return Ok(None);
+    };
+    let floor = match last_turn_start(conn, schema, session_id)? {
+        Some(start) => floor.min(start - 1),
+        None => floor,
     };
     // `NOT IN` stays on indexes and skips recent history, and stamps need not rise with `seq`.
     let first_recent: Option<i64> = conn
@@ -151,6 +184,7 @@ mod tests {
 
     use super::super::test_support::*;
     use super::*;
+    use crate::acp::event_store::ControlKnowledge;
     use crate::acp::state::Event;
 
     const BEFORE: i64 = 5_000;
@@ -195,7 +229,7 @@ mod tests {
         for (session, runs, deleted) in cases {
             let rows: u64 = runs.iter().map(|(rows, _)| rows).sum();
             let count = store.prune_before(session, BEFORE).unwrap() as u64;
-            let kept = seqs(&store.replay_from(session, 0));
+            let kept = seqs(&store.replay_from(session, 0).unwrap());
             let expected: Vec<u64> = (deleted + 1..=rows).collect();
             assert_eq!(kept, expected, "{session}");
             assert_eq!(count, deleted, "{session}");
@@ -251,9 +285,50 @@ mod tests {
         store.test_record_all("s-1", &log);
         stamp(&store, "s-1", 1..=1_010, OLD);
         store.prune_before("s-1", BEFORE).unwrap();
-        let kept = seqs(&store.replay_from("s-1", 0));
+        let kept = seqs(&store.replay_from("s-1", 0).unwrap());
         let outside_the_floor: Vec<u64> = kept.iter().copied().filter(|seq| *seq <= 10).collect();
         assert_eq!(outside_the_floor, [1, 2, 6, 7, 8, 9]);
         assert_eq!(kept.len(), 1_006);
+    }
+
+    #[test]
+    fn a_long_last_turn_is_kept_from_its_prompt() {
+        let turn = |tail: Vec<Event>| {
+            let mut log = vec![user_prompt("earlier"), stopped("prompt_complete")];
+            log.extend([user_prompt("go"), Event::ThinkingStarted]);
+            log.extend(vec![agent_chunk("x"); 1_100]);
+            log.extend(tail);
+            log
+        };
+        let limited = || Event::RateLimit {
+            info: crate::acp::state::RateLimitInfo::undated(),
+        };
+        for (case, tail) in [
+            ("open", vec![]),
+            ("steered", vec![user_prompt("steer")]),
+            ("ended", vec![stopped("prompt_complete")]),
+            ("limited", vec![limited(), stopped("rate_limited")]),
+        ] {
+            let store = EventStore::temporary_for_test(0).unwrap();
+            let log = turn(tail);
+            let rows = log.len() as u64;
+            record_projection(&store, case, 1, log);
+            stamp(&store, case, 1..=rows, OLD);
+            let state = || {
+                store.control_cache().forget(case);
+                let park = store.rate_limit_park(case).unwrap();
+                let parked = matches!(park, ControlKnowledge::Known(Some(_)));
+                format!(
+                    "{:?} {:?} {park:?} {:?}",
+                    store.has_open_turn(case).unwrap(),
+                    store.has_unsuccessful_main_outcome(case).unwrap(),
+                    parked.then(|| store.rate_limited_turn_prompt(case).unwrap()),
+                )
+            };
+            let before = state();
+            let deleted = store.prune_before(case, BEFORE).unwrap();
+            assert_eq!(state(), before, "{case}");
+            assert_eq!(deleted, 2, "{case}");
+        }
     }
 }

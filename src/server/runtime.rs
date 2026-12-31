@@ -70,13 +70,7 @@ struct ProjectionInputs {
     generation: u64,
     mutation_epoch: u64,
     events: u64,
-    workers: HashMap<
-        String,
-        (
-            crate::daemon::AcpWorkerState,
-            Option<crate::daemon::AcpWorkerStart>,
-        ),
-    >,
+    workers: HashMap<String, crate::acp::supervisor::WorkerSnapshot>,
     /// Plugin report prompt identity for pane sessions, so a new approval
     /// republishes without waiting for the safety net.
     pane_prompts: HashMap<String, Option<String>>,
@@ -263,6 +257,7 @@ impl NativeRuntime {
         state: &Arc<AppState>,
     ) -> anyhow::Result<Arc<PublishedSnapshot>> {
         let _lane = self.publish_lane.lock().await;
+        let queue_controls = super::api::sessions::queue_control_states(state).await;
         let _publication = state.publication.read().await;
         let boot_seeded = std::mem::take(
             &mut *self
@@ -274,7 +269,8 @@ impl NativeRuntime {
         let mutation_epoch = inputs.mutation_epoch;
         let health = state.canonical_health.read().await.clone();
         let project_started = std::time::Instant::now();
-        let mut sessions = super::api::sessions::project_sessions(state, &inputs.workers).await;
+        let mut sessions =
+            super::api::sessions::project_sessions(state, &inputs.workers, &queue_controls).await?;
         let project_ms = project_started.elapsed().as_secs_f64() * 1000.0;
         self.projection_runs.fetch_add(1, Ordering::Relaxed);
         let metadata = state.canonical_metadata.read().await;
@@ -437,38 +433,42 @@ impl NativeRuntime {
     /// Read before projecting, so a change during the projection is seen by the next tick.
     /// `publish` projects from `workers` itself, so the recorded snapshot is what was published.
     async fn projection_inputs(&self, state: &AppState) -> ProjectionInputs {
-        let instances: Vec<crate::session::Instance> = {
-            let instances = state.instances.read().await;
-            instances
-                .iter()
-                .filter(|inst| {
-                    !inst.is_structured()
-                        && !inst.is_archived()
-                        && !inst.is_trashed()
-                        && crate::plugin::agent_integration::replies_configured(inst)
-                })
-                .cloned()
-                .collect()
-        };
-        let pane_prompts = tokio::task::spawn_blocking(move || {
-            instances
-                .into_iter()
-                .map(|inst| {
-                    let identity =
-                        crate::plugin::agent_integration::snapshot(&inst).and_then(|snapshot| {
-                            snapshot.prompt.as_ref().map(|prompt| {
-                                crate::plugin::agent_integration::prompt_nonce(&snapshot, prompt)
-                            })
-                        });
-                    (inst.id, identity)
-                })
-                .collect()
-        })
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(target: "server.runtime", %error, "pane prompt projection input failed");
+        let instances: Vec<_> = state
+            .instances
+            .read()
+            .await
+            .iter()
+            .filter(|inst| {
+                !inst.is_structured()
+                    && !inst.is_archived()
+                    && !inst.is_trashed()
+                    && crate::plugin::agent_integration::replies_configured(inst)
+            })
+            .cloned()
+            .collect();
+        let pane_prompts = if instances.is_empty() {
             HashMap::new()
-        });
+        } else {
+            tokio::task::spawn_blocking(move || {
+                instances
+                    .into_iter()
+                    .map(|inst| {
+                        let identity = crate::plugin::agent_integration::snapshot(&inst)
+                            .and_then(|snapshot| {
+                                snapshot.prompt.as_ref().map(|prompt| {
+                                    crate::plugin::agent_integration::prompt_nonce(&snapshot, prompt)
+                                })
+                            });
+                        (inst.id, identity)
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(target: "server.runtime", %error, "pane prompt projection input failed");
+                HashMap::new()
+            })
+        };
         ProjectionInputs {
             generation: self.projection_generation.load(Ordering::SeqCst),
             mutation_epoch: state.mutation_epoch.load(Ordering::SeqCst),
@@ -485,11 +485,7 @@ impl NativeRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((inputs, Instant::now()));
     }
 
-    /// Mark a projection input changed by a writer that does not request a publish.
-    /// Current writers: `set_dormant_in_memory`, the identity poller drain, the smart-rename
-    /// sets (`InflightGuard`, `try_smart_rename`, manual rename), and a pane approval's
-    /// accepted answer. A new writer of state `project_sessions` reads must call this, or the
-    /// change waits for the safety net.
+    /// Call when changing a projection input that does not trigger a publish.
     pub(crate) fn bump_projection(&self) {
         self.projection_generation.fetch_add(1, Ordering::SeqCst);
     }
@@ -516,6 +512,10 @@ impl NativeRuntime {
 
     pub(crate) fn has_subscribers(&self) -> bool {
         self.snapshots.receiver_count() != 0
+    }
+
+    pub(super) fn subscribe_snapshots(&self) -> watch::Receiver<Option<Arc<PublishedSnapshot>>> {
+        self.snapshots.subscribe()
     }
 
     /// Replace the advisory creation progress. Never fails and never blocks:
@@ -1548,7 +1548,14 @@ mod tests {
             generation: 1,
             mutation_epoch: 1,
             events: 1,
-            workers: HashMap::new(),
+            workers: HashMap::from([(
+                "s".into(),
+                crate::acp::supervisor::WorkerSnapshot {
+                    state: crate::daemon::AcpWorkerState::Running,
+                    start: None,
+                    native_session_id: Some("root".into()),
+                },
+            )]),
             pane_prompts: HashMap::new(),
         };
         let last = Some((inputs.clone(), base));
@@ -1587,8 +1594,16 @@ mod tests {
                 "worker state changed",
                 last.as_ref(),
                 &changed(|i| {
-                    i.workers
-                        .insert("s".into(), (crate::daemon::AcpWorkerState::Running, None));
+                    i.workers.get_mut("s").unwrap().state = crate::daemon::AcpWorkerState::Stopping;
+                }),
+                at(1),
+                true,
+            ),
+            (
+                "worker native root changed",
+                last.as_ref(),
+                &changed(|i| {
+                    i.workers.get_mut("s").unwrap().native_session_id = Some("new-root".into());
                 }),
                 at(1),
                 true,
@@ -1631,7 +1646,12 @@ mod tests {
             };
             state
                 .acp_event_store
-                .record(&row.id, 1, &crate::acp::state::Event::PlanUpdated { plan })
+                .record(
+                    &row.id,
+                    1,
+                    &crate::acp::state::Event::PlanUpdated { plan },
+                    &crate::acp::event_sender::EventMetadata::history(),
+                )
                 .unwrap();
         }
         state.runtime.publish(&state).await.unwrap();
