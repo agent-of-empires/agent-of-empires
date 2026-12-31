@@ -1449,7 +1449,10 @@ fn neutral_boot_proxy<'a>(
 /// After `launched` failed, give a newer declaration of its plugin row, which `readmission`
 /// moves `config` to, one start of its own before a neutral boot. `Some` names the proxy to
 /// boot neutral without; `None` leaves `launched` as the outcome. `Err` is a refusal.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Fallback reuses the active launch attempt, installer and cancellation state"
+)]
 pub(super) async fn fall_back_after_failure(
     lifecycle: &std::sync::Mutex<LifecycleTable>,
     process_control: &dyn ProcessControl,
@@ -2820,6 +2823,15 @@ pub(super) async fn resolve_mcp_servers(
         &minted,
         &stamp.opaque_env_names,
     );
+    if probing {
+        // A probe reads only the stamp.
+        return ResolvedMcp {
+            toggles_unreadable,
+            login_notices,
+            stamp: Some(stamp),
+            ..ResolvedMcp::without_credentials(Vec::new())
+        };
+    }
     // Plugin and OAuth proxy credentials ride the entries as references (see `McpEnvRefs`), so
     // the hooks above never see a value. An agent that takes a reference gets the values in its
     // environment, which other local users cannot read, unlike the command line its entries end
@@ -2975,7 +2987,7 @@ fn sent_fingerprint(
             let entry = forwarded.iter().find(|entry| entry.def.name == def.name)?;
             // What the projection rejects never reaches the agent.
             let vars = if expands_refs { minted } else { &[] };
-            crate::acp::mcp_config::project_server(entry.clone(), env, vars)?;
+            crate::acp::mcp_config::project_server(entry.clone(), env, vars, false)?;
             // The login proxy can change the transport that reaches the agent.
             let kind = discriminant(&entry.def.transport);
             // A login counts only where the agent is sent to its proxy.
@@ -3763,6 +3775,7 @@ time.sleep(60)
                 "headers":{"X-Mode":"${AOE_TEST_MODE}","X-Hook":"${AOE_TEST_HOOK}"}}}}"#,
         )
         .unwrap();
+        let logs = crate::session::test_support::LogCapture::start();
         let launched = resolve_mcp_servers(
             McpAgent::own("claude"),
             "s",
@@ -3797,6 +3810,9 @@ time.sleep(60)
         assert_eq!(Vec::from_iter(&launched.empty_env_names), ["AOE_TEST_HOOK"]);
         let (now, _) = probe_mcp("s", &launched, None, None).await.unwrap();
         assert_eq!(now, launched);
+        // The launch warns once about the empty value, and the probe does not repeat it.
+        let logs = logs.contents();
+        assert_eq!(logs.matches("could not be resolved").count(), 1, "{logs}");
         // An empty value leaves this header unsent, so adding it changes nothing.
         std::fs::write(
             crate::session::get_app_dir().unwrap().join("mcp.json"),
@@ -3938,6 +3954,36 @@ time.sleep(60)
         assert_eq!(
             omitted(McpProvenance::Global),
             omitted(McpProvenance::ProjectLocal)
+        );
+    }
+
+    #[test]
+    fn a_fingerprint_does_not_warn_about_unresolved_headers() {
+        let server = ResolvedMcpServer {
+            provenance: McpProvenance::Global,
+            def: crate::session::mcp::project_mcp::ProjectMcpServer {
+                name: "docs".into(),
+                transport: crate::session::mcp::project_mcp::ProjectMcpTransport::Http {
+                    url: "https://docs.example/mcp".into(),
+                    headers: [("Authorization".into(), "Bearer ${HOOK_TOKEN}".into())].into(),
+                },
+            },
+            shadowed: Vec::new(),
+        };
+        let logs = crate::session::test_support::LogCapture::start();
+        let sent = sent_fingerprint(
+            vec![server.clone()],
+            std::slice::from_ref(&server),
+            &Default::default(),
+            false,
+            &[],
+            &[],
+            &["HOOK_TOKEN".to_string()].into(),
+        );
+        assert_eq!(logs.contents(), "");
+        assert_eq!(
+            sent.http,
+            crate::acp::mcp_stamp::fingerprint(std::iter::once((&server.def, true, None))),
         );
     }
 
