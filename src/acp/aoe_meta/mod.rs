@@ -271,6 +271,20 @@ pub struct BackgroundTask {
     pub description: Option<String>,
 }
 
+impl BackgroundTask {
+    fn validate_description_presence(&self, version: u32) -> Result<(), EnvelopeError> {
+        if version < 6 {
+            return Err(EnvelopeError::Malformed(
+                "background_task.description needs v 6".into(),
+            ));
+        }
+        if self.state == RunState::Ended {
+            return Err(EnvelopeError::DescriptionOnEnd(self.id.clone()));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunProgress {
@@ -581,6 +595,13 @@ impl Envelope {
         let env: Self = serde_json::from_value(raw.clone())
             .map_err(|e| EnvelopeError::Malformed(e.to_string()))?;
         env.validate()?;
+        if let Some(task) = env
+            .background_task
+            .as_ref()
+            .filter(|_| raw["background_task"].get("description").is_some())
+        {
+            task.validate_description_presence(env.v)?;
+        }
         Ok(Some(env))
     }
 
@@ -666,14 +687,7 @@ impl Envelope {
                 return Err(EnvelopeError::OutcomeOnStart(task.id.clone()));
             }
             if let Some(description) = &task.description {
-                if self.v < 6 {
-                    return Err(EnvelopeError::Malformed(
-                        "background_task.description needs v 6".into(),
-                    ));
-                }
-                if task.state == RunState::Ended {
-                    return Err(EnvelopeError::DescriptionOnEnd(task.id.clone()));
-                }
+                task.validate_description_presence(self.v)?;
                 if description.chars().count() > MAX_TASK_DESCRIPTION_CHARS {
                     return Err(EnvelopeError::TaskDescriptionTooLong(task.id.clone()));
                 }
@@ -814,7 +828,7 @@ pub fn schema_json() -> String {
     split_versions(&mut schema);
     let task = &mut schema["$defs"]["BackgroundTask"];
     task["if"] = serde_json::json!({"properties": {"state": {"const": "ended"}}});
-    task["then"] = serde_json::json!({"properties": {"description": {"type": "null"}}});
+    task["then"] = serde_json::json!({"properties": {"description": false}});
     let mut out = serde_json::to_string_pretty(&schema).expect("schema serializes");
     out.push('\n');
     out
@@ -859,7 +873,7 @@ fn split_versions(schema: &mut serde_json::Value) {
         {
             "if": {"properties": {"v": {"maximum": 5}}},
             "then": {"properties": {
-                "background_task": {"properties": {"description": {"type": "null"}}}
+                "background_task": {"properties": {"description": false}}
             }}
         }
     ]);

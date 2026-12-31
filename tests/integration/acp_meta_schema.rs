@@ -51,3 +51,38 @@ fn schema_and_runtime_agree_on_fields_by_version() {
         );
     }
 }
+
+#[test]
+fn background_task_description_presence_respects_version_and_phase() {
+    let root: serde_json::Value = serde_json::from_str(&schema_json()).unwrap();
+    let published: serde_json::Value =
+        serde_json::from_str(include_str!("../../assets/aoe-meta-v5.schema.json")).unwrap();
+    for (schema_root, versions) in [(root, 3..=6), (published, 5..=5)] {
+        let envelope = json!({"$defs": schema_root["$defs"], "$ref": "#/$defs/Envelope"});
+        let schema = jsonschema::options()
+            .with_draft(jsonschema::Draft::Draft202012)
+            .build(&envelope)
+            .unwrap();
+        for v in versions {
+            for state in ["started", "ended"] {
+                for description in [None, Some(serde_json::Value::Null), Some(json!("work"))] {
+                    let accepted = description.is_none() || (v == 6 && state == "started");
+                    let mut task = json!({"id": "task", "state": state});
+                    if state == "started" {
+                        task["ttl_ms"] = json!(5);
+                    }
+                    if let Some(description) = description {
+                        task["description"] = description;
+                    }
+                    let frame = json!({"v": v, "key": "k", "background_task": task});
+                    let meta = json!({"aoe": frame}).as_object().cloned().unwrap();
+                    assert_eq!(
+                        (schema.is_valid(&frame), Envelope::from_meta(&meta).is_ok()),
+                        (accepted, accepted),
+                        "{frame}"
+                    );
+                }
+            }
+        }
+    }
+}

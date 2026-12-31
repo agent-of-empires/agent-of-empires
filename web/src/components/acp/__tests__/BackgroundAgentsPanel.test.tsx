@@ -127,7 +127,10 @@ describe("BackgroundAgentsPanel shells", () => {
     shellsMock.mockReturnValue([shell({ command: "", label: "Index the docs" })]);
     taskOutputMock.mockResolvedValue(null);
     const view = render(<BackgroundAgentsPanel sessionId="s-1" />);
-    fireEvent.click(view.getByTitle("Open command and output"));
+    const row = view.getByTitle("Open command and output");
+    expect(row.textContent).toContain("Index the docs");
+    expect(row.textContent).not.toContain("bx1");
+    fireEvent.click(row);
     expect(view.getByRole("dialog").textContent).toContain("descriptionIndex the docs");
     expect(view.queryByRole("button", { name: "Copy command" })).toBeNull();
   });

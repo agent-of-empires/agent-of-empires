@@ -334,9 +334,7 @@
             "properties": {
               "background_task": {
                 "properties": {
-                  "description": {
-                    "type": "null"
-                  }
+                  "description": false
                 }
               }
             }
@@ -557,9 +555,7 @@
       },
       "then": {
         "properties": {
-          "description": {
-            "type": "null"
-          }
+          "description": false
         }
       }
     },

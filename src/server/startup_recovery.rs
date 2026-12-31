@@ -693,7 +693,7 @@ mod tests {
         ] {
             let mut row = Instance::new("structured recovery", project.path().to_str().unwrap());
             row.source_profile = "test".into();
-            row.view = View::Structured;
+            row.runtime = View::Structured;
             row.status = status;
             row.agent_session_id = Some(uuid::Uuid::new_v4().to_string());
             row.acp_session_id = Some("retained-startup-recovery".into());

@@ -83,7 +83,7 @@ Read on any update kind, and forbidden together with `ephemeral: true`. Replayed
 - `wakeup: {at, reason}`: emits `WakeupScheduled`. `at` is an absolute RFC 3339 time, never a delay.
 - `monitor: {description}`: emits `MonitorArmed`. On a `tool_call` or `tool_call_update` it belongs to that `toolCallId`: a `background_task` `ended` with that id ends it, even on the same update, and so does the call failing. Until then, or with no call to name, it keeps an idle worker until the session has been quiet for 24 hours. Send a watch with a known end as a `background_task`, which holds the worker until it ends.
 
-`started` requires `ttl_ms` (1 to 3,600,000) and `ended` forbids it. `status` and `exit_code` are allowed on `ended` only, and any other `status` value is a malformed frame. `completed` may not exceed `total`. Ids must not be blank.
+`started` requires `ttl_ms` (1 to 3,600,000) and `ended` forbids it. Omit the `description` key before v6 and on `ended`, even if its value would be `null`. `status` and `exit_code` are allowed on `ended` only, and any other `status` value is a malformed frame. `completed` may not exceed `total`. Ids must not be blank.
 
 A `started` repeated for an id that is still open renews the task lease and emits no `Started` again (a `workflow_run` renewal still emits its `progress`).
 

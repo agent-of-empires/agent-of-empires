@@ -143,6 +143,7 @@ pub const DEFAULT_TARGET_ROOTS: &[&str] = &[
     "serve",
     "server",
     "runtime",
+    "voice",
     "hooks",
     "sound",
     "telemetry",
@@ -225,6 +226,8 @@ pub const KNOWN_SUB_TARGETS: &[&str] = &[
     "session.restore",
     "session.rename",
     "session.sync",
+    "voice.session",
+    "voice.provider",
     "serve.lifecycle",
     "serve.shutdown",
     "daemon.client",
@@ -498,6 +501,20 @@ pub fn init_subscriber(target: SubscriberTarget, filter: String) -> InitResult {
     init_subscriber_with_options(target, filter, false, None, true)
 }
 
+/// Silences the debug lines every start logs, which one-shot commands would
+/// otherwise bury the shared `debug.log` under.
+pub const HIDE_START_LINES: &str =
+    ",aoe_core::migrations::version=off,session.config.resolves=off,update.cache.hit=off";
+
+pub fn log_started() {
+    tracing::info!(
+        target: "log.runtime",
+        version = env!("CARGO_PKG_VERSION"),
+        pid = std::process::id(),
+        "aoe started"
+    );
+}
+
 /// Default Full output without the span chain prefix. The enclosing
 /// `acp_session` label is added unless the event declares its own `session`.
 pub struct NoSpanFormat;
@@ -647,12 +664,6 @@ pub fn init_subscriber_with_options(
                 inner: handle,
                 current: Mutex::new(filter),
             });
-            tracing::info!(
-                target: "log.runtime",
-                version = env!("CARGO_PKG_VERSION"),
-                pid = std::process::id(),
-                "aoe started"
-            );
             InitResult {
                 controller: Some(controller),
                 warning: None,

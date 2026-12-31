@@ -478,7 +478,7 @@ fn apply_import_mode(
         transcript_path: None,
     };
     if structured {
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         inst.acp_session_id = Some(s.session_id.clone());
         inst.agent_session_id = Some(s.session_id.clone());
         inst.agent_session_binding = Some(binding);

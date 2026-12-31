@@ -580,6 +580,7 @@ impl NativeRuntime {
             cli_session_import_per_target: true,
             cli_set_session_id: true,
             cli_worktree_cleanup_guarded: true,
+            cli_acp_prune: true,
             epoch: self.epoch.clone(),
             namespace: self.namespace.clone(),
             tmux_socket: self.tmux_socket.clone(),
@@ -1631,7 +1632,7 @@ mod tests {
                 match i {
                     0..100 => row.archive(),
                     100..200 => {}
-                    _ => row.view = crate::session::View::Structured,
+                    _ => row.runtime = crate::session::View::Structured,
                 }
                 row
             })
