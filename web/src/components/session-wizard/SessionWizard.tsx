@@ -36,14 +36,7 @@ import { AgentExtensionDialog } from "./AgentExtensionDialog";
 import { VolumeIgnoresGlobDialog } from "./VolumeIgnoresGlobDialog";
 import { HooksTrustDialog } from "./HooksTrustDialog";
 import { MissingAgentNotice } from "./MissingAgentNotice";
-import { StructuredViewReason } from "./StructuredViewReason";
-import {
-  acpAdapterMissing,
-  isAcpCapable,
-  isAcpEligible,
-  structuredAvailable,
-  structuredBlock,
-} from "../../lib/acpCapableTools";
+import { acpAdapterMissing, isAcpCapable, isAcpEligible, structuredAvailable } from "../../lib/acpCapableTools";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { toastBus } from "../../lib/toastBus";
 import {
@@ -130,14 +123,7 @@ const LAST_PROJECT_SCRATCH = "scratch";
 /** A prefill that turns on a setting the folded rows hold, so the user sees it before launching. */
 function prefillSetsHiddenRow(prefill: WizardPrefill | undefined): boolean {
   if (!prefill) return false;
-  return !!(
-    prefill.yoloMode ||
-    prefill.sandboxEnabled ||
-    prefill.useSandbox ||
-    prefill.useWorktree ||
-    prefill.group ||
-    prefill.useStructuredView === false
-  );
+  return !!(prefill.yoloMode || prefill.sandboxEnabled || prefill.useSandbox || prefill.useWorktree || prefill.group);
 }
 
 // Validated against the loaded agents list, since another install may have written it.
@@ -373,8 +359,6 @@ interface Props {
   onRetryServedProfile?: () => Promise<void>;
   /** CityHall client mode: only a title is asked; the server derives the rest. */
   nameOnly?: boolean;
-  /** Offers the fix for an unavailable Structured view; off on read-only and CityHall dashboards. */
-  canFixStructuredView?: boolean;
   /** Opens the preset that produced the prefilled fields for editing. */
   onEditPreset?: (preset: NonNullable<WizardPrefill["template"]>) => void;
 }
@@ -464,7 +448,6 @@ export function SessionWizard({
   servedProfileCheck,
   onRetryServedProfile,
   nameOnly = false,
-  canFixStructuredView = false,
   onEditPreset,
 }: Props) {
   // The form is seeded once, so a later prefill (a slow Start with changes) must not swap its provenance.
@@ -512,7 +495,6 @@ export function SessionWizard({
   // A Retry found the Container runtime still down after a sandbox_unavailable failure.
   const [runtimeDown, setRuntimeDown] = useState(false);
   const [rechecking, setRechecking] = useState(false);
-  const viewGroupRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   useFocusTrap(() => panelRef.current, { restoreFocus: true, opener });
@@ -1575,21 +1557,7 @@ export function SessionWizard({
         return;
       }
       case "launch_without_sandbox": {
-        const sent = state.data;
-        const agent = agents.find((a) => a.name === sent.tool);
         handleChange("sandboxEnabled", false);
-        // On the host a missing adapter turns Structured into Terminal, so show that rather than send it.
-        if (
-          sent.useStructuredView &&
-          structuredAvailable(agent, sent) &&
-          !structuredAvailable(agent, { ...sent, sandboxEnabled: false })
-        ) {
-          // The box held focus and is gone, so focus the row that explains why nothing launched.
-          requestAnimationFrame(() =>
-            viewGroupRef.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus(),
-          );
-          return;
-        }
         // A relaunch, not a retry: handleSubmit sends it under a new key.
         await handleSubmit({ sandboxEnabled: false });
         return;
@@ -1684,7 +1652,6 @@ export function SessionWizard({
   // Until the agent list answers, the view is unknown: show neither a terminal guess nor a block.
   const viewPending = !nameOnly && (agentsStatus === "loading" || agentsStatus === "failed");
   const structuredOn = acpCapable && !adapterMissing && d.useStructuredView;
-  const structuredBlocked = viewPending ? null : structuredBlock(selectedAgent, acpCapable, adapterMissing);
   // Launch works with the form's own values when the Settings can't be read; the notice needs the real ones.
   const settingsRead = defaultsReady && commandMaps !== EMPTY_COMMAND_MAPS;
   const missingAgent =
@@ -1773,7 +1740,6 @@ export function SessionWizard({
   const serverDefault = servedProfile ? `Server default (${servedProfile})` : "Server default";
   const foldedSummary = [
     d.extraRepoPaths.length > 0 && "extra repos",
-    d.structuredViewOffered && !viewPending && agentsStatus !== "missing" && !structuredOn && "terminal view",
     (alwaysYolo || d.yoloMode) && "yolo",
     d.mcpAccess !== "inherit" && `aoe tools ${MCP_ACCESS_LABEL[d.mcpAccess].toLowerCase()}`,
     d.useWorktree && "worktree",
@@ -1946,49 +1912,6 @@ export function SessionWizard({
             />
           )}
           {titleRow}
-          {d.structuredViewOffered && (
-            <SegmentedRow
-              label="View"
-              testId="wizard-view-row"
-              groupRef={viewGroupRef}
-              value={structuredOn || (viewPending && d.useStructuredView) ? "structured" : "terminal"}
-              onChange={(v) => handleChange("useStructuredView", v === "structured")}
-              options={[
-                {
-                  value: "structured",
-                  label: "Structured",
-                  name: "Structured view",
-                  disabled: !!structuredBlocked,
-                },
-                { value: "terminal", label: "Terminal", name: "Terminal view" },
-              ]}
-              summary={
-                viewPending
-                  ? "checking the agent…"
-                  : structuredBlocked
-                    ? "Terminal view only"
-                    : d.useStructuredView
-                      ? "plan, tool calls and diffs as cards"
-                      : "the Agent's own terminal UI"
-              }
-              note={
-                structuredBlocked && (
-                  <StructuredViewReason
-                    key={d.tool}
-                    block={structuredBlocked}
-                    name={selectedAgent?.display_name ?? d.tool}
-                    agentMissing={!!missingAgent}
-                    installCommand={selectedAgent?.acp_install_command}
-                    canFix={canFixStructuredView}
-                    onOpenSettings={() => {
-                      onClose();
-                      onOpenSettingsTab("defaults", "acp.allowed_agents");
-                    }}
-                  />
-                )
-              }
-            />
-          )}
           <SwitchRow
             label="Yolo mode"
             switchLabel="Yolo mode"

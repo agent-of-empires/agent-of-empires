@@ -177,20 +177,6 @@ pub struct AddArgs {
     #[arg(long)]
     cmd_override: Option<String>,
 
-    /// Render this session in the structured view (ACP-based native
-    /// rendering) instead of the Agent's default view. Without this (or
-    /// `--agent`) the session opens in the view configured for its Agent:
-    /// `acp.structured_view_agents` first, then `acp.structured_view`, and
-    /// terminal view for an Agent that cannot run structured view. Ignored
-    /// for tools with no ACP adapter.
-    #[arg(long = "structured-view")]
-    structured_view: bool,
-
-    /// Render this session in the terminal view even when its Agent's
-    /// configured default view is structured.
-    #[arg(long = "terminal-view", conflicts_with_all = ["structured_view", "agent"])]
-    terminal_view: bool,
-
     /// First turn sent to the agent once it is ready. A structured session gets
     /// it when `aoe serve` starts the worker. A terminal session keeps it until
     /// the agent starts (`--launch`, or later from the dashboard or TUI) and
@@ -205,8 +191,10 @@ pub struct AddArgs {
     #[arg(long = "prompt-file", value_name = "PATH", conflicts_with = "prompt")]
     prompt_file: Option<PathBuf>,
 
-    /// Pick a specific ACP agent for the structured view (e.g., claude-code,
-    /// codex).
+    /// Pick a specific ACP agent and run the session under the ACP worker
+    /// (e.g., claude-code, codex). Without it the Daemon picks the runtime: a
+    /// worker for a tool that can only run there, else the Agent's configured
+    /// default view (`acp.structured_view_agents`, then `acp.structured_view`).
     #[arg(long = "agent")]
     agent: Option<String>,
 
@@ -276,7 +264,7 @@ const PROMPT_UNDELIVERABLE: &str =
     "--prompt needs an agent whose input box AoE can see, so this terminal session would never \
      type it: a shell and a command override (flag or config) are refused here rather than after \
      launch.\n\
-     Pass --structured-view (or --agent) to send the prompt as the session's first turn.";
+     Pass --agent to send the prompt as the session's first turn.";
 
 /// Whether a terminal session for these arguments runs a known agent's own
 /// program. Mirrors `wait_for_terminal_agent`, which refuses a shell and a
@@ -300,6 +288,24 @@ fn terminal_prompt_is_deliverable(profile: &str, args: &AddArgs) -> bool {
         args.path.as_deref().unwrap_or(std::path::Path::new(".")),
     )
     .ok();
+    // A session the Daemon resolves to a worker takes the prompt as its stored first turn.
+    if args.agent.is_some() {
+        return true;
+    }
+    if let Some(config) = config.as_ref() {
+        let override_ = args.cmd_override.as_deref().unwrap_or("");
+        let worker_only = override_.trim().is_empty()
+            && config.session.launch_command_for(tool).trim().is_empty();
+        let structured = config.acp.structured_view.is_offered()
+            && crate::session::builder::structured::tool_acp_capable(tool, config)
+            && (worker_only
+                || config
+                    .acp
+                    .starts_structured_for(tool, crate::session::config::AutoView::Terminal));
+        if structured {
+            return true;
+        }
+    }
     let custom_names: Vec<&str> = config
         .iter()
         .flat_map(|config| config.session.custom_agents.iter())
@@ -360,10 +366,7 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
     {
         bail!("--tool requires a non-empty agent name");
     }
-    if initial_prompt.is_some()
-        && !(args.structured_view || args.agent.is_some())
-        && !terminal_prompt_is_deliverable(profile, &args)
-    {
+    if initial_prompt.is_some() && !terminal_prompt_is_deliverable(profile, &args) {
         bail!(PROMPT_UNDELIVERABLE);
     }
     if args.scratch && args.path.is_some() {
@@ -556,11 +559,12 @@ pub async fn run(profile: &str, args: AddArgs) -> Result<()> {
         custom_instruction: None,
         suggestion: None,
         profile: Some(profile.clone()),
-        // Omitted unless a flag asks for a view, so the Daemon opens the Agent's
-        // configured default view. A terminal fork keeps its required terminal view.
-        view: if args.structured_view || args.agent.is_some() {
+        // Omitted unless the caller chooses a worker agent, so the Daemon picks the
+        // runtime: a worker for a tool that can only run there, else the configured
+        // default view. A terminal fork keeps its required terminal view.
+        view: if args.agent.is_some() {
             Some(crate::session::View::Structured)
-        } else if args.terminal_view || args.fork_from.is_some() {
+        } else if args.fork_from.is_some() {
             Some(crate::session::View::Terminal)
         } else {
             None

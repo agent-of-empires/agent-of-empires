@@ -817,7 +817,7 @@ last_seen_version = "{}"
         parse_session_id(&self.run_cli_ok(&[&["add"], args].concat()))
     }
 
-    /// Start a daemon and add a `fake-agent --structured-view` session titled
+    /// Start a daemon and add a `fake-agent --agent fake-agent` session titled
     /// `title` over a fresh git project; returns the daemon port and session id.
     pub fn start_structured_session(&self, title: &str) -> (u16, String) {
         let project = self.project_path();
@@ -829,7 +829,8 @@ last_seen_version = "{}"
             title,
             "-c",
             "fake-agent",
-            "--structured-view",
+            "--agent",
+            "fake-agent",
         ]);
         (port, id)
     }

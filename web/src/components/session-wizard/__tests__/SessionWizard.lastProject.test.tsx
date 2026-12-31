@@ -90,7 +90,7 @@ describe("SessionWizard last-project memory", () => {
     localStorage.setItem("aoe-acp-last-tool", "claude");
     keepFolded();
     createSession.mockResolvedValue({ ok: true, session: { id: "s1" } });
-    fetchSettings.mockResolvedValue({});
+    fetchSettings.mockResolvedValue({ acp: { structured_view: "structured" } });
     fetchProfiles.mockResolvedValue([]);
     fetchIsGitRepo.mockResolvedValue(true);
     fetchRecentProjects.mockResolvedValue(RECENTS);

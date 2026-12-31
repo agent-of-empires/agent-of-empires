@@ -3824,11 +3824,12 @@ fn cli_acp_tail_connects_to_behind_proxy_passphrase_daemon() {
         "passphrase-tail",
         "-c",
         "fake-agent",
-        "--structured-view",
+        "--agent",
+        "fake-agent",
     ]);
     assert!(
         add.status.success(),
-        "aoe add --structured-view failed.\nstdout: {}\nstderr: {}",
+        "aoe add --agent fake-agent failed.\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&add.stdout),
         String::from_utf8_lossy(&add.stderr),
     );

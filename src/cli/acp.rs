@@ -954,8 +954,7 @@ async fn doctor(
     println!();
     println!("The structured view is the ACP-based structured rendering. It is the default");
     println!("in the web dashboard; `aoe add` and the TUI default to the terminal view.");
-    println!("Pass --structured-view or --agent to opt a CLI session in (or flip a session");
-    println!("from the session view).");
+    println!("Pass --agent to opt a CLI session in (or flip a session from the session view).");
     println!();
     let node = &report.node;
     let node_mark = if node.meets_minimum.unwrap_or(false) {

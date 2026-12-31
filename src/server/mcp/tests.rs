@@ -910,7 +910,7 @@ const READ_ONLY_OK: &[&str] = &[
 /// Arguments that satisfy a mutating tool's schema, so a refusal comes from the read-only gate.
 fn mutating_tool_args(tool: &str, id: &str) -> Value {
     match tool {
-        "create_session" => json!({"path": "/tmp", "tool": "claude", "view": "structured"}),
+        "create_session" => json!({"path": "/tmp", "tool": "claude"}),
         "send" => {
             json!({"session_id": id, "message": "hi"})
         }
@@ -971,6 +971,10 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
         state.has_acknowledged_agent_hooks = true;
     })
     .expect("acknowledge the agent hook paths");
+    crate::session::config::update_config(|config| {
+        config.acp.structured_view_agents = vec!["claude".into()];
+    })
+    .expect("configure the Agent's default view");
     crate::session::Storage::new_unwatched("test").unwrap();
     let mut parent = Instance::new("parent", "/tmp/aoe-mcp-parent");
     parent.id = "parent".into();
@@ -1020,7 +1024,7 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
     .unwrap();
     let create = |path: &std::path::Path, parent_id: &str| {
         json!({
-            "path": path, "tool": "claude", "view": "structured",
+            "path": path, "tool": "claude",
             "title": "worker", "prompt": "review the diff", "parent_session_id": parent_id,
         })
     };
@@ -1051,10 +1055,13 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
         .unwrap();
     assert_eq!(row.parent_session_id.as_deref(), Some("parent"));
     assert_eq!(row.group_path, "team");
-    let turn = row.pending_initial_turn.unwrap();
-    assert_eq!(turn.text, "review the diff");
-    assert_eq!(turn.origin, crate::daemon::PromptOrigin::Mcp);
-    assert_eq!(turn.origin_session, None);
+    assert!(row.is_structured());
+    assert!(row.pending_initial_turn.is_none());
+    let queued = state.session_service.queued_prompts_snapshot(id).await;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].text, "review the diff");
+    assert_eq!(queued[0].origin, crate::daemon::PromptOrigin::Mcp);
+    assert_eq!(queued[0].origin_session, None);
 
     // A caller that names no parent becomes it where the new session is in its profile; a group only places it.
     // (caller, extra arguments, parent, group)
@@ -1071,7 +1078,7 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
     ];
     for (n, (caller, extra, parent, group)) in cases.into_iter().enumerate() {
         let mut arguments = json!({
-            "path": project.path(), "tool": "claude", "view": "structured", "title": "spawned",
+            "path": project.path(), "tool": "claude", "title": "spawned",
             "prompt": "go",
         });
         arguments
@@ -1085,12 +1092,16 @@ async fn create_session_stores_a_structured_prompt_and_its_parent() {
             .as_str()
             .unwrap();
         let rows = state.instances.read().await;
-        let row = rows.iter().find(|row| row.id == id).unwrap();
+        let row = rows.iter().find(|row| row.id == id).unwrap().clone();
         assert_eq!(row.parent_session_id.as_deref(), parent, "{caller} {extra}");
         assert_eq!(row.group_path, group, "{caller} {extra}");
-        let turn = row.pending_initial_turn.as_ref().unwrap();
+        assert!(row.pending_initial_turn.is_none());
+        drop(rows);
+        let queued = state.session_service.queued_prompts_snapshot(id).await;
+        assert_eq!(queued.len(), 1, "{caller} {extra}");
+        assert_eq!(queued[0].text, "go", "{caller} {extra}");
         assert_eq!(
-            turn.origin_session.as_deref(),
+            queued[0].origin_session.as_deref(),
             Some(caller),
             "{caller} {extra}"
         );
@@ -1110,6 +1121,10 @@ async fn scoped_create_session_always_makes_the_caller_the_parent() {
         state.has_acknowledged_agent_hooks = true;
     })
     .expect("acknowledge the agent hook paths");
+    crate::session::config::update_config(|config| {
+        config.acp.structured_view_agents = vec!["claude".into()];
+    })
+    .expect("configure the Agent's default view");
     crate::session::Storage::new_unwatched("test").unwrap();
     let mut caller = Instance::new("caller", "/tmp/aoe-mcp-scoped-caller");
     caller.id = "caller".into();
@@ -1168,7 +1183,7 @@ async fn scoped_create_session_always_makes_the_caller_the_parent() {
             20,
             "create_session",
             json!({
-                "path": project.path(), "tool": "claude", "view": "structured",
+                "path": project.path(), "tool": "claude",
                 "sandbox": false, "yolo_mode": true,
             }),
         ),
@@ -1192,7 +1207,7 @@ async fn scoped_create_session_always_makes_the_caller_the_parent() {
         .enumerate()
     {
         let mut arguments = json!({
-            "path": project.path(), "tool": "claude", "view": "structured", "title": "spawned",
+            "path": project.path(), "tool": "claude", "title": "spawned",
         });
         arguments
             .as_object_mut()
@@ -1223,7 +1238,7 @@ async fn scoped_create_session_always_makes_the_caller_the_parent() {
         .enumerate()
     {
         let mut arguments = json!({
-            "path": project.path(), "tool": "claude", "view": "structured", "title": "spawned",
+            "path": project.path(), "tool": "claude", "title": "spawned",
         });
         arguments
             .as_object_mut()
@@ -1644,7 +1659,7 @@ async fn a_keyed_retry_returns_the_first_session_and_delivers_nothing() {
             &app,
             "create_session",
             json!({
-                "path": "/tmp/aoe-mcp-keyed", "tool": "claude", "view": view,
+                "path": "/tmp/aoe-mcp-keyed", "tool": "claude",
                 "prompt": "do it again", "idempotency_key": key,
             }),
         )
@@ -1772,21 +1787,17 @@ async fn send_refuses_an_empty_message() {
 async fn create_session_refuses_an_empty_prompt() {
     let _guard = crate::session::test_support::isolate_app_dir();
     let (app, state) = seeded_app(Vec::new(), false).await;
-    for (view, prompt) in [
-        ("terminal", "\n"),
-        ("terminal", "\u{1b}[201~"),
-        ("structured", "  "),
-    ] {
+    for prompt in ["\n", "\u{1b}[201~", "  "] {
         let refused = call_result(
             &app,
             "create_session",
-            json!({"path": "/tmp/aoe-mcp-empty", "tool": "claude", "view": view, "prompt": prompt}),
+            json!({"path": "/tmp/aoe-mcp-empty", "tool": "claude", "prompt": prompt}),
         )
         .await;
         assert_eq!(
             error_code(&refused),
             Some("invalid_request"),
-            "{view} {prompt:?}: {refused}"
+            "{prompt:?}: {refused}"
         );
     }
     assert!(state.instances.read().await.is_empty());
@@ -3244,7 +3255,7 @@ async fn a_host_session_cannot_be_created_under_a_sandboxed_parent() {
             "mcp-a",
             "create_session",
             json!({
-                "path": project.path(), "tool": "claude", "view": "structured", "title": "host",
+                "path": project.path(), "tool": "claude", "title": "host",
                 "profile": "default", "parent_session_id": parent,
             }),
         )
@@ -3301,7 +3312,7 @@ async fn create_session_without_a_sandbox_choice_follows_the_project_then_the_de
         })
         .unwrap();
         let mut arguments = json!({
-            "path": repo.path(), "tool": "claude", "view": "structured",
+            "path": repo.path(), "tool": "claude",
             "profile": "default", "parent_session_id": "mcp-boxed",
         });
         if let Some(requested) = requested {
@@ -3545,7 +3556,7 @@ async fn create_session_keeps_the_new_level_at_or_below_the_callers() {
     let project = tempfile::tempdir().unwrap();
     let create = |extra: Value| {
         let mut arguments = json!({
-            "path": project.path(), "tool": "claude", "view": "structured", "title": "new", "profile": "default",
+            "path": project.path(), "tool": "claude", "title": "new", "profile": "default",
         });
         arguments
             .as_object_mut()

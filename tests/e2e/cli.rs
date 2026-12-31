@@ -1015,7 +1015,6 @@ fn cli_terminal_stop_never_falls_back_and_uses_the_selected_profile() {
         "fake-agent",
         "--cmd-override",
         agent.to_str().unwrap(),
-        "--terminal-view",
     ];
     let default_id = h.add_session(&add[1..]);
     h.run_cli_ok(&[&["--profile", "work"][..], &add].concat());
@@ -1082,7 +1081,6 @@ fn cli_terminal_start_shows_the_local_cause_of_a_committed_launch_failure() {
         "Missing directory",
         "--tool",
         "fake-agent",
-        "--terminal-view",
     ]);
     std::fs::remove_dir(&project).unwrap();
 
@@ -1671,7 +1669,8 @@ fn cli_add_effort_is_stored_and_refusals_provision_nothing() {
         "Effort",
         "-c",
         "fake-agent",
-        "--structured-view",
+        "--agent",
+        "fake-agent",
         "--effort",
         " high ",
     ]);
@@ -1684,7 +1683,7 @@ fn cli_add_effort_is_stored_and_refusals_provision_nothing() {
     let before = provisioned();
     for (extra, expect) in [
         (
-            &["--structured-view", "--effort", "  "][..],
+            &["--agent", "fake-agent", "--effort", "  "][..],
             "cannot be empty",
         ),
         (&["--effort", "high"][..], "needs the structured view"),

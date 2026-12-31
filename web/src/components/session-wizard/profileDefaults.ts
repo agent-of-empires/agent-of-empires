@@ -39,7 +39,9 @@ export function profileDefaults(settings: Settings, preferredTool: string, curre
     agentEffort: typeof acp?.effort === "string" ? acp.effort : "",
     modelTool,
     structuredViewOffered: structuredView !== "off",
-    profileStructuredDefault: structuredView === "auto" || structuredView === "structured",
+    // A create that names no view resolves `auto` as terminal, so only an explicit
+    // `structured` (or the Agent list) opens the worker runtime.
+    profileStructuredDefault: structuredView === "structured",
     structuredViewAgents,
   };
 }

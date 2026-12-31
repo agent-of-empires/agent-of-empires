@@ -83,7 +83,7 @@ test("after the Daemon restarts with another Profile, an open form names the new
 
 test.describe("modal focus", () => {
   test("Tab and Shift+Tab stay inside the wizard, and closing returns focus to the opener", async ({ page }) => {
-    await startWizard(page, { project: false });
+    await startWizard(page, { project: false, settings: { acp: { structured_view: "structured" } } });
     const opener = page
       .locator('[data-testid="sidebar-group-header"]')
       .first()
@@ -481,14 +481,13 @@ test.describe("agents and presets", () => {
     await selectAgent(page, /remote-helper/);
     await expectHidden(hidden);
     // Without agent_acp_cmd a custom agent is terminal-only; the override preview may show its binary by design.
-    await expect(w.getByRole("radio", { name: "Structured view" })).toBeDisabled();
-    await expect(w.getByTestId("wizard-structured-reason")).toContainText("has no Structured view command.");
+    await expect(w.getByTestId("wizard-view-row")).toHaveCount(0);
     await openPanel(page, "Agent");
     await expectHidden(hidden.slice(1));
     await closePanel(page);
     await launch(page);
     await expect.poll(() => created[0]?.tool).toBe("remote-helper");
-    expect(created[0]?.view === "structured").toBe(false);
+    expect(created[0]?.view).toBeUndefined();
     await expectHidden(hidden.slice(0, 3));
   });
 });
@@ -582,34 +581,18 @@ test.describe("Group field", () => {
   });
 });
 
-test.describe("View row", () => {
-  test("arrow keys move between Structured view and Terminal view", async ({ page }) => {
+test.describe("runtime choice", () => {
+  test("the form offers no Structured vs Terminal choice and leaves the runtime to the Daemon", async ({ page }) => {
     const created = await startWizard(page);
     await showMoreOptions(page);
     const w = wizard(page);
-    const group = w.getByRole("radiogroup", { name: "View" });
-    const structured = group.getByRole("radio", { name: "Structured view" });
-    const terminal = group.getByRole("radio", { name: "Terminal view" });
-    await expect(structured).toHaveAttribute("aria-checked", "true");
-    // At md and up, label, summary and segments share one line.
-    const row = w.getByTestId("wizard-view-row");
-    const middle = async (el: import("@playwright/test").Locator) => {
-      const box = (await el.boundingBox())!;
-      return box.y + box.height / 2;
-    };
-    const line = await middle(group);
-    expect(Math.abs((await middle(row.getByText("View", { exact: true }))) - line)).toBeLessThan(4);
-    expect(Math.abs((await middle(row.getByText("plan, tool calls and diffs as cards"))) - line)).toBeLessThan(4);
-    expect(
-      await row.getByText("plan, tool calls and diffs as cards").evaluate((el) => el.scrollWidth <= el.clientWidth),
-    ).toBe(true);
-    await structured.focus();
-    await page.keyboard.press("ArrowRight");
-    await expect(terminal).toHaveAttribute("aria-checked", "true");
-    await expect(terminal).toBeFocused();
-    await expect(w.getByTestId("wizard-view-row")).toContainText("the Agent's own terminal UI");
+    await expect(w.getByTestId("wizard-view-row")).toHaveCount(0);
+    await expect(w.getByRole("radiogroup", { name: "View" })).toHaveCount(0);
+    await expect(w.getByRole("radio", { name: "Structured view" })).toHaveCount(0);
+    await expect(w.getByRole("radio", { name: "Terminal view" })).toHaveCount(0);
     await launch(page);
-    await expect.poll(() => created[0]?.view).toBe("terminal");
+    await expect.poll(() => created.length).toBe(1);
+    expect(created[0]?.view).toBeUndefined();
   });
 });
 
@@ -633,7 +616,10 @@ test.describe("pull choice focus (#6112)", () => {
       await page.clock.runFor(10_000);
     };
     await page.clock.install();
-    await startWizard(page, { docker: true, settings: { sandbox: { enabled_by_default: true } } });
+    await startWizard(page, {
+      docker: true,
+      settings: { sandbox: { enabled_by_default: true }, acp: { structured_view: "structured" } },
+    });
     await page.setViewportSize({ width, height });
     await showMoreOptions(page);
     await now("available");

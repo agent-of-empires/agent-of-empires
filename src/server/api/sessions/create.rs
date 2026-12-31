@@ -669,35 +669,47 @@ const FORK_AGENT_MISMATCH: &str = "A structured fork must run the agent of the s
 const FORK_PROFILE_MISMATCH: &str =
     "A structured fork of a custom agent must stay in the profile of the session it forks";
 
-/// The view a create that names none opens in: the Agent's configured default view when
-/// that Agent can run Structured view at all, else terminal. Reads the config the Daemon
-/// serves for `profile`, so `aoe add`, the MCP `create_session` tool and every other client
-/// resolve it the same way. Whether the adapter is installed is judged by the create itself,
-/// which knows the hooks and launch directory the default cannot.
+/// The runtime a create that names none runs on, as a view: the tool's own runtime when it can
+/// only run under the ACP runner, else the Agent's configured default when it can run Structured
+/// view at all, else terminal. Reads the config the Daemon serves for `profile`, so the Web
+/// wizard, `aoe add`, the MCP `create_session` tool and every other client resolve it the same
+/// way. Whether the adapter is installed is judged by the create itself, which knows the hooks
+/// and launch directory the default cannot.
 pub(crate) async fn default_view_for(
     profile: &str,
     project_path: &std::path::Path,
     tool: &str,
     agent_name: Option<&str>,
+    command_override: &str,
 ) -> crate::session::View {
     let profile = profile.to_string();
     let project_path = project_path.to_path_buf();
     let tool = tool.to_string();
     let agent_name = agent_name.map(str::to_string);
+    let command_override = command_override.to_string();
     let structured = tokio::task::spawn_blocking(move || {
         let config = crate::session::config::repo_config::resolve_config_with_repo_or_warn(
             &profile,
             &project_path,
         );
+        if !config.acp.structured_view.is_offered() {
+            return false;
+        }
         // The Agent the create runs, which an explicit ACP `agent_name` can change; an empty
         // one is unset, as the validator and the spawn read it.
         let agent = acp_agent_key(&tool, agent_name.as_deref());
-        // A caller that names no view is the command line or an agent's MCP call, so
-        // `auto` reads as terminal view here.
-        config
-            .acp
-            .starts_structured_for(agent, crate::session::config::AutoView::Terminal)
-            && crate::session::builder::structured::tool_acp_capable(agent, &config)
+        if !crate::session::builder::structured::tool_acp_capable(agent, &config) {
+            return false;
+        }
+        // A worker-only tool has no terminal program to launch, so its agent chooses the worker
+        // runtime whatever the default view says. A caller that names no view reads `auto` as
+        // terminal view.
+        let worker_only = command_override.trim().is_empty()
+            && config.session.launch_command_for(&tool).trim().is_empty();
+        worker_only
+            || config
+                .acp
+                .starts_structured_for(agent, crate::session::config::AutoView::Terminal)
     })
     .await
     .unwrap_or(false);
@@ -733,6 +745,7 @@ pub(crate) async fn resolve_omitted_view(
         std::path::Path::new(&body.path),
         &body.tool,
         body.agent_name.as_deref(),
+        &body.command_override,
     )
     .await
 }

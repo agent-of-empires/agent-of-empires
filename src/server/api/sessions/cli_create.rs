@@ -139,7 +139,7 @@ pub(super) async fn resolve_cli_creation(
     if let Some(selector) = options.fork_source.as_deref() {
         anyhow::ensure!(
             body.view != Some(crate::session::View::Structured) && body.agent_name.is_none(),
-            "--fork-from cannot be combined with --structured-view or --agent"
+            "--fork-from cannot be combined with --agent"
         );
         anyhow::ensure!(
             !body.scratch
@@ -795,14 +795,21 @@ fn resolve_host_creation(
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or(&body.tool);
             !super::names_a_fork_source(&body)
-                && config
-                    .acp
-                    .starts_structured_for(agent, crate::session::config::AutoView::Terminal)
+                && config.acp.structured_view.is_offered()
                 && crate::session::builder::structured::tool_acp_capable(agent, &config)
+                && (body.command_override.trim().is_empty()
+                    && config
+                        .session
+                        .launch_command_for(&body.tool)
+                        .trim()
+                        .is_empty()
+                    || config
+                        .acp
+                        .starts_structured_for(agent, crate::session::config::AutoView::Terminal))
         }
     };
     if body.agent_effort.is_some() && !starts_structured {
-        bail!("--effort needs the structured view; pass --agent or --structured-view");
+        bail!("--effort needs the structured view; pass --agent");
     }
     if let Some(effort) = body.agent_effort.as_deref() {
         let agent = body

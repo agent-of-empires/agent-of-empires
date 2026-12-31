@@ -51,7 +51,7 @@ Each session gets its own branch and directory. In the TUI, enable Worktree unde
 ```bash
 aoe add --sandbox .              # run the agent in a container
 aoe add -c opencode .            # use a different agent
-aoe add --structured-view .      # turns and approvals instead of a terminal
+aoe add --agent claude .         # turns and approvals instead of a terminal
 ```
 
 See the [container sandbox guide](guides/sandbox.md), the [structured view](structured-view.md), and [Session resume](guides/session-resume.md) for picking up an earlier conversation.

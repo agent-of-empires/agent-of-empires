@@ -57,10 +57,7 @@ pub(super) struct CreateSessionParams {
     /// Agent to launch, e.g. `claude` or `codex`.
     tool: String,
     title: Option<String>,
-    /// `terminal` or `structured`. Omit for the Agent's configured default view.
-    #[serde(default)]
-    view: Option<View>,
-    /// The ACP agent for a structured session, when it differs from `tool`.
+    /// The ACP agent to run under the worker runtime, when it differs from `tool`.
     agent_name: Option<String>,
     agent_model: Option<String>,
     agent_effort: Option<String>,
@@ -278,34 +275,20 @@ impl McpServer {
                 .caller_as_parent(&context, params.profile.as_deref())
                 .await;
         }
-        // An omitted view is the Daemon's to resolve from the Agent's configured default, so
-        // the prompt is delivered along the path the session it creates opened in.
-        // A terminal prompt is typed into the pane once the agent starts, so it gets what
-        // `send` does to keys; an omitted view may open either way, so it is normalized as a
-        // terminal prompt here, which refuses what a terminal would never type before the
-        // create keeps the session and the `idempotency_key` it consumed.
-        let prompt = match params.view {
-            Some(View::Structured) => params.prompt.clone().filter(|p| !p.trim().is_empty()),
-            Some(View::Terminal) | None => params.prompt.clone().and_then(terminal_text),
-        };
+        // The Daemon resolves the runtime from the agent and its config, so the create decides
+        // how the prompt is delivered. A terminal prompt is typed into the pane once the agent
+        // starts, so it gets what `send` does to keys; it is normalized as a terminal prompt
+        // here, which refuses what a terminal would never type before the create keeps the
+        // session and the `idempotency_key` it consumed.
+        let prompt = params.prompt.clone().and_then(terminal_text);
         // `send` refuses the same input, so a create does not quietly drop it.
         if params.prompt.is_some() && prompt.is_none() {
             return Err(tool_error("invalid_request", "The prompt is empty"));
         }
         let body = create_body(&params).map_err(|e| tool_error("invalid_request", e))?;
-        // Only a view the caller named keeps its prompt with the session it creates.
-        let stored_with_create = params.view == Some(View::Structured);
-        let initial_turn = prompt.clone().filter(|_| stored_with_create).map(|text| {
-            crate::server::session_spawn::InitialTurn {
-                origin_session: caller_session_id(&context),
-                ..crate::server::session_spawn::InitialTurn::new(
-                    text,
-                    crate::daemon::PromptOrigin::Mcp,
-                )
-            }
-        });
-        // The delivery below runs once the pane or worker is up, which an omitted view may need.
-        let wait_ready = prompt.is_some() && params.view != Some(View::Structured);
+        let initial_turn = None;
+        // The delivery below runs once the pane or worker is up.
+        let wait_ready = prompt.is_some();
         // Names this create in failure logs and responses, as an HTTP request's id does.
         let reference = format!("mcp-{}", uuid::Uuid::new_v4());
         let response = create_session_with(
@@ -350,8 +333,7 @@ impl McpServer {
         let (prompt_sent, prompt_delivery, prompt_error, prompt_error_code) = match prompt {
             None => (false, PromptDelivery::None, None, None),
             Some(_) if !fresh => (false, PromptDelivery::Replayed, None, None),
-            Some(_) if stored_with_create => (true, PromptDelivery::PendingInitialTurn, None, None),
-            // An omitted view that opened Structured has no stored turn to deliver the prompt,
+            // A session that opened Structured has no stored turn to deliver the prompt,
             // so it is submitted now that the session's view is known.
             Some(text) if structured => {
                 self.deliver_structured_prompt(&session.id, text, &context)
@@ -1043,11 +1025,16 @@ fn create_body(params: &CreateSessionParams) -> Result<CreateSessionBody, String
     if params.sandbox == Some(false) && params.names_sandbox_image() {
         return Err("`sandbox_image` needs a sandbox, but `sandbox` is false".into());
     }
+    // Naming an ACP agent picks the worker runtime; otherwise the Daemon resolves it.
+    let agent_name = params
+        .agent_name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty());
     serde_json::from_value(json!({
         "path": params.path,
         "tool": params.tool,
         "title": params.title,
-        "view": params.view,
+        "view": agent_name.map(|_| View::Structured),
         "agent_name": params.agent_name,
         "agent_model": params.agent_model,
         "agent_effort": params.agent_effort,

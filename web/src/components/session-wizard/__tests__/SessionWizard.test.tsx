@@ -46,7 +46,7 @@ vi.mock("../../../lib/api", () => ({
   CREATE_OUTCOME_UNKNOWN: "create_outcome_unknown",
   fetchCreateProgress: vi.fn().mockResolvedValue(null),
   fetchCreateOrigin: vi.fn().mockResolvedValue({ bootId: "boot-1" }),
-  fetchSettings: vi.fn().mockResolvedValue({}),
+  fetchSettings: vi.fn().mockResolvedValue({ acp: { structured_view: "structured" } }),
   fetchProfileAgents: vi.fn().mockResolvedValue([]),
   fetchAgents: vi.fn().mockResolvedValue([]),
   fetchIsGitRepo: vi.fn().mockResolvedValue(true),
@@ -98,6 +98,7 @@ beforeEach(() => {
   vi.mocked(fetchProfileAgents)
     .mockReset()
     .mockResolvedValue([agent("claude")]);
+  vi.mocked(fetchSettings).mockResolvedValue({ acp: { structured_view: "structured" } } as never);
   vi.mocked(fetchCreateProgress).mockReset().mockResolvedValue(null);
   vi.mocked(fetchAgentExtensionOffer).mockReset().mockResolvedValue({ ok: true, offer: null });
   vi.mocked(decideAgentExtension).mockReset().mockResolvedValue({ ok: true });
@@ -128,11 +129,7 @@ afterEach(() => {
   localStorage.clear();
 });
 
-function renderWizard(
-  prefill: WizardPrefill = { path: "/tmp/proj", tool: "claude" },
-  servedProfile = "default",
-  canFixStructuredView = false,
-) {
+function renderWizard(prefill: WizardPrefill = { path: "/tmp/proj", tool: "claude" }, servedProfile = "default") {
   const onCreated = vi.fn();
   const onClose = vi.fn();
   const onCreatedInBackground = vi.fn();
@@ -146,7 +143,6 @@ function renderWizard(
       onOpenCreating={onOpenCreating}
       onCreatedInBackground={onCreatedInBackground}
       prefill={prefill}
-      canFixStructuredView={canFixStructuredView}
     />,
   );
   return { onCreated, onClose, onCreatedInBackground };
@@ -310,24 +306,35 @@ describe("SessionWizard native import late defaults", () => {
   );
 });
 
-describe("SessionWizard structured view payload", () => {
-  it.each([
-    ["auto", "structured"],
-    ["terminal", "terminal"],
-    ["structured", "structured"],
-    ["off", "terminal"],
-  ])("opens on and sends the configured default view %s (#3517)", async (setting, view) => {
-    vi.mocked(fetchSettings).mockResolvedValueOnce({ acp: { structured_view: setting } } as never);
+describe("SessionWizard runtime payload", () => {
+  it.each(["auto", "terminal", "structured", "off"])(
+    "leaves the runtime to the Daemon for the configured default %s (#8372)",
+    async (setting) => {
+      vi.mocked(fetchSettings).mockResolvedValueOnce({ acp: { structured_view: setting } } as never);
+      renderWizard();
+      await launch();
+      await waitFor(() => expect(createSession).toHaveBeenCalled());
+      expect(payload()).toMatchObject({ tool: "claude" });
+      expect(payload().view).toBeUndefined();
+    },
+  );
+
+  it("has no Structured vs Terminal choice in the form", async () => {
     renderWizard();
-    await launch();
-    await waitFor(() => expect(createSession).toHaveBeenCalled());
-    expect(payload()).toMatchObject({ tool: "claude", view });
+    await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("claude"));
+    fireEvent.click(screen.getByTestId("wizard-more-options"));
+    expect(screen.queryByTestId("wizard-view-row")).toBeNull();
+    expect(screen.queryByRole("radio", { name: "Structured view" })).toBeNull();
+    expect(screen.queryByRole("radio", { name: "Terminal view" })).toBeNull();
   });
 
   it("sends profile-resolved agent model and effort defaults", async () => {
     vi.mocked(fetchSettings).mockResolvedValueOnce({
       session: { default_tool: "opencode" },
-      acp: { acp_defaults: { opencode: { model: "openai/gpt-5.5", effort: "high" } } },
+      acp: {
+        structured_view: "structured",
+        acp_defaults: { opencode: { model: "openai/gpt-5.5", effort: "high" } },
+      },
       sandbox: {},
     } as never);
     vi.mocked(fetchProfileAgents).mockResolvedValue([agent("opencode")]);
@@ -338,10 +345,10 @@ describe("SessionWizard structured view payload", () => {
     await waitFor(() => expect(createSession).toHaveBeenCalled());
     expect(payload()).toMatchObject({
       tool: "opencode",
-      view: "structured",
       agent_model: "openai/gpt-5.5",
       agent_effort: "high",
     });
+    expect(payload().view).toBeUndefined();
   });
 });
 
@@ -486,17 +493,16 @@ describe("SessionWizard rows", () => {
     await screen.findByText(message + ". Turn it off to launch.");
     expect(createSession).not.toHaveBeenCalled();
   });
-  const viewSwitch = () => screen.getByRole("radio", { name: "Structured view" }) as HTMLButtonElement;
-
   const noAdapter = [agent("claude", { display_name: "Claude Code", acp_create_ready: false })];
 
-  it("creates a terminal session when the adapter is missing", async () => {
+  it("leaves the runtime to the Daemon when the adapter is missing", async () => {
     vi.mocked(fetchProfileAgents).mockResolvedValueOnce(noAdapter);
     renderWizard();
-    await waitFor(() => expect(viewSwitch().disabled).toBe(true));
+    await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("claude"));
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalled());
-    expect(payload()).toMatchObject({ view: "terminal" });
+    expect(payload()).toMatchObject({ tool: "claude" });
+    expect(payload().view).toBeUndefined();
   });
 
   describe("an Agent that isn't installed", () => {
@@ -519,9 +525,6 @@ describe("SessionWizard rows", () => {
       const notice = await screen.findByTestId("wizard-agent-missing");
       expect(notice.textContent).toContain(text);
       expect(screen.getByTestId("wizard-agent-install-command").textContent).toBe("npm install -g claude");
-      expect(screen.getByTestId("wizard-structured-reason").textContent).toBe(
-        "Claude Code isn't installed where aoe runs.",
-      );
       // Detection can miss a program, so the Daemon still decides.
       await launch();
       await waitFor(() => expect(createSession).toHaveBeenCalled());
@@ -1979,22 +1982,27 @@ describe("SessionWizard Yolo mode", () => {
     expect(payload()).toMatchObject({ tool: "pi", yolo_mode: false });
   });
 
-  it("locks on for a custom agent with its own adapter only in the view that runs its always-Yolo base", async () => {
-    // A structured session runs own-pi's adapter; a terminal one runs the Pi CLI it detects as.
+  it("locks on for a custom agent with its own adapter only when its base runs that way", async () => {
+    // A resolved structured runtime runs own-pi's adapter; a terminal one runs the Pi CLI it detects as.
     const ownPi = agent("own-pi", { kind: "custom", always_yolo: true, acp_always_yolo: false });
     vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude"), ownPi]);
     vi.mocked(fetchSettings).mockResolvedValueOnce({
       session: { yolo_mode_default: false },
       sandbox: {},
+      acp: { structured_view: "structured" },
     } as never);
     renderWizard({ path: "/tmp/proj", tool: "own-pi" });
     await waitFor(() => expect(yoloRow()).toContain("asks before running commands"));
     expect(yolo().disabled).toBe(false);
-    fireEvent.click(screen.getByRole("radio", { name: "Terminal view" }));
+    cleanup();
+    vi.mocked(fetchSettings).mockResolvedValueOnce({
+      session: { yolo_mode_default: false },
+      sandbox: {},
+      acp: { structured_view: "terminal" },
+    } as never);
+    renderWizard({ path: "/tmp/proj", tool: "own-pi" });
     await waitFor(() => expect(yoloRow()).toContain("always on for own-pi"));
     expect(yolo().disabled).toBe(true);
-    fireEvent.click(screen.getByRole("radio", { name: "Structured view" }));
-    await waitFor(() => expect(yoloRow()).toContain("asks before running commands"));
   });
 
   const AGENTS = [agent("claude"), agent("pi", { always_yolo: true, acp_capable: false })];
@@ -2049,7 +2057,10 @@ describe("SessionWizard Pull latest image first", () => {
       runtime_name: "Docker",
     });
     vi.mocked(fetchVolumeIgnoresPreview).mockResolvedValue(null);
-    vi.mocked(fetchSettings).mockResolvedValue({ sandbox: { default_image: IMAGE } } as never);
+    vi.mocked(fetchSettings).mockResolvedValue({
+      sandbox: { default_image: IMAGE },
+      acp: { structured_view: "structured" },
+    } as never);
     vi.mocked(fetchSandboxImageStatus).mockImplementation(async (image) =>
       image === IMAGE ? (status as never) : null,
     );
@@ -2388,7 +2399,6 @@ describe("SessionWizard initial prompt", () => {
 describe("SessionWizard First message", () => {
   const field = () => screen.queryByLabelText("First message") as HTMLTextAreaElement | null;
   const type = (text: string) => fireEvent.change(field()!, { target: { value: text } });
-  const view = (name: string) => fireEvent.click(screen.getByRole("radio", { name }));
   const pickAgent = (name: string) => {
     fireEvent.click(screen.getByTestId("wizard-agent-row"));
     fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${name}`) }));
@@ -2399,15 +2409,6 @@ describe("SessionWizard First message", () => {
     ["sends nothing when left empty", () => {}, true, undefined],
     ["sends what was typed in Structured view", () => type("fix the test"), true, "fix the test"],
     [
-      "hides in Terminal view and sends nothing",
-      () => {
-        type("fix the test");
-        view("Terminal view");
-      },
-      false,
-      undefined,
-    ],
-    [
       "hides for an agent without Structured view and sends nothing",
       () => {
         type("fix the test");
@@ -2415,16 +2416,6 @@ describe("SessionWizard First message", () => {
       },
       false,
       undefined,
-    ],
-    [
-      "keeps typed text through a trip to Terminal view",
-      () => {
-        type("fix the test");
-        view("Terminal view");
-        view("Structured view");
-      },
-      true,
-      "fix the test",
     ],
   ])("%s", async (_label, edit, shown, sent) => {
     vi.mocked(fetchProfileAgents).mockResolvedValue([agent("claude"), agent("aider", { acp_capable: false })]);
@@ -2437,6 +2428,14 @@ describe("SessionWizard First message", () => {
     await launch();
     await waitFor(() => expect(createSession).toHaveBeenCalledTimes(1));
     expect(payload().initial_prompt).toBe(sent);
+  });
+
+  it("hides in a terminal profile and sends nothing", async () => {
+    vi.mocked(fetchSettings).mockResolvedValueOnce({ acp: { structured_view: "terminal" } } as never);
+    renderWizard();
+    await waitFor(() => expect(screen.getByTestId("wizard-agent-row").textContent).toContain("claude"));
+    fireEvent.click(screen.getByTestId("wizard-more-options"));
+    expect(field()).toBeNull();
   });
 });
 

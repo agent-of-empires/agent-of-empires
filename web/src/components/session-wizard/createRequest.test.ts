@@ -88,7 +88,7 @@ describe("buildCreateRequest body", () => {
       initial_prompt: undefined,
       issue_text: undefined,
       profile: "p",
-      view: "structured",
+      view: undefined,
       agent_model: "m",
       agent_effort: "high",
       scratch: undefined,
@@ -123,6 +123,16 @@ describe("buildCreateRequest body", () => {
     expect(buildCreateRequest({ ...base, scratch: true }, true).path).toBe("");
     expect(buildCreateRequest({ ...base, attachExisting: true }, true).create_new_branch).toBe(false);
     expect(buildCreateRequest({ ...base, repoBases: { "/a": " ", "/b": "" } }, true).repo_bases).toEqual([]);
-    expect(buildCreateRequest({ ...base, hookEnv: [] }, false).view).toBe("terminal");
+    expect(buildCreateRequest({ ...base, hookEnv: [] }, false).view).toBeUndefined();
+  });
+
+  it("sends a runtime only when a prefill or import names one", () => {
+    const base = { ...initialData, ...worktreeSandbox };
+    const plain = buildCreateRequest({ ...base, structuredViewDirty: false }, true);
+    expect(plain.view).toBeUndefined();
+    const importOver = { ...base, structuredViewDirty: true, importAcpSessionId: "native" };
+    expect(buildCreateRequest(importOver, true).view).toBe("structured");
+    const prefillTerminal = { ...base, structuredViewDirty: true, useStructuredView: false };
+    expect(buildCreateRequest(prefillTerminal, true).view).toBe("terminal");
   });
 });

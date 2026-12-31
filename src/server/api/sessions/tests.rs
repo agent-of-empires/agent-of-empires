@@ -6360,6 +6360,27 @@ async fn a_defaulted_view_opens_terminal_without_an_adapter() {
     assert_eq!(row.status, crate::session::Status::Stopped);
 }
 
+/// A tool with no terminal launch command opens as a worker even under `auto`; a command
+/// override gives it a terminal program again.
+#[tokio::test]
+#[serial_test::serial]
+async fn an_omitted_view_opens_a_worker_for_a_worker_only_tool() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_config(|config| {
+        config
+            .session
+            .agent_acp_cmd
+            .insert("worker-only".into(), "worker-only-acp".into());
+    })
+    .unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let view = create::default_view_for("default", project.path(), "worker-only", None, "").await;
+    assert_eq!(view, crate::session::View::Structured);
+    let overridden =
+        create::default_view_for("default", project.path(), "worker-only", None, "/bin/true").await;
+    assert_eq!(overridden, crate::session::View::Terminal);
+}
+
 #[test]
 fn create_sources_are_mutually_exclusive() {
     for (view, import, raw_fork, row_fork, conflicts) in [

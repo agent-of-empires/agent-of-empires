@@ -74,16 +74,18 @@ export interface WizardData {
   scratch: boolean;
   /** Optimistically true until the wizard's probe says otherwise; false forces `useWorktree` off. */
   pathIsGitRepo: boolean;
-  /** Per-session structured view choice, seeded from `acp.structured_view`; deliberately
-   *  not persisted or tracked in `profileDirty`. */
+  /** Whether the create is expected to resolve to the worker runtime (Structured view),
+   *  seeded from `acp.structured_view` and the Agent list; deliberately not part of
+   *  `profileDirty`. */
   useStructuredView: boolean;
-  /** False when the profile's `acp.structured_view` is `off`: the toggle is hidden and the view stays off. */
+  /** False when the profile's `acp.structured_view` is `off`: no create opens in Structured view. */
   structuredViewOffered: boolean;
   /** `acp.structured_view` picks Structured for every Agent; the Agent list below narrows it. */
   profileStructuredDefault: boolean;
   /** `acp.structured_view_agents`: Agents whose new Sessions open in Structured view. */
   structuredViewAgents: string[];
-  /** Set by a direct `useStructuredView` edit so mount-time seeding keeps it. */
+  /** Set by a prefill or import that names a runtime, so the create sends it and
+   *  mount-time seeding keeps it. */
   structuredViewDirty: boolean;
   agentModel: string;
   agentEffort: string;
@@ -310,7 +312,7 @@ function setField(data: WizardData, field: string, value: unknown): WizardData {
   return next;
 }
 
-/** The view `tool` opens in when the user has not chosen one: its own opt-in outranks the
+/** The view `tool` opens in when a create names no runtime: its own opt-in outranks the
  *  profile default, and `off` offers no Structured view at all. Agent names are trimmed as
  *  the Daemon trims them, so a padded entry still names its Agent. */
 function defaultStructuredView(

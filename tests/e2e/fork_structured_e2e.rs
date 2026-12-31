@@ -4,7 +4,7 @@
 //! This drives a real `aoe serve`, the shared Node fake-ACP agent
 //! (`web/tests/helpers/fakeAcpAgent.mjs`, which advertises the `fork`
 //! capability and mints a distinct id for `session/fork`), and the structured
-//! view supervisor. The parent is created with `aoe add --structured-view`; its
+//! view supervisor. The parent is created with `aoe add --agent fake-agent`; its
 //! worker handshakes via `session/new` and captures an `acp_session_id`. The
 //! fork is requested through the REST create endpoint with
 //! `{ view: "structured", fork_from: <parent acp id> }` (the CLI `--fork-from`
@@ -158,11 +158,12 @@ fn structured_fork_mints_distinct_child_id_and_preserves_parent() {
         "ForkParent",
         "-c",
         "fake-agent",
-        "--structured-view",
+        "--agent",
+        "fake-agent",
     ]);
     assert!(
         add.status.success(),
-        "aoe add --structured-view failed.\nstdout: {}\nstderr: {}",
+        "aoe add --agent fake-agent failed.\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&add.stdout),
         String::from_utf8_lossy(&add.stderr),
     );
