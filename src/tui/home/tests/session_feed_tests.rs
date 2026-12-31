@@ -7,7 +7,7 @@ fn structured_row(env: &mut TestEnv, status: Status) -> String {
     let mut inst = Instance::new("acp-session", "/tmp/repo");
     inst.source_profile = "test".to_string();
     inst.tool = "claude".into();
-    inst.view = crate::session::View::Structured;
+    inst.runtime = crate::session::View::Structured;
     inst.status = status;
     let id = inst.id.clone();
     env.view.add_instance(inst);
@@ -65,7 +65,7 @@ fn local_row(env: &mut TestEnv, title: &str, path: &str) -> Instance {
     let mut inst = Instance::new(title, path);
     inst.source_profile = "test".to_string();
     inst.tool = "claude".into();
-    inst.view = crate::session::View::Structured;
+    inst.runtime = crate::session::View::Structured;
     inst.status = Status::Idle;
     env.view.add_instance(inst.clone());
     inst
@@ -117,7 +117,7 @@ fn session_dialogs_follow_their_original_identity_across_snapshots() {
             let mut env = create_test_env_with_sessions(2);
             for instance in env.view.cloned_instances() {
                 env.view.mutate_instance(&instance.id, |row| {
-                    row.view = crate::session::View::Terminal;
+                    row.runtime = crate::session::View::Terminal;
                     row.tool = "claude".into();
                     row.worktree_info = Some(crate::session::WorktreeInfo {
                         branch: "fixture".into(),
@@ -771,7 +771,7 @@ fn canonical_status_changes_never_persist_from_the_tui() {
     ] {
         let mut env = create_test_env_empty();
         let id = structured_row(&mut env, Status::Idle);
-        env.view.mutate_instance(&id, |row| row.view = view);
+        env.view.mutate_instance(&id, |row| row.runtime = view);
         seed_profile("test", &env.view.cloned_instances());
         let mut observed = update(&env.view, &id, Status::Running);
         observed.view = view;
@@ -841,7 +841,7 @@ fn terminal_status_converges_in_one_feed_apply_without_a_local_probe() {
     // Seed the row stale the way a live Running terminal looks before the
     // daemon reports the stop.
     env.view.mutate_instance(&id, |instance| {
-        instance.view = crate::session::View::Terminal;
+        instance.runtime = crate::session::View::Terminal;
         instance.status = Status::Running;
         instance.last_error.set("stale local probe error");
         instance.pane_dead_observed = false;
@@ -1137,8 +1137,6 @@ fn restart_attachment_waits_for_its_receipt_and_lifecycle_generation() {
                 revision: 3
             },
             outcome: RestartOutcome {
-                prior_session_id: None,
-                resume_command: None,
                 lifecycle_generation: 5,
                 profile: receipt_profile.into(),
                 target: Some(TerminalTarget {
@@ -1427,7 +1425,7 @@ fn canonical_revision_reloads_renames_moves_and_view_changes() {
     renamed.title = "renamed".into();
     renamed.group_path = "moved/group".into();
     renamed.tool = "codex".into();
-    renamed.view = crate::session::View::Terminal;
+    renamed.runtime = crate::session::View::Terminal;
     renamed.base_branch_override = Some("upstream/main".into());
     renamed.worktree_info = Some(crate::session::WorktreeInfo {
         branch: "feature".into(),
@@ -1451,7 +1449,7 @@ fn canonical_revision_reloads_renames_moves_and_view_changes() {
     assert_eq!(applied.title, "renamed");
     assert_eq!(applied.group_path, "moved/group");
     assert_eq!(applied.tool, "codex");
-    assert!(applied.view.is_terminal(), "view change is absorbed");
+    assert!(applied.runtime.is_terminal(), "view change is absorbed");
     assert_eq!(
         applied.base_branch_override.as_deref(),
         Some("upstream/main")
@@ -1559,7 +1557,7 @@ fn failed_snapshot_reload_retries_without_publication() {
         if change == "add" {
             let mut peer = Instance::new("peer", "/tmp/peer");
             peer.source_profile = "test".into();
-            peer.view = crate::session::View::Structured;
+            peer.runtime = crate::session::View::Structured;
             durable_rows.push(peer);
         }
         if change == "remove" {
