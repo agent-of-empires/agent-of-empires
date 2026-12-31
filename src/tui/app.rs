@@ -4682,7 +4682,7 @@ mod tests {
         crate::session::get_profile_dir("test").unwrap();
         let mut row =
             crate::session::Instance::new("approval presentation", home.path().to_str().unwrap());
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.source_profile = "test".into();
         crate::session::Storage::new_unwatched("test")
             .unwrap()
@@ -4908,10 +4908,10 @@ mod tests {
         std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _editor = crate::session::test_support::EnvGuard::set(&[("EDITOR", editor)]);
         let mut stopped = Instance::new("stopped", home.path().to_str().unwrap());
-        stopped.view = View::Terminal;
+        stopped.runtime = View::Terminal;
         stopped.status = Status::Stopped;
         let mut missing = Instance::new("missing pane", home.path().to_str().unwrap());
-        missing.view = View::Terminal;
+        missing.runtime = View::Terminal;
         let ids = [stopped.id.clone(), missing.id.clone()];
         crate::session::Storage::new_unwatched("test")
             .unwrap()

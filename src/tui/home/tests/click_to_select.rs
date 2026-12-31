@@ -725,8 +725,9 @@ fn sidebar_click_survives_structured_preview_focus_handoff() {
     for right_click in [false, true] {
         let mut env = create_test_env_with_sessions(3);
         let selected = env.view.selected_session.clone().unwrap();
-        env.view
-            .mutate_instance(&selected, |row| row.view = crate::session::View::Structured);
+        env.view.mutate_instance(&selected, |row| {
+            row.runtime = crate::session::View::Structured
+        });
         env.view.set_view_mode(ViewMode::Structured);
         let mut preview = EmbeddedView::for_test(&selected, None);
         preview.activate();

@@ -496,8 +496,8 @@ impl EmbeddedView {
     /// Mounted fixture with controlled HTTP and caller-fed WebSocket messages.
     /// No automatic connection, worker startup or side-channel tasks.
     #[cfg(test)]
-    pub(crate) fn for_test(session_id: &str) -> Self {
-        let mut view = Self::offline_for_test(session_id);
+    pub(crate) fn for_test(session_id: &str, endpoint: Option<DaemonEndpoint>) -> Self {
+        let mut view = Self::offline_for_test(session_id, endpoint);
         view.state.mark_native_ready_for_test();
         view
     }

@@ -1044,6 +1044,7 @@ mod tests {
         let mut child = crate::acp::state::SubagentRecord {
             session_id: "child-a".into(),
             parent_session_id: "s-1".into(),
+            provenance: None,
             parent_tool_call_id: None,
             title: None,
             description: None,
