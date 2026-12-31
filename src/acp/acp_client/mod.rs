@@ -206,11 +206,37 @@ fn launch_profile(agent_key: &str, degraded: bool) -> &'static agent_profiles::A
 }
 
 /// Receipt times for one quota window, in epoch milliseconds.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct WindowTimes {
     latest_ms: i64,
     /// Last report that set or cleared the reset. An undated rejection can inherit it.
     reset_report_ms: Option<i64>,
+}
+
+impl WindowTimes {
+    fn record(&mut self, received_ms: i64, undated: bool) {
+        self.latest_ms = received_ms;
+        if !undated {
+            self.reset_report_ms = Some(received_ms);
+        }
+    }
+
+    /// A delayed report can only revise a reset inherited by an undated rejection.
+    fn revise_reset(
+        &mut self,
+        kept: &mut Option<i64>,
+        received_ms: i64,
+        rejection: Option<Option<i64>>,
+    ) -> bool {
+        if rejection == Some(None) || self.reset_report_ms.is_some_and(|at| received_ms < at) {
+            return false;
+        }
+        self.reset_report_ms = Some(received_ms);
+        *kept = rejection
+            .flatten()
+            .filter(|&reset| reset > self.latest_ms / 1000);
+        kept.is_some()
+    }
 }
 
 /// Resources and turn ownership survive replacement of the control connection.

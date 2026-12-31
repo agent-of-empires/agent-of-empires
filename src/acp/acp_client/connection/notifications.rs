@@ -15,8 +15,8 @@ use crate::acp::acp_client::lifecycle::{
 };
 use crate::acp::acp_client::rate_limit::{
     captured_rate_limit_reset, classify_rate_limit_error, clear_captured_rejections,
-    record_primitive_rate_limit, record_rate_limit_report, take_rate_limit_from_captured_rejection,
-    turn_error_limit, AgentTurnText, CapturedWindows,
+    primitive_rate_limit_update, record_primitive_rate_limit, record_rate_limit_report,
+    take_rate_limit_from_captured_rejection, turn_error_limit, AgentTurnText, CapturedWindows,
 };
 use crate::acp::acp_client::session_identity::{IngressUpdate, PendingIngress, SessionIngress};
 use crate::acp::acp_client::session_sandbox::SessionSandbox;
@@ -2298,35 +2298,20 @@ impl Shared {
             .window_set_at
             .lock()
             .expect("window times mutex poisoned");
-        // Only an undated rejection can inherit a reset from a delayed report.
         if let Some(times) = set_at
             .get_mut(&window)
             .filter(|t| received_ms < t.latest_ms)
         {
-            if undated || times.reset_report_ms.is_some_and(|at| received_ms < at) {
+            let Some(update) = primitive_rate_limit_update(report) else {
                 return false;
-            }
+            };
             let mut captures = self
                 .rate_limit_rejections
                 .lock()
                 .expect("rate-limit capture mutex poisoned");
-            let Some(kept) = captures.get_mut(&window) else {
-                return false;
-            };
-            *kept = if rejected {
-                let Some(at) = report
-                    .resets_at
-                    .as_deref()
-                    .and_then(|at| crate::time::Timestamp::parse_rfc3339(at).ok())
-                else {
-                    return false;
-                };
-                Some(at.as_unix_secs()).filter(|&reset| reset > times.latest_ms / 1000)
-            } else {
-                None
-            };
-            times.reset_report_ms = Some(received_ms);
-            return kept.is_some();
+            return captures.get_mut(&window).is_some_and(|kept| {
+                times.revise_reset(kept, received_ms, update.ok().map(|(_, reset)| reset))
+            });
         }
         let mut unowned = self
             .unowned_windows
@@ -2335,11 +2320,10 @@ impl Shared {
         let retained =
             record_primitive_rate_limit(&self.rate_limit_rejections, report, received_ms / 1000);
         if !rejected || retained {
-            let times = set_at.entry(window.clone()).or_default();
-            times.latest_ms = received_ms;
-            if !undated {
-                times.reset_report_ms = Some(received_ms);
-            }
+            set_at
+                .entry(window.clone())
+                .or_default()
+                .record(received_ms, undated);
             if set_at.len() > MAX_WINDOW_TIMES {
                 let oldest = set_at.iter().min_by_key(|(_, times)| times.latest_ms);
                 if let Some(oldest) = oldest.map(|(window, _)| window.clone()) {
@@ -2370,9 +2354,17 @@ impl Shared {
             .lock()
             .expect("rate-limit capture mutex poisoned");
         for (window, deadline) in unowned.drain() {
-            if now_ms > deadline && captures.get(&window) == Some(&None) {
+            if now_ms <= deadline {
+                continue;
+            }
+            if captures.get(&window) == Some(&None) {
                 captures.remove(&window);
                 set_at.remove(&window);
+            } else if let Some(times) = set_at.get_mut(&window) {
+                // Only the dated report survives. A delayed recovery may now clear it.
+                if let Some(at) = times.reset_report_ms {
+                    times.latest_ms = at;
+                }
             }
         }
     }
@@ -2857,6 +2849,29 @@ mod tests {
             .lock()
             .unwrap()
             .contains_key(""));
+    }
+
+    #[tokio::test]
+    async fn a_delayed_recovery_cannot_revive_an_expired_undated_rejection() {
+        use serde_json::json;
+        let deadline = 20_000 + UNOWNED_WINDOW_MS;
+        for (start, parks) in [(deadline, true), (deadline + 1, false)] {
+            let (shared, _event_rx) = echo_shared(false);
+            let record = |at, value| {
+                let report = serde_json::from_value(value).unwrap();
+                shared.record_window(&report, Some(at), start, None);
+            };
+            record(
+                0,
+                json!({"status": "rejected", "resets_at": "1970-01-01T00:01:00Z"}),
+            );
+            record(20_000, json!({"status": "rejected"}));
+            shared.note_window_turn_start(start);
+            record(10_000, json!({"status": "allowed"}));
+
+            let ok = Ok(PromptResponse::new(StopReason::EndTurn));
+            assert_eq!(shared.completion_rate_limit(&ok, false).is_some(), parks);
+        }
     }
 
     /// Reports of one window applied out of order end as receipt order would.
