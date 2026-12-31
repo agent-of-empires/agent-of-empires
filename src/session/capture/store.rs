@@ -116,9 +116,7 @@ pub(crate) fn transcript_lookup_across_projects(
                 if entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() != name)) {
                     return Some(false);
                 }
-                if components.peek().is_none() {
-                    return None;
-                }
+                components.peek()?;
                 parent.push(name);
                 entries = std::fs::read_dir(&parent).ok()?;
             }

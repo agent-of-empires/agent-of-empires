@@ -399,7 +399,7 @@ fn preallocated_recorded_store_decides(
     let found = crate::session::capture::store::transcript_lookup_across_projects(
         layout, root, cwd, sid, false,
     );
-    found == Some(true) || (found.is_none() && canonical_host_path(root).is_ok() && !plugin_capture)
+    found == Some(true) || (found.is_none() && !plugin_capture)
 }
 
 fn single_store(stores: &[PathBuf]) -> Option<&std::path::Path> {
@@ -2435,18 +2435,30 @@ impl Instance {
             let recorded_execution = recorded_binding
                 .and_then(|binding| binding.execution.as_ref())
                 .filter(|execution| !execution.stores.is_empty());
-            let recorded = recorded_execution
-                .map(|execution| inputs.canonical_path(&absolute(execution.stores[0].clone())))
-                .transpose()?;
-            if let (Some(binding), Some(root)) = (recorded_binding, recorded.as_ref()) {
-                if crate::session::capture::store::pinned_transcript_layout(store).is_some()
+            let required_binding = recorded_binding.filter(|binding| {
+                crate::session::capture::store::pinned_transcript_layout(store).is_some()
                     && binding.provenance == ConversationProvenance::Preallocated
                     && recorded_execution.is_some_and(|execution| {
                         execution.agent == agent.name && execution.filesystem == "host"
                     })
-                {
-                    required_recorded_store = Some((root.clone(), binding.session_id.clone()));
-                }
+            });
+            let recorded = recorded_execution
+                .map(|execution| {
+                    let root = &execution.stores[0];
+                    inputs.canonical_path(&absolute(root.clone())).map_err(|error| {
+                        if let Some(binding) = required_binding {
+                            error.context(format!(
+                                "recorded conversation store {} is unavailable; restore access before launching conversation {}",
+                                root.display(), binding.session_id,
+                            )).context(super::ManagedResumeRefused(ManagedResumeCause::ExecutionContextUnattested))
+                        } else {
+                            error
+                        }
+                    })
+                })
+                .transpose()?;
+            if let (Some(binding), Some(root)) = (required_binding, recorded.as_ref()) {
+                required_recorded_store = Some((root.clone(), binding.session_id.clone()));
             }
             // The routed root is the one recorded on the binding below, so
             // both name one canonical path. A recorded store that differs from

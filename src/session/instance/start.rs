@@ -823,7 +823,12 @@ impl Instance {
                     // Pre-launch trust could only use existing directories while the
                     // old recorded target was still in scope.
                     if this.resume_intent == ResumeIntent::Cleared
-                        && agent.is_some_and(|agent| agent.name == "claude")
+                        && agent.is_some_and(|agent| {
+                            agent
+                                .native_store
+                                .and_then(crate::session::capture::store::pinned_transcript_layout)
+                                .is_some()
+                        })
                     {
                         this.ensure_host_folder_trust(agent);
                         if required_root.is_none() {
@@ -3326,11 +3331,17 @@ preassign = true
             assert!(!row.identity_publisher_launched);
             assert_eq!(row.agent_session_binding.as_ref().unwrap().session_id, sid);
         }
-        // A dangling path no longer resolves during a live routing lookup. The
-        // already-prepared command remains pinned, so actual pane birth must refuse.
+        // A dangling path is uncertain during fresh routing. The already-prepared
+        // command remains pinned, so actual pane birth must also refuse.
         let unavailable = directory.path().join("unavailable");
         std::os::unix::fs::symlink(&unavailable, &old).unwrap();
         let before = row.conversation_state();
+        let error = row.preflight_resume_launch().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ManagedResumeRefused>().unwrap().0,
+            ManagedResumeCause::ExecutionContextUnattested
+        );
+        assert!(before.matches(&row));
         let session = row.tmux_session().unwrap();
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(session.name());
         let mut prepared = prepared;
@@ -3794,8 +3805,9 @@ preassign = true
         let cases = [
             // row state => resumes, stays in the recorded store
             ("unwritten", false, false),
-            // A store path that no longer resolves would refuse every start.
-            ("link loop", false, false),
+            // An unresolvable recorded root refuses resume but not an explicit fresh launch.
+            ("link loop", false, true),
+            ("dangling root", false, true),
             ("written", true, true),
             ("missing store root", true, true),
             ("removed plugin", true, true),
@@ -3832,11 +3844,44 @@ preassign = true
                     std::fs::remove_dir_all(&projects).unwrap();
                     std::fs::write(&projects, "").unwrap();
                 }
-                "link loop" => {
+                "link loop" | "dangling root" => {
                     std::fs::remove_dir_all(&old).unwrap();
-                    std::os::unix::fs::symlink(&old, &old).unwrap();
+                    let unavailable = if case == "link loop" {
+                        old.clone()
+                    } else {
+                        offline.clone()
+                    };
+                    std::os::unix::fs::symlink(unavailable, &old).unwrap();
                 }
                 _ => {}
+            }
+            if matches!(case, "link loop" | "dangling root") {
+                let before = row.conversation_state();
+                let error = row.preflight_resume_launch().unwrap_err();
+                assert_eq!(
+                    error.downcast_ref::<ManagedResumeRefused>().unwrap().0,
+                    ManagedResumeCause::ExecutionContextUnattested,
+                    "{case}: {error:#}"
+                );
+                let mut resume = row.clone();
+                assert!(resume.prepare_launch_command(before.clone()).is_err());
+                assert!(before.matches(&resume));
+                assert_eq!(row.routed_hook_root(claude), Some(old.clone()));
+
+                let mut fresh = row.clone();
+                fresh.resume_intent = ResumeIntent::Cleared;
+                let prepared = fresh
+                    .prepare_launch_command(fresh.conversation_state())
+                    .unwrap();
+                assert!(!prepared.is_existing);
+                let execution = prepared.execution.unwrap();
+                assert_eq!(execution.binding.stores, vec![new.clone()]);
+                assert!(execution.required_recorded_store.is_none());
+                assert!(before.matches(&row));
+                assert!(!offline.exists());
+                std::fs::remove_file(&old).unwrap();
+                std::fs::create_dir(&old).unwrap();
+                continue;
             }
             let prepared = row
                 .clone()
@@ -3849,10 +3894,7 @@ preassign = true
                 store,
                 row.routed_hook_root(claude),
             ));
-            if case == "link loop" {
-                std::fs::remove_file(&old).unwrap();
-                std::fs::create_dir(&old).unwrap();
-            } else if case == "missing store root" {
+            if case == "missing store root" {
                 std::fs::rename(&offline, &old).unwrap();
             }
             let store = if kept { &old } else { &new };
@@ -3888,7 +3930,9 @@ preassign = true
             (away, other, "unreadable", Some(true), false, "other-account"),
             // Copying nothing is a failed copy too.
             (away, other, "required unreadable", None, true, "elsewhere refused"),
-            (away, other, "link loop", Some(false), false, "other-account"),
+            // The explicit best-effort account switch repoints even when no transcript can
+            // be copied from the inaccessible root; unlike an ordinary resume, the user chose it.
+            (away, other, "link loop", Some(true), false, "other-account"),
             (away, other, "capped", Some(true), true, "other-account"),
             (away, other, "capped required", None, true, "elsewhere refused"),
             (away, None, "late", Some(true), true, ".claude"),
