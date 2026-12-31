@@ -5148,6 +5148,45 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn assert_budget_spawn_refused(
+        sup: &Supervisor<VecSink>,
+        id: &str,
+        record: &worker_registry::WorkerRecord,
+    ) {
+        use crate::acp::runner_lifecycle::{AdmitError, ResumeKind};
+
+        // Once the handle moves to retirement, public spawn checks the live
+        // registry route before consulting the lifecycle table.
+        let result = sup
+            .reserve_spawn(
+                id,
+                ResumeKind::Spawn,
+                worker_registry::ResumeAuthority::Explicit,
+            )
+            .await;
+        match result {
+            Err(SupervisorError::Acp(AcpError::RetainedRuntimeUnavailable(refusal))) => {
+                assert_eq!(
+                    *refusal,
+                    worker_registry::ControlAdmissionRefusal::from_record(
+                        record,
+                        worker_registry::ControlRefusalReason::OwnershipUnconfirmed,
+                    )
+                );
+            }
+            Err(other) => panic!("unexpected spawn refusal: {other:?}"),
+            Ok(_) => panic!("spawn admitted while the runner is still in custody"),
+        }
+        // A registry refusal alone does not prove that the lease is retained.
+        let mut lifecycle = lock_recover(&sup.lifecycle);
+        assert!(matches!(
+            lifecycle.admit(id, ResumeKind::Spawn),
+            Err(AdmitError::TeardownPending)
+        ));
+        assert_eq!(lifecycle.occupied_slots(), 1);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn assert_budget_burned_runner_park(attested: bool) {
         use crate::acp::runner_lifecycle::test_support::FakeProcessControl;
         let (_home, _tmp) = isolate_home();
@@ -5164,6 +5203,8 @@ mod tests {
                     .unwrap(),
             );
         }
+        record.control_protocol_version =
+            Some(crate::acp::control_protocol::CONTROL_PROTOCOL_VERSION);
         record.scope = worker_registry::ScopeOwnership::Unscoped;
         worker_registry::save(&record).unwrap();
         let _socket = std::os::unix::net::UnixListener::bind(
@@ -5236,15 +5277,7 @@ mod tests {
             assert!(sup.is_owned(id).await);
             assert_eq!(sup.worker_state(id).await, AcpWorkerState::Stopping);
             assert!(worker_registry::load(id).unwrap().is_some());
-            assert!(matches!(
-                sup.reserve_spawn(
-                    id,
-                    super::super::ResumeKind::Spawn,
-                    worker_registry::ResumeAuthority::Explicit,
-                )
-                .await,
-                Err(SupervisorError::TeardownPending(_))
-            ));
+            assert_budget_spawn_refused(&sup, id, &record).await;
             control.exit(pid);
         }
         tokio::time::timeout(Duration::from_secs(10), drain)
@@ -5278,15 +5311,7 @@ mod tests {
                 control.signals().is_empty(),
                 "a legacy PID alone authorizes no signal"
             );
-            assert!(matches!(
-                sup.reserve_spawn(
-                    id,
-                    super::super::ResumeKind::Spawn,
-                    worker_registry::ResumeAuthority::Explicit,
-                )
-                .await,
-                Err(SupervisorError::TeardownPending(_))
-            ));
+            assert_budget_spawn_refused(&sup, id, &record).await;
         }
     }
 
