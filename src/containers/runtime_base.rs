@@ -2484,7 +2484,6 @@ mod tests {
         let name = format!("{prefix}{}", uuid::Uuid::new_v4());
         assert!(!runtime.does_container_exist(&name).unwrap());
         assert!(!runtime.is_container_running(&name).unwrap());
-        // Only a run that names a local image creates containers, so no run pulls one.
         let Ok(image) = std::env::var("AOE_SANDBOX_TEST_IMAGE") else {
             assert!(
                 !runtime_tests_required(),
@@ -2501,7 +2500,16 @@ mod tests {
         let _cleanup = Cleanup(name.clone());
         let output = DOCKER
             .command()
-            .args(["run", "-d", "--name", &name, &image, "sleep", "60"])
+            .args([
+                "run",
+                "--pull=never",
+                "-d",
+                "--name",
+                &name,
+                &image,
+                "sleep",
+                "60",
+            ])
             .output()
             .unwrap();
         assert!(output.status.success(), "Docker run: {output:?}");

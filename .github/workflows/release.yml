@@ -99,18 +99,6 @@ jobs:
       # RELEASE_REF; `env` is not available to a reusable workflow call.
       ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
 
-  docker:
-    name: Publish sandbox images
-    needs: [validate, docker-smoke]
-    permissions:
-      contents: read
-      actions: read
-      packages: write
-    uses: ./.github/workflows/docker.yml
-    with:
-      tag: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref_name }}
-      ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
-
   docker-smoke:
     name: Smoke packaged binary with Docker
     needs: build
@@ -121,12 +109,12 @@ jobs:
       ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
       binary-artifact: aoe-linux-amd64
 
-  # The Docker gates come first, so a failed rebuild never re-drafts a published release.
+  # Require the packaged-binary Docker smoke before creating or re-drafting a release.
   release:
     name: Create Release
-    needs: [build, deny-advisories, docker, docker-smoke]
+    needs: [build, deny-advisories, docker-smoke]
     # Dispatch skips deny-advisories; every other gate must succeed.
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.docker.result == 'success' && needs.docker-smoke.result == 'success' && (needs.deny-advisories.result == 'success' || needs.deny-advisories.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.docker-smoke.result == 'success' && (needs.deny-advisories.result == 'success' || needs.deny-advisories.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -253,14 +241,6 @@ jobs:
           fi
           for f in *.tar.gz.sha256; do
             shasum -a 256 -c "$f"
-          done
-
-      - name: Require versioned sandbox manifests
-        timeout-minutes: 5
-        run: |
-          set -euo pipefail
-          for name in aoe-sandbox aoe-dev-sandbox; do
-            docker manifest inspect "ghcr.io/agent-of-empires/$name:${TAG#v}" > /dev/null
           done
 
       # A newer tag may have been published while this run was in flight; do not

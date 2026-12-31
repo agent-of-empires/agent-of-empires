@@ -1,7 +1,10 @@
 name: Docker Images
 
-# Stable tags are published only by release.yml, not by a competing tag run.
+# Stable image publication is independent of the binary release.
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
@@ -25,6 +28,7 @@ on:
 
 env:
   REGISTRY: ghcr.io
+  IMAGE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   # Nightly already checks green CI; dispatch retains the advisory escape hatch.
@@ -72,7 +76,7 @@ jobs:
       contents: read
       packages: write
     outputs:
-      digest: ${{ steps.push.outputs.digest }}
+      digest: ${{ steps.candidate.outputs.digest }}
       latest: ${{ steps.floating.outputs.latest }}
       minor: ${{ steps.floating.outputs.minor }}
       raw: ${{ steps.floating.outputs.raw }}
@@ -87,7 +91,7 @@ jobs:
           path: .workflow-tools
           sparse-checkout: .github/scripts
           persist-credentials: false
-      # Loading the image keeps a second copy of it; hosted runners are short of disk.
+      # The build cache and the amd64 smoke image share the runner's disk.
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: docker/setup-qemu-action@v4.4.0
@@ -102,7 +106,7 @@ jobs:
         id: floating
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ env.IMAGE_TAG }}
         run: |
           set -euo pipefail
           latest=false minor=false raw=true
@@ -128,39 +132,28 @@ jobs:
           images: ${{ env.REGISTRY }}/agent-of-empires/aoe-sandbox
           flavor: latest=false
           tags: |
-            type=semver,pattern={{version}},value=${{ inputs.tag }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag }},enable=${{ steps.floating.outputs.minor == 'true' }}
+            type=semver,pattern={{version}},value=${{ env.IMAGE_TAG }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.IMAGE_TAG }},enable=${{ steps.floating.outputs.minor == 'true' }}
             type=raw,value=latest,enable=${{ steps.floating.outputs.latest == 'true' }}
-            type=raw,value=${{ inputs.tag }},enable=${{ steps.floating.outputs.raw == 'true' }}
-      - name: Build and load amd64 before publication
-        uses: docker/build-push-action@v7.4.0
-        with:
-          context: ./docker
-          build-contexts: adapters=./acp-worker/adapters
-          file: ./docker/Dockerfile
-          platforms: linux/amd64
-          load: true
-          tags: aoe-base-smoke:local
-          cache-from: type=gha,scope=sandbox-base
-          cache-to: type=gha,mode=max,scope=sandbox-base
-      - name: Smoke every shipped agent
-        run: |
-          set -euo pipefail
-          docker run --rm -i --network none --entrypoint bash aoe-base-smoke:local -s < .workflow-tools/.github/scripts/smoke-image-agents.sh
-          docker image rm aoe-base-smoke:local
-      - name: Build and push multiarch image
-        id: push
+            type=raw,value=${{ env.IMAGE_TAG }},enable=${{ steps.floating.outputs.raw == 'true' }}
+      - name: Build and stage the untagged multiarch candidate
+        id: candidate
         uses: docker/build-push-action@v7.4.0
         with:
           context: ./docker
           build-contexts: adapters=./acp-worker/adapters
           file: ./docker/Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: type=image,name=${{ env.REGISTRY }}/agent-of-empires/aoe-sandbox,push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=sandbox-base
           cache-to: type=gha,mode=max,scope=sandbox-base
+      - name: Smoke the candidate amd64 image and publish its index
+        timeout-minutes: 30
+        env:
+          PUBLISH_TAGS: ${{ steps.meta.outputs.tags }}
+          CANDIDATE_DIGEST: ${{ steps.candidate.outputs.digest }}
+        run: bash .workflow-tools/.github/scripts/smoke-and-promote-sandbox-image.sh "$REGISTRY/agent-of-empires/aoe-sandbox" "$CANDIDATE_DIGEST"
 
   build-dev:
     name: Build and Push Dev Sandbox
@@ -181,7 +174,7 @@ jobs:
           path: .workflow-tools
           sparse-checkout: .github/scripts
           persist-credentials: false
-      # Loading the image keeps a second copy of it; hosted runners are short of disk.
+      # The build cache and the amd64 smoke image share the runner's disk.
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: docker/setup-qemu-action@v4.4.0
@@ -198,35 +191,25 @@ jobs:
           images: ${{ env.REGISTRY }}/agent-of-empires/aoe-dev-sandbox
           flavor: latest=false
           tags: |
-            type=semver,pattern={{version}},value=${{ inputs.tag }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag }},enable=${{ needs.build-base.outputs.minor == 'true' }}
+            type=semver,pattern={{version}},value=${{ env.IMAGE_TAG }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.IMAGE_TAG }},enable=${{ needs.build-base.outputs.minor == 'true' }}
             type=raw,value=latest,enable=${{ needs.build-base.outputs.latest == 'true' }}
-            type=raw,value=${{ inputs.tag }},enable=${{ needs.build-base.outputs.raw == 'true' }}
-      - name: Build and load amd64 before publication
-        uses: docker/build-push-action@v7.4.0
-        with:
-          context: ./docker
-          file: ./docker/Dockerfile.dev
-          platforms: linux/amd64
-          build-args: BASE_IMAGE=${{ env.REGISTRY }}/agent-of-empires/aoe-sandbox@${{ needs.build-base.outputs.digest }}
-          load: true
-          tags: aoe-dev-smoke:local
-          cache-from: type=gha,scope=sandbox-dev
-          cache-to: type=gha,mode=max,scope=sandbox-dev
-      - name: Smoke every shipped agent and dev tool
-        run: |
-          set -euo pipefail
-          docker run --rm -i --network none --entrypoint bash aoe-dev-smoke:local -s -- dev < .workflow-tools/.github/scripts/smoke-image-agents.sh
-          docker image rm aoe-dev-smoke:local
-      - name: Build and push multiarch image
+            type=raw,value=${{ env.IMAGE_TAG }},enable=${{ needs.build-base.outputs.raw == 'true' }}
+      - name: Build and stage the untagged multiarch candidate
+        id: candidate
         uses: docker/build-push-action@v7.4.0
         with:
           context: ./docker
           file: ./docker/Dockerfile.dev
           platforms: linux/amd64,linux/arm64
           build-args: BASE_IMAGE=${{ env.REGISTRY }}/agent-of-empires/aoe-sandbox@${{ needs.build-base.outputs.digest }}
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: type=image,name=${{ env.REGISTRY }}/agent-of-empires/aoe-dev-sandbox,push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=sandbox-dev
           cache-to: type=gha,mode=max,scope=sandbox-dev
+      - name: Smoke the candidate amd64 image and dev tools and publish its index
+        timeout-minutes: 30
+        env:
+          PUBLISH_TAGS: ${{ steps.meta.outputs.tags }}
+          CANDIDATE_DIGEST: ${{ steps.candidate.outputs.digest }}
+        run: bash .workflow-tools/.github/scripts/smoke-and-promote-sandbox-image.sh "$REGISTRY/agent-of-empires/aoe-dev-sandbox" "$CANDIDATE_DIGEST" dev

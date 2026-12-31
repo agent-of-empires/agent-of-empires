@@ -14,10 +14,15 @@ fn docker_test_image() -> Option<String> {
 fn cached_test_image(mut docker: Command) -> Option<String> {
     let image = std::env::var("AOE_SANDBOX_TEST_IMAGE")
         .unwrap_or_else(|_| "ghcr.io/agent-of-empires/aoe-sandbox:latest".into());
-    let available = docker
-        .args(["image", "inspect", &image])
-        .output()
-        .is_ok_and(|output| output.status.success());
+    let available = agent_of_empires::process::run_with_timeout(
+        docker
+            .args(["image", "inspect", &image])
+            .stdin(Stdio::null()),
+        Duration::from_secs(30),
+    )
+    .ok()
+    .flatten()
+    .is_some_and(|output| output.status.success());
     assert!(
         available || std::env::var("AOE_REQUIRE_DOCKER_TESTS").as_deref() != Ok("1"),
         "Docker or the sandbox image {image} is unavailable (AOE_REQUIRE_DOCKER_TESTS=1)"
@@ -539,6 +544,7 @@ async fn native_purge_never_starts_the_managed_container() {
     let control_mount = format!("type=bind,source={},target=/control", control.display());
     let created = docker(&[
         "create",
+        "--pull=never",
         "--name",
         &owned.name,
         "--entrypoint",
