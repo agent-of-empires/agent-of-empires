@@ -5651,12 +5651,8 @@ async fn create_sees_a_planned_checkout_through_links_to_it() {
     let cases = [
         ("alias-a", "fork_from", alias.join("alias-a/store")),
         ("alias-b", "fork_session_id", alias.join("alias-b/store")),
-        ("planned-a", "fork_from", planned("planned-a").join("store")),
-        (
-            "planned-b",
-            "fork_session_id",
-            planned("planned-b").join("store"),
-        ),
+        ("planned-a", "fork_from", planned("planned-a/store")),
+        ("planned-b", "fork_session_id", planned("planned-b/store")),
         (
             "through",
             "fork_from",

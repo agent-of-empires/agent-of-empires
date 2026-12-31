@@ -456,7 +456,9 @@ pub(crate) async fn spawn_structured_session(
         plan.requested = requested;
         let instance = &mut plan.result.instance;
         let own_workspace = instance.workspace_info.is_some();
-        inherit_workspace(instance, fork_workspace);
+        if !own_workspace {
+            inherit_workspace(instance, fork_workspace);
+        }
         instance.source_profile = profile.clone();
         // HTTP's `parent_session_id`, checked by the handler; a CLI create names its parent below.
         instance.parent_session_id = parent_session_id;
@@ -530,24 +532,27 @@ pub(crate) async fn spawn_structured_session(
         let mut possible_parents = Vec::new();
         if instance.is_structured() && !fork_parents.is_empty() {
             let hooks_run = !hook_plan.on_create().is_empty();
-            let mut fork = None;
+            let (mut fitting, mut undecided) = (None, None);
             for parent in fork_parents {
                 let planned = as_fork_of(instance, &parent, own_workspace);
                 match structured_fork_profile_compatible(&parent, &planned) {
                     ForkFit::Fits if !hooks_run => {
-                        fork = Some(planned);
+                        fitting = Some(planned);
                         possible_parents = vec![parent];
                         break;
                     }
                     ForkFit::Never => continue,
                     ForkFit::OtherFolder if !hooks_run => continue,
-                    _ => {
-                        fork.get_or_insert(planned);
-                        possible_parents.push(parent);
+                    ForkFit::Fits => {
+                        fitting.get_or_insert(planned);
+                    }
+                    ForkFit::OtherFolder | ForkFit::Unsettled => {
+                        undecided.get_or_insert(planned);
                     }
                 }
+                possible_parents.push(parent);
             }
-            *instance = fork.ok_or(ForkProfileMismatch)?;
+            *instance = fitting.or(undecided).ok_or(ForkProfileMismatch)?;
         }
         // Refused before the row so a Client that opens the Session mid-create never sees it;
         // a CLI create meets the same check at launch.
@@ -923,12 +928,15 @@ pub(crate) async fn spawn_structured_session(
                                 .ok_or(crate::session::LifecycleReservationError::Superseded)?;
                             anyhow::ensure!(row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation),
                                 crate::session::LifecycleReservationError::Superseded);
-                            row.mcp_toggles = fork.mcp_toggles.clone();
+                            // A toggle the user set while the hooks ran stays.
+                            if row.mcp_toggles == instance.mcp_toggles {
+                                row.mcp_toggles = fork.mcp_toggles.clone();
+                            }
                             row.workspace_info = fork.workspace_info.clone();
+                            instance.mcp_toggles = row.mcp_toggles.clone();
+                            instance.workspace_info = row.workspace_info.clone();
                             Ok(())
                         })?;
-                        instance.mcp_toggles = fork.mcp_toggles;
-                        instance.workspace_info = fork.workspace_info;
                     }
                     Ok(())
                 }),
