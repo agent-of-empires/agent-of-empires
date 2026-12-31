@@ -1132,8 +1132,16 @@ impl ConversationCarry {
             });
         let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let binding = instance.agent_session_binding.as_mut();
-        match binding.and_then(|b| Some((&b.session_id, b.execution.as_mut()?))) {
-            Some((sid, execution)) if decides && execution.stores.len() == 1 => {
+        match binding {
+            Some(binding)
+                if decides
+                    && binding
+                        .execution
+                        .as_ref()
+                        .is_some_and(|execution| execution.stores.len() == 1) =>
+            {
+                let sid = &binding.session_id;
+                let execution = binding.execution.as_mut().expect("single recorded store");
                 if real(&execution.stores[0]) == real(target) {
                     return Ok((Some(sid.clone()), false));
                 }
@@ -1141,7 +1149,7 @@ impl ConversationCarry {
                 recorded.target_root = target.to_path_buf();
                 recorded.source_root.clone_from(&execution.stores[0]);
                 recorded.session_ids = vec![sid.clone()];
-                if self.required {
+                let copied = if self.required {
                     let copied = (|| {
                         let confirmed = recorded.execute_scan(true)?;
                         anyhow::ensure!(confirmed.contains(sid), "{sid} was not copied");
@@ -1157,11 +1165,25 @@ impl ConversationCarry {
                         // The session shows the whole chain, so the cause stays in the log.
                         anyhow::bail!(NOT_SWITCHED);
                     }
+                    true
                 } else {
-                    recorded.run();
+                    recorded.run_best_effort().contains(sid)
+                };
+                if !copied
+                    && binding.provenance == ConversationProvenance::Preallocated
+                    && std::fs::symlink_metadata(target)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                {
+                    // The explicit switch chose a configured destination, but
+                    // no transcript was carried and its store has never been
+                    // opened. Keep the reservation without inventing a recorded
+                    // execution; the normal fresh-launch lookup may create it.
+                    binding.execution = None;
+                    binding.transcript_path = None;
+                } else {
+                    execution.stores = vec![target.to_path_buf()];
+                    execution.exported_default_store = None;
                 }
-                execution.stores = vec![target.to_path_buf()];
-                execution.exported_default_store = None;
                 Ok((Some(sid.clone()), true))
             }
             _ => Ok((None, false)),
@@ -1182,7 +1204,11 @@ impl ConversationCarry {
     /// nothing. The launch falls back to a fresh conversation the same way it
     /// does for any sid whose transcript is missing.
     pub fn run(&self) {
-        let _ = self.execute().map_err(|error| {
+        let _ = self.run_best_effort();
+    }
+
+    fn run_best_effort(&self) -> HashSet<String> {
+        self.execute().unwrap_or_else(|error| {
             tracing::warn!(
                 target: "session.store",
                 source = %self.source_root.display(),
@@ -1190,7 +1216,8 @@ impl ConversationCarry {
                 error = %format_args!("{error:#}"),
                 "could not carry the conversation to the new account; the agent starts fresh there"
             );
-        });
+            HashSet::new()
+        })
     }
 }
 

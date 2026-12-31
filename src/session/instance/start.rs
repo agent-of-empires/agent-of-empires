@@ -3761,6 +3761,20 @@ preassign = true
         if refused {
             assert_eq!(row.agent_session_binding, recorded_binding, "{state}");
         }
+        if state == "link loop" {
+            let source = recorded.as_ref().unwrap();
+            let target = directory.path().join("other-account");
+            assert_eq!(std::fs::read_link(source).unwrap(), *source);
+            assert!(
+                !target.exists(),
+                "account switch invented the destination store"
+            );
+            let reservation = row.agent_session_binding.as_ref().unwrap();
+            assert_eq!(reservation.session_id, sid);
+            assert_eq!(reservation.provenance, ConversationProvenance::Preallocated);
+            assert!(reservation.execution.is_none());
+            row.preflight_resume_launch().unwrap();
+        }
         let launch = row
             .prepare_launch_command(row.conversation_state())
             .unwrap();
