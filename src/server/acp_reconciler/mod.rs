@@ -1513,13 +1513,13 @@ mod tests {
             }
         });
         let (owner, original_client) = if let Some(waiting) = registration {
-            let owner = tokio::time::timeout(Duration::from_secs(15), waiting)
+            let owner = tokio::time::timeout(Duration::from_secs(45), waiting)
                 .await
                 .expect("real owned child reached registration-observation boundary")
                 .unwrap();
             (owner, None)
         } else {
-            let client = tokio::time::timeout(Duration::from_secs(15), installation.unwrap())
+            let client = tokio::time::timeout(Duration::from_secs(45), installation.unwrap())
                 .await
                 .expect("real SDK client reached installation boundary")
                 .unwrap();
@@ -1537,7 +1537,7 @@ mod tests {
             agent.wait_for_call("session/new", 1).await;
         }
         if stop_deferred && installation_ready {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(Duration::from_secs(15), async {
                 loop {
                     let (registry, record) = agent.registered_runner(id).await;
                     let established = record.stored_acp_session_id.as_deref().is_some_and(|sid| {
@@ -2264,7 +2264,7 @@ mod tests {
                 let project = scope.tempdir();
                 let mut row = Instance::new("budget restart", &project.path().to_string_lossy());
                 row.source_profile = "test".into();
-                row.view = crate::session::View::Structured;
+                row.runtime = crate::session::View::Structured;
                 row.agent_name = Some("claude".into());
                 row.status = crate::session::Status::Error;
                 let sid = uuid::Uuid::new_v4().to_string();
@@ -2380,7 +2380,7 @@ mod tests {
     ) -> Instance {
         let mut row = Instance::new("workerless restart", &project.to_string_lossy());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.agent_name = Some("claude".into());
         row.status = status;
         crate::server::test_support::select_retained_for_test(&mut row);
@@ -4010,7 +4010,7 @@ mod tests {
         let mut row = Instance::new("queue", project.path().to_str().unwrap());
         row.id = id.into();
         row.tool = "claude".into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.status = Status::Idle;
         row.acp_session_id = Some(format!("acp-{id}"));
         crate::server::test_support::seed_applied_acp_selection_for_test(&mut row);

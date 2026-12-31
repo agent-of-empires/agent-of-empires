@@ -3039,7 +3039,7 @@ mod tests {
             let mut row = Instance::new(id, project.path().to_str().unwrap());
             row.id = id.into();
             row.source_profile = "default".into();
-            row.view = View::Structured;
+            row.runtime = View::Structured;
             row.status = Status::Running;
             row
         };
@@ -3112,7 +3112,7 @@ mod tests {
         let mut row = Instance::new("replaced worker", "/");
         row.source_profile = "default".into();
         row.status = Status::Running;
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         let state = durable_stop_state(row.clone()).await;
         let _old_runner = live_stop_runner(&row).await;
         let original = worker_registry::load_strict(&row.id).unwrap().unwrap();
@@ -3193,7 +3193,7 @@ mod tests {
             let project = tempfile::tempdir().unwrap();
             let mut row = Instance::new("durable DELETE", project.path().to_str().unwrap());
             row.source_profile = "default".into();
-            row.view = View::Structured;
+            row.runtime = View::Structured;
             row.status = status;
             row.resume_intent = crate::session::ResumeIntent::Use("retained-durable-stop".into());
             let state = durable_stop_state(row.clone()).await;
@@ -3388,7 +3388,7 @@ mod tests {
             let project = tempfile::tempdir().unwrap();
             let mut row = Instance::new("prebirth DELETE", project.path().to_str().unwrap());
             row.source_profile = "default".into();
-            row.view = View::Structured;
+            row.runtime = View::Structured;
             row.status = Status::Running;
             row.resume_intent = crate::session::ResumeIntent::Use("retained-prebirth-stop".into());
             let old_generation = row
@@ -3574,7 +3574,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let mut row = Instance::new("stop then resume", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.resume_intent = crate::session::ResumeIntent::Use("retained-explicit-resume".into());
         let state = durable_stop_state(row.clone()).await;
         assert_eq!(
@@ -3701,7 +3701,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let mut row = Instance::new("newer stop", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.status = Status::Running;
         let state = durable_stop_state(row.clone()).await;
         assert_eq!(
@@ -3896,7 +3896,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let mut row = Instance::new("stopped at capacity", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.tool = "claude".into();
         row.agent_name = Some("claude".into());
         row.acp_session_id = Some("retained-native-conversation".into());
@@ -4065,7 +4065,7 @@ mod tests {
         assert_eq!(retained.status, Status::Running);
         assert_eq!(retained.lifecycle_generation, row.lifecycle_generation);
         assert!(!retained.is_idle_dormant());
-        state.instances.write().await[0].view = crate::session::View::Structured;
+        state.instances.write().await[0].runtime = crate::session::View::Structured;
         let reservation = state
             .acp_supervisor
             .reserve_spawn(
@@ -4118,7 +4118,7 @@ mod tests {
             let project = tempfile::tempdir().unwrap();
             let mut row = Instance::new(case, project.path().to_str().unwrap());
             row.source_profile = "default".into();
-            row.view = View::Structured;
+            row.runtime = View::Structured;
             row.status = Status::Stopped;
             row.tool = "claude".into();
             row.agent_name = Some("claude".into());
@@ -4257,7 +4257,7 @@ mod tests {
         let mut row =
             crate::session::Instance::new("restart during purge", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         crate::server::test_support::select_retained_for_test(&mut row);
         row.agent_name = Some("claude".into());
         let id = row.id.clone();
@@ -4335,7 +4335,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let mut row = Instance::new("restart claim", project.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.agent_name = Some("claude".into());
         row.agent_provider = Some("anthropic".into());
         let id = row.id.clone();
@@ -4407,7 +4407,7 @@ mod tests {
 
         let _home = crate::session::test_support::isolate_app_dir();
         let mut instance = crate::session::Instance::new("restart", "/tmp/aoe-restart-api");
-        instance.view = crate::session::View::Structured;
+        instance.runtime = crate::session::View::Structured;
         instance.source_profile = "default".into();
         instance.resume_intent =
             crate::session::ResumeIntent::Use("retained-restart-cancel".into());
@@ -4584,7 +4584,7 @@ mod tests {
         let _home = crate::session::test_support::isolate_app_dir();
         let mut instance =
             crate::session::Instance::new("unhealthy-stop", "/tmp/aoe-unhealthy-stop");
-        instance.view = crate::session::View::Structured;
+        instance.runtime = crate::session::View::Structured;
         instance.source_profile = "default".into();
         let id = instance.id.clone();
         crate::server::test_support::seed_instances_on_disk_for_test(
@@ -4627,7 +4627,7 @@ mod tests {
         ] {
             let _home = crate::session::test_support::isolate_app_dir();
             let mut instance = crate::session::Instance::new(id, "/tmp/aoe-invalid-restart-agent");
-            instance.view = crate::session::View::Structured;
+            instance.runtime = crate::session::View::Structured;
             instance.agent_name = Some("claude".into());
             instance.source_profile = "default".into();
             let id = instance.id.clone();
@@ -4691,7 +4691,7 @@ mod tests {
     async fn restart_keeps_the_worker_when_sandbox_required_turns_on_while_it_waits() {
         let _home = crate::session::test_support::isolate_app_dir();
         let mut instance = crate::session::Instance::new("restart-required", "/tmp/aoe-required");
-        instance.view = crate::session::View::Structured;
+        instance.runtime = crate::session::View::Structured;
         instance.agent_name = Some("claude".into());
         instance.source_profile = "default".into();
         crate::server::test_support::select_retained_for_test(&mut instance);
@@ -4884,7 +4884,7 @@ mod tests {
             let mut source =
                 crate::session::Instance::new("backend-source", project.path().to_str().unwrap());
             source.source_profile = "default".into();
-            source.view = crate::session::View::Structured;
+            source.runtime = crate::session::View::Structured;
             source.agent_name = Some("claude".into());
             source.acp_session_id = Some("selected-original".into());
             source.acp_effort = Some("high".into());
@@ -4968,7 +4968,7 @@ mod tests {
         for (requested, expected) in [(Some("gpt-5.6-sol"), Some("gpt-5.6-sol")), (None, None)] {
             let _tmp = isolate_app_dir();
             let mut inst = crate::session::Instance::new("claude", "/tmp/aoe-switch-model");
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.source_profile = profile.into();
             inst.agent_name = Some("claude".to_string());
             inst.agent_model = Some("claude-fable-5-1".to_string());
@@ -5210,7 +5210,7 @@ mod tests {
             let _tmp = isolate_app_dir();
             let mut inst = crate::session::Instance::new("claude", "/tmp/aoe-switch-provider");
             inst.source_profile = profile.into();
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.agent_name = Some("claude".to_string());
             inst.agent_model = Some("claude-fable-5-1".to_string());
             inst.acp_effort = Some("high".to_string());
@@ -5258,7 +5258,7 @@ mod tests {
 
         let mut row = crate::session::Instance::new(title, "/tmp/aoe-provider-recovery");
         row.source_profile = "default".into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.agent_name = Some("claude".into());
         row.agent_provider = Some("bedrock".into());
         row.agent_model = Some("claude-fable-5-1".into());
@@ -5633,7 +5633,7 @@ mod tests {
             let _tmp = crate::session::test_support::isolate_app_dir();
             let mut inst = crate::session::Instance::new("claude", "/tmp/aoe-switch-provider-gate");
             inst.source_profile = profile.into();
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             inst.agent_name = Some("claude".to_string());
             inst.agent_model = Some("claude-fable-5-1".to_string());
             support::select_retained_for_test(&mut inst);
@@ -5706,7 +5706,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(".credentials.json"), "{}").unwrap();
         let mut inst = crate::session::Instance::new("login gate", "/tmp/aoe-login-gate-acp");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         crate::server::test_support::select_retained_for_test(&mut inst);
         inst.agent_name = Some("claude".to_string());
         inst.sandbox_info = Some(crate::session::SandboxInfo {
@@ -5818,7 +5818,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(".credentials.json"), "{}").unwrap();
         let mut inst = crate::session::Instance::new("login gate key", "/tmp/aoe-login-gate-key");
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         crate::server::test_support::select_retained_for_test(&mut inst);
         inst.agent_name = Some("claude".to_string());
         inst.sandbox_info = Some(crate::session::SandboxInfo {
@@ -5958,7 +5958,7 @@ mod tests {
             let mut inst =
                 crate::session::Instance::new("login gate agent", "/tmp/aoe-login-gate-agent");
             inst.tool = "claude".to_string();
-            inst.view = crate::session::View::Structured;
+            inst.runtime = crate::session::View::Structured;
             crate::server::test_support::select_retained_for_test(&mut inst);
             inst.agent_name = Some(stored.to_string());
             inst.sandbox_info = Some(crate::session::SandboxInfo {
@@ -6062,7 +6062,7 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         let mut inst = crate::session::Instance::new("hook switch", project.to_str().unwrap());
         inst.tool = "claude".to_string();
-        inst.view = crate::session::View::Structured;
+        inst.runtime = crate::session::View::Structured;
         crate::server::test_support::select_retained_for_test(&mut inst);
         inst.agent_name = Some("claude".to_string());
         inst.acp_load_session_capable = Some(true);
@@ -6279,7 +6279,7 @@ mod tests {
         for case in cases {
             let _home = crate::session::test_support::isolate_app_dir();
             let mut instance = crate::session::Instance::new("carry", "/tmp/aoe-restart-carry");
-            instance.view = crate::session::View::Structured;
+            instance.runtime = crate::session::View::Structured;
             instance.agent_name = Some("claude".into());
             instance.source_profile = "default".into();
             crate::server::test_support::seed_applied_acp_selection_for_test(&mut instance);

@@ -330,7 +330,7 @@ async fn commit_structured_view(
                 && row.tool == inst_for_transition.tool
                 && row.effective_profile() == profile
                 && row.lifecycle_generation == inst_for_transition.lifecycle_generation
-                && row.view == inst_for_transition.view
+                && row.runtime == inst_for_transition.runtime
                 && row.terminal_handoff.is_none()
                 && row.project_path == inst_for_transition.project_path
                 && row.agent_name == inst_for_transition.agent_name
@@ -387,7 +387,7 @@ async fn commit_structured_view(
                 crate::session::LifecycleReservationError::Superseded
             );
             slot.ensure_startable()?;
-            slot.view = View::Structured;
+            slot.runtime = View::Structured;
             slot.resume_intent.clone_from(&current.resume_intent);
             if let Some(binding) = &binding_for_transition {
                 slot.agent_session_id = Some(binding.session_id.clone());
@@ -1501,7 +1501,7 @@ fn reserve_handoff_in(
             .ok_or(crate::session::SessionGone)?;
         anyhow::ensure!(
             row.terminal_handoff.is_none()
-                && row.view == View::Structured
+                && row.runtime == View::Structured
                 && row.lifecycle_generation == expected.lifecycle_generation
                 && row.acp_session_id == expected.acp_session_id
                 && row.agent_name == expected.agent_name
@@ -1678,7 +1678,7 @@ fn record_retired_handoff_in(
         let intent = matching_handoff(row, profile, profile_identity, key)?.clone();
         anyhow::ensure!(
             intent.stage == TerminalHandoffStage::RetirementPending
-                && row.view == View::Structured
+                && row.runtime == View::Structured
                 && row.tool == intent.source_conversation.tool
                 && row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, key.generation)
                 && intent.source_conversation.matches_checkpoint(row),
@@ -1745,7 +1745,7 @@ fn commit_terminal_in(
             .ok_or(crate::session::SessionGone)?;
         let intent = matching_handoff(row, profile, profile_identity, key)?.clone();
         anyhow::ensure!(intent.stage == TerminalHandoffStage::TerminalCommitOwed
-            && row.view == View::Structured
+            && row.runtime == View::Structured
             && row.acp_session_id == intent.source_acp_session_id
             && intent.source_conversation.matches(row)
             && row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, key.generation),
@@ -1760,7 +1760,7 @@ fn commit_terminal_in(
             },
         };
         row.adopt_conversation_state(terminal);
-        row.view = View::Terminal;
+        row.runtime = View::Terminal;
         row.acp_session_id = None;
         row.acp_establishment = None;
         row.import_pending = None;
@@ -1786,7 +1786,7 @@ fn ensure_handoff_launch_receipt(row: &Instance, key: HandoffKey) -> anyhow::Res
         .as_ref()
         .ok_or(crate::session::LifecycleReservationError::Superseded)?;
     anyhow::ensure!(
-        row.view == View::Terminal
+        row.runtime == View::Terminal
             && row.lifecycle_generation == key.generation
             && intent.id == key.id
             && intent.generation == key.generation
@@ -1844,7 +1844,7 @@ fn finish_handoff_in(
             .find(|row| row.id == session_id)
             .ok_or(crate::session::SessionGone)?;
         anyhow::ensure!(
-            row.view == View::Terminal,
+            row.runtime == View::Terminal,
             LifecycleReservationError::Superseded
         );
         ensure_handoff_launch_receipt(row, key)?;
@@ -1951,7 +1951,7 @@ async fn terminal_handoff_request(
     if cached.source_profile != profile {
         return terminal_refusal(TerminalSwitchReason::SessionChanged, "");
     }
-    if durable.view == View::Terminal && durable.terminal_handoff.is_none() {
+    if durable.runtime == View::Terminal && durable.terminal_handoff.is_none() {
         drop(exclusion);
         return view_response(&state, id, View::Terminal).await;
     }
@@ -1998,7 +1998,7 @@ async fn terminal_handoff_request(
             return refused;
         }
         if cached.is_structured()
-            && (cached.view != durable.view
+            && (cached.runtime != durable.runtime
                 || cached.acp_session_id != durable.acp_session_id
                 || !cached.conversation_state().matches(&durable))
         {
@@ -2045,7 +2045,7 @@ async fn terminal_handoff_request(
             let mut launching = instance.clone();
             // The Terminal launch runs after retirement, and the login gate counts only what
             // that launch forwards.
-            launching.view = View::Terminal;
+            launching.runtime = View::Terminal;
             launching.terminal_destination_preflight = true;
             if launching.terminal_rebind_pending {
                 // Admit the destination tool, which retirement would otherwise set later.
@@ -2277,7 +2277,7 @@ fn drive_terminal_handoff(
             if row.terminal_handoff.is_none() {
                 handoff_backoff::clear(intent_id);
                 anyhow::ensure!(
-                    row.view == View::Terminal,
+                    row.runtime == View::Terminal,
                     crate::session::LifecycleReservationError::Superseded
                 );
                 return Ok(());
@@ -2508,7 +2508,7 @@ fn drive_terminal_handoff(
                                 .find(|row| row.id == launch_id)
                                 .ok_or(crate::session::SessionGone)?;
                             anyhow::ensure!(
-                                row.view == View::Terminal,
+                                row.runtime == View::Terminal,
                                 crate::session::LifecycleReservationError::Superseded
                             );
                             let intent = matching_handoff(row, profile, identity, attempt)?;
@@ -2673,7 +2673,7 @@ fn discard_superseded_handoff_in(
         && state.acp_supervisor.has_unstopped_worker(session_id);
     let refused_launch = policy_owns_intent
         && intent.stage == HandoffStage::TerminalLaunchOwed
-        && current.view == View::Terminal
+        && current.runtime == View::Terminal
         && intent
             .launch
             .as_ref()
@@ -3192,7 +3192,7 @@ mod tests {
         let switched = |title: &str, command: &str, sid: Option<&str>| {
             let mut row = Instance::new(title, project.path().to_str().unwrap());
             row.tool = "claude".into();
-            row.view = View::Structured;
+            row.runtime = View::Structured;
             row.source_profile = "default".into();
             row.agent_name = Some("codex".into());
             row.terminal_rebind_pending = true;
@@ -3253,7 +3253,7 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{}: {json}", row.title);
             let stored = crate::session::Storage::open_unwatched("default")?.load()?;
             let stored = stored.iter().find(|r| r.id == row.id).unwrap();
-            assert_eq!(stored.view, View::Terminal, "{}", row.title);
+            assert_eq!(stored.runtime, View::Terminal, "{}", row.title);
             assert_eq!(stored.tool, "codex");
             assert_eq!(stored.command, "sleep");
             assert_eq!(stored.extra_args, "60");
@@ -3273,7 +3273,7 @@ mod tests {
         })?;
         let project = tempfile::tempdir()?;
         let mut row = Instance::new("unborn terminal handoff", project.path().to_str().unwrap());
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.source_profile = "default".into();
         row.command = "sleep 60".into();
         assert!(
@@ -3350,7 +3350,7 @@ mod tests {
             .iter()
             .find(|candidate| candidate.id == row.id)
             .unwrap();
-        assert_eq!(terminal.view, View::Terminal);
+        assert_eq!(terminal.runtime, View::Terminal);
         assert!(terminal.lifecycle_generation > row.lifecycle_generation);
         assert!(terminal.lifecycle_reservation.is_none());
         let snapshot = state.runtime.snapshot(&state).await?;
@@ -3436,7 +3436,7 @@ mod tests {
         control.immortal(pid);
         let project = tempfile::tempdir()?;
         let mut row = Instance::new("pending terminal handoff", project.path().to_str().unwrap());
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.source_profile = "default".into();
         row.command = "sleep 60".into();
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
@@ -3590,7 +3590,7 @@ mod tests {
                 .into_iter()
                 .find(|r| r.id == row.id)
                 .unwrap();
-            assert_eq!(stored.view, View::Terminal);
+            assert_eq!(stored.runtime, View::Terminal);
             let handoff = stored.terminal_handoff.unwrap();
             assert_eq!(handoff.stage, HandoffStage::TerminalLaunchOwed);
             assert!(handoff.launch.is_none());
@@ -3672,7 +3672,7 @@ mod tests {
             .iter()
             .find(|session| session.id == row.id)
             .unwrap();
-        assert_eq!(terminal.view, View::Terminal);
+        assert_eq!(terminal.runtime, View::Terminal);
         assert!(terminal.lifecycle_generation > row.lifecycle_generation);
         let terminal_generation = terminal.lifecycle_generation;
         assert_eq!(
@@ -3751,7 +3751,7 @@ mod tests {
             "cancelled terminal handoff",
             project.path().to_str().unwrap(),
         );
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.source_profile = "default".into();
         row.command = "sleep 60".into();
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
@@ -3916,13 +3916,13 @@ mod tests {
             .is_none());
         let stored = storage.load()?;
         let terminal = stored.iter().find(|session| session.id == row.id).unwrap();
-        assert_eq!(terminal.view, View::Terminal);
+        assert_eq!(terminal.runtime, View::Terminal);
         assert!(terminal.lifecycle_generation > key.generation);
         assert!(terminal.terminal_handoff.is_none());
         assert!(terminal.lifecycle_reservation.is_none());
         let persisted_peer = stored.iter().find(|session| session.id == peer.id).unwrap();
         assert_eq!(persisted_peer.title, peer.title);
-        assert_eq!(persisted_peer.view, peer.view);
+        assert_eq!(persisted_peer.runtime, peer.runtime);
         assert_eq!(
             persisted_peer.lifecycle_generation,
             peer.lifecycle_generation
@@ -3983,7 +3983,7 @@ mod tests {
             .sessions
             .iter()
             .any(|session| session.id == peer.id
-                && session.view == peer.view
+                && session.view == peer.runtime
                 && session.lifecycle_generation == peer.lifecycle_generation));
         control_child.start_kill()?;
         control_child.wait().await?;
@@ -4139,7 +4139,7 @@ mod tests {
             assert_eq!(std::fs::read(&births).unwrap(), b"x");
             let terminal = crate::session::Storage::open_unwatched("test").unwrap().load().unwrap()
                 .into_iter().find(|row| row.id == id).unwrap();
-            assert_eq!(terminal.view, View::Terminal);
+            assert_eq!(terminal.runtime, View::Terminal);
             assert_eq!(terminal.agent_session_id.as_deref(), Some(final_sid));
             assert_eq!(terminal.agent_session_binding.as_ref().unwrap().provenance, ConversationProvenance::Observed);
             let (selected_sid, selected_execution) = terminal.selected_claude_conversation().unwrap();
@@ -4351,7 +4351,7 @@ mod tests {
         let _path = crate::session::test_support::path_prepended(&bin);
         let mut source = Instance::new("unproven-terminal-handoff", root.path().to_str().unwrap());
         source.source_profile = "default".into();
-        source.view = View::Structured;
+        source.runtime = View::Structured;
         source.command = "claude".into();
         let name = crate::tmux::Session::generate_name(&source.id, &source.title);
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(&name);
@@ -4697,7 +4697,7 @@ mod tests {
         let _registry = crate::plugin::install_test_registry(vec![plugin]);
         let mut source = Instance::new("resume-less", root.path().to_str().unwrap());
         source.source_profile = "default".into();
-        source.view = View::Structured;
+        source.runtime = View::Structured;
         source.command = "claude".into();
         source.resume_intent = ResumeIntent::Use("11111111-2222-3333-4444-555555555555".into());
         let events = Arc::new(crate::acp::event_store::EventStore::open(
@@ -4768,7 +4768,7 @@ mod tests {
             let mut source =
                 Instance::new("durable native handoff", project.path().to_str().unwrap());
             source.source_profile = "default".into();
-            source.view = View::Structured;
+            source.runtime = View::Structured;
             source.command = format!(
                 "sh -c {}",
                 quote(std::path::Path::new(&format!(
@@ -4786,7 +4786,7 @@ mod tests {
                 project.path().to_str().unwrap(),
             );
             stopped.source_profile = "default".into();
-            stopped.view = View::Terminal;
+            stopped.runtime = View::Terminal;
             stopped.status = Status::Stopped;
             storage.update(|rows, _| {
                 rows.push(stopped.clone());
@@ -4892,7 +4892,7 @@ mod tests {
                             expected_title: before.title.clone(),
                             expected_created_at: before.created_at.to_rfc3339(),
                             expected_generation: before.lifecycle_generation,
-                            expected_view: before.view,
+                            expected_view: before.runtime,
                             session_id: "manual-native-id".into(),
                             store: None,
                         }),
@@ -5174,7 +5174,7 @@ mod tests {
                 .into_iter()
                 .find(|row| row.id == stopped.id)
                 .unwrap();
-            assert_eq!(control.view, stopped.view);
+            assert_eq!(control.runtime, stopped.runtime);
             assert_eq!(control.status, stopped.status);
             assert_eq!(control.lifecycle_generation, stopped.lifecycle_generation);
             assert!(control.terminal_handoff.is_none());
@@ -5223,7 +5223,7 @@ mod tests {
             "unproven terminal handoff",
             project.path().to_str().unwrap(),
         );
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.source_profile = "default".into();
         row.command = "sleep 60".into();
         let _pane = crate::tmux::test_helpers::TmuxTestSession::from_name(
@@ -5371,7 +5371,7 @@ mod tests {
             let project = tempfile::tempdir().unwrap();
             let mut row = Instance::new(case, project.path().to_str().unwrap());
             row.source_profile = "default".into();
-            row.view = View::Terminal;
+            row.runtime = View::Terminal;
             row.status = Status::Stopped;
             row.tool = "claude".into();
             row.agent_name = Some("claude".into());
@@ -5516,7 +5516,7 @@ mod tests {
                 !terminal.exists_live(),
                 "the accepted transition terminates its real pane"
             );
-            assert_eq!(working.view, View::Structured);
+            assert_eq!(working.runtime, View::Structured);
             assert_eq!(working.status, Status::Idle);
             assert!(!working.is_idle_dormant());
             assert_eq!(working.lifecycle_generation, row.lifecycle_generation + 1);
@@ -5600,7 +5600,7 @@ mod tests {
         let _tmp = crate::session::test_support::isolate_app_dir();
         let mut inst = Instance::new("claude", "/tmp/aoe-queued-enable");
         inst.source_profile = "default".into();
-        inst.view = View::Structured;
+        inst.runtime = View::Structured;
         inst.agent_name = Some("claude".to_string());
         inst.resume_intent = ResumeIntent::Use("retained-queued-enable".into());
         let id = inst.id.clone();
@@ -5695,7 +5695,7 @@ mod tests {
             .load()
             .unwrap()
             .remove(0);
-        assert_eq!(stored.view, View::Terminal);
+        assert_eq!(stored.runtime, View::Terminal);
         assert_eq!(stored.lifecycle_generation, row.lifecycle_generation);
         assert!(launches.lock().unwrap().is_empty());
         assert!(pane.exists_live(), "the original terminal keeps running");
@@ -5747,7 +5747,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let mut fresh = Instance::new("first structured start", project.path().to_str().unwrap());
         fresh.source_profile = "default".into();
-        fresh.view = View::Terminal;
+        fresh.runtime = View::Terminal;
         fresh.tool = "codex".into();
         fresh.terminal_scopes = Some(Vec::new());
         let terminal_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
@@ -5769,7 +5769,7 @@ mod tests {
         fresh.agent_session_binding = Some(terminal_binding.clone());
         let mut retained = Instance::new("retained load", project.path().to_str().unwrap());
         retained.source_profile = fresh.source_profile.clone();
-        retained.view = View::Terminal;
+        retained.runtime = View::Terminal;
         retained.tool = fresh.tool.clone();
         retained.terminal_scopes = Some(Vec::new());
         retained.acp_session_id = Some("saved".into());
@@ -5794,7 +5794,7 @@ mod tests {
                 .into_iter()
                 .find(|candidate| candidate.id == row.id)
                 .unwrap();
-            assert_eq!(persisted.view, View::Structured);
+            assert_eq!(persisted.runtime, View::Structured);
             assert_eq!(persisted.lifecycle_generation, generation + 1);
             if saved {
                 assert_eq!(
@@ -5869,7 +5869,7 @@ mod tests {
                 let (status, body) = response_json(response).await.unwrap();
                 assert_eq!(status, StatusCode::OK, "{body}");
                 let restored = storage.load_instances_complete().unwrap().remove(0);
-                assert_eq!(restored.view, View::Terminal);
+                assert_eq!(restored.runtime, View::Terminal);
                 assert_eq!(
                     restored.conversation_target(),
                     Some((terminal_id, Some(&terminal_binding), false))
@@ -5884,7 +5884,7 @@ mod tests {
         cached.source_profile = "work".to_string();
         let mut persisted = cached.clone();
         persisted.source_profile.clear();
-        persisted.view = View::Structured;
+        persisted.runtime = View::Structured;
 
         let adopted = adopt_persisted_structured_instance(cached, persisted, "work");
         assert_eq!(adopted.effective_profile(), "work");
@@ -5911,7 +5911,7 @@ mod tests {
         let mut row = Instance::new(title, project);
         row.tool = "claude".into();
         row.agent_name = Some("claude".into());
-        row.view = View::Structured;
+        row.runtime = View::Structured;
         row.source_profile = "default".into();
         row.acp_session_id = sid.map(Into::into);
         row
@@ -6002,7 +6002,7 @@ mod tests {
             .into_iter()
             .find(|r| r.id == row.id)
             .unwrap();
-        assert_eq!(stored.view, View::Structured);
+        assert_eq!(stored.runtime, View::Structured);
         assert!(stored.terminal_handoff.is_none());
         Ok(())
     }
@@ -6043,7 +6043,7 @@ mod tests {
             .into_iter()
             .find(|r| r.id == row.id)
             .unwrap();
-        assert_eq!(stored.view, View::Structured);
+        assert_eq!(stored.runtime, View::Structured);
         assert!(stored.terminal_handoff.is_none());
         Ok(())
     }
@@ -6116,14 +6116,14 @@ mod tests {
             assert_eq!(status, StatusCode::CONFLICT, "{json}");
             assert_eq!(json["error"], "resume_unverifiable", "{json}");
             let stored = stored()?;
-            assert_eq!(stored.view, View::Structured);
+            assert_eq!(stored.runtime, View::Structured);
             assert!(stored.terminal_handoff.is_none());
         }
 
         let (status, json) = switch(br#"{"conversation":"fresh"}"#).await?;
         assert_eq!(status, StatusCode::OK, "{json}");
         let stored = stored()?;
-        assert_eq!(stored.view, View::Terminal);
+        assert_eq!(stored.runtime, View::Terminal);
         assert_ne!(stored.agent_session_id.as_deref(), Some("codex-thread"));
         Ok(())
     }
@@ -6226,7 +6226,7 @@ mod tests {
         assert_eq!(json["error"], "plan_changed");
         let stored = crate::session::Storage::open_unwatched("default")?.load()?;
         let stored = stored.iter().find(|r| r.id == row.id).unwrap();
-        assert_eq!(stored.view, View::Structured);
+        assert_eq!(stored.runtime, View::Structured);
         assert!(stored.terminal_handoff.is_none());
         assert_eq!(stored.acp_session_id.as_deref(), Some("sid-late"));
         assert_eq!(stored.resume_intent, ResumeIntent::Use("sid-late".into()));
@@ -6296,7 +6296,7 @@ mod tests {
         let stored = crate::session::Storage::open_unwatched("default")?.load()?;
         for row in [&row, &unreserved] {
             let stored = stored.iter().find(|r| r.id == row.id).unwrap();
-            assert_eq!(stored.view, View::Structured, "{}", row.title);
+            assert_eq!(stored.runtime, View::Structured, "{}", row.title);
             assert!(stored.terminal_handoff.is_none(), "{}", row.title);
         }
         assert!(stored
@@ -6393,7 +6393,7 @@ mod tests {
                 recover_pending_terminal_handoffs(&state, HandoffRecovery::Maintenance).await;
 
                 let (_, after) = load_handoff_row(&state, "test", &id).await.unwrap();
-                assert_eq!(after.view, View::Structured);
+                assert_eq!(after.runtime, View::Structured);
                 assert!(after.terminal_handoff.is_none());
                 assert!(after.lifecycle_reservation.is_none());
                 assert!(after.lifecycle_generation > before.lifecycle_generation);
@@ -6439,7 +6439,7 @@ mod tests {
             }
             let mut intent = crate::session::test_support::launch_owed_handoff(&row);
             if committed {
-                row.view = View::Terminal;
+                row.runtime = View::Terminal;
                 intent.final_event_seq = Some(1);
             } else {
                 intent.stage = HandoffStage::RetirementPending;
@@ -6496,7 +6496,7 @@ mod tests {
             } else {
                 (View::Terminal, Status::Error)
             };
-            assert_eq!((after.view, after.status), expected, "runs={runs}");
+            assert_eq!((after.runtime, after.status), expected, "runs={runs}");
             let named = after
                 .last_error
                 .as_deref()
@@ -6584,7 +6584,7 @@ mod tests {
                 .into_iter()
                 .find(|r| r.id == row.id)
                 .unwrap();
-            assert_eq!(stored.view, View::Structured);
+            assert_eq!(stored.runtime, View::Structured);
             assert_eq!(stored.lifecycle_generation, row.lifecycle_generation);
             assert!(stored.terminal_handoff.is_none());
             assert_eq!(crate::tmux::first_pane_id(&name), live);
@@ -6936,7 +6936,7 @@ mod tests {
                 "{}",
                 held.title
             );
-            assert_eq!(pending.view, View::Terminal);
+            assert_eq!(pending.runtime, View::Terminal);
             db.execute_batch("DROP TRIGGER refuse_handoff_delete")?;
             if *resume == Resume::SwitchAdoptionFails {
                 let failing = state.clone();
@@ -6956,7 +6956,7 @@ mod tests {
                 assert_eq!(switch().await.into_response().status(), StatusCode::OK);
                 let adopted = stored(&held.id)?;
                 assert!(adopted.terminal_handoff.is_none());
-                assert_eq!(adopted.view, View::Terminal);
+                assert_eq!(adopted.runtime, View::Terminal);
                 let pane = adopted.tmux_session()?;
                 assert!(pane.exists_live() && !pane.is_pane_dead());
                 assert_eq!(crate::tmux::first_pane_id(pane.name()), kept_pane);
@@ -6993,7 +6993,7 @@ mod tests {
             let ended = stored(&held.id)?;
             assert!(ended.terminal_handoff.is_none(), "the handoff ended");
             assert!(ended.lifecycle_reservation.is_none());
-            assert_eq!(ended.view, View::Terminal);
+            assert_eq!(ended.runtime, View::Terminal);
             let cached = find_instance(&state, &held.id).await.unwrap();
             assert_eq!(cached.status, Status::Error);
             if *resume == Resume::SwitchAdoptionFails {
@@ -7012,7 +7012,7 @@ mod tests {
                 );
                 let reconciled = find_instance(&state, &held.id).await.unwrap();
                 assert!(reconciled.terminal_handoff.is_none());
-                assert_eq!(reconciled.view, View::Terminal);
+                assert_eq!(reconciled.runtime, View::Terminal);
                 assert_eq!(reconciled.status, Status::Error);
                 assert!(reconciled.last_error.is_none());
                 // The next poll explains the Error with the remedy again.
@@ -7059,7 +7059,7 @@ mod tests {
                 expected_title: target.title,
                 expected_created_at: target.created_at.to_rfc3339(),
                 expected_generation: target.lifecycle_generation,
-                expected_view: target.view,
+                expected_view: target.runtime,
                 session_id: String::new(),
                 store: None,
             }),
@@ -7210,7 +7210,7 @@ mod tests {
         let assert_launched =
             |row: &Instance, old_sid: &str, resumed: bool| -> anyhow::Result<()> {
                 let stored = stored(row)?;
-                assert_eq!(stored.view, View::Terminal, "{}", row.title);
+                assert_eq!(stored.runtime, View::Terminal, "{}", row.title);
                 assert!(stored.terminal_handoff.is_none(), "{}", row.title);
                 assert_eq!(
                     stored.agent_session_id.as_deref() == Some(old_sid),
@@ -7497,7 +7497,7 @@ mod tests {
             let name = String::from_utf8_lossy(body);
             let (deleted, stored) = switch_with_a_captured_earlier_worker(body).await?;
             assert_eq!(deleted, deletes, "{name}");
-            assert_eq!(stored.view, View::Terminal, "{name}");
+            assert_eq!(stored.runtime, View::Terminal, "{name}");
             assert_eq!(
                 stored.agent_session_id.as_deref() == Some(EARLIER_SID),
                 resumed,
@@ -7525,7 +7525,7 @@ mod tests {
             std::fs::write(dir.join(format!("{SWITCHED_SID}.jsonl")), b"{}\n").unwrap();
         }
         let mut row = structured_claude_row("switch", project, None);
-        row.view = View::Terminal;
+        row.runtime = View::Terminal;
         row.agent_session_id = Some(SWITCHED_SID.into());
         crate::server::test_support::seed_instances_on_disk_for_test("default", vec![row.clone()]);
         row
@@ -7682,7 +7682,7 @@ mod tests {
         assert_eq!(refusal.status(), StatusCode::CONFLICT);
         assert!(launches.lock().unwrap().is_empty());
         let stored = storage.load().unwrap().remove(0);
-        assert_eq!(stored.view, View::Terminal);
+        assert_eq!(stored.runtime, View::Terminal);
         assert_eq!(stored.acp_establishment, row.acp_establishment);
         assert_eq!(stored.lifecycle_generation, row.lifecycle_generation);
     }
@@ -7869,12 +7869,12 @@ mod tests {
             if switches {
                 assert_eq!(checked["reason"], "earlier_conversation", "{case}");
                 assert_eq!(status, StatusCode::OK, "{case}: {body}");
-                assert_eq!(stored.view, View::Terminal, "{case}");
+                assert_eq!(stored.runtime, View::Terminal, "{case}");
                 assert_eq!(stored.acp_session_id, None, "{case}");
             } else {
                 assert_eq!(checked["reason"], "sandboxed", "{case}");
                 assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
-                assert_eq!(stored.view, View::Structured, "{case}");
+                assert_eq!(stored.runtime, View::Structured, "{case}");
             }
         }
         Ok(())
@@ -7939,7 +7939,7 @@ mod tests {
                 );
                 for after in [disk, &runtime] {
                     assert!(after.terminal_handoff.is_none(), "{}", before.title);
-                    assert_eq!(after.view, View::Structured);
+                    assert_eq!(after.runtime, View::Structured);
                     assert_eq!(after.archived_at, before.archived_at);
                     assert_eq!(after.lifecycle_generation, before.lifecycle_generation);
                     assert_eq!(after.lifecycle_reservation, before.lifecycle_reservation);

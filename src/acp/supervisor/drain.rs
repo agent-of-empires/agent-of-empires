@@ -3892,7 +3892,7 @@ mod tests {
         let original = sup.test_install_runner(id, config, Some(owner)).await;
         let mut row = crate::session::Instance::new(id, "/tmp");
         row.id = id.into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.acp_session_id = Some("retained-native".into());
         row.acp_establishment = Some(crate::acp::establishment::AcpEstablishment::Applied {
             attempt_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
@@ -5434,7 +5434,7 @@ mod tests {
             .with_launcher(launcher);
         let mut row = crate::session::Instance::new(id, "/tmp");
         row.id = id.into();
-        row.view = crate::session::View::Structured;
+        row.runtime = crate::session::View::Structured;
         row.acp_session_id = Some("native".into());
         let applied = AcpEstablishment::Applied {
             attempt_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
@@ -6183,7 +6183,7 @@ exit 0
         let (row, attempt) = storage
             .update(|rows, _| {
                 let row = &mut rows[0];
-                row.view = crate::session::View::Structured;
+                row.runtime = crate::session::View::Structured;
                 row.status = crate::session::Status::Starting;
                 row.acp_session_id = Some("stored-conversation".into());
                 let attempt = row.arm_acp_establishment(&storage, None)?;

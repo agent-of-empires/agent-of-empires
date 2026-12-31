@@ -18,7 +18,7 @@ async fn explicit_reconnect_renegotiates_cityhall_native_access() {
     let app = app_dir_in(h.home_path());
     let sessions = app.join("profiles/default/sessions.json");
     let mut row = Instance::new(old_title, h.project_path().to_str().unwrap());
-    row.view = View::Structured;
+    row.runtime = View::Structured;
     let write_row = |row: &Instance| {
         fs::write(&sessions, serde_json::to_vec(&[row]).unwrap()).unwrap();
     };
