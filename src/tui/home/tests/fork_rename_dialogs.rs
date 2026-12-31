@@ -125,7 +125,7 @@ fn fork_from_selection_keeps_a_custom_structured_parent_structured_under_a_termi
     let mut inst = Instance::new("parent", "/tmp/repo");
     inst.source_profile = "personal".to_string();
     inst.tool = "claude-acct".into();
-    inst.view = crate::session::View::Structured;
+    inst.runtime = crate::session::View::Structured;
     inst.acp_session_id = Some("acp-parent-custom".into());
     let parent_profile = inst.effective_profile();
     let id = inst.id.clone();
@@ -182,7 +182,7 @@ fn a_sandboxed_structured_session_forks_without_asking_about_the_host() {
     let mut inst = Instance::new("parent", dir.path().to_str().unwrap());
     inst.source_profile = "test".into();
     inst.tool = "claude".into();
-    inst.view = crate::session::View::Structured;
+    inst.runtime = crate::session::View::Structured;
     inst.acp_session_id = Some("acp-parent".into());
     inst.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
     let id = inst.id.clone();

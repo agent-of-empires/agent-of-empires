@@ -1,13 +1,19 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::acp::adapters::{self, AdapterRef, BUNDLED_ADAPTERS};
 use crate::acp::agent_compat::ExpectedAgent;
+use crate::acp::establishment::{insert_created_instance, AcpEstablishment};
+use crate::acp::event_store::EventStore;
 use crate::acp::node::{self, ResolvedNode};
 use crate::acp::state::AcpSessionId;
+use crate::acp::supervisor::{ChannelSink, LaunchAdmission, ResumeKind, Supervisor};
+use crate::process::worker_registry::ResumeAuthority;
 use crate::session::test_support::EnvGuard;
+use crate::session::{Instance, Storage, View};
 
-use super::test_helpers::env_test_spawn_config;
+use super::test_helpers::{env_test_spawn_config, SdkTestOptions};
 use super::AcpClient;
 
 struct ContractEnvironment {
@@ -135,9 +141,65 @@ impl ContractEnvironment {
         config.spec.args = args.iter().map(|arg| (*arg).into()).collect();
         config.spec.env_allowlist = Some(vec![]);
         config.host_environment = self.cli_environment.clone();
-        let session_id = AcpSessionId(format!("contract-{}", config.agent_key));
-        let client = AcpClient::spawn(config, session_id)
+        let mut row = Instance::new("Connector contract", self.cwd.to_str().unwrap());
+        row.runtime = View::Structured;
+        row.tool.clone_from(&config.tool);
+        let storage = Storage::new_unwatched(&row.source_profile).unwrap();
+        storage
+            .update(|rows, _| {
+                insert_created_instance(rows, &mut row, &storage)?;
+                Ok(())
+            })
+            .expect("persist connector session creation");
+        let preparing = row
+            .acp_establishment
+            .as_ref()
+            .and_then(AcpEstablishment::attempt)
+            .unwrap()
+            .clone();
+        let attempt = storage
+            .update(|rows, _| {
+                let stored = rows.iter_mut().find(|stored| stored.id == row.id).unwrap();
+                stored.finish_acp_creation(&storage, &preparing)
+            })
+            .expect("finalize connector session creation");
+        let (tx, _) = tokio::sync::broadcast::channel(16);
+        let events = Arc::new(EventStore::temporary_for_test(1000).unwrap());
+        let supervisor = Supervisor::new(Arc::new(ChannelSink::new(tx, events)));
+        let mut reservation = supervisor
+            .reserve_spawn(&row.id, ResumeKind::Spawn, ResumeAuthority::Explicit)
             .await
+            .expect("reserve connector launch");
+        let mut admission = LaunchAdmission {
+            store: Arc::new(storage),
+            generation: row.lifecycle_generation,
+            namespace: None,
+            native_scope: None,
+            establishment: Some(Arc::new(attempt)),
+        };
+        supervisor
+            .prepare_launch_admission(&mut admission, &mut reservation, None)
+            .await
+            .expect("prepare durable connector launch");
+        config.launch_lease = Some(reservation.lease().clone());
+        config.source_profile = Some(row.source_profile);
+
+        // Spawn may return a client with a connection loss. Require the vetted reply.
+        let (initialized, observe_initialize) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        let launch = AcpClient::with_sdk_test_options(
+            SdkTestOptions {
+                initialize_response_application: Some((initialized, resume)),
+                ..Default::default()
+            },
+            AcpClient::spawn(config, AcpSessionId(row.id)),
+        );
+        let (client, vetted) = tokio::join!(launch, async {
+            let vetted = observe_initialize.await.is_ok();
+            let _ = release.send(());
+            vetted
+        });
+        let client = client
             .unwrap_or_else(|error| panic!("{command} initialize/compatibility failed: {error}"));
         let shutdown = client.shutdown().await;
         // Reap even when shutdown aborts a wedged connection task.
@@ -148,6 +210,7 @@ impl ContractEnvironment {
         .expect("reap connector within five seconds");
         shutdown.unwrap_or_else(|error| panic!("{command} shutdown failed: {error}"));
         assert!(reaped.is_some(), "{command} child must be reaped");
+        assert!(vetted, "{command} did not complete a vetted initialize");
     }
 }
 

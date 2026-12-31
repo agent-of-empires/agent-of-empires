@@ -521,6 +521,26 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires npm and network; run cargo test agent_contract_pinned_node_hashes_match_upstream -- --ignored"]
     async fn agent_contract_pinned_node_hashes_match_upstream() {
+        let expected = [
+            (NodePlatform::LinuxX64, "linux-x64"),
+            (NodePlatform::LinuxArm64, "linux-arm64"),
+            (NodePlatform::DarwinX64, "darwin-x64"),
+            (NodePlatform::DarwinArm64, "darwin-arm64"),
+        ];
+        assert_eq!(
+            PINNED_TARBALLS.len(),
+            expected.len(),
+            "expected one Node download row per supported platform"
+        );
+        for (platform, slug) in expected {
+            assert!(
+                PINNED_TARBALLS
+                    .iter()
+                    .any(|(key, tarball)| *key == platform && tarball.slug == slug),
+                "missing Node download row for {platform:?} ({slug})"
+            );
+        }
+
         let checksums = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
