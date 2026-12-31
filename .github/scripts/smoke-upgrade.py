@@ -26,16 +26,19 @@ def run(*args, env=None):
     print("+", *map(str, args), flush=True)
     # A detached Daemon may inherit stdout; a file cannot keep communicate waiting.
     # A killed command may stop inside a multibyte character.
-    with tempfile.TemporaryFile(mode="w+", errors="replace") as output:
+    with tempfile.TemporaryFile(mode="w+", errors="replace") as output, \
+            tempfile.TemporaryFile(mode="w+", errors="replace") as diagnostics:
         try:
             result = subprocess.run(
                 list(map(str, args)), env=env, stdin=subprocess.DEVNULL,
-                stdout=output, stderr=subprocess.STDOUT, text=True, timeout=90,
+                stdout=output, stderr=diagnostics, text=True, timeout=90,
             )
         finally:
             output.seek(0)
             text = output.read()
-            print(re.sub(r"token=[^\s]+", "token=<redacted>", text), end="", flush=True)
+            diagnostics.seek(0)
+            for captured in (text, diagnostics.read()):
+                print(re.sub(r"token=[^\s]+", "token=<redacted>", captured), end="", flush=True)
     result.check_returncode()
     return text.strip()
 
@@ -136,6 +139,16 @@ def snapshot(binary, env):
     return [(row["id"], row["title"], row["path"]) for row in rows]
 
 
+def start(binary, env):
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    # --daemon waits for the owned child to be ready, including on older CLIs.
+    run(binary, "serve", "--daemon", "--no-open",
+        "--host", "127.0.0.1", "--port", port, env=env)
+    run(binary, "serve", "--status", env=env)
+
+
 def exercise(root, installer, previous, name, routes, channel, candidate, archive):
     curl = shutil.which("curl")
     if not curl:
@@ -186,15 +199,8 @@ def exercise(root, installer, previous, name, routes, channel, candidate, archiv
             config.write_text('[session.custom_agents]\nsmoke-shell = "/bin/sh"\n')
             project = home / "project"
             project.mkdir()
-            def start():
-                with socket.socket() as reservation:
-                    reservation.bind(("127.0.0.1", 0))
-                    port = reservation.getsockname()[1]
-                run(binary, "serve", "--no-open", "--host", "127.0.0.1", "--port", port, env=env)
-                run(binary, "serve", "--status", env=env)
-
             try:
-                start()
+                start(binary, env)
                 # A non-launched Terminal Session needs no agent or credentials.
                 run(binary, "add", project, "--title", "upgrade-smoke", "--tool", "smoke-shell", env=env)
                 before = snapshot(binary, env)
@@ -223,7 +229,7 @@ def exercise(root, installer, previous, name, routes, channel, candidate, archiv
                 with binary.open("rb") as actual, expected_binary.open("rb") as wanted:
                     if hashlib.file_digest(actual, "sha256").digest() != hashlib.file_digest(wanted, "sha256").digest():
                         raise RuntimeError("Installed binary differs from the packaged binary")
-                start()
+                start(binary, env)
                 after = snapshot(binary, env)
                 if after != before:
                     raise RuntimeError(f"Session changed: {before} -> {after}")
