@@ -7,6 +7,7 @@ use crate::session::{AuxiliaryTarget, PanePresence, Status};
 use crate::tui::home::live_send::LiveSendTarget;
 use crate::tui::home::pane_focus::HeldInput;
 use crate::tui::home::panes::{NativePane, PaneIntent};
+use crate::tui::home::TerminalMode;
 use crate::tui::session_feed::{CapturedRequest, SessionFeedResult, SessionRequest};
 use crossterm::event::{MouseButton, MouseEventKind};
 
