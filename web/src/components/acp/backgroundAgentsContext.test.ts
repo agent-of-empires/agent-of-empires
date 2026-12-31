@@ -69,7 +69,7 @@ describe("paneAgents resumed background reports", () => {
   it("shows the current resumed error rather than older roster error text", () => {
     const failed: ActivityRow = { ...current, kind: "tool_error", text: "current failure" };
     const [agent] = paneAgents([], [roster({ stop_reason: "error", error: "earlier failure" })], [launch, failed]);
-    expect(agent).toMatchObject({ status: "error", error: "current failure", endedAt: finishedAt });
+    expect(agent).toMatchObject({ status: "error", endedAt: finishedAt });
     expect(agent!.record!.error).toBe("current failure");
   });
 

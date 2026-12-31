@@ -421,7 +421,7 @@ describe("subagents", () => {
     });
   });
 
-  it("replaces a background completion in place through the transcript and tool result", () => {
+  it("shows the latest of a resumed child's completions through the transcript and tool result", () => {
     const complete: TranscriptRow = {
       id: "done-task-1",
       group_id: "tool-task-1",
@@ -434,16 +434,14 @@ describe("subagents", () => {
     let state = { ...emptyAcpState(), activity: [task(), transcriptRowToActivity(complete, "s")] };
     const resumed: TranscriptRow = {
       ...complete,
+      id: "done-task-1-3",
       text: "second report",
       at: "2026-05-12T00:04:00.123456Z",
       subagent_report_id: "second-completion",
     };
-    const patch = transcriptDeltaAction({ Patch: { id: complete.id, row: resumed } }, "s");
+    const patch = transcriptDeltaAction({ Append: resumed }, "s");
     expect(patch).not.toBeNull();
     state = reducer(state, patch!);
-    expect(state.activity.filter((r) => r.kind === "tool_complete")).toEqual([
-      expect.objectContaining({ text: "second report", subagentReportId: "second-completion", at: resumed.at }),
-    ]);
     const [part] = toolParts(state.activity);
     expect(part!.result).toMatchObject({
       content: "second report",

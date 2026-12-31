@@ -32,6 +32,10 @@ pub(super) struct BackgroundReport {
     provenance: Option<std::sync::Arc<crate::acp::event_sender::NativeChildProvenance>>,
     message_id: Option<String>,
     text: String,
+    /// A hand-back already completed the card for this run; only an error replaces it.
+    handed_back: bool,
+    /// An earlier run's report is on the card, so a success without text adds nothing.
+    resumed: bool,
 }
 
 fn patch<T>(slot: &mut Option<T>, incoming: MaybeUndefined<T>) {
@@ -411,6 +415,8 @@ impl Shared {
                         provenance: route.1.provenance.clone(),
                         message_id: None,
                         text: String::new(),
+                        handed_back: false,
+                        resumed: true,
                     },
                 );
         }
@@ -465,6 +471,9 @@ impl Shared {
         let Some(report) = report else {
             return;
         };
+        if !is_error && (report.handed_back || report.resumed && report.text.is_empty()) {
+            return;
+        }
         let text = match error {
             Some(error) if is_error => error,
             _ => report.text,
@@ -618,6 +627,8 @@ impl Shared {
                     provenance: route.1.provenance.clone(),
                     message_id: None,
                     text: String::new(),
+                    handed_back: false,
+                    resumed: false,
                 },
             );
         self.publish_subagent(sender, route, &route.1.parent, child, |record| {
@@ -649,10 +660,15 @@ impl Shared {
             .as_ref()
             .and_then(|record| record.report_id.clone());
         if let Some(subagent) = subagent {
-            self.background_reports
+            // The buffer stays open: the run can still end in an error.
+            if let Some(report) = self
+                .background_reports
                 .lock()
                 .expect("background reports mutex poisoned")
-                .remove(child.0.as_ref());
+                .get_mut(child.0.as_ref())
+            {
+                report.handed_back = true;
+            }
             let _ = sender
                 .send(Event::SubagentUpdated {
                     subagent,
@@ -1268,7 +1284,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn background_handback_retires_the_buffer_and_replaces_the_report() {
+    async fn background_handback_replaces_the_report_once() {
         for before_idle in [true, false] {
             let (ingress, shared, events) = harness();
             let mut idle = subagent_state("child", "idle");
@@ -1326,6 +1342,77 @@ mod tests {
                 .unwrap();
             assert_eq!(&last.report_id, *report_id);
         }
+    }
+
+    #[tokio::test]
+    async fn a_run_that_fails_after_its_hand_back_fails_the_card() {
+        let (ingress, shared, events) = harness();
+        let mut failed = subagent_state("child", "idle");
+        failed["update"]["state"] = serde_json::json!({
+            "state": "idle", "stopReason": "error",
+            "error": { "code": -32000, "message": "boom" },
+        });
+        for frame in [
+            subagent_state("child", "running"),
+            delegation("tool-1", "child", "dig"),
+            to_parent(
+                "tool-1:reply",
+                "child",
+                "Async agent launched successfully. agentId: a1",
+            ),
+            to_parent("handback", "child", "partial answer"),
+            failed.clone(),
+            failed,
+        ] {
+            feed(&ingress, &shared, frame).await;
+        }
+        let completions: Vec<_> = drain(shared, events)
+            .await
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::ToolCallCompleted {
+                    content, is_error, ..
+                } => Some((content, is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            completions,
+            [("partial answer".into(), false), ("boom".into(), true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resumed_run_without_text_leaves_the_report_unlinked() {
+        let (ingress, shared, events) = harness();
+        let mut done = subagent_state("child", "idle");
+        done["update"]["state"]["stopReason"] = "end_turn".into();
+        for frame in [
+            subagent_state("child", "running"),
+            delegation("tool-1", "child", "dig"),
+            to_parent(
+                "tool-1:reply",
+                "child",
+                "Async agent launched successfully. agentId: a1",
+            ),
+            to_parent("handback", "child", "first answer"),
+            done.clone(),
+            subagent_state("child", "running"),
+            done,
+        ] {
+            feed(&ingress, &shared, frame).await;
+        }
+        let events = drain(shared, events).await;
+        let completions = events
+            .iter()
+            .filter(|event| matches!(event, Event::ToolCallCompleted { .. }))
+            .count();
+        assert_eq!(completions, 1);
+        let last = events.iter().rev().find_map(|event| match event {
+            Event::SubagentUpdated { subagent, .. } => Some(subagent),
+            _ => None,
+        });
+        assert_eq!(last.unwrap().report_id, None);
     }
 
     /// A foreground reply and a hand-back report both complete the card with

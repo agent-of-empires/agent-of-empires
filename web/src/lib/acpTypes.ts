@@ -1012,7 +1012,7 @@ export interface SubagentRecord {
   idle_since?: string;
   /** Number of runs: 1 is the first, each later idle -> active transition adds one. Daemon-published. */
   runs?: number;
-  /** Opaque identity of the latest background completion, absent while active or cancelled. */
+  /** Opaque identity of the latest background completion; cleared when the child runs again. */
   report_id?: string | null;
 }
 

@@ -952,6 +952,11 @@ impl TranscriptModel {
                 self.turn_has_output = true;
                 let mut row = self.completion_row(seq, tool_call_id, *is_error, content);
                 row.at = *completed_at;
+                // A Client can hold earlier reports that this fold never saw, so a
+                // report's row id cannot depend on where the fold started.
+                if subagent_report_id.is_some() {
+                    row.id = format!("done-{tool_call_id}-{seq}");
+                }
                 row.subagent_report_id = subagent_report_id.clone();
                 row.output = output.clone();
                 row.async_subagent = *async_subagent;
@@ -2181,10 +2186,18 @@ mod tests {
         let log = [
             started(tool("task", "Task")),
             report("report-one", 300, "first"),
-            report("report-two", 200, "latest"),
+            report("report-two", 200, "second"),
+            report("report-three", 400, "latest"),
         ];
+        let reports = |rows: &[TranscriptRow]| {
+            rows.iter()
+                .filter(|row| row.subagent_report_id.is_some())
+                .map(|row| (row.subagent_report_id.clone(), row.at, row.text.clone()))
+                .collect::<Vec<_>>()
+        };
+        let (whole, _) = resume(TranscriptModel::new(), &log, 0, 0);
+        assert_eq!(reports(whole.rows()).len(), 3);
         for since in 0..log.len() {
-            let (expected, _) = resume(TranscriptModel::new(), &log, 0, since);
             for cut in 0..=since {
                 let (prefix, _) = resume(TranscriptModel::new(), &log[..cut], 0, cut);
                 let stored = serde_json::to_string(&prefix.prefix_state()).unwrap();
@@ -2192,29 +2205,18 @@ mod tests {
                 let (model, _) = resume(restored, &log, cut, since);
                 let snapshot = serde_json::to_string(model.rows()).unwrap();
                 let rows: Vec<TranscriptRow> = serde_json::from_str(&snapshot).unwrap();
-                let mut replayed = Vec::new();
+                // A reconnecting Client merges these into the rows it already holds.
+                let (held, _) = resume(TranscriptModel::new(), &log[..since], 0, 0);
+                let mut replayed = held.rows().to_vec();
                 for row in rows {
                     upsert_transcript_row(&mut replayed, row.clone());
                     upsert_transcript_row(&mut replayed, row);
                 }
-                let reports = |rows: &[TranscriptRow]| {
-                    rows.iter()
-                        .filter(|row| row.subagent_report_id.is_some())
-                        .map(|row| (row.subagent_report_id.clone(), row.at, row.text.clone()))
-                        .collect::<Vec<_>>()
-                };
-                let actual = reports(&replayed);
-                assert_eq!(actual, reports(expected.rows()), "cut {cut}, since {since}");
                 assert_eq!(
-                    actual.last(),
-                    Some(&(Some("report-two".into()), at(200), "latest".into()))
+                    reports(&replayed),
+                    reports(whole.rows()),
+                    "cut {cut}, since {since}"
                 );
-                if since < 2 {
-                    assert_eq!(
-                        actual[0],
-                        (Some("report-one".into()), at(300), "first".into())
-                    );
-                }
             }
         }
     }

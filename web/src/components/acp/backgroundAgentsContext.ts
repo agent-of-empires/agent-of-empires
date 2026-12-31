@@ -113,7 +113,7 @@ export function paneAgents(
         lastText: null,
         result: record?.report || null,
         warning: null,
-        error: record?.error ?? s.error ?? null,
+        error: s.error ?? null,
         record,
       };
     });
