@@ -124,6 +124,7 @@ vi.mock("../../../hooks/useAcpSession", () => ({
     },
     sendPrompt,
     resending: [],
+    sendsHeld: false,
     retryRejectedPrompt: retried,
     ...unsentRows,
     forceEndTurn: async () => {},

@@ -6,6 +6,7 @@ import { agentMessageChunk, mockAcpSession, openStructuredSession, stopped, tool
 import { DESKTOP, iPhone13 } from "./helpers/viewports";
 
 const PROMPT = "Fix the **flaky** test";
+const PNG_1X1_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const REPLY = [
   "Done: the **flaky** test now waits for its `ready` event, as [the log](https://example.invalid/log) shows.",
   "```ts\nawait ready;\n```",
@@ -198,4 +199,43 @@ test.describe("desktop", () => {
     expect(selected).not.toContain("First part");
     expect(selected).not.toMatch(/\bread\b/i);
   });
+});
+
+test("a reload while a message is held keeps a new message's file in the box, also through a second reload", async ({
+  page,
+}) => {
+  // What a page that reloaded mid Send again left: "second" held behind that page's send for another minute.
+  await page.addInitScript(() => {
+    if (sessionStorage.getItem("held")) return;
+    sessionStorage.setItem("held", "1");
+    const row = { id: "row-second", text: "second", pending: true, holdUntil: Date.now() + 60_000 };
+    localStorage.setItem("aoe:acp-pending:v1:sess-1:row-second", JSON.stringify({ savedAt: Date.now(), row }));
+  });
+  const mock = await mockAcpSession(page, {
+    title: "story-held-files",
+    initialEvents: [{ PromptCapabilities: { image: true, audio: false, embedded_context: false } }, stopped()],
+  });
+  const posts: string[] = [];
+  page.on("request", (req) => {
+    if (req.method() === "POST" && /\/acp\/prompt$|\/queue$/.test(new URL(req.url()).pathname)) posts.push(req.url());
+  });
+  await openStructuredSession(page, mock);
+  const composer = page.getByRole("textbox", { name: /Send a message/i });
+  await expect(composer).toBeVisible({ timeout: 10_000 });
+  await page.locator('input[type="file"]').setInputFiles({
+    name: "shot.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(PNG_1X1_B64, "base64"),
+  });
+  await composer.fill("with a file");
+  await composer.press("Enter");
+  await expect(page.getByTestId("composer-reason")).toHaveText(
+    "An earlier message is being sent again. You can send this one after it.",
+  );
+  await expect(page.getByRole("img", { name: "shot.png" })).toBeVisible();
+
+  await page.reload();
+  await expect(composer).toHaveValue("with a file", { timeout: 10_000 });
+  await expect(page.getByRole("img", { name: "shot.png" })).toBeVisible();
+  expect(posts).toEqual([]);
 });

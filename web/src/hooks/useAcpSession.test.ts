@@ -2739,6 +2739,7 @@ describe("server queue", () => {
     await act(() => flushAsync());
     expect(waitingTexts(reloaded)).toEqual(["third"]);
     expect([timesPosted("second"), timesPosted("third")]).toEqual([0, 0]);
+    expect(reloaded.result.current.sendsHeld, "so the composer keeps a message with files").toBe(true);
     // The view goes, as a switch to Terminal unmounts it, and the hold runs out: with no view to replay second, third
     // waits too.
     reloaded.unmount();
@@ -2759,7 +2760,46 @@ describe("server queue", () => {
         c.method === "POST" && /\/(acp\/prompt|queue)$/.test(c.url) ? [JSON.parse(c.body!).text] : [],
       );
     expect(sent().filter((t) => t === "second" || t === "third")).toEqual(["second", "third"]);
+    await waitFor(() => expect(back.result.current.sendsHeld).toBe(false));
   });
+
+  it.each(["before the hold runs out", "while the row waits for a view"])(
+    "retires a held row another tab finished %s, and sends the row behind it",
+    async (when) => {
+      serverBusy = true;
+      const id = `sess-reload-finished-${when.split(" ").at(-1)}`;
+      const hook = await openSession(id);
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      onTestFinished(() => void vi.useRealTimers());
+      const { finish } = await holdFirstWhileSecondWaits(hook);
+      onTestFinished(() => finish());
+      hook.unmount();
+      const reloaded = await reload(id, 5000);
+      const second = reloaded.result.current.state.queuedPrompts.find((q) => q.text === "second")!;
+      act(() => void reloaded.result.current.sendPrompt("third").catch(() => {}));
+      await act(() => flushAsync());
+      expect(waitingTexts(reloaded)).toEqual(["third"]);
+      // What another tab writes when it removes or confirms the row, as its storage event.
+      const otherTabFinishes = () => {
+        const key = `${PENDING_DONE_KEY_PREFIX}${id}:${second.id}`;
+        const newValue = JSON.stringify({ savedAt: Date.now() });
+        localStorage.setItem(key, newValue);
+        window.dispatchEvent(new StorageEvent("storage", { key, newValue }));
+      };
+      if (when.startsWith("before")) otherTabFinishes();
+      else reloaded.unmount();
+      await vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS - 4000);
+      await act(() => flushAsync());
+      if (!when.startsWith("before")) {
+        expect(timesPosted("third"), "waits for the view").toBe(0);
+        otherTabFinishes();
+      }
+      await waitFor(() => expect(timesPosted("third")).toBe(1));
+      expect(timesPosted("second")).toBe(0);
+      if (when.startsWith("before"))
+        expect(reloaded.result.current.state.queuedPrompts.some((q) => q.id === second.id)).toBe(false);
+    },
+  );
 
   it("holds a row behind a Send again place for as long as the place's upload may take", async () => {
     const id = "sess-place-upload";
@@ -2818,26 +2858,39 @@ describe("server queue", () => {
     },
   );
 
-  it("gives up a claimed Send again place refused on an archived Session, so a send after unarchive goes", async () => {
-    const id = "sess-place-archived";
-    const hook = renderHook(({ archived }) => useAcpSession(id, "running", archived), {
-      wrapper: profileWrapper,
-      initialProps: { archived: "2026-12-27T00:00:00Z" as string | null },
-    });
-    await flushAsync();
-    lastSocket().open();
-    await flushAsync();
-    lastSocket().message(currentControlSnapshot(hook.result.current.state, { ready: true }));
-    const place = reserveSendPlace(id, "p-resent", 60_000);
-    expect(place.claim()).toBe(true);
-    const refused = await act(() => hook.result.current.sendPrompt("resent", undefined, place));
-    expect(refused.kind).toBe("unsent");
-    hook.rerender({ archived: null });
-    const { send, settled } = sendingFrom(hook);
-    send("next");
-    await waitFor(() => expect(promptTexts()).toEqual(["next"]));
-    await act(async () => void (await settled()));
-  });
+  it.each(["on an archived Session", "while the connection is down"])(
+    "gives up a claimed Send again place refused %s, so a later send goes",
+    async (how) => {
+      const id = `sess-place-refused-${how.split(" ").at(-1)}`;
+      const archived = how.includes("archived");
+      const hook = renderHook(({ archivedAt }) => useAcpSession(id, "running", archivedAt), {
+        wrapper: profileWrapper,
+        initialProps: { archivedAt: archived ? "2026-12-27T00:00:00Z" : (null as string | null) },
+      });
+      const ready = async () => {
+        await flushAsync();
+        lastSocket().open();
+        await flushAsync();
+        lastSocket().message(currentControlSnapshot(hook.result.current.state, { ready: true }));
+      };
+      await ready();
+      const place = reserveSendPlace(id, "p-resent", 60_000);
+      expect(place.claim()).toBe(true);
+      // The files are read; then the connection drops before the send.
+      if (!archived) act(() => lastSocket().drop());
+      const refused = await act(() => hook.result.current.sendPrompt("resent", undefined, place));
+      expect(refused.kind).toBe("unsent");
+      if (archived) hook.rerender({ archivedAt: null });
+      else {
+        act(() => hook.result.current.manualReconnect());
+        await ready();
+      }
+      const { send, settled } = sendingFrom(hook);
+      send("next");
+      await waitFor(() => expect(promptTexts()).toEqual(["next"]));
+      await act(async () => void (await settled()));
+    },
+  );
 
   it("gives a Send again place up at its deadline, sending the waiting prompt once; a late claim fails", async () => {
     const id = "sess-place-deadline";

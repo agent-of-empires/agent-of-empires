@@ -52,6 +52,8 @@ import {
   cacheSet,
   flushPersist,
   isQueuedReplayBlocked,
+  onQueuedRowFinished,
+  queuedRowFinished,
   onQueueClearRelease,
   persistQueueClearPause,
   subscribeAcpState,
@@ -349,6 +351,25 @@ function holdPlace(sessionId: string, forId: string, held: boolean): void {
   for (const listener of heldPlaceListeners) listener();
 }
 
+// Each Session's holds a reload restored, which keep a new send waiting as a Send again place does.
+const restoredHolds = new Map<string, number>();
+
+function countRestoredHold(sessionId: string, by: 1 | -1): void {
+  const n = (restoredHolds.get(sessionId) ?? 0) + by;
+  if (n > 0) restoredHolds.set(sessionId, n);
+  else restoredHolds.delete(sessionId);
+  for (const listener of heldPlaceListeners) listener();
+}
+
+/** Whether a send from the composer would now wait behind an earlier one, so it keeps its files until then. */
+function useSendsHeld(sessionId: string | null): boolean {
+  return useSyncExternalStore(
+    subscribeHeldPlaces,
+    () => sessionId !== null && (heldPlaces.has(sessionId) || restoredHolds.has(sessionId)),
+    () => false,
+  );
+}
+
 function subscribeHeldPlaces(listener: () => void): () => void {
   heldPlaceListeners.add(listener);
   return () => heldPlaceListeners.delete(listener);
@@ -522,16 +543,22 @@ function resumeDeferredPosts(
   return resumed;
 }
 
-/** Resolves once row `id` is no longer pending: sent, from here or another page, or removed. */
+const stillPending = (sessionId: string, id: string) =>
+  !!cacheGet(sessionId)?.queuedPrompts.some((q) => q.id === id && q.pending);
+
+/** Resolves once row `id` is no longer pending here, or another tab marks it finished. */
 function leavesQueue(sessionId: string, id: string): Promise<void> {
-  const pending = () => !!cacheGet(sessionId)?.queuedPrompts.some((q) => q.id === id && q.pending);
-  if (!pending()) return Promise.resolve();
+  if (!stillPending(sessionId, id) || queuedRowFinished(sessionId, id)) return Promise.resolve();
   return new Promise((resolve) => {
-    const stop = subscribeAcpState(sessionId, () => {
-      if (pending()) return;
+    const done = () => {
       stop();
+      unmark();
       resolve();
+    };
+    const stop = subscribeAcpState(sessionId, () => {
+      if (!stillPending(sessionId, id)) done();
     });
+    const unmark = onQueuedRowFinished(sessionId, id, done);
   });
 }
 
@@ -547,6 +574,7 @@ function postHeldInOrder(sessionId: string, rows: QueuedPrompt[], skipped: Set<s
   sendUntil.set(mine, Math.max(...rows.map((q) => q.holdUntil ?? 0)) + WRITE_RECEIPT_DEADLINE_MS);
   const key = newRandomId();
   order.pending.add(key);
+  countRestoredHold(sessionId, 1);
   void (async () => {
     await ahead;
     for (const q of rows) {
@@ -555,8 +583,12 @@ function postHeldInOrder(sessionId: string, rows: QueuedPrompt[], skipped: Set<s
       await resumeDeferredPosts(sessionId, new Set([q.id]), refresh, skipped).catch(() => undefined);
       // Only an open view replays the queue, so a row left for one keeps its place until it has gone.
       if (skipped.has(q.id)) await leavesQueue(sessionId, q.id);
+      // Another tab sent or removed it, so this page's copy goes without being posted.
+      if (queuedRowFinished(sessionId, q.id) && stillPending(sessionId, q.id))
+        dispatchQueueAction(sessionId, { kind: "dequeue_prompt", id: q.id });
     }
   })().finally(() => {
+    countRestoredHold(sessionId, -1);
     finish();
     if (order.lastSend === mine) order.lastSend = undefined;
     if (order.pending.delete(key)) forgetSettledOrder(sessionId, order);
@@ -1137,6 +1169,7 @@ export function useAcpSession(
     sessionCursor,
   );
   const resending = useResending(sessionId);
+  const sendsHeld = useSendsHeld(sessionId);
   const queueClear = useSyncExternalStore(
     subscribeQueueClears,
     () => (sessionId === null ? null : (queueAdmissionOrder.get(sessionId)?.clear ?? null)),
@@ -1414,6 +1447,7 @@ export function useAcpSession(
         return { kind: "unsent", text, attachments, rowId: null, message, reason: "This session is archived" };
       }
       if (!requireNativeInput(undefined, "prompt_intent")) {
+        place?.release();
         return {
           kind: "unsent",
           text,
@@ -1994,6 +2028,7 @@ export function useAcpSession(
     state: visibleState,
     queueClearState,
     resending,
+    sendsHeld,
     ...connection,
     maxRetries: ACP_MAX_RETRIES,
     resolveApproval,

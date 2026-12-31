@@ -94,8 +94,10 @@ export interface AcpContext {
   resolveElicitation: (nonce: string, resolution: ElicitationResolution) => Promise<void>;
   /** Any send but Send again; it cancels an Edit still reading its files. */
   sendPrompt: (text: string, attachments?: PromptAttachmentInput[]) => Promise<PromptSendOutcome>;
-  /** The messages Send again holds a place in the send order for; a send with files waits in the composer meanwhile. */
+  /** The messages Send again holds a place in the send order for. */
   resending: readonly string[];
+  /** A send from the composer would wait behind an earlier one: a Send again here, or a hold a reload restored. */
+  sendsHeld: boolean;
   /** This Session's composer field, so a send that comes back unsent refills only its own Session's field. */
   composerFieldRef: RefObject<ComposerField | null>;
   queueClearState: Session["queueClearState"];
@@ -581,6 +583,7 @@ export function AcpRuntime({
         resolveElicitation: acp.resolveElicitation,
         sendPrompt,
         resending: acp.resending,
+        sendsHeld: acp.sendsHeld,
         composerFieldRef,
         queueClearState: acp.queueClearState,
         resumeAfterClear: acp.resumeAfterClear,
