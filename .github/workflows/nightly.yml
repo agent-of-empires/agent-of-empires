@@ -1,8 +1,8 @@
 name: Nightly
 
 # Prerelease builds of main for the nightly channel; see docs/development/releases.md.
-# Tags are `nightly-YYYYMMDD`, outside `v*`, so release.yml, docker.yml and release-plz
-# never treat one as a stable release.
+# Tags are `nightly-YYYYMMDD`, outside `v*`, so release.yml and release-plz never treat
+# one as a stable release.
 
 on:
   schedule:

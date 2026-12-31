@@ -103,6 +103,8 @@ jobs:
           echo "AOE_TEST_BINARY=$binary" >> "$GITHUB_ENV"
       - name: Sandbox e2e including ignored Docker cases
         run: |
+          set -euo pipefail
+          cargo test --test e2e -- --list sandbox:: | grep '^sandbox::.*: test$'
           cargo test --test e2e sandbox:: -- --include-ignored
       - name: Real runtime inspect and cgroup templates
         run: |

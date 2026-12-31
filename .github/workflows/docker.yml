@@ -73,7 +73,8 @@ jobs:
       packages: write
     outputs:
       digest: ${{ steps.push.outputs.digest }}
-      latest: ${{ steps.latest.outputs.flavor }}
+      latest: ${{ steps.floating.outputs.latest }}
+      minor: ${{ steps.floating.outputs.minor }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -95,30 +96,34 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Only the newest release moves latest
-        id: latest
+      # Rebuilding an older release, or a prerelease, must not move a tag users follow.
+      - name: Choose the floating tags
+        id: floating
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          flavor=auto
-          if [[ "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            current="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
-            newest="$(printf '%s\n%s\n' "${current#v}" "${TAG#v}" | sort -V | tail -1)"
-            [ "$newest" = "${TAG#v}" ] || flavor=false
+          latest=false minor=false
+          if [[ "$TAG" =~ ^v?([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+            series="^${BASH_REMATCH[1]}\.${BASH_REMATCH[2]}\."
+            published="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')"
+            versions="$(printf '%s\n' "$published" "$TAG" | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V)"
+            [ "$(tail -1 <<< "$versions")" != "${TAG#v}" ] || latest=true
+            [ "$(grep "$series" <<< "$versions" | tail -1)" != "${TAG#v}" ] || minor=true
           fi
-          echo "flavor=$flavor" >> "$GITHUB_OUTPUT"
+          printf 'latest=%s\nminor=%s\n' "$latest" "$minor" >> "$GITHUB_OUTPUT"
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v6.2.0
         with:
           images: ${{ env.REGISTRY }}/agent-of-empires/aoe-sandbox
-          flavor: latest=${{ steps.latest.outputs.flavor }}
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}},value=${{ inputs.tag }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag }}
-            type=raw,value=latest,enable=${{ inputs.tag != 'nightly' && github.ref == 'refs/heads/main' && steps.latest.outputs.flavor != 'false' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag }},enable=${{ steps.floating.outputs.minor == 'true' }}
+            type=raw,value=latest,enable=${{ steps.floating.outputs.latest == 'true' }}
             type=raw,value=${{ inputs.tag }},enable=${{ !startsWith(inputs.tag, 'v') }}
       - name: Build and load amd64 before publication
         uses: docker/build-push-action@v7.4.0
@@ -184,11 +189,11 @@ jobs:
         uses: docker/metadata-action@v6.2.0
         with:
           images: ${{ env.REGISTRY }}/agent-of-empires/aoe-dev-sandbox
-          flavor: latest=${{ needs.build-base.outputs.latest }}
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}},value=${{ inputs.tag }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag }}
-            type=raw,value=latest,enable=${{ inputs.tag != 'nightly' && github.ref == 'refs/heads/main' && needs.build-base.outputs.latest != 'false' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag }},enable=${{ needs.build-base.outputs.minor == 'true' }}
+            type=raw,value=latest,enable=${{ needs.build-base.outputs.latest == 'true' }}
             type=raw,value=${{ inputs.tag }},enable=${{ !startsWith(inputs.tag, 'v') }}
       - name: Build and load amd64 before publication
         uses: docker/build-push-action@v7.4.0

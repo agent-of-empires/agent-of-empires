@@ -101,7 +101,7 @@ jobs:
 
   docker:
     name: Publish sandbox images
-    needs: validate
+    needs: [validate, docker-smoke]
     permissions:
       contents: read
       actions: read
@@ -121,10 +121,12 @@ jobs:
       ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
       binary-artifact: aoe-linux-amd64
 
+  # The Docker gates come first, so a failed rebuild never re-drafts a published release.
   release:
     name: Create Release
-    needs: [build, deny-advisories]
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.deny-advisories.result == 'success' || needs.deny-advisories.result == 'skipped') }}
+    needs: [build, deny-advisories, docker, docker-smoke]
+    # Dispatch skips deny-advisories; every other gate must succeed.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.docker.result == 'success' && needs.docker-smoke.result == 'success' && (needs.deny-advisories.result == 'success' || needs.deny-advisories.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -209,10 +211,9 @@ jobs:
 
   promote:
     name: Publish Release
-    needs: [release, docker, docker-smoke]
-    # Dispatch skips advisory ancestors. Require every publication gate itself
-    # to succeed explicitly; neither failure, cancellation nor skip can undraft.
-    if: ${{ !cancelled() && needs.release.result == 'success' && needs.docker.result == 'success' && needs.docker-smoke.result == 'success' }}
+    needs: release
+    # Dispatch skips deny-advisories, and success() is false when any ancestor was skipped.
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

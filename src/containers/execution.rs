@@ -690,6 +690,8 @@ mod tests {
     use crate::session::ContainerRuntimeName;
     use std::os::unix::fs::PermissionsExt;
 
+    // The scripts only run inside a Linux container, and macOS `readlink -f` differs.
+    #[cfg(target_os = "linux")]
     #[test]
     fn path_scripts_cover_files_symlinks_and_permissions() -> anyhow::Result<()> {
         const CHILD: &str = "AOE_PATH_SCRIPT_PERMISSION_CHILD";

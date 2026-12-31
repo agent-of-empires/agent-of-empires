@@ -156,14 +156,15 @@ fn test_cli_add_sandbox_on_create_hooks_run_in_container() {
 #[test]
 #[parallel]
 fn migrate_reports_a_running_sandbox_until_it_stops() {
-    let current = agent_of_empires::migrations::current_schema_version();
-    for schema in [current - 1, current, 32] {
+    // Relative to the binary under test, which may be older than this harness.
+    let schemas: [fn(u32) -> u32; 3] = [|current| current - 1, |current| current, |_| 32];
+    for schema in schemas {
         migrate_running_sandbox_from_schema(schema);
     }
 }
 
 #[cfg(unix)]
-fn migrate_running_sandbox_from_schema(schema: u32) {
+fn migrate_running_sandbox_from_schema(schema: fn(u32) -> u32) {
     use agent_of_empires::{containers::DockerContainer, session::Instance};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -198,11 +199,15 @@ exit 1
     )
     .unwrap();
     h.run_cli_ok(&["migrate"]);
-    fs::write(
-        crate::harness::app_dir_in(h.home_path()).join(".schema_version"),
-        schema.to_string(),
-    )
-    .unwrap();
+    let version = crate::harness::app_dir_in(h.home_path()).join(".schema_version");
+    let schema = schema(
+        fs::read_to_string(&version)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap(),
+    );
+    fs::write(&version, schema.to_string()).unwrap();
 
     let mut instance = Instance::new("Legacy sandbox", h.project_path().to_str().unwrap());
     instance.tool = "codex".into();
