@@ -1,3 +1,4 @@
+use agent_of_empires::daemon::status::parse_positive_pid;
 use serial_test::parallel;
 
 use crate::harness::TuiTestHarness;
@@ -62,8 +63,9 @@ fn a_one_shot_command_logs_its_failure_but_not_its_start() {
 
     h.stop_daemon_on_drop();
     h.start_daemon();
-    let pid = std::fs::read_to_string(app_dir.join("serve.pid")).expect("read serve.pid");
-    let started = format!("pid={}", pid.trim());
+    let raw_pid = std::fs::read_to_string(app_dir.join("serve.pid")).expect("read serve.pid");
+    let pid = parse_positive_pid(&raw_pid).expect("valid serve.pid");
+    let started = format!("pid={pid}");
     let contents = log();
     assert!(
         contents
