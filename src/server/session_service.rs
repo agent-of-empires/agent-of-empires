@@ -2314,11 +2314,8 @@ impl SessionService {
         if let Some(refusal) = unresolved {
             return Err(SendTurnError::ResumeFailed(refusal.into()));
         }
-        let initial = if initial_candidate {
-            // This prompt is prepared before its files could be saved.
-            if !self.files_for_agent(id, attachments)?.is_empty() {
-                return Err(SendTurnError::WorkerNotReady);
-            }
+        // One with attachments waits for the agent, which then says what it takes inline.
+        let initial = if initial_candidate && attachments.is_empty() {
             self.acp_supervisor
                 .prepare_initial_prompt(id, text, attachments)
                 .await

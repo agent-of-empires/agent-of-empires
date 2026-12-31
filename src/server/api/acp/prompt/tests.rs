@@ -2906,6 +2906,45 @@ async fn a_prompt_is_published_once_its_file_is_saved() {
     .await;
 }
 
+/// What a new agent takes inline isn't known before it is ready.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_first_prompt_with_a_file_waits_for_the_agent() {
+    crate::server::managed::with_managed(|scope| {
+        Box::pin(async move {
+            let mut live = PendingInitialSession::new(scope, "first-file").await;
+            let (service, id) = (live.state.session_service.clone(), live.client.id.clone());
+            let file = crate::acp::event_store::AttachmentBlob {
+                id: "att-1".into(),
+                kind: crate::daemon::PromptAttachmentKind::Resource,
+                mime_type: "application/zip".into(),
+                name: Some("cells.zip".into()),
+                data: b"cells".to_vec(),
+            };
+            let turn = crate::server::session_service::SendTurnRequest {
+                resume_reservation: None,
+                resume_authority: crate::process::worker_registry::ResumeAuthority::Explicit,
+                text: "read this",
+                attachments: &[file],
+                woke_idle_dormant: false,
+                prompt_ids: Vec::new(),
+                synthesized: false,
+                origin: crate::daemon::PromptOrigin::Dashboard,
+                origin_session: None,
+                no_revive: false,
+            };
+            let sending = service.send_turn(&SessionCaller::User, &id, turn);
+            let (sent, ()) = tokio::join!(sending, live.release_new());
+            sent.unwrap_or_else(|error| panic!("the first prompt was refused: {error}"));
+            let prompt = live.next_request("session/prompt").await;
+            let uri = prompt["params"]["prompt"][1]["uri"].as_str().unwrap();
+            assert!(uri.ends_with("/.aoe-attachments/1/cells.zip"), "{uri}");
+            live.finish(&prompt).await;
+        })
+    })
+    .await;
+}
+
 fn shot_ref() -> crate::daemon::PromptAttachmentRef {
     crate::daemon::PromptAttachmentRef {
         id: "att-1".into(),
