@@ -198,7 +198,7 @@ pub struct BackendConfig {
 }
 
 /// Sign-in method (API key for GPT-Live).
-#[derive(Clone, Default, Serialize, Deserialize, Debug)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum SignIn {
     #[default]
@@ -206,6 +206,15 @@ pub enum SignIn {
     Key {
         key: String,
     },
+}
+
+impl std::fmt::Debug for SignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Key { .. } => f.write_str("Key { key: <redacted> }"),
+        }
+    }
 }
 
 /// Request to connect/test the voice provider.

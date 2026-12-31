@@ -224,5 +224,6 @@ mod tests {
             .unwrap();
         let described = serde_json::to_string(&session.describe()).unwrap();
         assert!(!described.contains("test-key"));
+        assert!(!format!("{session:?}").contains("test-key"));
     }
 }
