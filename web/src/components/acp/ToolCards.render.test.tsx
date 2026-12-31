@@ -529,6 +529,30 @@ describe("formatted tool input and output", () => {
     expect(container.querySelector('[data-testid="tool-output"]')?.textContent).toContain("src/file4999.c");
   });
 
+  const statPatch = ` message.txt | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/message.txt b/message.txt
+index 45cf141..c376d89 100644
+--- a/message.txt
++++ b/message.txt
+@@ -1 +1 @@
+-left
++right`;
+
+  it("keeps a Skill patch after a Git diffstat in the diff view", () => {
+    const { getByTestId } = open(fixtures.skill, statPatch);
+    expect(getByTestId("tool-output").querySelector("pre")?.textContent).toContain("-left\n+right");
+    expect(highlightSnippet).toHaveBeenCalledWith(statPatch, expect.objectContaining({ langHint: "diff" }));
+  });
+
+  it("keeps a fenced diffstat and patch inside the Skill's markdown", () => {
+    const { getByTestId } = open(fixtures.skill, "```diff\n" + statPatch + "\n```\n\n**Example**");
+    const markdown = getByTestId("tool-markdown");
+    expect(markdown.querySelector("strong")?.textContent).toBe("Example");
+    expect(markdown.textContent).toContain("+right");
+  });
+
   it.each(["--cc", "--combined"])("keeps a Skill's git diff %s in the diff view", (flag) => {
     const patch = `diff ${flag} message.txt
 index 45cf141,c376d89..20b117f
