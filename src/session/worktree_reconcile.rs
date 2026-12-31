@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::acp::establishment::EstablishmentRefusal;
 use crate::git::{GitWorktree, WorktreeEntry};
 use crate::session::storage::Storage;
 use crate::session::{Instance, WorktreeInfo};
@@ -207,6 +208,10 @@ pub fn reconcile_and_persist_locked(
                 {
                     return Ok(false);
                 }
+                anyhow::ensure!(
+                    !stored.has_unresolved_acp_establishment(),
+                    EstablishmentRefusal::Unresolved
+                );
                 if let Some(owner) = worktree_path_claimant(instances, &id, found) {
                     claimed_by = Some(owner.id.clone());
                     return Ok(false);
@@ -322,6 +327,70 @@ mod tests {
             branch: branch.map(str::to_string),
             is_detached: false,
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn external_move_leaves_the_unresolved_attempt_at_its_original_path() -> anyhow::Result<()> {
+        use crate::acp::establishment::EstablishmentBlockReason;
+
+        let _home = crate::session::test_support::isolate_app_dir();
+        let storage = Storage::new_unwatched("default")?;
+        let (main, _repo) = crate::git::test_support::init_repo();
+        let root = tempfile::tempdir()?;
+        let original = root.path().join("original");
+        let moved = root.path().join("moved");
+        let git = GitWorktree::new(main.path().to_path_buf())?;
+        git.create_worktree("feature", &original, true, None)?;
+
+        let mut row = Instance::new("worktree", original.to_str().unwrap());
+        row.runtime = crate::session::View::Structured;
+        row.acp_session_id = Some("retained".into());
+        row.worktree_info = Some(WorktreeInfo {
+            branch: "feature".into(),
+            main_repo_path: main.path().to_str().unwrap().into(),
+            managed_by_aoe: true,
+            created_at: crate::time::Timestamp::now(),
+            base_branch: None,
+        });
+        let mut snapshot = row.clone();
+        let attempt = row.arm_acp_establishment(&storage, None)?;
+        row.block_acp_establishment(&storage, &attempt, EstablishmentBlockReason::Rejected)?;
+        storage.update(|rows, _| {
+            rows.push(row.clone());
+            Ok(())
+        })?;
+        let before = storage.load_instances_complete()?.remove(0);
+        let bytes = std::fs::read(storage.sessions_path())?;
+
+        crate::git::test_support::run_git(
+            main.path(),
+            &["worktree", "unlock", original.to_str().unwrap()],
+        );
+        crate::git::test_support::run_git(
+            main.path(),
+            &[
+                "worktree",
+                "move",
+                original.to_str().unwrap(),
+                moved.to_str().unwrap(),
+            ],
+        );
+        let _identity = crate::session::acquire_session_identity_lock()?;
+        let error = reconcile_and_persist_locked(&storage, &mut snapshot, &mut Default::default())
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<EstablishmentRefusal>(),
+            Some(&EstablishmentRefusal::Unresolved)
+        );
+        assert!(!original.exists());
+        assert!(moved.is_dir());
+        assert_eq!(snapshot.project_path, before.project_path);
+        assert_eq!(std::fs::read(storage.sessions_path())?, bytes);
+        let after = storage.load_instances_complete()?.remove(0);
+        assert_eq!(after.project_path, before.project_path);
+        assert_eq!(after.acp_establishment, before.acp_establishment);
+        Ok(())
     }
 
     #[test]

@@ -260,6 +260,38 @@ while a new one was tested, or changed during a recording) or `speech_busy` (too
 are waiting). Three failures are named only in the body: `not_wav` (`415`),
 `speech_word_refused` (`400`) and `speech_store_failed` (`500`; for My words and suggestions the message names the file).
 
+## Voice
+
+The Daemon stores one GPT-Live connection for realtime voice sessions. The feature is off by
+default: turn on `voice.enabled` in the config (see [Configuration](guides/configuration.md#voice)).
+The provider, model, voice and API key are stored in `voice.json` in the app directory, readable
+by the owner only. No response carries the sign-in and no log line carries the key. Calls are
+not available yet: the SDP exchange and the call WebSocket are stubs.
+
+All routes refuse a read-only Daemon (`read_only`) and CityHall mode (`cityhall_mode`).
+While voice is off, the routes answer `voice_disabled` (`400`), except `DELETE /api/voice`
+and `POST /api/voice/sessions/{id}/end`, which still work so saved credentials can be removed
+and an active session can be ended.
+
+| Endpoint | What it does |
+| --- | --- |
+| `GET /api/voice` | `{"configured", "connection"}`. `connection` is `null` or `{"provider", "model", "voice", "signed_in"}`. |
+| `PUT /api/voice` | Body `{"provider": "gptlive", "model"?, "voice"?, "backend"?, "sign_in"?: {"kind": "key", "key"}}`. Without `sign_in`, the saved one is kept while the provider stays `gptlive`. The model is fixed to `gpt-live-1.2` for now; any other value is refused. Default voice: `marin`. The Daemon checks the key and model with OpenAI before saving: `{"connection", "seconds"}`. Needs an elevated session and voice on. |
+| `DELETE /api/voice` | Forgets the connection and ends every active voice session (`204`). Needs an elevated session; works while voice is off. |
+| `POST /api/voice/sessions` | Starts the single voice session for the served profile: `{"session_id", "state"}`. Needs an elevated session. A second start answers `voice_busy` (`429`). The session ends after 5 minutes without activity, when its WebSocket closes, when voice is turned off, or when the connection is forgotten. |
+| `GET /api/voice/sessions` | The served profile's session: `{"session_id", "state"}`, or `{"session_id": null, "state": "idle"}`. |
+| `POST /api/voice/sessions/{id}/sdp` | Stub. Always refuses with `voice_failed` (`502`): voice calls are not available yet. An unknown or stale id answers `404` `voice_session_not_found`. Needs an elevated session. |
+| `POST /api/voice/sessions/{id}/end` | Ends the session (`204`). An unknown or stale id answers `404` `voice_session_not_found`. Needs no elevation; works while voice is off. |
+| `GET /api/voice/sessions/{id}/ws` | Call WebSocket with the `aoe-auth` subprotocol. Refused unless the id is active and voice is on. Only one client can attach at a time; a second attachment answers `voice_busy` (`429`). In this slice it holds the socket and ends the session when it closes or ends; audio relay arrives later. An unknown or stale id answers `404` `voice_session_not_found`. |
+
+Voice failures carry an `AoE-Error-Code`: `voice_disabled` (`400`), `voice_not_configured` (`400`),
+`voice_session_not_found` (`404`), `voice_changed` (`409`, the connection changed while a new one
+was tested, or voice settings changed while a call was starting), `voice_busy` (`429`), and
+`voice_sign_in_refused`, `voice_unreachable`,
+`voice_failed` and `voice_sdp_exchange_failed` (`502`). The later tool features add
+`voice_tool_denied`, `voice_tool_confirmation_required` (`400`), `voice_tool_timeout` (`504`)
+and `voice_tool_rate_limited` (`429`).
+
 ## MCP server login
 
 These endpoints log the Daemon in to an http MCP server that asks for OAuth. An `sse` server, a stdio
@@ -279,7 +311,7 @@ carries a token, an authorization code, a PKCE verifier or a client secret.
 | `GET /api/mcp/auth/callback?code=&state=` | The browser's landing page in `daemon` mode. Needs no Daemon credentials in any auth mode: the authorization server's redirect carries none, and the single-use `state` of a pending `daemon`-mode attempt is the credential. Completes the login whose `state` matches, then answers `200` with a fixed HTML page that repeats nothing from the request. After a stored login the page is a zero-delay `<meta http-equiv="refresh">` to the dashboard's relative `/settings/mcp` (a page navigation, not an HTTP redirect; the dashboard's `SameSite=Strict` cookies may still be withheld on that hop, so the dashboard signs the tab in itself, and under `--auth=passphrase` the daemon sends such a hard page load through `/login`) plus a link; a failure answers a short plain page with the matching status. All carry `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and a Content-Security-Policy that allows no scripts or framing. A request that lacks `state` or `code`, or whose `state` belongs to no attempt of the last 10 minutes, counts as a failed authentication for the client's address and leads to the usual lockout. A valid `state` with `error=` and no `code` (the user refused) ends the attempt and is not counted; a reload after the attempt finished shows its outcome again and is not counted either, and a reload while the code exchange still runs answers `202` with a page that reloads itself every 2 seconds. |
 | `GET /api/mcp/auth/attempts/{attempt_id}` | The state of a login attempt this Client started: `{"status": "pending" \| "logged_in" \| "failed" \| "expired" \| "cancelled", "verified"?, "error"?}`. `verified` comes with `logged_in`; `error` is the `AoE-Error-Code` of a failed or expired attempt. A Client in `daemon` mode polls this until the browser has come back. Unknown or long-finished attempts are `404` `mcp_login_not_found`. |
 | `DELETE /api/mcp/auth/attempts/{attempt_id}` | Withdraws a pending attempt (`204`): a browser that comes back for it later stores nothing. A Client calls it when the user cancels. Unknown or finished attempts are `404` `mcp_login_not_found`. Needs a read-write Daemon and, like start, an elevated session when login is enabled; the dashboard ignores a refusal, so an attempt it could not withdraw expires after 10 minutes. |
-| `GET /api/mcp/auth?project=&profile=` | `{"logins": [{"id", "server", "provenance", "project", "resource_origin", "needs_login", "expires_at"}]}`. `project` is a short hash of the project root for a project's server, else `null`; `resource_origin` is the server's scheme, host and port; `expires_at` is Unix seconds or `null`. With `project` (a registered project path of `profile`, default the Daemon's) only that project's logins are listed, so a Client never computes the hash itself; an unregistered path is `404` `project_not_found`. |
+| `GET /api/mcp/auth?project=&profile=&check_usage=` | `{"logins": [{"id", "server", "provenance", "project", "resource_origin", "needs_login", "expires_at", "unused_reason"?}]}`. `project` is a short hash of the project root for a project's server, else `null`; `resource_origin` is the server's scheme, host and port; `expires_at` is Unix seconds or `null`. `unused_reason` is present only when `check_usage=true` (default `false`) and the login's own source definition no longer uses OAuth (`"authorization_header"`, `"unsupported_transport"`, `"invalid_url"`, `"url_changed"`, `"server_removed"` or `"project_config_untrusted"`), and is omitted when `check_usage` is omitted or `false`, when it still matches, when checking usage times out, when the config cannot be read, or when a project-local root is not registered. It reflects current config eligibility rather than whether an already-running session still uses the login, and global or profile logins are checked against their own file without contextual shadowing from other layers. With `project` (a registered project path of `profile`, default the Daemon's) only that project's logins are listed, so a Client never computes the hash itself; an unregistered path is `404` `project_not_found`. |
 | `DELETE /api/mcp/auth/{id}` | Logs out: revokes the tokens when the server offers revocation and removes the login. `{"revocation_failed"}`; the login is removed either way. When removing it fails, the call fails and the login stays, marked `needs_login` (in memory if that cannot be stored either), so the proxy no longer uses its tokens. |
 
 Each row of `GET /api/mcp/servers` whose server can log in carries `loginId`: the
@@ -344,7 +376,7 @@ read-write Daemon and nothing else. Every route is refused in CityHall mode. Err
 
 | Status | Code | When |
 | --- | --- | --- |
-| `400` | `mcp_server_unsupported` | The server is a stdio server, or its URL is not http or https |
+| `400` | `mcp_server_unsupported` | The resolved server cannot use OAuth login (non-http transport, static `Authorization` header, or invalid/unsupported URL). The body includes `provenance` (`"global"`, `"profile:<name>"` or `"project-local"`), `reason` (`"authorization_header"`, `"unsupported_transport"`, `"unsupported_url_scheme"`, `"url_has_credentials"` or `"invalid_url"`), `headers` when `reason` is `"authorization_header"` (the sorted list of all matching case-insensitive header key names, never their values), and `transport` (`"stdio"` or `"sse"`) when `reason` is `"unsupported_transport"` |
 | `400` | `mcp_server_not_owned` | The effective definition comes from an agent's own config; the body's `agent` names the agent |
 | `400` | `mcp_project_required` | The request names the `project-local` provenance without a `project` |
 | `400` | `mcp_login_invalid` | The redirect URL is not the login's redirect address or its `state` does not match, or the login id is not 64 lowercase hex characters |
@@ -968,7 +1000,7 @@ A daemon older than this field omits it entirely. Treat an absent
 
 Each row carries `agent_profile`, the server-side profile of the agent that
 classifies the session's prompts and tool calls (reset and compact aliases,
-capability gates, card aliases, the daemon-evaluated `fullscreen` setting).
+capability gates, card aliases).
 `agent_profile.v` is its shape version; a client must ignore a profile with a
 `v` it does not know. The top-level `clear_aliases` and `compact_aliases` are
 removed (read `agent_profile.clear_aliases` and `agent_profile.compact_aliases`).
@@ -1616,6 +1648,23 @@ that aren't archived, or not known to be; a session that is gone, or no longer u
 `automatic` is true when the Daemon archives unused sessions by itself.
 Read-only and CityHall Daemons refuse with `403`.
 
+## POST /api/acp/prune/plan and /api/acp/prune/apply
+
+Deletes old structured view history on request, behind `aoe acp prune`. Both take
+`{"before_ms"}`, a required integer: milliseconds since the Unix epoch, not in the
+future. Both require `aoe-runtime-epoch` and are only for the Daemon's owner on its local Unix socket. CityHall Daemons
+refuse both. A read-only Daemon answers `plan` and refuses `apply`.
+
+`plan` returns `{events, sessions, store_bytes, unused_bytes}`. `events` is
+approximate and `unused_bytes` is what shrinking the file could give back. `apply`
+deletes the events recorded before `before_ms`, in every profile, then shrinks the
+file. Each session keeps its last two turns and at least its last 1,000 events; a
+session AoE never ran a turn in keeps everything. It returns `{events, sessions,
+bytes_before, bytes_after, result}`, where `result` is `shrunk`, `not_shrunk` or
+`delete_failed`.
+Disconnecting does not cancel it. A lost reply means the result is unknown, and
+sending the request again is safe.
+
 ## POST /api/sessions/{id}/restart
 
 Explicitly relaunch a session, including a running agent. Unlike `/start`, which
@@ -1628,7 +1677,9 @@ The outgoing worker must exit before its replacement is admitted.
 
 `expected_terminal_profile` guards a plain restart: the request must carry
 `aoe-runtime-epoch`, and the session must still be a Terminal session in that
-source profile. It does not move the session. A guarded
+source profile. A worker Session has no terminal surface, so a guarded restart
+refuses it with `400` and `aoe-error-code: surface_unavailable` without changing
+the session. It does not move the session. A guarded
 restart that starts fresh after a previous resume failed includes
 `outcome.prior_session_id`. When the agent declares a resume command, the outcome
 also carries `resume_command`, the command that reopens the prior conversation;
@@ -1715,7 +1766,7 @@ Before delivery, the HTTP endpoint removes bracketed-paste delimiters and remain
 | --- | --- | --- |
 | `200` | `{"sent": true}` | Keys delivered to the tmux pane |
 | `400` | `{"error": "message_empty"}` | `message` is empty or whitespace-only |
-| `400` | `{"error": "acp_mode_unsupported"}` | Session is structured-view/ACP mode and has no tmux pane |
+| `400` | `{"error": "surface_unavailable", "message": "..."}` | Session is structured-view/ACP mode and has no tmux pane |
 | `403` | `{"error": "read_only"}` | Server is in read-only mode |
 | `404` | `{"error": "not_found"}` | No session with that id |
 | `409` | `{"error": "session_not_running"}` | Session exists but the tmux pane is gone |
@@ -2411,7 +2462,7 @@ an aoe session as a controlled subagent. A typical loop:
 3. Capture the trailing region of `content` as the agent's reply.
 
 This loop works for terminal-view sessions only. A structured-view
-session answers `send` with `400 acp_mode_unsupported`; drive it with
+session answers `send` with `400 surface_unavailable`; drive it with
 `POST /api/sessions/{id}/acp/prompt`.
 
 For long-running prompts in a terminal-view session, prefer polling status via

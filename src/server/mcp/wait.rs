@@ -210,7 +210,10 @@ impl McpServer {
                 return Err(not_found(&id));
             }
         }
-        let page = after_seq.map(|since| transcript_page(&self.state, &id, since));
+        let page = after_seq
+            .map(|since| transcript_page(&self.state, &id, since))
+            .transpose()
+            .map_err(|_| tool_error("internal", "Could not read stored output"))?;
         let hide_approvals = own
             || match &scoped {
                 Some(caller) => {
@@ -366,7 +369,7 @@ impl McpServer {
             .await
             .iter()
             .find(|i| i.id == id)
-            .map(|i| (i.shown_status(), i.view))
+            .map(|i| (i.shown_status(), i.runtime))
     }
 
     /// The next status change for `id`. Other sessions' changes are skipped here, so they cost

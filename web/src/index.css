@@ -84,6 +84,8 @@
 
 @import "tailwindcss";
 
+@custom-variant light-theme (:root[data-theme-appearance="light"] &);
+
 /* A phone on its side, where the keyboard leaves about 170px. By width, not orientation: on Android the keyboard
    shortens the page, which can make an upright phone count as landscape. */
 @custom-variant phone-landscape (@media (pointer: coarse) and (width >= 35rem) and (height < 31.25rem));
@@ -873,15 +875,7 @@ select:focus-visible,
   pointer-events: none;
 }
 
-/* Barely-there washes for the chrome around the cards, mixed from theme surfaces so every theme gets them:
-   lighter at the top, where the header sits, settling into the canvas. */
-@utility chrome-canvas {
-  background-image: linear-gradient(
-    to bottom,
-    color-mix(in srgb, var(--color-surface-900) 55%, var(--color-surface-950)) 0%,
-    var(--color-surface-950) 55%
-  );
-}
+/* A barely-there wash for a phone's sheets, mixed from theme surfaces so every theme gets it. */
 @utility chrome-drawer {
   background-image: linear-gradient(
     to bottom,
