@@ -2611,7 +2611,7 @@ describe("server queue", () => {
       else {
         if (how === "refusal" || how === "put back") promptFailures.set("second", 429);
         else if (how === "network") promptFailures.set("second", "network");
-        else {
+        else if (how === "not ready") {
           workerDown = true;
           queuePostUncommitted = fallback.promise;
         }

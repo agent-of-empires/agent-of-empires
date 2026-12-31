@@ -715,28 +715,51 @@ describe("Not sent and Not confirmed rows", () => {
     expect((await reload()).loadPersistedState("labelled-full")?.optimisticRows).toMatchObject([{ id: "p1", text }]);
   });
 
-  it.each(["dismissed", "stored"])("keeps a refused waiting prompt's text in its first entry until %s", async (how) => {
-    const id = `refused-${how}`;
-    const waiting = { id: "p1", text: "deploy", queuedAt: "2026-12-16T10:00:00.000Z", pending: true };
-    cacheSet(id, { ...emptyAcpState(), queuedPrompts: [waiting] });
-    leaveRoom(0);
-    cacheSet(id, emptyAcpState());
-    // Its last edit doesn't fit, so the text saved before stays.
-    dropPendingRow(id, "p1", "x".repeat(400));
-    // Now the mark of its removal fits.
-    cacheSet(id, { ...emptyAcpState(), lastSeq: 1 });
+  /** A page whose waiting prompt "p1" was refused while storage was full, so that only its first entry has the text. */
+  async function refusedInFullStorage(id: string) {
     const page = await reload();
-    const loaded = page.loadPersistedState(id)!;
+    const waiting = { id: "p1", text: "deploy", queuedAt: "2026-12-16T10:00:00.000Z", pending: true };
+    page.cacheSet(id, { ...emptyAcpState(), queuedPrompts: [waiting] });
+    const queued = await reload();
+    queued.loadPersistedState(id);
+    leaveRoom(0);
+    page.cacheSet(id, emptyAcpState());
+    // Its last edit doesn't fit, so the text saved before stays.
+    page.dropPendingRow(id, "p1", "x".repeat(400));
+    // Now the mark of its removal would fit.
+    page.cacheSet(id, withOptimistic([]));
+    return { page, queued };
+  }
+
+  const textsAfterReload = async (id: string) =>
+    (await reload()).loadPersistedState(id)?.optimisticRows.map((r) => r.text) ?? [];
+
+  it.each([
+    ["dismissed here", []],
+    ["dismissed later", []],
+    ["landed", []],
+    ["stored", ["deploy"]],
+    ["removed", ["deploy"]],
+  ])("keeps a refused waiting prompt's text in full storage unless it is gone: %s", async (how, left) => {
+    const id = how.replace(" ", "-");
+    const { page, queued } = await refusedInFullStorage(id);
+    const refused = withOptimistic([labelled("p1", "notSent", { text: "deploy" })]);
+    if (how !== "landed") page.cacheSet(id, refused);
+    const other = await reload();
+    const loaded = other.loadPersistedState(id)!;
     expect(loaded).toMatchObject({ queuedPrompts: [], optimisticRows: [{ id: "p1", text: "deploy", notSent: true }] });
-    page.cacheSet(id, loaded);
-    if (how === "stored") {
+    if (how === "dismissed here") page.cacheSet(id, withOptimistic([]));
+    if (how === "dismissed later") other.cacheSet(id, { ...loaded, optimisticRows: [] });
+    if (how === "landed") page.cacheSet(id, withOptimistic([], [server("p1", "user_prompt")]));
+    // Another tab still shows it as waiting.
+    if (how === "removed") queued.dropPendingRow(id, "p1");
+    if (how === "dismissed later" || how === "stored") {
       vi.restoreAllMocks();
-      page.cacheSet(id, { ...loaded, lastSeq: 2 });
-      expect(localStorage.getItem(`${UNSENT_KEY_PREFIX}${id}:p1`)).toContain("deploy");
-    } else page.cacheSet(id, { ...loaded, optimisticRows: [] });
-    expect(localStorage.getItem(`${PENDING_KEY_PREFIX}${id}:p1`)).not.toContain("deploy");
-    const left = (await reload()).loadPersistedState(id)?.optimisticRows.map((r) => r.text) ?? [];
-    expect(left).toEqual(how === "stored" ? ["deploy"] : []);
+      // With room again, this tab stores its row, but brings back none that another tab dismissed.
+      page.cacheSet(id, { ...refused, lastSeq: 2 });
+    }
+    if (how !== "removed") expect(localStorage.getItem(`${PENDING_KEY_PREFIX}${id}:p1`) ?? "").not.toContain("deploy");
+    expect(await textsAfterReload(id)).toEqual(left);
   });
 
   it("drops a dismissed row's copy, so a reload doesn't bring it back", async () => {

@@ -350,20 +350,22 @@ function writeDoneMark(sessionId: string, id: string): boolean {
  *  terminal mark, so a reload can't send it either. A refused row's text, `unsent`, stays in it. */
 export function dropPendingRow(sessionId: string, id: string, unsent?: string): void {
   const key = pendingPrefix(sessionId) + id;
-  if (!hasStored(key)) return;
-  const store = (text?: string) =>
-    safeSetItem(key, JSON.stringify({ savedAt: Date.now(), unsent: text } satisfies DroppedEntry));
-  const stored = parseEntry<PendingEntry | DroppedEntry>(safeGetItem(key))?.row?.text;
+  const entry = parseEntry<PendingEntry | DroppedEntry>(safeGetItem(key));
+  // Already dropped: the text may be a refused row's of another tab.
+  if (!hasStored(key) || (entry && !entry.row)) return;
   // An edit that was too long to store may not fit here either.
-  if (!store(unsent) && unsent !== undefined) store(stored);
+  if (!storeDropped(key, unsent) && unsent !== undefined) storeDropped(key, entry?.row?.text);
 }
+
+const storeDropped = (key: string, unsent?: string) =>
+  safeSetItem(key, JSON.stringify({ savedAt: Date.now(), unsent } satisfies DroppedEntry));
 
 const unsentText = (sessionId: string, id: string) =>
   parseEntry<DroppedEntry>(safeGetItem(pendingPrefix(sessionId) + id))?.unsent;
 
 /** Once a refused row's Not sent row is stored, dismissed or put back, its first entry gives the text up. */
 export function releaseUnsentText(sessionId: string, id: string): void {
-  if (unsentText(sessionId, id) !== undefined) dropPendingRow(sessionId, id);
+  if (unsentText(sessionId, id) !== undefined) storeDropped(pendingPrefix(sessionId) + id);
 }
 
 function syncPendingRows(sessionId: string, state: AcpState): void {
@@ -376,6 +378,9 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
   try {
     for (const id of knownPendingIds.get(sessionId) ?? []) {
       if (ids.has(id)) continue;
+      // The Daemon's own row shows the refusal, so this browser keeps none.
+      const landed = state.activity.some((r) => r.id === id) && !state.optimisticRows.some((r) => r.id === id);
+      if (landed) releaseUnsentText(sessionId, id);
       // The terminal mark goes first; until it is stored the row stays tracked and its entry stays, so this retries.
       if (unsentText(sessionId, id) !== undefined || !writeDoneMark(sessionId, id)) {
         known.add(id);
@@ -535,7 +540,9 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
         // Learning a label's attempt neither restarts its retention nor brings back an entry removed elsewhere.
         const learned = before?.startsWith(`${labelOf(row)}@`);
         const old = learned ? parseEntry<LabelledEntry>(window.localStorage.getItem(key)) : null;
-        if (learned && !old) {
+        // Another tab stored, dismissed or put back the row that had no room.
+        const settled = before === UNSTORED && unsentText(sessionId, row.id) === undefined;
+        if ((learned && !old) || settled) {
           labels.set(row.id, label);
           continue;
         }
