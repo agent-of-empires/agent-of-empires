@@ -60,7 +60,8 @@ pub enum AcpCommands {
     },
     /// Delete structured view history recorded before a date in every profile, then
     /// shrink the file.
-    /// Each session keeps its last two turns and at least its last 1,000 events.
+    /// Each session keeps its last two turns and at least its last 1,000 events. A session
+    /// AoE never ran a turn in, such as an import, keeps everything.
     Prune {
         /// Delete events recorded before local midnight starting this date (YYYY-MM-DD).
         /// It goes by when AoE recorded an event, so an imported conversation counts
