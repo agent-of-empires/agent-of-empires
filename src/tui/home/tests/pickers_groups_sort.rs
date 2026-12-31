@@ -3102,6 +3102,8 @@ async fn refused_send_waits_for_namespace_resolution() {
                 view.handle_key(key(KeyCode::Char(ch)), None);
             }
             view.handle_key(key(KeyCode::Enter), None);
+            assert!(view.confirm_dialog.is_none());
+            view.apply_session_feed();
             assert_eq!(
                 view.confirm_dialog.as_ref().unwrap().action(),
                 "resolve_namespace_indeterminate"

@@ -1132,6 +1132,8 @@ fn a_refused_send_keeps_its_text() {
         // Keeps the command channel open, so native interaction is available.
         let mut native = env.view.session_feed.engagement_native_driver_for_test();
         let mut inst = Instance::new("session-one", "/tmp/test");
+        // Match the displayed profile: add_instance does not infer a storage owner.
+        inst.source_profile = "test".into();
         let id = match refused {
             Refused::Daemon => env.view.instance_at(0).id.clone(),
             _ => inst.id.clone(),
@@ -1524,6 +1526,89 @@ fn dismissing_a_refusal_does_not_offer_an_unseen_confirmation_in_a_live_burst() 
         Some(unknown.as_str())
     );
     assert!(env.view.refused_send_belongs_to(&owner));
+}
+
+#[test]
+#[serial]
+fn resolving_from_the_live_palette_waits_for_a_draw_between_burst_keys() {
+    use crate::daemon::SessionMutation;
+    use crate::tui::home::live_send::parse_chord;
+    let mut env = create_test_env_with_sessions(3);
+    let known = env.view.instance_at(1).id.clone();
+    let unknown = env.view.instance_at(2).id.clone();
+    let owner = env.view.instance_at(0).id.clone();
+    let mut driver = env.view.session_feed.capture_request_driver_for_test();
+    let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, &owner, "Idle");
+    env.view.session_feed.publish_for_test(snapshot);
+    env.view.apply_session_feed();
+    env.view.select_session_by_id(&owner);
+    assert_eq!(env.view.selected_session.as_deref(), Some(owner.as_str()));
+    install_live_for_session(&mut env, &owner);
+    assert_eq!(
+        env.view.live_send.as_ref().unwrap().session_id.as_deref(),
+        Some(owner.as_str())
+    );
+    env.view.live_send.as_mut().unwrap().leader = parse_chord("C-b");
+    env.view.handle_key(
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        None,
+    );
+    env.view.handle_key(key(KeyCode::Char('k')), None);
+    assert!(env.view.command_palette.is_some());
+    for c in "Resolve unknown runtime change".chars() {
+        env.view.handle_key(key(KeyCode::Char(c)), None);
+    }
+    env.view
+        .session_feed
+        .submit(known.clone(), SessionMutation::Stop)
+        .unwrap();
+    let refused = driver().unwrap();
+    assert_eq!(refused.id, known);
+    refused.fail_client(crate::daemon::DaemonClientError::Status {
+        status: reqwest::StatusCode::CONFLICT,
+        code: Some(crate::daemon::ApiErrorCode::LifecycleLocked),
+        body: "private".into(),
+        truncated: false,
+    });
+    env.view
+        .session_feed
+        .submit(unknown.clone(), SessionMutation::Stop)
+        .unwrap();
+    let lost = driver().unwrap();
+    assert_eq!(lost.id, unknown);
+    drop(lost);
+    env.view.apply_session_feed_before_input();
+    assert!(env.view.wants_paste_burst());
+    assert!(env.view.info_dialog.is_none());
+    assert!(env.view.confirm_dialog.is_none());
+    assert!(!env.view.session_feed.can_submit(&unknown));
+    // App replays this short burst without drawing between its keys.
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(env.view.command_palette.is_none());
+    assert!(env.view.confirm_dialog.is_none());
+    env.view.handle_key(key(KeyCode::Char('y')), None);
+    assert!(!env.view.session_feed.can_submit(&unknown));
+    assert!(env.view.pending_indeterminate_resolution.is_none());
+    env.view.apply_session_feed();
+    assert_eq!(
+        env.view.info_dialog.as_ref().unwrap().title(),
+        "Runtime change"
+    );
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(env.view.confirm_dialog.is_none());
+    env.view.apply_session_feed();
+    assert_eq!(
+        env.view.pending_indeterminate_resolution.as_deref(),
+        Some(unknown.as_str())
+    );
+    assert!(!env.view.session_feed.can_submit(&unknown));
+    env.view.handle_key(key(KeyCode::Left), None);
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(env.view.session_feed.can_submit(&unknown));
+    assert!(
+        driver().is_none(),
+        "Unlock does not replay the lost command"
+    );
 }
 
 #[test]
@@ -1924,14 +2009,29 @@ async fn runtime_confirmation_waits_for_the_structured_composer() {
     let mut env = create_test_env_with_sessions(2);
     let owner = env.view.instance_at(0).id.clone();
     let other = env.view.instance_at(1).id.clone();
+    Storage::new_unwatched("test")
+        .unwrap()
+        .update(|rows, _| {
+            rows.iter_mut().find(|row| row.id == owner).unwrap().runtime =
+                crate::session::View::Structured;
+            Ok(())
+        })
+        .unwrap();
+    env.view
+        .mutate_instance(&owner, |row| row.runtime = crate::session::View::Structured);
     let mut driver = env.view.session_feed.capture_request_driver_for_test();
     let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, &owner, "Idle");
     env.view.session_feed.publish_for_test(snapshot);
     env.view.apply_session_feed();
     env.view.select_session_by_id(&owner);
+    assert_eq!(
+        env.view.selected_structured_session().as_deref(),
+        Some(owner.as_str())
+    );
     env.view.view_mode = ViewMode::Structured;
-    // The actual App marks a mount pending before it installs/activates the view.
+    // A user requested input ownership, even if the mount is still connecting.
     env.view.structured_preview_pending = true;
+    env.view.structured_mount_activate = Some(owner.clone());
     env.view
         .session_feed
         .submit(other.clone(), SessionMutation::Stop)
@@ -1950,6 +2050,7 @@ async fn runtime_confirmation_waits_for_the_structured_composer() {
         .unwrap();
     assert_eq!(view.composer_text(), "structured draft");
     env.view.structured_preview_pending = false;
+    env.view.structured_mount_activate = None;
     env.view.structured_preview = Some(view);
     env.view.apply_session_feed();
     assert!(env.view.confirm_dialog.is_none());
@@ -2019,6 +2120,8 @@ fn failed_unlock_preserves_the_refused_send_for_a_later_successful_unlock() {
         env.view.handle_key(key(KeyCode::Char(c)), None);
     }
     env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(env.view.confirm_dialog.is_none());
+    env.view.apply_session_feed();
     assert_eq!(
         env.view.pending_indeterminate_resolution.as_deref(),
         Some(id.as_str())

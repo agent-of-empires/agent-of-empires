@@ -3863,7 +3863,7 @@ impl HomeView {
                 {
                     self.flash_status("No unknown runtime changes to resolve");
                 } else {
-                    self.promote_next_indeterminate();
+                    self.queue_next_indeterminate();
                 }
             }
             ActionId::Help => {

@@ -497,6 +497,8 @@ fn reopen_resolution(env: &mut TestEnv, expected: &str) {
     }
     env.view
         .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), None);
+    assert!(env.view.confirm_dialog.is_none());
+    env.view.apply_session_feed();
     assert_eq!(
         env.view.pending_indeterminate_resolution.as_deref(),
         Some(expected)

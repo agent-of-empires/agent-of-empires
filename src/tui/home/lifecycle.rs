@@ -264,6 +264,7 @@ impl HomeView {
             pending_switch_view_session: None,
             structured_preview: None,
             structured_preview_pending: false,
+            structured_mount_activate: None,
             retained_preview: None,
             retained_focus: None,
             retained_scroll_offset: 0,

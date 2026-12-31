@@ -242,9 +242,6 @@ pub struct App {
     )>,
     /// The row whose mount failed, so reselecting it doesn't retry every tick.
     structured_mount_failed: Option<String>,
-    /// Set when Enter asked for a row whose mount was already in flight: the
-    /// completion takes over the screen instead of a second connect replaying it.
-    structured_mount_activate: Option<String>,
     /// The row whose in-flight mount just took the screen for Enter: the run
     /// loop delivers paste buffered for it once the poll returns.
     structured_paste_drain: Option<String>,
@@ -519,7 +516,6 @@ impl App {
             preview_mount_pending: None,
             structured_mount: None,
             structured_mount_failed: None,
-            structured_mount_activate: None,
             structured_paste_drain: None,
 
             pending_view_switch: None,
@@ -2809,7 +2805,7 @@ impl App {
             .as_ref()
             .is_some_and(|(target, _)| target == session_id)
         {
-            self.structured_mount_activate = Some(session_id.to_owned());
+            self.home.structured_mount_activate = Some(session_id.to_owned());
             return Ok(());
         }
         match locate_daemon().await {
@@ -2891,7 +2887,7 @@ impl App {
     /// connecting. A draft stays with the view; a prompt already submitted goes out when the
     /// view is opened again.
     fn release_structured_input(&mut self) {
-        self.structured_mount_activate = None;
+        self.home.structured_mount_activate = None;
         if let Some(view) = self.home.structured_preview.as_mut() {
             view.deactivate();
         }
@@ -2917,11 +2913,11 @@ impl App {
     /// A click moves the selection before the mount is reconciled, and input
     /// must not then be buffered for the row the user has left.
     fn pending_structured_owner(&mut self) -> Option<String> {
-        let target = self.structured_mount_activate.clone()?;
+        let target = self.home.structured_mount_activate.clone()?;
         if self.home.selected_structured_session().as_deref() == Some(target.as_str()) {
             return Some(target);
         }
-        self.structured_mount_activate = None;
+        self.home.structured_mount_activate = None;
         None
     }
 
@@ -2959,7 +2955,7 @@ impl App {
             // connect settles. The text stays this row's unsent draft: Home's
             // paste buffer belongs to whichever row is selected next.
             (KeyCode::Esc, _) => {
-                self.structured_mount_activate = None;
+                self.home.structured_mount_activate = None;
                 return false;
             }
             _ => {}
@@ -3139,13 +3135,16 @@ impl App {
             .structured_preview
             .as_ref()
             .is_some_and(|view| view.session_id() == target.as_str());
+        let activate = self.home.structured_mount_activate.as_deref() == Some(target.as_str());
+        if activate {
+            self.home.structured_mount_activate = None;
+        }
         match result {
             Ok(view) if wanted && !mounted => {
                 self.structured_mount_failed = None;
                 self.home.close_structured_preview();
                 self.home.structured_preview = Some(view);
-                if self.structured_mount_activate.as_deref() == Some(target.as_str()) {
-                    self.structured_mount_activate = None;
+                if activate {
                     self.activate_embedded();
                     self.structured_paste_drain = Some(target);
                 }
@@ -3153,7 +3152,6 @@ impl App {
             }
             Ok(_) => true,
             Err(e) => {
-                self.structured_mount_activate = None;
                 if wanted {
                     self.structured_mount_failed = Some(target);
                     self.set_status(e);
@@ -3189,7 +3187,7 @@ impl App {
             .is_some_and(|(target, _)| selected.as_deref() != Some(target.as_str()))
         {
             self.structured_mount = None;
-            self.structured_mount_activate = None;
+            self.home.structured_mount_activate = None;
         }
         // A failure is remembered only for the row it belongs to, so the early
         // returns below cannot strand it on a row the user has come back to.
@@ -3246,7 +3244,7 @@ impl App {
         if self.home.sidebar_source != crate::tui::session_feed::SidebarSource::Daemon {
             self.clear_preview_mount_pending();
             self.structured_mount = None;
-            self.structured_mount_activate = None;
+            self.home.structured_mount_activate = None;
             self.structured_mount_failed = None;
             return self.home.close_structured_preview();
         }
@@ -4347,11 +4345,14 @@ mod tests {
             app.structured_mount.is_some(),
             "the in-flight mount stays the only connect"
         );
-        assert_eq!(app.structured_mount_activate.as_deref(), Some(id.as_str()));
+        assert_eq!(
+            app.home.structured_mount_activate.as_deref(),
+            Some(id.as_str())
+        );
 
         assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
         assert!(app.poll_structured_mount());
-        assert!(app.structured_mount_activate.is_none());
+        assert!(app.home.structured_mount_activate.is_none());
         assert!(
             app.home
                 .structured_preview
@@ -4376,7 +4377,10 @@ mod tests {
         );
 
         app.open_structured_view(&id).await.unwrap();
-        assert_eq!(app.structured_mount_activate.as_deref(), Some(id.as_str()));
+        assert_eq!(
+            app.home.structured_mount_activate.as_deref(),
+            Some(id.as_str())
+        );
 
         assert!(tx.send(Ok(EmbeddedView::for_test(&id))).is_ok());
         assert!(app.poll_structured_mount());
@@ -4406,7 +4410,7 @@ mod tests {
         let (_tx, rx) = tokio::sync::oneshot::channel();
         app.structured_mount = Some((id.clone(), rx));
         app.open_structured_view(&id).await.unwrap();
-        assert!(app.structured_mount_activate.is_some());
+        assert!(app.home.structured_mount_activate.is_some());
         let backend =
             crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
         let area = ratatui::layout::Rect::new(0, 0, 100, 40);
@@ -4417,7 +4421,7 @@ mod tests {
         app.home.view_mode = crate::tui::home::ViewMode::Terminal;
         app.execute_action(Action::EnterLiveSend(id), &mut terminal)
             .unwrap();
-        assert!(app.structured_mount_activate.is_none());
+        assert!(app.home.structured_mount_activate.is_none());
     }
 
     /// Keys typed while the mount Enter asked for is still connecting belong to
@@ -4440,7 +4444,10 @@ mod tests {
         .unwrap();
 
         app.open_structured_view(&id).await.unwrap();
-        assert_eq!(app.structured_mount_activate.as_deref(), Some(id.as_str()));
+        assert_eq!(
+            app.home.structured_mount_activate.as_deref(),
+            Some(id.as_str())
+        );
 
         for c in ['q', 'u', 'i', 't'] {
             app.handle_key(KeyEvent::from(KeyCode::Char(c)), &mut terminal)
@@ -4476,6 +4483,90 @@ mod tests {
         // The fake daemon refuses, so the prompt is back in the composer.
         assert_eq!(view.composer_text(), "quit");
         assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
+    }
+
+    /// A background mount owns input only when the user explicitly opened
+    /// its composer, even while the selected display is Terminal.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn terminal_view_send_waits_for_the_structured_input_owner_before_runtime_confirmation() {
+        use crate::daemon::SessionMutation;
+        use crate::tui::home::tests::fixture_snapshot;
+        use crate::tui::session_feed::SessionFeedResult;
+        use crate::tui::structured_view::embedded::EmbeddedView;
+        for activate in [false, true] {
+            let (mut app, _guard, ids) = app_on_two_structured_rows();
+            let (owner, other) = (&ids[0], &ids[1]);
+            let rows = app
+                .home
+                .instances()
+                .map(crate::server::api::sessions::session_response_from_instance)
+                .collect();
+            let mut driver = app.home.session_feed.capture_request_driver_for_test();
+            app.home
+                .session_feed
+                .publish_for_test(SessionFeedResult::Snapshot(std::sync::Arc::new(
+                    fixture_snapshot(rows, "test", "test", 2),
+                )));
+            app.home.apply_session_feed();
+            app.home.select_session_by_id(owner);
+            assert_eq!(
+                app.home.selected_structured_session().as_deref(),
+                Some(owner.as_str())
+            );
+            app.home.view_mode = crate::tui::home::ViewMode::Terminal;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            app.structured_mount = Some((owner.clone(), rx));
+            app.home.structured_preview_pending = true;
+            app.home
+                .session_feed
+                .submit(other.clone(), SessionMutation::Stop)
+                .unwrap();
+            let lost = driver().unwrap();
+            assert_eq!(lost.id, *other);
+            drop(lost);
+            app.home.apply_session_feed_before_input();
+            assert!(app.home.confirm_dialog.is_none());
+            if activate {
+                assert!(
+                    matches!(app.home.handle_key(KeyEvent::from(KeyCode::Char('m')), None),
+                    Some(Action::OpenStructuredView(id)) if id == *owner)
+                );
+                app.open_structured_view(owner).await.unwrap();
+                assert_eq!(
+                    app.home.structured_mount_activate.as_deref(),
+                    Some(owner.as_str())
+                );
+                assert!(app.home.view_mode == crate::tui::home::ViewMode::Terminal);
+                app.route_pasted_text("draft for composer").await;
+            }
+            app.home.apply_session_feed();
+            if activate {
+                assert!(app.home.confirm_dialog.is_none());
+            } else {
+                assert_eq!(
+                    app.home.pending_indeterminate_resolution.as_deref(),
+                    Some(other.as_str())
+                );
+            }
+            assert!(tx.send(Ok(EmbeddedView::for_test(owner))).is_ok());
+            assert!(app.poll_structured_mount());
+            app.drain_structured_paste().await;
+            let mounted = app.home.structured_preview.as_ref().unwrap();
+            assert_eq!(mounted.is_active(), activate);
+            if activate {
+                assert_eq!(mounted.composer_text(), "draft for composer");
+                app.home.apply_session_feed();
+                assert!(app.home.confirm_dialog.is_none());
+                app.home.structured_preview.as_mut().unwrap().deactivate();
+                app.home.apply_session_feed();
+                assert_eq!(
+                    app.home.pending_indeterminate_resolution.as_deref(),
+                    Some(other.as_str())
+                );
+            }
+            assert!(!app.home.session_feed.can_submit(other));
+        }
     }
 
     /// Text typed after Enter must not ride along on that submission: the Enter
@@ -5187,7 +5278,7 @@ mod tests {
         app.structured_mount = Some((ids[0].clone(), rx));
         app.open_structured_view(&ids[0]).await.unwrap();
         assert_eq!(
-            app.structured_mount_activate.as_deref(),
+            app.home.structured_mount_activate.as_deref(),
             Some(ids[0].as_str())
         );
 
@@ -5196,7 +5287,7 @@ mod tests {
         app.route_pasted_text("pasted after the click").await;
 
         assert!(
-            app.structured_mount_activate.is_none(),
+            app.home.structured_mount_activate.is_none(),
             "the row Enter asked for no longer owns new input"
         );
         assert!(
@@ -6028,13 +6119,13 @@ mod tests {
                     app.home.structured_preview = None;
                 }
                 _ => {
-                    app.structured_mount_activate = Some(id.clone());
+                    app.home.structured_mount_activate = Some(id.clone());
                     app.handle_key(typed, &mut terminal).await.unwrap();
                     assert!(
                         app.home.pending_paste_for_structured_view.contains_key(&id),
                         "{path}: the key was held"
                     );
-                    app.structured_mount_activate = None;
+                    app.home.structured_mount_activate = None;
                 }
             }
             match case {

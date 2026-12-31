@@ -553,6 +553,9 @@ pub struct HomeView {
     pub(in crate::tui) structured_preview:
         Option<crate::tui::structured_view::embedded::EmbeddedView>,
     pub(in crate::tui) structured_preview_pending: bool,
+    /// The selected row whose explicitly requested composer awaits its mount.
+    /// Unlike the background preview flag, it owns input in any display mode.
+    pub(in crate::tui) structured_mount_activate: Option<String>,
     pub(in crate::tui) retained_preview:
         Option<crate::tui::structured_view::embedded::RetainedView>,
     pub(in crate::tui) retained_focus: Option<(String, u64)>,

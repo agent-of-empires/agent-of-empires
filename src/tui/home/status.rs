@@ -518,7 +518,11 @@ impl HomeView {
                         | panes::PaneIntent::Attach
                 )
             })
-            || (self.view_mode == ViewMode::Structured && self.structured_preview_pending)
+            || self.pending_plugin_page.is_some()
+            || self
+                .structured_mount_activate
+                .as_deref()
+                .is_some_and(|owner| self.selected_structured_session().as_deref() == Some(owner))
             || self
                 .structured_preview
                 .as_ref()
@@ -1776,16 +1780,20 @@ impl HomeView {
         self.confirm_dialog = Some(ConfirmDialog::new("Resolve Unknown Namespace Outcome", &format!("{message}\n\nReview the current canonical sessions, groups and profiles. Resolving acknowledges uncertainty; it does not retry the operation. Keep Blocked leaves the namespace quarantined. Reopen with Ctrl+K: Resolve unknown runtime change."), "resolve_namespace_indeterminate").buttons("Acknowledge", "Keep Blocked"));
     }
 
-    /// Open the oldest unresolved outcome without replaying its mutation.
-    pub(super) fn promote_next_indeterminate(&mut self) {
+    /// Ask the draw pass to offer an unresolved outcome. The palette's Enter
+    /// can be followed by another key in the same paste-aware burst; opening
+    /// an unseen Unlock confirmation here would let that key submit it.
+    pub(super) fn queue_next_indeterminate(&mut self) {
         if self.session_feed.namespace_indeterminate() {
-            self.open_namespace_indeterminate_dialog();
+            self.namespace_dialog_pending = true;
             return;
         }
-        let Some((id, message)) = self.pending_indeterminate_queue.first().cloned() else {
+        let Some((id, _)) = self.pending_indeterminate_queue.first() else {
             return;
         };
-        self.open_indeterminate_dialog(&id, &message);
+        let id = id.clone();
+        self.runtime_command_prompts.retain(|queued| queued != &id);
+        self.runtime_command_prompts.insert(0, id);
     }
 }
 
