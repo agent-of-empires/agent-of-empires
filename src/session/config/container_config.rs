@@ -2671,9 +2671,13 @@ pub(crate) fn ensure_folder_trust_config_for_active_agent(
             crate::hooks::write_declared_trust_in_place(file, trust, container_workspace_path)?;
             std::fs::write(&marker, applied).context("saving the sandbox folder-trust record")
         };
-        return prepare().context(
-            "The sandbox's folder trust could not be saved, so the Session was not started. Check the permissions of AoE's app folder, then try again.",
-        );
+        // A create starts from a discarded stage; a reused one can be left unwritable
+        // by a renamed file, or by what the agent wrote into it.
+        return prepare().context(if mounted.is_some() {
+            "The sandbox's folder trust could not be saved, so the Session was not started. Remove its container, then start the Session again."
+        } else {
+            "The sandbox's folder trust could not be saved, so the Session was not started. Check the permissions of AoE's app folder, then try again."
+        });
     }
     // A takeover owns its trust policy, including the absence of a declaration.
     if declared.is_some() && crate::plugin::bundled_agents::contains(tool) {

@@ -4092,9 +4092,12 @@ impl AvailableTools {
             .available
             .iter()
             .filter(|name| {
-                // A plugin's agent is decided again below, unless its plugin is
-                // gone and the native agent is listed once more.
-                (!self.plugin_available.contains(name) || crate::agents::get_agent(name).is_some())
+                // A plugin's agent is decided again below. Once its plugin is gone,
+                // the native agent needs its own binary.
+                (!self.plugin_available.contains(name)
+                    || crate::agents::get_agent(name).is_some_and(|agent| {
+                        agent_availability_snapshot(&[agent]).contains(agent.name)
+                    }))
                     && (!self.global_custom.contains(name)
                         || session
                             .custom_agents
@@ -4393,6 +4396,12 @@ pub(crate) mod tests {
             "aoe.takeover",
             "id = \"aoe.takeover\"\nname = \"Takeover\"\nversion = \"2.0.0\"\napi_version = 28\n",
         );
+        assert_eq!(listed(&taken.for_profile("blank")), [false, true]);
+        std::fs::copy(
+            home.path().join("bin/direct-wrapper"),
+            home.path().join("bin/claude"),
+        )
+        .unwrap();
         assert_eq!(listed(&taken.for_profile("blank")), [true, true]);
     }
 
