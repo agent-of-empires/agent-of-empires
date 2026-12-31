@@ -298,7 +298,8 @@ pub fn dirty_worktree_message(worktree_path: &Path) -> Option<String> {
 pub fn unpushed_submodule_message(main_repo: &Path, worktree_path: &Path) -> Option<String> {
     let mut found = Vec::new();
     if let Some(admin) = admin_dir(main_repo, worktree_path) {
-        check_nested_modules(&admin, "", &mut found);
+        let initial = initial_head(&admin);
+        check_nested_modules(&admin, "", initial.as_deref(), &mut found);
     }
     check_embedded_submodules(worktree_path, "", &mut found);
     (!found.is_empty()).then(|| {
@@ -397,12 +398,61 @@ fn recorded_gitlinks(repo: &Path, location: &[&str]) -> Option<Vec<String>> {
     Some(ids)
 }
 
-/// Git dirs under a `modules/` directory. A submodule name may contain `/`, and a git dir keeps
-/// its own submodules in a nested `modules/`. `recorded` is what the repository above records.
+#[derive(Clone, Copy)]
+struct InitialTree<'a> {
+    repo: &'a Path,
+    commit: &'a str,
+}
+
+impl InitialTree<'_> {
+    fn pin(self, name: &str, path: Option<&str>) -> Option<String> {
+        let module_path;
+        let path = match path {
+            Some(path) => path,
+            None => {
+                // The Git directory uses the section name, which can differ from the path.
+                let blob = format!("{}:.gitmodules", self.commit);
+                let key = format!("submodule.{name}.path");
+                module_path = inspect_git(
+                    self.repo,
+                    AS_GIT_DIR.iter().copied().chain([
+                        "config",
+                        "--no-includes",
+                        "--blob",
+                        &blob,
+                        "--null",
+                        "--get",
+                        &key,
+                    ]),
+                )?;
+                module_path.strip_suffix('\0')?
+            }
+        };
+        let output = inspect_git(
+            self.repo,
+            AS_GIT_DIR.iter().copied().chain([
+                "--literal-pathspecs",
+                "ls-tree",
+                "--full-tree",
+                "-z",
+                self.commit,
+                "--",
+                path,
+            ]),
+        )?;
+        let (entry, found_path) = output.strip_suffix('\0')?.split_once('\t')?;
+        (found_path == path).then_some(())?;
+        Some(entry.strip_prefix("160000 commit ")?.to_owned())
+    }
+}
+
+/// Git dirs under `modules/`. A slash in a module name is distinct from a nested submodule.
 fn check_module_dirs(
     modules: &Path,
+    module_prefix: &str,
     prefix: &str,
     recorded: Option<&[String]>,
+    initial: Option<InitialTree<'_>>,
     found: &mut Vec<String>,
 ) {
     let entries = match std::fs::read_dir(modules) {
@@ -419,31 +469,56 @@ fn check_module_dirs(
             continue;
         }
         let dir = entry.path();
-        let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+        let module = format!("{module_prefix}{}", entry.file_name().to_string_lossy());
+        let name = format!("{prefix}{module}");
         if dir.join("HEAD").is_file() {
-            check_submodule_git_dir(&dir, &name, recorded, found);
-            check_nested_modules(&dir, &format!("{name}/"), found);
+            let pin = check_submodule_git_dir(
+                &dir,
+                &name,
+                recorded,
+                || initial?.pin(&module, None),
+                found,
+            );
+            check_nested_modules(&dir, &format!("{name}/"), pin.as_deref(), found);
         } else {
-            check_module_dirs(&dir, &format!("{name}/"), recorded, found);
+            check_module_dirs(
+                &dir,
+                &format!("{module}/"),
+                prefix,
+                recorded,
+                initial,
+                found,
+            );
         }
     }
 }
 
-fn check_nested_modules(git_dir: &Path, prefix: &str, found: &mut Vec<String>) {
+fn check_nested_modules(
+    git_dir: &Path,
+    prefix: &str,
+    initial: Option<&str>,
+    found: &mut Vec<String>,
+) {
     let modules = git_dir.join("modules");
     if modules.exists() {
         let recorded = recorded_gitlinks(git_dir, AS_GIT_DIR);
-        check_module_dirs(&modules, prefix, recorded.as_deref(), found);
+        let tree = initial.map(|commit| InitialTree {
+            repo: git_dir,
+            commit,
+        });
+        check_module_dirs(&modules, "", prefix, recorded.as_deref(), tree, found);
     }
 }
 
 /// Submodules that keep their git dir inside the checkout instead of under `modules/`.
 fn check_embedded_submodules(checkout: &Path, prefix: &str, found: &mut Vec<String>) {
     const GITLINK: u32 = 0o160000;
-    let Ok(index) = open_repo_at(checkout).and_then(|repo| repo.index()) else {
+    let Ok(repo) = open_repo_at(checkout) else {
         return;
     };
+    let Ok(index) = repo.index() else { return };
     let mut recorded = None;
+    let mut initial = None;
     for entry in index.iter().filter(|entry| entry.mode == GITLINK) {
         let path = String::from_utf8_lossy(&entry.path);
         let submodule = checkout.join(path.as_ref());
@@ -451,8 +526,23 @@ fn check_embedded_submodules(checkout: &Path, prefix: &str, found: &mut Vec<Stri
         let name = format!("{prefix}{path}");
         if git.is_dir() {
             let recorded = recorded.get_or_insert_with(|| recorded_gitlinks(checkout, &[]));
-            check_submodule_git_dir(&git, &name, recorded.as_deref(), found);
-            check_nested_modules(&git, &format!("{name}/"), found);
+            let pin = check_submodule_git_dir(
+                &git,
+                &name,
+                recorded.as_deref(),
+                || {
+                    let commit = initial
+                        .get_or_insert_with(|| initial_head(repo.path()))
+                        .as_deref()?;
+                    InitialTree {
+                        repo: repo.path(),
+                        commit,
+                    }
+                    .pin(&name, Some(&path))
+                },
+                found,
+            );
+            check_nested_modules(&git, &format!("{name}/"), pin.as_deref(), found);
         }
         if git.exists() {
             check_embedded_submodules(&submodule, &format!("{name}/"), found);
@@ -460,38 +550,51 @@ fn check_embedded_submodules(checkout: &Path, prefix: &str, found: &mut Vec<Stri
     }
 }
 
-/// A submodule can start at an upstream tag or shallow pin. Exempt only the clone tip and
-/// the first detached checkout if the parent recorded it, not arbitrary tags or checkouts.
-fn initial_upstream_tips(git_dir: &Path, recorded: &[String]) -> Option<(String, Option<String>)> {
-    fn parse(entry: &str) -> Option<(&str, &str, &str)> {
-        let (fields, message) = entry.split_once('\t')?;
-        let mut fields = fields.split(' ');
-        let (old, new) = (fields.next()?, fields.next()?);
-        (old.len() == new.len()
-            && matches!(new.len(), 40 | 64)
-            && old
-                .bytes()
-                .chain(new.bytes())
-                .all(|byte| byte.is_ascii_hexdigit()))
-        .then_some((old, new, message))
-    }
-
+fn head_log_prefix(git_dir: &Path) -> Option<impl Iterator<Item = std::io::Result<String>>> {
     let log = std::fs::File::open(git_dir.join("logs/HEAD")).ok()?;
-    let mut entries = BufReader::new(log.take(16 * 1024)).lines();
+    Some(BufReader::new(log.take(16 * 1024)).lines())
+}
+
+fn parse_reflog_entry(entry: &str) -> Option<(&str, &str, &str)> {
+    let (fields, message) = entry.split_once('\t').unwrap_or((entry, ""));
+    let mut fields = fields.split(' ');
+    let (old, new) = (fields.next()?, fields.next()?);
+    (old.len() == new.len()
+        && matches!(new.len(), 40 | 64)
+        && old
+            .bytes()
+            .chain(new.bytes())
+            .all(|byte| byte.is_ascii_hexdigit()))
+    .then_some((old, new, message))
+}
+
+fn initial_head(git_dir: &Path) -> Option<String> {
+    let first = head_log_prefix(git_dir)?.next()?.ok()?;
+    let (old, new, _) = parse_reflog_entry(&first)?;
+    old.bytes().all(|byte| byte == b'0').then(|| new.to_owned())
+}
+
+/// Only the clone tip and the first detached checkout can come from submodule initialization.
+fn initial_upstream_tips(
+    git_dir: &Path,
+    parent_pin: impl FnOnce() -> Option<String>,
+) -> Option<(String, Option<String>)> {
+    let mut entries = head_log_prefix(git_dir)?;
     let first = entries.next()?.ok()?;
-    let (old, clone, message) = parse(&first)?;
+    let (old, clone, message) = parse_reflog_entry(&first)?;
     if !old.bytes().all(|byte| byte == b'0') || !message.starts_with("clone: ") {
         return None;
     }
     let pin = entries.next().and_then(Result::ok).and_then(|entry| {
-        let (old, new, message) = parse(&entry)?;
+        let (old, new, message) = parse_reflog_entry(&entry)?;
         let (_, target) = message
             .strip_prefix("checkout: moving from ")?
             .split_once(" to ")?;
-        (old == clone
-            && target == new
-            && recorded.binary_search_by(|id| id.as_str().cmp(new)).is_ok())
-        .then(|| new.to_owned())
+        if old != clone || target != new || new == clone {
+            return None;
+        }
+        // A later gitlink does not prove that a detached commit came from upstream.
+        parent_pin().filter(|pin| pin == new)
     });
     Some((clone.to_owned(), pin))
 }
@@ -500,13 +603,14 @@ fn check_submodule_git_dir(
     git_dir: &Path,
     name: &str,
     recorded: Option<&[String]>,
+    parent_pin: impl FnOnce() -> Option<String>,
     found: &mut Vec<String>,
-) {
+) -> Option<String> {
     let Some(recorded) = recorded else {
         found.push(name.to_string());
-        return;
+        return None;
     };
-    let initial_tips = initial_upstream_tips(git_dir, recorded);
+    let initial_tips = initial_upstream_tips(git_dir, parent_pin);
     let args = AS_GIT_DIR
         .iter()
         .copied()
@@ -528,6 +632,7 @@ fn check_submodule_git_dir(
     if inspect_git(git_dir, args).is_none_or(|commits| !commits.is_empty()) {
         found.push(name.to_string());
     }
+    initial_tips.map(|(clone, pin)| pin.unwrap_or(clone))
 }
 
 /// Why a delete without force must keep `worktree_path`. Submodule commits come first: the list

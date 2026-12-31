@@ -6342,31 +6342,41 @@ mod tests {
             git(wt, &["commit", "-qam", "record"]);
         }
 
-        /// Leaves a pinned commit that is behind the remote's tip.
-        fn advance_submodule_remote(wt: &Path) {
+        fn clone_submodule_upstream(parent: &Path) -> tempfile::TempDir {
             let url = run_git(
-                wt,
+                parent,
                 &["config", "-f", ".gitmodules", "submodule.fixture.url"],
             );
-            git(wt, &["clone", "-q", url.trim(), "../upstream"]);
-            let upstream = wt.join("../upstream");
-            git(&upstream, &["commit", "-qm", "newer", "--allow-empty"]);
-            git(&upstream, &["push", "-q", "origin", "HEAD"]);
+            let upstream = tempfile::TempDir::new().unwrap();
+            git(upstream.path(), &["clone", "-q", url.trim(), "."]);
+            upstream
         }
 
-        /// Pins an upstream release tag that is on no branch, then clones the submodule.
-        fn pin_off_branch_upstream_tag(wt: &Path) {
-            let url = run_git(
-                wt,
-                &["config", "-f", ".gitmodules", "submodule.fixture.url"],
+        /// Leaves a pinned commit that is behind the remote's tip.
+        fn advance_submodule_remote(parent: &Path) {
+            let upstream = clone_submodule_upstream(parent);
+            git(
+                upstream.path(),
+                &["commit", "-qm", "newer", "--allow-empty"],
             );
-            git(wt, &["clone", "-q", url.trim(), "../upstream"]);
-            let upstream = wt.join("../upstream");
-            commit_on_side_branch(&upstream);
-            git(&upstream, &["tag", "v1", "side"]);
-            git(&upstream, &["push", "-q", "origin", "v1"]);
-            record_gitlink(wt, run_git(&upstream, &["rev-parse", "v1"]).trim());
-            git(wt, &["submodule", "update", "-q", "--init", "--recursive"]);
+            git(upstream.path(), &["push", "-q", "origin", "HEAD"]);
+        }
+
+        /// Pins an upstream release tag that is on no branch without cloning the submodule here.
+        fn pin_off_branch_upstream_tag(parent: &Path) {
+            let upstream = clone_submodule_upstream(parent);
+            let upstream = upstream.path();
+            commit_on_side_branch(upstream);
+            git(upstream, &["tag", "v1", "side"]);
+            git(upstream, &["push", "-q", "origin", "v1"]);
+            record_gitlink(parent, run_git(upstream, &["rev-parse", "v1"]).trim());
+        }
+
+        fn track_parent_tip(parent: &Path) {
+            git(
+                parent,
+                &["update-ref", "refs/remotes/origin/feature", "HEAD"],
+            );
         }
 
         fn record_gitlink(wt: &Path, id: &str) {
@@ -6407,7 +6417,91 @@ mod tests {
         }
 
         const INIT: &[&str] = &["submodule", "update", "-q", "--init", "--recursive"];
+        const SHALLOW_INIT: &[&str] = &["submodule", "update", "-q", "--init", "--depth", "1"];
         type Case<'a> = (&'a str, &'a [&'a str], fn(&Path), Option<&'a str>);
+
+        fn check_inherited_pin(prepare_parent: fn(&Path), case: Case<'_>) {
+            let dirs = repo_with_nested_submodules("feature", Path::new("sub"));
+            let tmp = tempfile::TempDir::new().unwrap();
+            let repo = tmp.path().join("parent");
+            // Use the fixture as a seed, but leave the submodule uninitialized in the parent.
+            git(
+                tmp.path(),
+                &[
+                    "clone",
+                    "-q",
+                    "--no-recurse-submodules",
+                    dirs[0].path().to_str().unwrap(),
+                    "parent",
+                ],
+            );
+            git(
+                &repo,
+                &["checkout", "-qb", "feature", "--track", "origin/feature"],
+            );
+            prepare_parent(&repo);
+            // The pin predates the worktree and is not introduced by its first HEAD reflog entry.
+            git(&repo, &["commit", "-qm", "later", "--allow-empty"]);
+            track_parent_tip(&repo);
+            git(&repo, &["checkout", "-q", "-"]);
+            assert!(!repo.join("sub/.git").exists());
+            check_deletion_case(&repo, &tmp.path().join("wt"), case);
+        }
+
+        fn assert_inherited_pin_is_off_remote_branches(wt: &Path) {
+            let sub = wt.join("sub");
+            let pin = run_git(&sub, &["rev-parse", "HEAD"]);
+            assert_eq!(
+                run_git(wt, &["rev-parse", "HEAD"]),
+                run_git(wt, &["rev-parse", "refs/remotes/origin/feature"])
+            );
+            assert_eq!(pin, run_git(wt, &["rev-parse", "HEAD:sub"]));
+            assert_eq!(
+                pin,
+                run_git(wt, &["rev-parse", "refs/remotes/origin/feature^:sub"])
+            );
+            assert!(
+                run_git(
+                    &sub,
+                    &["for-each-ref", "--contains", pin.trim(), "refs/remotes"],
+                )
+                .is_empty(),
+                "a tracked submodule remote branch reaches the pin"
+            );
+        }
+
+        #[test]
+        fn delete_without_force_allows_inherited_off_branch_upstream_tag() {
+            check_inherited_pin(
+                pin_off_branch_upstream_tag,
+                (
+                    "inherited off-branch upstream tag",
+                    INIT,
+                    assert_inherited_pin_is_off_remote_branches,
+                    None,
+                ),
+            );
+        }
+
+        #[test]
+        fn delete_without_force_allows_inherited_shallow_pin() {
+            check_inherited_pin(
+                advance_submodule_remote,
+                (
+                    "inherited shallow pin",
+                    SHALLOW_INIT,
+                    |wt| {
+                        assert_inherited_pin_is_off_remote_branches(wt);
+                        assert_eq!(
+                            run_git(&wt.join("sub"), &["rev-parse", "--is-shallow-repository"])
+                                .trim(),
+                            "true"
+                        );
+                    },
+                    None,
+                ),
+            );
+        }
 
         #[test]
         fn delete_without_force_keeps_packed_tag_only_submodule_commit() {
@@ -6463,27 +6557,39 @@ mod tests {
         }
 
         #[test]
+        fn delete_without_force_keeps_submodule_commit_recorded_by_pushed_parent() {
+            check_deletion_cases(&[(
+                "recorded by a pushed parent",
+                INIT,
+                |wt| {
+                    let sub = wt.join("sub");
+                    commit_and_record(wt);
+                    let recorded = run_git(&sub, &["rev-parse", "HEAD"]);
+                    git(&sub, &["checkout", "-q", "--detach", "HEAD~1"]);
+                    git(&sub, &["reflog", "expire", "--expire=all", "--all"]);
+                    assert!(
+                        !run_git(&sub, &["rev-list", "HEAD", "--all", "--reflog"])
+                            .lines()
+                            .any(|id| id == recorded.trim()),
+                        "submodule refs or reflogs still reach the recorded commit"
+                    );
+                    git(wt, &["commit", "-qam", "unrecord"]);
+                    track_parent_tip(wt);
+                    assert_eq!(
+                        run_git(wt, &["rev-parse", "refs/remotes/origin/feature^:sub"]),
+                        recorded
+                    );
+                    assert!(run_git(wt, &["rev-list", "--all", "--not", "--remotes"]).is_empty());
+                },
+                Some("fixture"),
+            )]);
+        }
+
+        #[test]
         fn delete_without_force_keeps_submodule_work_that_is_on_no_remote() {
             let init = INIT;
             check_deletion_cases(&[
                 ("pushed", init, |_| {}, None),
-                (
-                    "pinned to an upstream tag",
-                    &["status"],
-                    pin_off_branch_upstream_tag,
-                    None,
-                ),
-                (
-                    "recorded by a pushed parent",
-                    init,
-                    |wt| {
-                        commit_and_record(wt);
-                        git(&wt.join("sub"), &["checkout", "-q", "--detach", "HEAD~1"]);
-                        git(wt, &["commit", "-qam", "unrecord"]);
-                        git(wt, &["update-ref", "refs/remotes/origin/feature", "HEAD"]);
-                    },
-                    Some("fixture"),
-                ),
                 (
                     "`.git` removed by hand",
                     init,
@@ -6508,7 +6614,7 @@ mod tests {
                     &["status"],
                     |wt| {
                         advance_submodule_remote(wt);
-                        git(wt, &["submodule", "update", "-q", "--init", "--depth", "1"]);
+                        git(wt, SHALLOW_INIT);
                     },
                     None,
                 ),
@@ -6580,52 +6686,55 @@ mod tests {
         }
 
         fn check_deletion_cases(cases: &[Case<'_>]) {
+            for &case in cases {
+                let dirs = repo_with_nested_submodules("feature", Path::new("sub"));
+                let tmp = tempfile::TempDir::new().unwrap();
+                check_deletion_case(dirs[0].path(), &tmp.path().join("wt"), case);
+            }
+        }
+
+        fn check_deletion_case(repo: &Path, wt: &Path, (case, clone, prepare, names): Case<'_>) {
             let _app_guard = crate::session::test_support::isolate_app_dir();
             crate::tmux::tool_retirement::initialize(&crate::session::get_app_dir().unwrap())
                 .unwrap();
-            for &(case, clone, prepare, names) in cases {
-                let dirs = repo_with_nested_submodules("feature", Path::new("sub"));
-                let repo = dirs[0].path();
-                let tmp = tempfile::TempDir::new().unwrap();
-                let wt = tmp.path().join("wt");
-                git(
-                    repo,
-                    &["worktree", "add", "-q", wt.to_str().unwrap(), "feature"],
-                );
-                git(&wt, clone);
-                prepare(&wt);
+            git(
+                repo,
+                &["worktree", "add", "-q", wt.to_str().unwrap(), "feature"],
+            );
+            git(wt, clone);
+            prepare(wt);
 
-                let mut instance = Instance::new("Test", wt.to_str().unwrap());
-                instance.worktree_info = Some(crate::session::WorktreeInfo {
-                    branch: "feature".into(),
-                    main_repo_path: repo.to_string_lossy().into_owned(),
-                    managed_by_aoe: true,
-                    created_at: crate::time::Timestamp::now(),
-                    base_branch: None,
-                });
-                let mut request = test_request(instance);
-                request.delete_worktree = true;
-                request.delete_branch = true;
+            let mut instance = Instance::new("Test", wt.to_str().unwrap());
+            instance.worktree_info = Some(crate::session::WorktreeInfo {
+                branch: "feature".into(),
+                main_repo_path: repo.to_string_lossy().into_owned(),
+                managed_by_aoe: true,
+                created_at: crate::time::Timestamp::now(),
+                base_branch: None,
+            });
+            let mut request = test_request(instance);
+            request.delete_worktree = true;
+            request.delete_branch = true;
 
-                let result = perform_deletion(&request);
-                let Some(names) = names else {
-                    assert!(result.success, "{case}: {:?}", result.errors);
-                    assert!(!wt.exists(), "{case}");
-                    continue;
-                };
-                let errors = result.errors.join("; ");
-                assert!(
-                    errors.contains(&format!("work in {names}.")),
-                    "{case}: {errors}"
-                );
-                let git_dirs = repo.join(".git/worktrees/wt/modules");
-                assert!(wt.join(".git").exists() || git_dirs.is_dir(), "{case}");
-
-                request.force_delete = true;
-                let forced = perform_deletion(&request);
-                assert!(forced.success, "{case}: {:?}", forced.errors);
+            let result = perform_deletion(&request);
+            let Some(names) = names else {
+                assert!(result.success, "{case}: {:?}", result.errors);
                 assert!(!wt.exists(), "{case}");
-            }
+                return;
+            };
+            assert!(!result.success, "{case}: non-force deletion succeeded");
+            let errors = result.errors.join("; ");
+            assert!(
+                errors.contains(&format!("work in {names}.")),
+                "{case}: {errors}"
+            );
+            let git_dirs = repo.join(".git/worktrees/wt/modules");
+            assert!(wt.join(".git").exists() || git_dirs.is_dir(), "{case}");
+
+            request.force_delete = true;
+            let forced = perform_deletion(&request);
+            assert!(forced.success, "{case}: {:?}", forced.errors);
+            assert!(!wt.exists(), "{case}");
         }
     }
 
