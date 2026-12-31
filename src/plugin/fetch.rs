@@ -627,15 +627,16 @@ pub(super) fn ls_remote_with_operation(
     parse_ls_remote(&stdout, target)
 }
 
-/// Resolve the first version in `versions` (newest first) whose `v<version>` or
-/// `<version>` tag exists on `url`, returning `(tag, resolved_commit)`.
-pub(super) fn ls_remote_first_matching_tag(
+/// Resolve every version in `versions` (newest first) whose `v<version>` or
+/// `<version>` tag exists on `url`, returning `(tag, resolved_commit)` pairs in
+/// candidate preference order.
+pub(super) fn ls_remote_matching_tags(
     url: &str,
     versions: &[String],
     operation: Option<Arc<crate::session::StorageFlock>>,
-) -> Result<Option<(String, String)>> {
+) -> Result<Vec<(String, String)>> {
     if versions.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let operation = match operation {
         Some(operation) => operation,
@@ -651,7 +652,7 @@ pub(super) fn ls_remote_first_matching_tag(
     }
     let patterns: Vec<&str> = owned_patterns.iter().map(String::as_str).collect();
     let stdout = run_ls_remote_with_operation(url, &patterns, operation)?;
-    Ok(pick_first_matching_tag(&stdout, versions))
+    Ok(pick_matching_tags(&stdout, versions))
 }
 
 fn run_ls_remote_with_operation(
@@ -711,17 +712,45 @@ fn run_ls_remote_with_operation(
     result.map_err(|error| staging_limit_error(error, limit))
 }
 
-pub async fn latest_release_tag(owner: &str, repo: &str) -> Result<Option<String>> {
-    let client = GitHubClient::unauthenticated(GitHubClientConfig {
+fn github_client() -> Result<GitHubClient> {
+    GitHubClient::unauthenticated(GitHubClientConfig {
         api_base: github_api_base(),
         user_agent: DEFAULT_USER_AGENT.to_string(),
         timeout: Duration::from_secs(60),
-    })?;
+    })
+    .map_err(Into::into)
+}
+
+pub async fn latest_release_tag(owner: &str, repo: &str) -> Result<Option<String>> {
+    let client = github_client()?;
     match client.latest_release(owner, repo).await {
         Ok(release) => Ok(Some(release.tag_name)),
         Err(GitHubError::NotFound { .. }) => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+/// First `(tag, commit)` in `candidates` that still has a published,
+/// non-prerelease GitHub release for `owner/repo`.
+pub(super) async fn first_published_release_tag(
+    owner: &str,
+    repo: &str,
+    candidates: Vec<(String, String)>,
+) -> Result<Option<(String, String)>> {
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let client = github_client()?;
+    for (tag, commit) in candidates {
+        match client.release_by_tag(owner, repo, &tag).await {
+            Ok(release) if !release.draft && !release.prerelease => {
+                return Ok(Some((tag, commit)));
+            }
+            Ok(_) | Err(GitHubError::NotFound { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn is_full_commit_sha(s: &str) -> bool {
@@ -745,7 +774,7 @@ fn parse_ls_remote(out: &str, target: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("ref {target:?} not found on the remote"))
 }
 
-fn pick_first_matching_tag(out: &str, versions: &[String]) -> Option<(String, String)> {
+fn pick_matching_tags(out: &str, versions: &[String]) -> Vec<(String, String)> {
     let mut tags = std::collections::HashMap::<&str, &str>::new();
     for line in out.lines() {
         let Some((sha, name)) = line.split_once('\t') else {
@@ -762,15 +791,16 @@ fn pick_first_matching_tag(out: &str, versions: &[String]) -> Option<(String, St
             tags.entry(tag_ref).or_insert(sha);
         }
     }
+    let mut matched = Vec::new();
     for version in versions {
         let bare = version.strip_prefix('v').unwrap_or(version);
         for candidate in [format!("v{bare}"), bare.to_owned()] {
             if let Some(sha) = tags.get(candidate.as_str()) {
-                return Some((candidate, (*sha).to_owned()));
+                matched.push((candidate, (*sha).to_owned()));
             }
         }
     }
-    None
+    matched
 }
 
 /// `core.autocrlf=false` keeps the checkout byte-identical so tree hashes match across platforms.
@@ -1105,11 +1135,7 @@ async fn download_release_binary(
         else {
             bail!("release binary runtime required");
         };
-        let client = GitHubClient::unauthenticated(GitHubClientConfig {
-            api_base: github_api_base(),
-            user_agent: DEFAULT_USER_AGENT.to_string(),
-            timeout: Duration::from_secs(60),
-        })?;
+        let client = github_client()?;
 
         let release = match fetched.requested_ref.as_deref() {
             Some(tag) => client
@@ -1609,23 +1635,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pick_first_matching_tag_prefers_peeled_commit_and_version_order() {
+    fn pick_matching_tags_prefers_peeled_commit_and_version_order() {
         let ls_out = "\
 1111111111111111111111111111111111111111\trefs/tags/v0.29.0\n\
 2222222222222222222222222222222222222222\trefs/tags/0.30.0\n\
 3333333333333333333333333333333333333333\trefs/tags/0.30.0^{}\n";
         let versions = vec!["0.30.0".to_string(), "0.29.0".to_string()];
         assert_eq!(
-            pick_first_matching_tag(ls_out, &versions),
-            Some((
-                "0.30.0".to_string(),
-                "3333333333333333333333333333333333333333".to_string()
-            ))
+            pick_matching_tags(ls_out, &versions),
+            vec![
+                (
+                    "0.30.0".to_string(),
+                    "3333333333333333333333333333333333333333".to_string()
+                ),
+                (
+                    "v0.29.0".to_string(),
+                    "1111111111111111111111111111111111111111".to_string()
+                ),
+            ]
         );
-        assert_eq!(
-            pick_first_matching_tag(ls_out, &["0.31.0".to_string()]),
-            None
-        );
+        assert!(pick_matching_tags(ls_out, &["0.31.0".to_string()]).is_empty());
     }
 
     fn path_without_native_tools(directory: &Path) -> crate::session::test_support::EnvGuard {

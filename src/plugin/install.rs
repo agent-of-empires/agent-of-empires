@@ -1644,13 +1644,6 @@ async fn prepare_update(
         .get(id)
         .map(|l| l.version.clone())
         .or_else(|| installed_manifest(id).map(|(manifest, _)| manifest.version));
-    let release_tracked = matches!(
-        source,
-        PluginSource::Github {
-            reference: None,
-            ..
-        }
-    );
     let resolved =
         resolve_update_source(id, source, dev, prior_version.as_deref(), operation.clone()).await?;
     let mut staged = Some(fetch::fetch(&resolved.source, operation).await?);
@@ -1663,17 +1656,6 @@ async fn prepare_update(
             );
         }
         let (gate, capabilities) = review_update_candidate(fetched, dev)?;
-        if release_tracked
-            && prior_version.as_deref().is_some_and(|installed| {
-                super::featured::is_strictly_newer(installed, &fetched.manifest.version)
-            })
-        {
-            bail!(
-                "{id} is already at {}, which is newer than release {}; keeping the installed version",
-                prior_version.as_deref().unwrap_or(""),
-                fetched.manifest.version
-            );
-        }
         let featured_verified = !dev && gate == FeaturedGate::Verified;
 
         let manifest_hash = PluginManifest::hash_bytes(&fetched.manifest_bytes);
@@ -2614,7 +2596,8 @@ pub(super) enum FeaturedReleaseResolution {
 
 /// When a reserved-namespace featured plugin tracks releases (`reference: None`)
 /// and `latest_tag` has no pin in this build, pick the newest pinned release tag
-/// on the remote above `installed_version` (or equal when `include_equal`).
+/// that still has a published, non-prerelease GitHub release above
+/// `installed_version` (or equal when `include_equal`).
 ///
 /// The chosen tag still goes through full fetch and `review_update_candidate`,
 /// so pin and tree-hash verification is never weakened.
@@ -2626,8 +2609,20 @@ pub(super) async fn resolve_featured_update_tag(
     include_equal: bool,
     operation: Option<Arc<StorageFlock>>,
 ) -> Result<FeaturedReleaseResolution> {
+    let PluginSource::Github {
+        owner,
+        repo,
+        reference: None,
+    } = source
+    else {
+        return Ok(FeaturedReleaseResolution::UseTag {
+            tag: latest_tag.to_owned(),
+            resolved_commit: None,
+            fallback_from: None,
+        });
+    };
     let is_reserved = PluginId::new(id.to_owned()).is_ok_and(|pid| pid.is_reserved_namespace());
-    if !is_reserved || source.reference().is_some() {
+    if !is_reserved {
         return Ok(FeaturedReleaseResolution::UseTag {
             tag: latest_tag.to_owned(),
             resolved_commit: None,
@@ -2665,11 +2660,12 @@ pub(super) async fn resolve_featured_update_tag(
             fallback_from: None,
         });
     };
-    let matched = tokio::task::spawn_blocking(move || {
-        fetch::ls_remote_first_matching_tag(&url, &candidates, operation)
+    let matched_tags = tokio::task::spawn_blocking(move || {
+        fetch::ls_remote_matching_tags(&url, &candidates, operation)
     })
     .await
     .context("ls-remote task failed")??;
+    let matched = fetch::first_published_release_tag(owner, repo, matched_tags).await?;
     match matched {
         Some((tag, commit)) => Ok(FeaturedReleaseResolution::UseTag {
             tag,

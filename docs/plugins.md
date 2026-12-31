@@ -292,7 +292,7 @@ remains disabled and does not need repair.
 build can install. When a reserved-namespace featured plugin tracks releases
 with no explicit `@ref` and the latest upstream release is not pinned in this
 build, both the update check and `aoe plugin update` fall back to the newest
-pinned release above the installed version, still verifying its version and
-source-tree hash before installing. When the installed version is already at or
-above the newest pinned release, the unpinned newer release is not advertised as
-an update.
+published pinned release above the installed version, still verifying its
+version and source-tree hash before installing. When the installed version is
+already at or above the newest published pinned release, the unpinned newer
+release is not advertised as an update.

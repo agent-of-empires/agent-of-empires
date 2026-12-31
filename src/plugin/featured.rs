@@ -39,13 +39,29 @@ impl FeaturedEntry {
         self.versions.contains_key(version)
     }
 
-    /// Whether a release tag (`v1.2.3` or `1.2.3`) names a version pinned here.
+    /// Whether a release tag (`v1.2.3`, `1.2.3`, or an equivalent partial
+    /// spelling like `v1.2` for `1.2.0`) names a version pinned here.
     pub fn is_pinned_tag(&self, tag: &str) -> bool {
         let trimmed = tag.trim();
-        self.is_pinned_version(trimmed)
+        if self.is_pinned_version(trimmed)
             || trimmed
                 .strip_prefix('v')
                 .is_some_and(|version| self.is_pinned_version(version))
+        {
+            return true;
+        }
+        if let Some(parsed) = parse_orderable_version(trimmed) {
+            return self
+                .versions
+                .keys()
+                .any(|version| parse_orderable_version(version).as_ref() == Some(&parsed));
+        }
+        let Some(numeric) = numeric_version(trimmed) else {
+            return false;
+        };
+        self.versions
+            .keys()
+            .any(|version| numeric_version(version).as_ref() == Some(&numeric))
     }
 
     /// `None` only when `version` is pinned at exactly `tree_hash`: the version
@@ -154,10 +170,6 @@ pub(super) fn version_ordering(left: &str, right: &str) -> Option<std::cmp::Orde
         (Some(left), Some(right)) => Some(left.cmp(&right)),
         _ => None,
     }
-}
-
-pub(super) fn is_strictly_newer(candidate: &str, baseline: &str) -> bool {
-    version_ordering(candidate, baseline).is_some_and(|ord| ord.is_gt())
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -283,6 +295,9 @@ versions = { "1.0" = "sha256:aaa", "1.1" = "sha256:bbb" }
         assert!(!entry.verifies("sha256:ccc"));
 
         assert!(entry.is_pinned_version("1.0"));
+        assert!(entry.is_pinned_tag("v1.0.0"));
+        assert!(entry.is_pinned_tag("v1"));
+        assert!(!entry.is_pinned_tag("v1.0.1"));
         assert!(!entry.is_pinned_version("1.2"));
         assert_eq!(entry.pin_mismatch("1.0", "sha256:aaa"), None);
         assert_eq!(
@@ -309,7 +324,13 @@ versions = { "0.9.0" = "sha256:a", "0.27.0" = "sha256:b", "0.30.0" = "sha256:c",
         let entry = index.get("agent-of-empires.desks").unwrap();
         assert!(entry.is_pinned_tag("v0.30.0"));
         assert!(entry.is_pinned_tag("0.30.0"));
+        assert!(entry.is_pinned_tag("v0.30"));
+        assert!(entry.is_pinned_tag("0.30"));
+        assert!(!entry.is_pinned_tag("v0.30.1"));
+        assert!(!entry.is_pinned_tag("v0.30.0-rc.1"));
+        assert!(!entry.is_pinned_tag("v0.30.0+build.1"));
         assert!(!entry.is_pinned_tag("v0.31.0"));
+        assert!(!entry.is_pinned_tag("v0.31"));
         assert_eq!(entry.newest_pinned_version(), Some("0.30.0"));
 
         assert_eq!(

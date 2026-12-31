@@ -121,34 +121,133 @@ fn tag_bare_repo(base: &Path, owner: &str, repo: &str, tag: &str, force: bool) {
     );
 }
 
-/// Spawn a fake GitHub releases API serving `tag` as the latest stable release
-/// (and at `releases/tags/{tag}`), point `AOE_UPDATE_API_BASE` at it, and return
-/// the server handle so the caller can abort it. Assets are empty (source-only
-/// plugins); a release-binary test serves its own assets.
-async fn spawn_latest_release(owner: &str, repo: &str, tag: &str) -> tokio::task::JoinHandle<()> {
+struct ReleaseSpec<'a> {
+    tag: &'a str,
+    prerelease: bool,
+}
+
+impl<'a> ReleaseSpec<'a> {
+    fn published(tag: &'a str) -> Self {
+        Self {
+            tag,
+            prerelease: false,
+        }
+    }
+
+    fn prerelease(tag: &'a str) -> Self {
+        Self {
+            tag,
+            prerelease: true,
+        }
+    }
+}
+
+/// Spawn a fake GitHub releases API serving `latest` at `/releases/latest` and
+/// each entry in `releases` at `/releases/tags/{tag}` (others 404). Assets are
+/// empty (source-only plugins); a release-binary test serves its own assets.
+async fn spawn_releases(
+    owner: &str,
+    repo: &str,
+    latest: &str,
+    releases: &[ReleaseSpec<'_>],
+) -> tokio::task::JoinHandle<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-    let body = format!(r#"{{"tag_name":"{tag}","assets":[]}}"#);
-    let json = move || {
-        let body = body.clone();
-        async move {
-            (
-                [(axum::http::header::CONTENT_TYPE, "application/json")],
-                body,
-            )
-        }
-    };
-    let app = axum::Router::new()
-        .route(
-            &format!("/repos/{owner}/{repo}/releases/latest"),
-            axum::routing::get(json.clone()),
-        )
-        .route(
-            &format!("/repos/{owner}/{repo}/releases/tags/{tag}"),
-            axum::routing::get(json),
+    let json_route = |tag: &str, prerelease: bool| {
+        let body = format!(
+            r#"{{"tag_name":"{tag}","draft":false,"prerelease":{prerelease},"assets":[]}}"#
         );
+        axum::routing::get(move || {
+            let body = body.clone();
+            async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+            }
+        })
+    };
+    let mut app = axum::Router::new().route(
+        &format!("/repos/{owner}/{repo}/releases/latest"),
+        json_route(latest, false),
+    );
+    let mut served_latest = false;
+    for release in releases {
+        if release.tag == latest {
+            served_latest = true;
+        }
+        app = app.route(
+            &format!("/repos/{owner}/{repo}/releases/tags/{}", release.tag),
+            json_route(release.tag, release.prerelease),
+        );
+    }
+    if !served_latest {
+        app = app.route(
+            &format!("/repos/{owner}/{repo}/releases/tags/{latest}"),
+            json_route(latest, false),
+        );
+    }
     std::env::set_var("AOE_UPDATE_API_BASE", &base_url);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() })
+}
+
+async fn spawn_latest_release(owner: &str, repo: &str, tag: &str) -> tokio::task::JoinHandle<()> {
+    spawn_releases(owner, repo, tag, &[ReleaseSpec::published(tag)]).await
+}
+
+struct PluginReleaseRepo {
+    base: TempDir,
+    id: String,
+    owner: String,
+    repo: String,
+    name: String,
+    initialized: bool,
+}
+
+impl PluginReleaseRepo {
+    fn new(id: &str, owner: &str, repo: &str, name: &str) -> Self {
+        Self {
+            base: tempfile::tempdir().unwrap(),
+            id: id.to_owned(),
+            owner: owner.to_owned(),
+            repo: repo.to_owned(),
+            name: name.to_owned(),
+            initialized: false,
+        }
+    }
+
+    fn source(&self) -> String {
+        format!("gh:{}/{}", self.owner, self.repo)
+    }
+
+    fn commit_tag(&mut self, version: &str, tag: &str) -> String {
+        let manifest = format!(
+            "id = \"{}\"\nname = \"{}\"\nversion = \"{version}\"\napi_version = 2\n",
+            self.id, self.name
+        );
+        let files = [("aoe-plugin.toml", manifest.as_str())];
+        if self.initialized {
+            push_new_commit(self.base.path(), &self.owner, &self.repo, &files);
+        } else {
+            make_bare_repo(self.base.path(), &self.owner, &self.repo, &files);
+            self.initialized = true;
+        }
+        tag_bare_repo(self.base.path(), &self.owner, &self.repo, tag, false);
+        agent_of_empires::plugin::integrity::tree_hash(&self.base.path().join("work")).unwrap()
+    }
+
+    fn pin(&self, versions: &[(&str, &str)]) {
+        let source = self.source();
+        write_featured_versions(self.base.path(), &self.id, &source, versions);
+    }
+
+    async fn serve(
+        &self,
+        latest: &str,
+        releases: &[ReleaseSpec<'_>],
+    ) -> tokio::task::JoinHandle<()> {
+        spawn_releases(&self.owner, &self.repo, latest, releases).await
+    }
 }
 
 #[tokio::test]
@@ -500,72 +599,30 @@ async fn unpinned_newer_release_falls_back_to_newest_pinned_featured_update() {
         "sha256:0000000000000000000000000000000000000000000000000000000000000000";
     let _home = isolate();
     let id = "agent-of-empires.desks";
-    let source = "gh:agent-of-empires/plugin-desks";
-    let base = tempfile::tempdir().unwrap();
-    let manifest = |version: &str| {
-        format!("id = \"{id}\"\nname = \"Desks\"\nversion = \"{version}\"\napi_version = 2\n")
-    };
-    let work = base.path().join("work");
+    let mut fixture = PluginReleaseRepo::new(id, "agent-of-empires", "plugin-desks", "Desks");
+    let source = fixture.source();
 
-    make_bare_repo(
-        base.path(),
-        "agent-of-empires",
-        "plugin-desks",
-        &[("aoe-plugin.toml", &manifest("0.27.0"))],
-    );
-    tag_bare_repo(
-        base.path(),
-        "agent-of-empires",
-        "plugin-desks",
-        "v0.27.0",
-        false,
-    );
-    let v27_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
-    write_featured_versions(base.path(), id, source, &[("0.27.0", v27_hash.as_str())]);
-    let v27_server = spawn_latest_release("agent-of-empires", "plugin-desks", "v0.27.0").await;
-    install::install(source, true, false).await.unwrap();
+    let v27_hash = fixture.commit_tag("0.27.0", "v0.27.0");
+    fixture.pin(&[("0.27.0", v27_hash.as_str())]);
+    let v27_server = fixture.serve("v0.27.0", &[]).await;
+    install::install(&source, true, false).await.unwrap();
     v27_server.abort();
 
-    // Publish pinned 0.30.0 (tagged without `v` too? tested separately below) and unpinned 0.31.0.
-    push_new_commit(
-        base.path(),
-        "agent-of-empires",
-        "plugin-desks",
-        &[("aoe-plugin.toml", &manifest("0.30.0"))],
-    );
-    tag_bare_repo(
-        base.path(),
-        "agent-of-empires",
-        "plugin-desks",
-        "v0.30.0",
-        false,
-    );
-    let v30_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
-
-    push_new_commit(
-        base.path(),
-        "agent-of-empires",
-        "plugin-desks",
-        &[("aoe-plugin.toml", &manifest("0.31.0"))],
-    );
-    tag_bare_repo(
-        base.path(),
-        "agent-of-empires",
-        "plugin-desks",
-        "v0.31.0",
-        false,
-    );
-    let v31_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
-
-    let server = spawn_latest_release("agent-of-empires", "plugin-desks", "v0.31.0").await;
+    // Publish pinned 0.30.0 and unpinned 0.31.0.
+    let v30_hash = fixture.commit_tag("0.30.0", "v0.30.0");
+    let v31_hash = fixture.commit_tag("0.31.0", "v0.31.0");
+    let server = fixture
+        .serve(
+            "v0.31.0",
+            &[
+                ReleaseSpec::published("v0.30.0"),
+                ReleaseSpec::published("v0.31.0"),
+            ],
+        )
+        .await;
 
     // A mismatched tree hash on pinned 0.30.0 is still strictly refused.
-    write_featured_versions(
-        base.path(),
-        id,
-        source,
-        &[("0.27.0", v27_hash.as_str()), ("0.30.0", WRONG_HASH)],
-    );
+    fixture.pin(&[("0.27.0", v27_hash.as_str()), ("0.30.0", WRONG_HASH)]);
     let bad_status = status_of(id).await;
     assert!(
         !bad_status.needs_update && bad_status.error.is_none(),
@@ -578,12 +635,7 @@ async fn unpinned_newer_release_falls_back_to_newest_pinned_featured_update() {
     );
 
     // With valid pin for 0.30.0 and unpinned latest 0.31.0, outdated and update offer/install 0.30.0.
-    write_featured_versions(
-        base.path(),
-        id,
-        source,
-        &[("0.27.0", v27_hash.as_str()), ("0.30.0", v30_hash.as_str())],
-    );
+    fixture.pin(&[("0.27.0", v27_hash.as_str()), ("0.30.0", v30_hash.as_str())]);
     let status = status_of(id).await;
     assert_eq!(status.current, "0.27.0");
     assert_eq!(status.available.as_deref(), Some("0.30.0"), "{status:?}");
@@ -602,7 +654,7 @@ async fn unpinned_newer_release_falls_back_to_newest_pinned_featured_update() {
     assert_eq!(locked.requested_ref.as_deref(), Some("v0.30.0"));
     assert_eq!(
         Config::load().unwrap().plugins[id].source.as_deref(),
-        Some(source)
+        Some(source.as_str())
     );
 
     // Installed 0.30.0 == newest pinned 0.30.0 with unpinned 0.31.0 upstream -> up to date.
@@ -625,26 +677,17 @@ async fn unpinned_newer_release_falls_back_to_newest_pinned_featured_update() {
         "explicit unpinned ref must be refused: {err:#}"
     );
 
-    // Installed 0.31.0 > newest pinned 0.30.0 -> never downgrades to 0.30.0.
-    write_featured_versions(
-        base.path(),
-        id,
-        source,
-        &[
-            ("0.27.0", v27_hash.as_str()),
-            ("0.30.0", v30_hash.as_str()),
-            ("0.31.0", v31_hash.as_str()),
-        ],
-    );
+    // Installed 0.31.0 whose pin is later dropped: unpinned latest 0.31.0 refuses
+    // rather than falling back to 0.30.0, while a pinned latest 0.30.0 can repair it.
+    fixture.pin(&[
+        ("0.27.0", v27_hash.as_str()),
+        ("0.30.0", v30_hash.as_str()),
+        ("0.31.0", v31_hash.as_str()),
+    ]);
     install::update(id, true).await.unwrap();
     assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "0.31.0");
 
-    write_featured_versions(
-        base.path(),
-        id,
-        source,
-        &[("0.27.0", v27_hash.as_str()), ("0.30.0", v30_hash.as_str())],
-    );
+    fixture.pin(&[("0.27.0", v27_hash.as_str()), ("0.30.0", v30_hash.as_str())]);
     let status = status_of(id).await;
     assert!(
         !status.needs_update && status.available.is_none() && status.error.is_none(),
@@ -656,20 +699,12 @@ async fn unpinned_newer_release_falls_back_to_newest_pinned_featured_update() {
     );
     server.abort();
 
-    // Even if latest is pinned 0.30.0, installed 0.31.0 must not downgrade.
-    let v30_server = spawn_latest_release("agent-of-empires", "plugin-desks", "v0.30.0").await;
-    let status = status_of(id).await;
-    assert!(!status.needs_update && status.error.is_none(), "{status:?}");
-    assert!(
-        install::preview_update(id, false).await.is_err(),
-        "installed 0.31.0 must not downgrade to pinned 0.30.0"
-    );
-    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "0.31.0");
+    let v30_server = fixture.serve("v0.30.0", &[]).await;
+    let report = install::update(id, true).await.unwrap();
+    assert_eq!(report.version, "0.30.0");
+    assert_eq!(report.validation.as_str(), "featured");
+    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "0.30.0");
     v30_server.abort();
-
-    std::env::remove_var("AOE_FEATURED_INDEX_PATH");
-    std::env::remove_var("AOE_GITHUB_CLONE_BASE");
-    std::env::remove_var("AOE_UPDATE_API_BASE");
 }
 
 #[tokio::test]
@@ -677,68 +712,29 @@ async fn unpinned_newer_release_falls_back_to_newest_pinned_featured_update() {
 async fn featured_update_fallback_handles_unprefixed_tag_and_explicit_unpinned_source() {
     let _home = isolate();
     let id = "agent-of-empires.unprefixed";
-    let source = "gh:agent-of-empires/plugin-unprefixed";
-    let base = tempfile::tempdir().unwrap();
-    let manifest = |version: &str| {
-        format!("id = \"{id}\"\nname = \"Unprefixed\"\nversion = \"{version}\"\napi_version = 2\n")
-    };
-    let work = base.path().join("work");
+    let mut fixture =
+        PluginReleaseRepo::new(id, "agent-of-empires", "plugin-unprefixed", "Unprefixed");
+    let source = fixture.source();
 
-    make_bare_repo(
-        base.path(),
-        "agent-of-empires",
-        "plugin-unprefixed",
-        &[("aoe-plugin.toml", &manifest("0.27.0"))],
-    );
-    tag_bare_repo(
-        base.path(),
-        "agent-of-empires",
-        "plugin-unprefixed",
-        "0.27.0",
-        false,
-    );
-    let v27_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
-    write_featured_versions(base.path(), id, source, &[("0.27.0", v27_hash.as_str())]);
-    let v27_server = spawn_latest_release("agent-of-empires", "plugin-unprefixed", "0.27.0").await;
-    install::install(source, true, false).await.unwrap();
+    let v27_hash = fixture.commit_tag("0.27.0", "0.27.0");
+    fixture.pin(&[("0.27.0", v27_hash.as_str())]);
+    let v27_server = fixture.serve("0.27.0", &[]).await;
+    install::install(&source, true, false).await.unwrap();
     v27_server.abort();
 
-    push_new_commit(
-        base.path(),
-        "agent-of-empires",
-        "plugin-unprefixed",
-        &[("aoe-plugin.toml", &manifest("0.30.0"))],
-    );
-    tag_bare_repo(
-        base.path(),
-        "agent-of-empires",
-        "plugin-unprefixed",
-        "0.30.0",
-        false,
-    );
-    let v30_hash = agent_of_empires::plugin::integrity::tree_hash(&work).unwrap();
+    let v30_hash = fixture.commit_tag("0.30.0", "0.30.0");
+    let _v31_hash = fixture.commit_tag("0.31.0", "0.31.0");
 
-    push_new_commit(
-        base.path(),
-        "agent-of-empires",
-        "plugin-unprefixed",
-        &[("aoe-plugin.toml", &manifest("0.31.0"))],
-    );
-    tag_bare_repo(
-        base.path(),
-        "agent-of-empires",
-        "plugin-unprefixed",
-        "0.31.0",
-        false,
-    );
-
-    write_featured_versions(
-        base.path(),
-        id,
-        source,
-        &[("0.27.0", v27_hash.as_str()), ("0.30.0", v30_hash.as_str())],
-    );
-    let server = spawn_latest_release("agent-of-empires", "plugin-unprefixed", "0.31.0").await;
+    fixture.pin(&[("0.27.0", v27_hash.as_str()), ("0.30.0", v30_hash.as_str())]);
+    let server = fixture
+        .serve(
+            "0.31.0",
+            &[
+                ReleaseSpec::published("0.30.0"),
+                ReleaseSpec::published("0.31.0"),
+            ],
+        )
+        .await;
 
     let status = status_of(id).await;
     assert_eq!(status.available.as_deref(), Some("0.30.0"), "{status:?}");
@@ -765,11 +761,96 @@ async fn featured_update_fallback_handles_unprefixed_tag_and_explicit_unpinned_s
         err.to_string().contains("not pinned in this build"),
         "explicit unpinned source ref must still be refused: {err:#}"
     );
-
     server.abort();
-    std::env::remove_var("AOE_FEATURED_INDEX_PATH");
-    std::env::remove_var("AOE_GITHUB_CLONE_BASE");
-    std::env::remove_var("AOE_UPDATE_API_BASE");
+}
+
+#[tokio::test]
+#[serial]
+async fn featured_update_fallback_skips_withdrawn_pinned_releases() {
+    let _home = isolate();
+    let id = "agent-of-empires.withdrawn";
+    let mut fixture =
+        PluginReleaseRepo::new(id, "agent-of-empires", "plugin-withdrawn", "Withdrawn");
+    let source = fixture.source();
+
+    let v27_hash = fixture.commit_tag("0.27.0", "v0.27.0");
+    fixture.pin(&[("0.27.0", v27_hash.as_str())]);
+    let v27_server = fixture.serve("v0.27.0", &[]).await;
+    install::install(&source, true, false).await.unwrap();
+    v27_server.abort();
+
+    let v29_hash = fixture.commit_tag("0.29.0", "v0.29.0");
+    let v30_hash = fixture.commit_tag("0.30.0", "v0.30.0");
+    let _v31_hash = fixture.commit_tag("0.31.0", "v0.31.0");
+    fixture.pin(&[
+        ("0.27.0", v27_hash.as_str()),
+        ("0.29.0", v29_hash.as_str()),
+        ("0.30.0", v30_hash.as_str()),
+    ]);
+
+    // 0.30.0 is marked prerelease on GitHub, so fallback skips it for 0.29.0.
+    let server = fixture
+        .serve(
+            "v0.31.0",
+            &[
+                ReleaseSpec::published("v0.27.0"),
+                ReleaseSpec::published("v0.29.0"),
+                ReleaseSpec::prerelease("v0.30.0"),
+                ReleaseSpec::published("v0.31.0"),
+            ],
+        )
+        .await;
+    let status = status_of(id).await;
+    assert_eq!(status.available.as_deref(), Some("0.29.0"), "{status:?}");
+    assert!(status.needs_update && status.error.is_none(), "{status:?}");
+    let report = install::update(id, true).await.unwrap();
+    assert_eq!(report.version, "0.29.0");
+    server.abort();
+
+    // With 0.30.0 deleted on GitHub (404) and 0.29.0 installed, no update is offered.
+    let server = fixture
+        .serve(
+            "v0.31.0",
+            &[
+                ReleaseSpec::published("v0.29.0"),
+                ReleaseSpec::published("v0.31.0"),
+            ],
+        )
+        .await;
+    let status = status_of(id).await;
+    assert!(
+        !status.needs_update && status.available.is_none() && status.error.is_none(),
+        "withdrawn 0.30.0 must not be offered: {status:?}"
+    );
+    assert!(matches!(
+        install::preview_update(id, false).await.unwrap(),
+        UpdatePreview::NoUpdate { .. }
+    ));
+    server.abort();
+}
+
+#[tokio::test]
+#[serial]
+async fn community_update_follows_older_latest_release_after_withdrawal() {
+    let _home = isolate();
+    let id = "acme.rollback";
+    let mut fixture = PluginReleaseRepo::new(id, "acme", "plugin-rollback", "Rollback");
+    let source = fixture.source();
+
+    fixture.commit_tag("1.9.0", "v1.9.0");
+    fixture.commit_tag("2.0.0", "v2.0.0");
+
+    let v20_server = fixture.serve("v2.0.0", &[]).await;
+    install::install(&source, true, false).await.unwrap();
+    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "2.0.0");
+    v20_server.abort();
+
+    // Author withdraws 2.0.0 so latest is 1.9.0 again.
+    let v19_server = fixture.serve("v1.9.0", &[]).await;
+    let report = install::update(id, true).await.unwrap();
+    assert_eq!(report.version, "1.9.0");
+    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "1.9.0");
+    v19_server.abort();
 }
 
 /// Write a featured index file and point `AOE_FEATURED_INDEX_PATH` at it (debug
