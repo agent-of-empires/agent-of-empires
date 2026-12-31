@@ -260,7 +260,7 @@ function hasStored(key: string): boolean {
 /** Removed or answered: its mark is stored, or its entry is empty because the mark had no room. */
 function isFinished(sessionId: string, id: string): boolean {
   if (hasStored(donePrefix(sessionId) + id)) return true;
-  const entry = parseEntry<Partial<PendingEntry>>(safeGetItem(pendingPrefix(sessionId) + id));
+  const entry = parseEntry<{ savedAt: number; row?: QueuedPrompt }>(safeGetItem(pendingPrefix(sessionId) + id));
   return entry !== null && !entry.row;
 }
 
