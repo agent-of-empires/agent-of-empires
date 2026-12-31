@@ -529,10 +529,7 @@ describe("formatted tool input and output", () => {
     expect(container.querySelector('[data-testid="tool-output"]')?.textContent).toContain("src/file4999.c");
   });
 
-  const statPatch = ` message.txt | 2 +-
- 1 file changed, 1 insertion(+), 1 deletion(-)
-
-diff --git a/message.txt b/message.txt
+  const patch = `diff --git a/message.txt b/message.txt
 index 45cf141..c376d89 100644
 --- a/message.txt
 +++ b/message.txt
@@ -540,17 +537,35 @@ index 45cf141..c376d89 100644
 -left
 +right`;
 
-  it("keeps a Skill patch after a Git diffstat in the diff view", () => {
-    const { getByTestId } = open(fixtures.skill, statPatch);
+  const stat = " message.txt | 2 +-";
+  const summary = " 1 file changed, 1 insertion(+), 1 deletion(-)";
+  const commit =
+    "commit b972787\nAuthor: A <a@example.org>\nDate:   Thu Dec 31 17:08:54 2026 +0100\n\n    Edit message";
+  const preambles = [
+    ["full stat", `${stat}\n${summary}`],
+    ["short stat", summary],
+    ["abbreviated stat", stat],
+    ["limited stat", `${stat}\n ...\n 2 files changed, 2 insertions(+), 2 deletions(-)`],
+    ["commit metadata", commit],
+  ];
+
+  it.each(preambles)("keeps a Skill patch in the diff view after %s", (_, prefix) => {
+    const output = `${prefix}\n\n${patch}`;
+    const { getByTestId } = open(fixtures.skill, output);
     expect(getByTestId("tool-output").querySelector("pre")?.textContent).toContain("-left\n+right");
-    expect(highlightSnippet).toHaveBeenCalledWith(statPatch, expect.objectContaining({ langHint: "diff" }));
+    expect(highlightSnippet).toHaveBeenCalledWith(output, expect.objectContaining({ langHint: "diff" }));
   });
 
-  it("keeps a fenced diffstat and patch inside the Skill's markdown", () => {
-    const { getByTestId } = open(fixtures.skill, "```diff\n" + statPatch + "\n```\n\n**Example**");
+  it.each(preambles)("keeps fenced %s and patch inside the Skill's markdown", (_, prefix) => {
+    const { getByTestId } = open(fixtures.skill, "```diff\n" + prefix + "\n\n" + patch + "\n```\n\n**Example**");
     const markdown = getByTestId("tool-markdown");
     expect(markdown.querySelector("strong")?.textContent).toBe("Example");
     expect(markdown.textContent).toContain("+right");
+  });
+
+  it("does not scan past a fence after commit metadata", () => {
+    const { getByTestId } = open(fixtures.skill, commit + "\n\n~~~diff\n" + patch + "\n~~~");
+    expect(getByTestId("tool-markdown").textContent).toContain("+right");
   });
 
   it.each(["--cc", "--combined"])("keeps a Skill's git diff %s in the diff view", (flag) => {

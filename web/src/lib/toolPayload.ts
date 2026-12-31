@@ -112,9 +112,11 @@ export function parseExact(text: string): unknown {
 const rawSource = (value: unknown): string | null =>
   RAW_JSON.isRawJSON?.(value) ? (value as { rawJSON: string }).rawJSON : null;
 
-// Git can print a diffstat before the patch. Don't scan past prose or Markdown fences.
-const GIT_STAT_PATCH =
-  /^(?:[^\n]+ \| +(?:\d+[ +-]*|Bin \d+ -> \d+ bytes)\r?\n)+ *\d+ files? changed\b[^\n]*\n\s*diff --(?:git|cc|combined) /;
+// Git can abbreviate a stat or prepend commit metadata. Never look past a Markdown fence.
+function hasGitPreamble(text: string): boolean {
+  if (!/^(?:commit [\da-f]{4,64}\b|Author: |\d+ files? changed\b|[^\n]+ \| +(?:\d+|Bin ))/.test(text)) return false;
+  return /^(?:[ \t]*```|[ \t]*~~~|diff --(?:git|cc|combined) )/m.exec(text)?.[0].startsWith("diff ") ?? false;
+}
 const DIFF_OPENING =
   /^(?:(?:Only in |Binary files |Index: |===|RCS file: |retrieving revision )[^\n]*\n)*(?:diff --(?:git|cc|combined) |@@ -\d|--- [^\n]*\n\+\+\+ |diff -[^\n]*\n--- )/;
 
@@ -287,7 +289,7 @@ export function outputView(raw: string, prose = false): PayloadView {
       // Not JSON after all; fall through.
     }
   }
-  if (looksLikeDiff(trimmed) && (!prose || DIFF_OPENING.test(trimmed) || GIT_STAT_PATCH.test(trimmed))) {
+  if (looksLikeDiff(trimmed) && (!prose || DIFF_OPENING.test(trimmed) || hasGitPreamble(trimmed))) {
     return single("diff", raw);
   }
   return asMarkdown(trimmed, prose) ? single("markdown", trimmed) : single("text", raw);
