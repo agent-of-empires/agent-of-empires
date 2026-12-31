@@ -402,26 +402,36 @@ fn planned_config_source(child: &crate::session::Instance) -> std::path::PathBuf
         .unwrap_or_else(|| crate::session::config::repo_config::repo_config_source_path(checkout))
 }
 
+/// Whether a planned fork finds its parent's conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForkFit {
+    Fits,
+    /// The same adapter on another Claude folder, which an `on_create` hook can still change.
+    OtherFolder,
+    /// Only the checkout still to be created tells which folder the child reads.
+    Unsettled,
+    Never,
+}
+
 /// Whether a structured fork of `parent` may launch as the planned `child`: in the same profile,
 /// or where both launch the same adapter on the same Claude folder. The folder recorded with the
 /// parent's conversation outranks its profile's, which may have changed since. A sandboxed child
 /// gets a copy in its own store instead, so its sandbox has to mount the store of the agent it runs.
-/// `None` when only the checkout still to be created tells which folder the child reads.
 pub fn structured_fork_profile_compatible(
     parent: &crate::session::Instance,
     child: &crate::session::Instance,
-) -> Option<bool> {
+) -> ForkFit {
     use crate::acp::supervisor::{host_claude_config_dir, UnsettledFolder};
     use crate::session::config::{
         effective_profile, profile_config::resolve_config_or_warn, repo_config,
     };
     let child_profile = effective_profile(&child.source_profile);
     if effective_profile(&parent.source_profile) == child_profile {
-        return Some(true);
+        return ForkFit::Fits;
     }
     let parent_agent = parent.agent_name.as_deref().filter(|s| !s.is_empty());
     if !native_structured_fork(parent_agent.unwrap_or(&parent.tool)) {
-        return Some(false);
+        return ForkFit::Never;
     }
     let registry = crate::acp::AgentRegistry::with_defaults();
     let sandboxed = child.is_sandboxed();
@@ -436,7 +446,7 @@ pub fn structured_fork_profile_compatible(
         )
         .is_some()
     {
-        return Some(false);
+        return ForkFit::Never;
     }
     let launch = |side: &crate::session::Instance, source: &std::path::Path| {
         let cfg = repo_config::resolve_config_with_repo_source_or_warn(
@@ -471,20 +481,21 @@ pub fn structured_fork_profile_compatible(
         launch(parent, &parent_source),
         launch(child, &planned_config_source(child)),
     ) else {
-        return Some(false);
+        return ForkFit::Never;
     };
     if parent_row != child_row {
-        return Some(false);
+        return ForkFit::Never;
     }
     let parent_dir = parent
         .recorded_acp_store()
         .map(crate::session::capture::store::identity)
         .or_else(|| parent_dir?.ok());
     match (parent_dir, child_dir) {
-        (_, None) => Some(true),
-        (Some(parent_dir), Some(Ok(child_dir))) => Some(parent_dir == child_dir),
-        (Some(_), Some(Err(UnsettledFolder::Checkout))) => None,
-        _ => Some(false),
+        (_, None) => ForkFit::Fits,
+        (Some(parent_dir), Some(Ok(child_dir))) if parent_dir == child_dir => ForkFit::Fits,
+        (Some(_), Some(Ok(_))) => ForkFit::OtherFolder,
+        (Some(_), Some(Err(UnsettledFolder::Checkout))) => ForkFit::Unsettled,
+        _ => ForkFit::Never,
     }
 }
 
@@ -1331,7 +1342,7 @@ mod tests {
             save_profile("a", a);
             save_profile("b", b);
             let verdict = structured_fork_profile_compatible(&parent_in_a(), child);
-            assert_eq!(verdict, Some(*allowed), "{case}");
+            assert_eq!(verdict == ForkFit::Fits, *allowed, "{case}");
         }
     }
 
@@ -1438,7 +1449,7 @@ mod tests {
         for (project, allowed) in [(repo.path().to_str().unwrap(), true), ("/project", false)] {
             parent.project_path = project.into();
             let verdict = structured_fork_profile_compatible(&parent, &side("b", "claude", None));
-            assert_eq!(verdict, Some(allowed), "parent in {project}");
+            assert_eq!(verdict == ForkFit::Fits, allowed, "parent in {project}");
         }
         parent.project_path = "/workspace".into();
         let mut workspace = crate::acp::mcp_rewrite::test_support::workspace_info(
@@ -1451,9 +1462,9 @@ mod tests {
         let mut child = at(&acct_side, "/workspace");
         let fits =
             |child: &crate::session::Instance| structured_fork_profile_compatible(&parent, child);
-        assert_eq!(fits(&child), Some(false));
+        assert_ne!(fits(&child), ForkFit::Fits);
         child.workspace_info = Some(workspace);
-        assert_eq!(fits(&child), Some(true));
+        assert_eq!(fits(&child), ForkFit::Fits);
     }
 
     #[test]
@@ -1487,7 +1498,7 @@ mod tests {
             parent.acp_session_id = Some(acp_id.into());
             let verdict =
                 structured_fork_profile_compatible(&parent, &side(profile, "claude", None));
-            assert_eq!(verdict, Some(allowed), "{acp_id} into {profile}");
+            assert_eq!(verdict == ForkFit::Fits, allowed, "{acp_id} into {profile}");
         }
     }
 

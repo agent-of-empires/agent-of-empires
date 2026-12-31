@@ -5644,15 +5644,26 @@ async fn create_sees_a_planned_checkout_through_links_to_it() {
         link
     };
     let alias = link(&checkouts, "alias");
-    let planned = |branch: &str| link(&checkouts.join(branch), &format!("to-{branch}"));
+    let planned = |path: &str| {
+        let name = format!("to-{}", path.split('/').next().unwrap());
+        link(&checkouts.join(path), &name)
+    };
     let cases = [
-        ("alias-a", "fork_from", alias.join("alias-a")),
-        ("alias-b", "fork_session_id", alias.join("alias-b")),
-        ("planned-a", "fork_from", planned("planned-a")),
-        ("planned-b", "fork_session_id", planned("planned-b")),
+        ("alias-a", "fork_from", alias.join("alias-a/store")),
+        ("alias-b", "fork_session_id", alias.join("alias-b/store")),
+        ("planned-a", "fork_from", planned("planned-a").join("store")),
+        (
+            "planned-b",
+            "fork_session_id",
+            planned("planned-b").join("store"),
+        ),
+        (
+            "through",
+            "fork_from",
+            planned("through/link/../../../shared"),
+        ),
     ];
-    for (name, _, checkout) in &cases {
-        let store = checkout.join("store");
+    for (name, _, store) in &cases {
         save_claude_folder_profile(name, store.to_str().unwrap(), serde_json::json!({}));
     }
     let state = state_in_work(vec![fork_parent_in_work()]).await;
@@ -5667,6 +5678,51 @@ async fn create_sees_a_planned_checkout_through_links_to_it() {
         };
         let (status, _, body) = post_create_raw(&state, request).await;
         assert_eq!(status, StatusCode::CREATED, "{name}: {body}");
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn create_picks_a_forks_source_after_its_hooks_settle_the_folder() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    crate::session::config::update_app_state(|s| s.has_acknowledged_agent_hooks = true).unwrap();
+    let _adapter = crate::session::test_support::stub_claude_adapter_on_agent_path();
+    let temp = tempfile::tempdir().unwrap();
+    let [shared, project, moved] = ["shared", "project", "moved"].map(|dir| temp.path().join(dir));
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    let config = crate::session::get_profile_dir("moves")
+        .unwrap()
+        .join("config.toml");
+    let folder = shared.to_str().unwrap();
+    for (profile, dir) in [
+        ("work", "/a"),
+        ("test", folder),
+        ("moves", folder),
+        ("links", "store"),
+    ] {
+        save_claude_folder_profile(profile, dir, serde_json::json!({}));
+    }
+    std::fs::rename(&config, &moved).unwrap();
+    save_claude_folder_profile("moves", "/a", serde_json::json!({}));
+    let edit = format!("cp '{}' '{}'", moved.display(), config.display());
+    set_on_create("moves", &edit);
+    set_on_create("links", "ln -s ../shared store");
+    let mut rows = vec![fork_parent_in_work(), fork_parent_in_work()];
+    (rows[1].id, rows[1].source_profile) = ("second".into(), "test".into());
+    for row in &mut rows {
+        row.mcp_toggles = [(row.source_profile.clone(), false)].into();
+    }
+    rows[1].workspace_info = Some(crate::acp::mcp_rewrite::test_support::workspace_info(
+        &project,
+        &[("repo", &project)],
+    ));
+    let state = state_in_work(rows).await;
+    for profile in ["moves", "links"] {
+        let fork = fork_into_profile(&state, &project, profile, StatusCode::CREATED).await;
+        let fork = fork.unwrap();
+        assert!(fork.mcp_toggles.keys().eq(["test"]), "{profile}");
+        assert!(fork.workspace_info.is_some(), "{profile}");
     }
 }
 

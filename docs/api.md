@@ -1299,9 +1299,11 @@ is enough, and the fork takes its MCP toggles and workspace from that one. A
 sandboxed fork is judged by the session it copies.
 Each side is judged by its profile, its repository's config and the checkout,
 workspace and command the new session will launch with. The check runs before any
-checkout is created, and again after the checkout and `on_create` hooks, in case the
-profile changed or the folder runs through the checkout, as `nested/../../shared`
-does. A fork refused then is removed with its checkout. A host fork is refused when
+checkout is created. When only the folder differs, it doesn't refuse yet if `on_create`
+hooks still have to run or the folder runs through the checkout, as
+`nested/../../shared` does. It then runs again after the checkout and the hooks, and
+picks the source that fits at that point. A fork refused then is removed with its
+checkout. A host fork is refused when
 its profile has a `before_session` hook, which can change the folder at launch, and
 so is a source with that hook and no recorded folder. These refusals are `400
 fork_unsupported` for `fork_from` and `409 fork_unsupported` for `fork_session_id`,

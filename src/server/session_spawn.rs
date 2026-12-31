@@ -1,7 +1,7 @@
 //! Native session creation shared by HTTP and plugin callers.
 //! Admitted work owns provisioning, canonical commits and launch completion.
 
-use crate::session::fork::{structured_fork_profile_compatible, ForkProfileMismatch};
+use crate::session::fork::{structured_fork_profile_compatible, ForkFit, ForkProfileMismatch};
 use std::sync::Arc;
 
 use crate::session::Instance;
@@ -180,18 +180,25 @@ pub(crate) enum UpdateFailure {
 pub(crate) const CANCELLED_UPDATE: &str = "the update was cancelled";
 
 /// Takes the fork source's `workspace` when the planned Session runs in its folder.
-fn inherit_workspace(
-    instance: &mut Instance,
-    workspace: Option<crate::session::WorkspaceInfo>,
-) -> bool {
+fn inherit_workspace(instance: &mut Instance, workspace: Option<crate::session::WorkspaceInfo>) {
     use crate::session::path_identity::canonicalize_or_raw;
-    let Some(workspace) = workspace.filter(|workspace| {
+    if let Some(workspace) = workspace.filter(|workspace| {
         canonicalize_or_raw(&instance.project_path) == canonicalize_or_raw(&workspace.workspace_dir)
-    }) else {
-        return false;
-    };
-    instance.workspace_info = Some(workspace);
-    true
+    }) {
+        instance.workspace_info = Some(workspace);
+    }
+}
+
+/// `instance` as a fork of `parent`, whose workspace it hands over also picks the config read.
+/// `own_workspace` says the plan made one for `instance`, which it keeps.
+fn as_fork_of(instance: &Instance, parent: &Instance, own_workspace: bool) -> Instance {
+    let mut fork = instance.clone();
+    if !own_workspace {
+        fork.workspace_info = None;
+        inherit_workspace(&mut fork, parent.workspace_info.clone());
+    }
+    fork.mcp_toggles = parent.mcp_toggles.clone();
+    fork
 }
 
 /// A CLI Terminal create with no `on_create` to run needs only an installed runtime; a pull needs it running.
@@ -448,8 +455,8 @@ pub(crate) async fn spawn_structured_session(
         )?;
         plan.requested = requested;
         let instance = &mut plan.result.instance;
-        let planned_workspace = instance.workspace_info.clone();
-        let mut inherited_workspace = inherit_workspace(instance, fork_workspace);
+        let own_workspace = instance.workspace_info.is_some();
+        inherit_workspace(instance, fork_workspace);
         instance.source_profile = profile.clone();
         // HTTP's `parent_session_id`, checked by the handler; a CLI create names its parent below.
         instance.parent_session_id = parent_session_id;
@@ -520,23 +527,27 @@ pub(crate) async fn spawn_structured_session(
             instance.import_pending = Some(true);
         }
         instance.agent_name = agent_name;
-        let mut fitting_parents = Vec::new();
+        let mut possible_parents = Vec::new();
         if instance.is_structured() && !fork_parents.is_empty() {
+            let hooks_run = !hook_plan.on_create().is_empty();
+            let mut fork = None;
             for parent in fork_parents {
-                // Judged with the workspace it would hand over, which picks the config read.
-                instance.workspace_info = planned_workspace.clone();
-                inherited_workspace = inherit_workspace(instance, parent.workspace_info.clone());
-                match structured_fork_profile_compatible(&parent, instance) {
-                    Some(true) => {
-                        fitting_parents = vec![parent];
+                let planned = as_fork_of(instance, &parent, own_workspace);
+                match structured_fork_profile_compatible(&parent, &planned) {
+                    ForkFit::Fits if !hooks_run => {
+                        fork = Some(planned);
+                        possible_parents = vec![parent];
                         break;
                     }
-                    None => fitting_parents.push(parent),
-                    Some(false) => {}
+                    ForkFit::Never => continue,
+                    ForkFit::OtherFolder if !hooks_run => continue,
+                    _ => {
+                        fork.get_or_insert(planned);
+                        possible_parents.push(parent);
+                    }
                 }
             }
-            let parent = fitting_parents.first().ok_or(ForkProfileMismatch)?;
-            instance.mcp_toggles = parent.mcp_toggles.clone();
+            *instance = fork.ok_or(ForkProfileMismatch)?;
         }
         // Refused before the row so a Client that opens the Session mid-create never sees it;
         // a CLI create meets the same check at launch.
@@ -724,16 +735,22 @@ pub(crate) async fn spawn_structured_session(
             None
         };
 
-        let checks_fork = instance.is_structured() && !fitting_parents.is_empty();
+        let checks_fork = instance.is_structured() && !possible_parents.is_empty();
+        let settled_fork = |instance: &Instance| {
+            possible_parents
+                .iter()
+                .map(|parent| (parent, as_fork_of(instance, parent, own_workspace)))
+                .find(|(parent, fork)| {
+                    structured_fork_profile_compatible(parent, fork) == ForkFit::Fits
+                })
+                .map(|(_, fork)| fork)
+                .ok_or(ForkProfileMismatch)
+        };
         // The checkout exists now, and only a hook can still change the answer.
-        if provision_error.is_none()
-            && checks_fork
-            && hook_plan.on_create().is_empty()
-            && !fitting_parents.iter().any(|parent| {
-                structured_fork_profile_compatible(parent, &instance) == Some(true)
-            })
-        {
-            validation_error = Some(ForkProfileMismatch.into());
+        if provision_error.is_none() && checks_fork && hook_plan.on_create().is_empty() {
+            if let Err(mismatch) = settled_fork(&instance) {
+                validation_error = Some(mismatch.into());
+            }
         }
 
         let provisioning_failed = provision_error.is_some();
@@ -746,7 +763,7 @@ pub(crate) async fn spawn_structured_session(
             session_id: instance.id.clone(),
             delete_worktree: created_worktree.as_ref().is_some_and(|worktree| worktree.checkout_created)
                 || created_workspace_worktrees.iter().any(|worktree| worktree.checkout_created)
-                || (!inherited_workspace
+                || (own_workspace
                     && instance.workspace_info.as_ref().is_some_and(|workspace| workspace.cleanup_on_delete)),
             delete_branch: created_worktree.as_ref().is_some_and(|worktree| worktree.owned_branch.is_some())
                 || created_workspace_worktrees.iter().any(|worktree| worktree.owned_branch.is_some()),
@@ -897,22 +914,21 @@ pub(crate) async fn spawn_structured_session(
                     if !checks_fork {
                         return Ok(());
                     }
-                    let parent = fitting_parents
-                        .iter()
-                        .find(|parent| {
-                            structured_fork_profile_compatible(parent, &instance) == Some(true)
-                        })
-                        .ok_or(ForkProfileMismatch)?;
-                    if instance.mcp_toggles != parent.mcp_toggles {
+                    let fork = settled_fork(&instance)?;
+                    if instance.mcp_toggles != fork.mcp_toggles
+                        || instance.workspace_info != fork.workspace_info
+                    {
                         store.update(|rows, _| {
                             let row = rows.iter_mut().find(|row| row.id == instance.id)
                                 .ok_or(crate::session::LifecycleReservationError::Superseded)?;
                             anyhow::ensure!(row.lifecycle_reservation_is_owned(LifecycleOperation::Launch, generation),
                                 crate::session::LifecycleReservationError::Superseded);
-                            row.mcp_toggles = parent.mcp_toggles.clone();
+                            row.mcp_toggles = fork.mcp_toggles.clone();
+                            row.workspace_info = fork.workspace_info.clone();
                             Ok(())
                         })?;
-                        instance.mcp_toggles = parent.mcp_toggles.clone();
+                        instance.mcp_toggles = fork.mcp_toggles;
+                        instance.workspace_info = fork.workspace_info;
                     }
                     Ok(())
                 }),
