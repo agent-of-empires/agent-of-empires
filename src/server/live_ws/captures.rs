@@ -157,6 +157,23 @@ pub(super) fn invalidate(name: &str, server: &crate::session::TmuxServerIdentity
     CAPTURES.invalidate(name, server);
 }
 
+/// Admits a depth no viewer asks for; the probe says whether it can still be joined.
+#[cfg(all(test, unix))]
+pub(super) fn plant(
+    name: &str,
+    receipt: &Arc<LegacyToolObservation>,
+) -> impl Fn() -> bool + Send + 'static {
+    let key = Key::new(&name.into(), 0, Some(receipt), true).unwrap();
+    let flight = CAPTURES.admit(key, None);
+    move || {
+        let flights = CAPTURES.flights.lock().unwrap();
+        let admitted = flights
+            .iter()
+            .any(|(_, _, cell)| cell.as_ptr() == Arc::as_ptr(&flight.cell));
+        admitted
+    }
+}
+
 pub(super) async fn capture(
     name: Arc<str>,
     lines: usize,

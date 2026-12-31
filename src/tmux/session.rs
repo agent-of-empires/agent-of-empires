@@ -2428,22 +2428,13 @@ impl Session {
         Self::guarded_input(receipt, "send-keys", &["Enter"])
     }
 
+    /// `accepted` runs after each chunk tmux takes, so more than once for long input.
     pub fn send_observed_input_bytes(
         receipt: &crate::session::LegacyToolObservation,
         bytes: &[u8],
-        accepted: impl FnOnce(),
+        accepted: impl FnMut(),
     ) -> Result<()> {
-        let mut accepted = Some(accepted);
-        Self::send_guarded_raw_bytes(
-            receipt,
-            bytes,
-            || Ok(()),
-            || {
-                if let Some(accepted) = accepted.take() {
-                    accepted();
-                }
-            },
-        )
+        Self::send_guarded_raw_bytes(receipt, bytes, || Ok(()), accepted)
     }
 
     pub(crate) fn send_observed_input_bytes_while(

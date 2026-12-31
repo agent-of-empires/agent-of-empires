@@ -1214,7 +1214,7 @@ impl LiveInputRoute {
         }
     }
 
-    fn send_bytes(&self, name: &str, bytes: &[u8], accepted: impl FnOnce()) -> anyhow::Result<()> {
+    fn send_bytes(&self, name: &str, bytes: &[u8], accepted: impl FnMut()) -> anyhow::Result<()> {
         #[cfg(unix)]
         if let Some(app_cursor) = crate::tmux::vt::cursor_mode_for_pane(name, &self.pane) {
             let bytes = translate_cursor_keys(bytes, app_cursor);
@@ -1294,12 +1294,16 @@ async fn handle_live_ws(
 #[cfg(test)]
 type RearmHook = Arc<dyn Fn() + Send + Sync>;
 
+/// Runs before and after accepted input invalidates shared captures.
+#[cfg(test)]
+type AcceptHook = Arc<dyn Fn(bool) + Send + Sync>;
+
 #[cfg(test)]
 #[derive(Default)]
 struct TestHooks {
     witness_cycles: bool,
     rearm: Option<RearmHook>,
-    pasted_body: Option<RearmHook>,
+    input_accepted: Option<AcceptHook>,
 }
 
 #[cfg(test)]
@@ -1478,7 +1482,7 @@ async fn handle_live_ws_inner(
     let paste_close_fence = Arc::new(tokio::sync::Mutex::new(()));
     let capture_fence = paste_close_fence.clone();
     #[cfg(test)]
-    let pasted_body = test_hooks.pasted_body.clone();
+    let input_accepted = test_hooks.input_accepted.clone();
     let capture_task = tokio::spawn(async move {
         let close_changed_pane = async || {
             let _receipt = capture_fence.lock().await;
@@ -2464,6 +2468,30 @@ async fn handle_live_ws_inner(
         send_stop.cancel();
     });
 
+    // Runs each time tmux accepts input, which can be well before the send returns:
+    // a capture admitted earlier must not serve a later frame. One wake per send.
+    let accepted = || {
+        let sizing = sizing.clone();
+        let name = tmux_name.clone();
+        let mut requests = wake.as_ref().map(|wake| wake.requests.clone());
+        #[cfg(test)]
+        let hook = input_accepted.clone();
+        move || {
+            #[cfg(test)]
+            if let Some(hook) = &hook {
+                hook(false);
+            }
+            sizing.invalidate_captures(&name);
+            if let Some(requests) = requests.take() {
+                let _ = requests.try_send(());
+            }
+            #[cfg(test)]
+            if let Some(hook) = &hook {
+                hook(true);
+            }
+        }
+    };
+
     // Recv loop: input bytes + control messages, until close/shutdown.
     loop {
         tokio::select! {
@@ -2500,13 +2528,9 @@ async fn handle_live_ws_inner(
                             close_unbound_input(&out_tx, &capture_stop).await;
                             break;
                         };
-                        let wake_on_input = wake.as_ref().map(|wake| wake.requests.clone());
+                        let on_accept = accepted();
                         let sent = tokio::task::spawn_blocking(move || {
-                            route.send_bytes(&name, &data, || {
-                                if let Some(requests) = wake_on_input {
-                                    let _ = requests.try_send(());
-                                }
-                            })
+                            route.send_bytes(&name, &data, on_accept)
                         })
                         .await;
                         sizing.invalidate_captures(&tmux_name);
@@ -2692,20 +2716,10 @@ async fn handle_live_ws_inner(
                                 if capture_stop.is_cancelled() {
                                     break;
                                 }
-                                let wake_on_body = wake.as_ref().map(|wake| wake.requests.clone());
-                                #[cfg(test)]
-                                let pasted_body = pasted_body.clone();
+                                let body_accepted = accepted();
                                 let stop = shutdown.clone();
                                 let sent = tokio::task::spawn_blocking(move || {
-                                    route.paste(&text, submit, enter_delay_ms, &stop, || {
-                                        if let Some(requests) = wake_on_body {
-                                            let _ = requests.try_send(());
-                                        }
-                                        #[cfg(test)]
-                                        if let Some(hook) = pasted_body {
-                                            hook();
-                                        }
-                                    })
+                                    route.paste(&text, submit, enter_delay_ms, &stop, body_accepted)
                                 })
                                 .await;
                                 sizing.invalidate_captures(&tmux_name);
@@ -4179,7 +4193,7 @@ mod tests {
         read_only: bool,
         selected: Option<InputSelection>,
         transport: LiveTransport,
-        pasted_body: Option<RearmHook>,
+        input_accepted: Option<AcceptHook>,
         kind: LiveKind,
     ) -> LiveServer {
         let (closed_tx, closed_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -4193,7 +4207,7 @@ mod tests {
                 let shutdown = route_shutdown.clone();
                 let closed_tx = closed_tx.clone();
                 let rearm_hook = rearm_hook.clone();
-                let pasted_body = pasted_body.clone();
+                let input_accepted = input_accepted.clone();
                 let selected = selected.clone();
                 async move {
                     ws.on_upgrade(move |socket| async move {
@@ -4211,7 +4225,7 @@ mod tests {
                             0,
                             TestHooks {
                                 rearm: rearm_hook,
-                                pasted_body,
+                                input_accepted,
                                 ..TestHooks::default()
                             },
                         )
@@ -4915,7 +4929,10 @@ mod tests {
             false,
             Some(InputSelection::Agent(row)),
             LiveTransport::Snapshot,
-            Some(Arc::new(move || {
+            Some(Arc::new(move |invalidated| {
+                if !invalidated {
+                    return;
+                }
                 let output = crate::tmux::tmux_command()
                     .args(["respawn-pane", "-k", "-t", &target, &command])
                     .output()
@@ -4956,6 +4973,73 @@ mod tests {
             .await?
             .is_some());
         tokio::time::timeout(timeout, server.server).await??;
+        Ok(())
+    }
+
+    /// Each accepted chunk of typed bytes, and a paste body whose Enter can follow much
+    /// later, closes earlier captures before the send returns.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn accepted_input_bars_earlier_captures_before_the_send_returns() -> anyhow::Result<()> {
+        use tokio_tungstenite::tungstenite::Message as Ws;
+
+        if !crate::tmux::is_tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        let _home = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir()?;
+        let guard = sink_pane("aoe_test_ws_accepted_input", &dir.path().join("received"));
+        let deadline = crate::tmux::TmuxCommandDeadline::new();
+        let observed = crate::tmux::utils::observe_pane(guard.name(), &deadline)?;
+        let receipt = Arc::new(observed.expect("sink pane").0);
+        let mut row = crate::session::Instance::new("accepted input", "/tmp");
+        row.source_profile = "default".into();
+        type Probe = Box<dyn Fn() -> bool + Send>;
+        let planted = std::sync::Mutex::new(None::<Probe>);
+        let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let name = guard.name().to_owned();
+        let server = spawn_live_server_for_row_with_hook(
+            guard.name(),
+            None,
+            false,
+            Some(InputSelection::Agent(row)),
+            LiveTransport::Snapshot,
+            // Planted here so no earlier resize or send can be what removes it.
+            Some(Arc::new(move |invalidated| {
+                if !invalidated {
+                    let admitted = captures::plant(&name, &receipt);
+                    assert!(admitted());
+                    *planted.lock().unwrap() = Some(Box::new(admitted));
+                } else if let Some(admitted) = planted.lock().unwrap().take() {
+                    let _ = seen_tx.send(admitted());
+                }
+            })),
+            LiveKind::Shell,
+        )
+        .await;
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("ws://{}/live", server.address)).await?;
+        let timeout = crate::tmux::TMUX_COMMAND_TIMEOUT * 3;
+        assert!(resize_owner(&mut client, timeout).await);
+        for (input, accepts) in [
+            (Ws::Binary(vec![b'x'; 7000].into()), 3),
+            (
+                Ws::Text(r#"{"type":"paste","text":"BODY","submit":true}"#.into()),
+                1,
+            ),
+        ] {
+            ws_send(&mut client, input).await;
+            for _ in 0..accepts {
+                assert_eq!(
+                    tokio::time::timeout(timeout, seen.recv()).await?,
+                    Some(false),
+                    "an earlier capture was still joinable at acceptance"
+                );
+            }
+        }
+        server.shutdown.cancel();
         Ok(())
     }
 
