@@ -60,6 +60,7 @@ import { useProjectActions } from "./hooks/app/useProjectActions";
 import { useSessionActions } from "./hooks/app/useSessionActions";
 import { purgeSessionLocalState, useTrashActions } from "./hooks/app/useTrashActions";
 import { useFocusMode, useFocusSession } from "./hooks/useFocusMode";
+import { isDragActive } from "./lib/menuBus";
 import { createToasts, focusNavigation, focusSessionOfUrl, noticedSessions, withFocusMode } from "./lib/focusMode";
 import { FocusModeNote } from "./components/FocusModeNote";
 import { FocusSessionGone } from "./components/FocusSessionGone";
@@ -183,7 +184,7 @@ import { parseSystemHealthEnabled, SystemHealthEnabledContext } from "./lib/syst
 import { toastBus, reportError, reportInfo } from "./lib/toastBus";
 import { writeClipboard } from "./lib/clipboard";
 import { startPendingCreates } from "./lib/pendingCreates";
-import { usePhoneAppLinks } from "./lib/phoneApp";
+import { tellAppOfSettings, usePhoneAppLinks } from "./lib/phoneApp";
 import { isAbsolutePath, resolveToRepoRelative, type FileRef } from "./lib/fileRef";
 import {
   NAVIGATE_EVENT,
@@ -329,7 +330,13 @@ const AboutModal = withOpener(
   ),
 );
 const SettingsView = lazyView(
-  () => import("./components/SettingsView").then((m) => m.SettingsView),
+  () =>
+    import("./components/SettingsView")
+      .then((m) => m.SettingsView)
+      .catch((error: unknown) => {
+        tellAppOfSettings({ failed: true });
+        throw error;
+      }),
   <LazyFallback label="Loading settings…" />,
 );
 const loadSendCommentsDialog = () => import("./components/diff/comments/SendCommentsDialog");
@@ -1108,7 +1115,9 @@ function AppContent({
       const target = event.target;
       lastSidebarFocus.current =
         target instanceof HTMLElement &&
-        target.closest('[role="navigation"][aria-label="Sessions sidebar"], [data-testid="sidebar-resize-handle"]')
+        target.closest(
+          '[role="navigation"][aria-label="Sessions sidebar"], [data-testid="sidebar-resize-handle"], [data-palette-trigger]',
+        )
           ? target
           : null;
     };
@@ -2428,6 +2437,8 @@ function AppContent({
         // abort. Cancel/stop must stay behind an explicit gesture
         // (the assistant-ui Stop button in the composer).
         onEscape: () => {
+          // It cancels a running drag first, wherever focus is; dnd-kit listens after this capture-phase shortcut.
+          if (isDragActive()) return;
           if (deletingSessions.length > 0) {
             setDeletingSessions([]);
             return;
@@ -2465,6 +2476,8 @@ function AppContent({
             setShowHelp(false);
             return;
           }
+          // The terminal switcher closes itself, also while focus is outside it.
+          if (document.querySelector("[data-closes-on-escape]")) return;
           if (rightSheetOpen && !showSettings) {
             setDockCollapsed("right", true);
             return;
@@ -3549,7 +3562,7 @@ function AppContent({
             <div
               // The session drawer's colour on a phone: its home, and behind a Session card the drawer pushes aside, so
               // nothing lighter shows past the card's rounded edge.
-              className={`h-(--app-height) flex flex-col ${phoneDrawer ? "bg-surface-950" : "bg-surface-900"} md:bg-surface-950 md:chrome-canvas text-text-primary overflow-hidden safe-area-inset`}
+              className={`h-(--app-height) flex flex-col ${phoneDrawer ? "bg-surface-950" : "bg-surface-900"} md:bg-surface-950 text-text-primary overflow-hidden safe-area-inset`}
             >
               {phoneDrawer && (
                 <ClockStrip surface={drawerPushed || (phoneHome && !sidebarPluginPage) ? "950" : "900"} />

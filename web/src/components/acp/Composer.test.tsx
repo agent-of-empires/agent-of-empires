@@ -18,6 +18,7 @@ import { NoSound, startRecorder, type RecorderEvents } from "../../lib/speechRec
 import { toastBus, type ToastApi } from "../../lib/toastBus";
 import type { ComposerField } from "./composerField";
 import { Composer } from "./Composer";
+import { useCancelEscalation } from "./useCancelEscalation";
 // Composer loads it on demand, which can take longer than `waitFor` waits.
 import "../SpeechSetup";
 
@@ -56,6 +57,7 @@ function Harness({
       <Composer
         sessionId="sess"
         currentAgent="claude"
+        currentProvider={null}
         availableModes={[]}
         currentModeId={null}
         legacyMode="Default"
@@ -63,8 +65,13 @@ function Harness({
         pendingConfigOption={null}
         setConfigOption={() => {}}
         sessionUsage={null}
+        authStatus={null}
         availableCommands={[]}
         connected
+        canCancelHostIntent={false}
+        canForceEndTurn={false}
+        stopTurn={() => {}}
+        canSubmit
         turnActive={isRunning}
         enqueuePrompt={() => {}}
         queueClearState={null}
@@ -143,46 +150,72 @@ describe("toolbar and send", () => {
     expect(enqueuePrompt).not.toHaveBeenCalled();
   });
 
-  it.each(["text edited", "text restored", "file replaced", "view covered", "page left", "Clear unconfirmed"] as const)(
-    "keeps a waiting draft when the %s",
-    (changed) => {
-      const enqueuePrompt = vi.fn();
-      const file = { kind: "image" as const, mimeType: "image/png", name: "draft.png", dataB64: "AQID" };
-      const props = {
-        enqueuePrompt,
-        pendingAttachments: [file],
-        setPendingAttachments: vi.fn(),
-        clearSentAttachments: vi.fn(),
-        queueClearState: "pending" as const,
-      };
-      const { textarea, rerender } = mount(props);
-      fireEvent.change(textarea(), { target: { value: "waiting draft" } });
-      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
-      expect(textarea().value).toBe("waiting draft");
+  it.each([
+    "text edited",
+    "text restored",
+    "file replaced",
+    "file restored",
+    "view covered",
+    "page left",
+    "submit authority lost",
+    "Clear unconfirmed",
+  ] as const)("keeps a waiting draft when the %s", (changed) => {
+    const enqueuePrompt = vi.fn();
+    const file = { kind: "image" as const, mimeType: "image/png", name: "draft.png", dataB64: "AQID" };
+    const props = {
+      enqueuePrompt,
+      pendingAttachments: [file],
+      setPendingAttachments: vi.fn(),
+      clearSentAttachments: vi.fn(),
+      queueClearState: "pending" as const,
+    };
+    const { textarea, rerender } = mount(props);
+    fireEvent.change(textarea(), { target: { value: "waiting draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    expect(textarea().value).toBe("waiting draft");
 
-      if (changed === "text edited" || changed === "text restored") {
-        fireEvent.change(textarea(), { target: { value: "new draft" } });
-        if (changed === "text restored") fireEvent.change(textarea(), { target: { value: "waiting draft" } });
-      } else if (changed === "file replaced") {
-        props.pendingAttachments = [{ ...file }];
-        rerender(<Harness {...props} />);
-      } else if (changed === "view covered") {
-        rerender(<Harness {...props} active={false} />);
-      } else if (changed === "page left") {
-        fireEvent(window, new Event("pagehide"));
-      } else {
-        rerender(<Harness {...props} queueClearState="unconfirmed" />);
-        expect(screen.getByText(/Clear is unconfirmed/).closest('[role="status"]')).not.toBeNull();
-        fireEvent.submit(textarea().form!);
-      }
+    if (changed === "text edited" || changed === "text restored") {
+      fireEvent.change(textarea(), { target: { value: "new draft" } });
+      if (changed === "text restored") fireEvent.change(textarea(), { target: { value: "waiting draft" } });
+    } else if (changed === "file replaced" || changed === "file restored") {
+      props.pendingAttachments = [{ ...file }];
+      rerender(<Harness {...props} />);
+      if (changed === "file restored") props.pendingAttachments = [file];
+    } else if (changed === "view covered") {
+      rerender(<Harness {...props} active={false} />);
+    } else if (changed === "page left") {
+      fireEvent(window, new Event("pagehide"));
+    } else if (changed === "submit authority lost") {
+      rerender(<Harness {...props} connected={false} canSubmit={false} />);
+    } else {
+      rerender(<Harness {...props} queueClearState="unconfirmed" />);
+      expect(screen.getByText(/Clear is unconfirmed/).closest('[role="status"]')).not.toBeNull();
+      fireEvent.submit(textarea().form!);
+    }
 
-      rerender(<Harness {...props} active queueClearState={null} />);
-      expect(textarea().value).toBe(changed === "text edited" ? "new draft" : "waiting draft");
-      expect(enqueuePrompt).not.toHaveBeenCalled();
-      expect(props.setPendingAttachments).not.toHaveBeenCalled();
-      expect(props.clearSentAttachments).not.toHaveBeenCalled();
-    },
-  );
+    rerender(<Harness {...props} active queueClearState={null} />);
+    expect(textarea().value).toBe(changed === "text edited" ? "new draft" : "waiting draft");
+    expect(enqueuePrompt).not.toHaveBeenCalled();
+    expect(props.setPendingAttachments).not.toHaveBeenCalled();
+    expect(props.clearSentAttachments).not.toHaveBeenCalled();
+  });
+
+  it("sends the unchanged draft and attachment exactly once after Clear", () => {
+    const enqueuePrompt = vi.fn();
+    const file = { kind: "image" as const, mimeType: "image/png", name: "draft.png", dataB64: "AQID" };
+    const props = { enqueuePrompt, pendingAttachments: [file], clearSentAttachments: vi.fn() };
+    const { textarea, rerender } = mount({ ...props, queueClearState: "pending" });
+
+    fireEvent.change(textarea(), { target: { value: "waiting draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    expect(enqueuePrompt).not.toHaveBeenCalled();
+
+    rerender(<Harness {...props} />);
+    rerender(<Harness {...props} connected={false} canSubmit={false} />);
+    rerender(<Harness {...props} />);
+    expect(enqueuePrompt).toHaveBeenCalledExactlyOnceWith("waiting draft", [file]);
+    expect(props.clearSentAttachments).toHaveBeenCalledTimes(1);
+  });
 
   it("stores a waiting draft when the page is asked whether it may close, and still sends it", () => {
     const enqueuePrompt = vi.fn();
@@ -372,6 +405,72 @@ describe("toolbar and send", () => {
         }),
       ),
     );
+  });
+});
+
+describe("Stop admission", () => {
+  it("keeps graceful Stop disabled during native Unknown even when prompt intent may queue", async () => {
+    const cancel = vi.fn();
+    const { rerender } = mount({ isRunning: true, connected: false, canSubmit: true, stopTurn: cancel });
+    const stop = screen.getByRole("button", { name: "Stop" }) as HTMLButtonElement;
+    expect(stop.disabled).toBe(true);
+    fireEvent.click(stop);
+    expect(cancel).not.toHaveBeenCalled();
+    rerender(<Harness isRunning connected canSubmit stopTurn={cancel} />);
+    expect(stop.disabled).toBe(false);
+    fireEvent.click(stop);
+    await waitFor(() => expect(cancel).toHaveBeenCalledTimes(1));
+  });
+
+  it("preserves current-turn explicit local force after accepted cancel loses native readiness", async () => {
+    const admission = Promise.withResolvers<boolean>();
+    const entered = Promise.withResolvers<void>();
+    const cancel = vi.fn(() => {
+      entered.resolve();
+      return admission.promise;
+    });
+    const force = vi.fn().mockResolvedValue(undefined);
+    function Escalating({
+      connected,
+      turnSeq = 1,
+      cancelling = false,
+    }: {
+      connected: boolean;
+      turnSeq?: number;
+      cancelling?: boolean;
+    }) {
+      const escalation = useCancelEscalation("sess", turnSeq, cancelling, cancel, force);
+      return (
+        <Harness
+          isRunning
+          connected={connected}
+          canSubmit
+          canForceEndTurn={escalation.canForceEndTurn}
+          stopTurn={() => void escalation.onCancel()}
+        />
+      );
+    }
+    const { rerender } = render(<Escalating connected />);
+    const stop = () => screen.getByRole("button", { name: "Stop" }) as HTMLButtonElement;
+    fireEvent.click(stop());
+    await entered.promise;
+    rerender(<Escalating connected={false} />);
+    expect(stop().disabled).toBe(true);
+    await act(async () => {
+      admission.resolve(true);
+      await admission.promise;
+    });
+    expect(stop().disabled).toBe(false);
+    fireEvent.click(stop());
+    await waitFor(() => expect(force).toHaveBeenCalledTimes(1));
+    expect(cancel).toHaveBeenCalledTimes(1);
+    rerender(<Escalating connected={false} turnSeq={2} />);
+    expect(stop().disabled).toBe(true);
+    rerender(<Escalating connected={false} turnSeq={2} cancelling />);
+    expect(stop().disabled).toBe(false);
+    fireEvent.click(stop());
+    await waitFor(() => expect(force).toHaveBeenCalledTimes(2));
+    expect(cancel).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -699,13 +798,23 @@ describe("queue recall", () => {
       );
       const editQueuedPrompt = vi.fn();
       const enqueuePrompt = vi.fn();
-      const { textarea, enter, rerender, banner } = mountRecall({ editQueuedPrompt, enqueuePrompt });
+      const { textarea, enter, rerender, banner, unmount } = mountRecall({ editQueuedPrompt, enqueuePrompt });
+      vi.mocked(startRecorder).mockImplementation(async (_options, { onDraft }) => {
+        onDraft("dictated draft");
+        return { levels: [], stop: () => async () => ({ ok: true, text: "dictated draft" }), cancel: () => {} };
+      });
+      window.localStorage.setItem("acp:draft:sess", "another tab's draft");
+      fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Stop dictating" }));
+      await waitFor(() => expect(textarea().value).toBe("dictated draft"));
       await enter();
       bannerNotice(`${key} saves · Esc restores draft · ↑ ↓ to browse`);
       fireEvent.change(textarea(), { target: { value: "replacement draft" } });
       rerender(
         <Harness
           isRunning={isRunning}
+          connected={false}
+          canSubmit={false}
           queuedPrompts={[QUEUE[0]!, { ...QUEUE[1]!, held: true }]}
           editQueuedPrompt={editQueuedPrompt}
           enqueuePrompt={enqueuePrompt}
@@ -716,6 +825,7 @@ describe("queue recall", () => {
         "Send doesn't offer a save it won't make",
       ).toBeNull();
       const keep = screen.getByRole("button", { name: "Keep as draft" });
+      expect((keep as HTMLButtonElement).disabled).toBe(false);
       bannerNotice(`Delivery unconfirmed · ${key} keeps it as a draft · Esc restores draft`);
       expect(screen.getByTestId("composer-reason-status").textContent).toContain(
         `Delivery unconfirmed: ${key} keeps it as a draft.`,
@@ -727,6 +837,8 @@ describe("queue recall", () => {
       expect(enqueuePrompt).not.toHaveBeenCalled();
       expect(textarea().value).toBe("replacement draft");
       expect(banner()).toBeNull();
+      unmount();
+      expect(window.localStorage.getItem("acp:draft:sess")).toBe("replacement draft");
     },
   );
 
@@ -1414,7 +1526,8 @@ describe("dictation", () => {
     expect(enqueuePrompt).toHaveBeenCalledWith("fix the work tree", undefined);
     second.unmount();
     expect(stored()).toBe("theirs");
-    await waitFor(() => expect(mount().textarea().value).toBe("theirs"));
+    const third = mount();
+    await waitFor(() => expect(third.textarea().value).toBe("theirs"));
   });
 
   it("stores a note that arrives after a dictated message was sent, over another tab's draft", async () => {
