@@ -1620,6 +1620,23 @@ that aren't archived, or not known to be; a session that is gone, or no longer u
 `automatic` is true when the Daemon archives unused sessions by itself.
 Read-only and CityHall Daemons refuse with `403`.
 
+## POST /api/acp/prune/plan and /api/acp/prune/apply
+
+Deletes old structured view history on request, behind `aoe acp prune`. Both take
+`{"before_ms"}`, a required integer: milliseconds since the Unix epoch, not in the
+future. Both require `aoe-runtime-epoch` and are only for the Daemon's owner on its local Unix socket. CityHall Daemons
+refuse both. A read-only Daemon answers `plan` and refuses `apply`.
+
+`plan` returns `{events, sessions, store_bytes, unused_bytes}`. `events` is
+approximate and `unused_bytes` is what shrinking the file could give back. `apply`
+deletes the events recorded before `before_ms`, in every profile, then shrinks the
+file. Each session keeps its last two turns and at least its last 1,000 events; a
+session AoE never ran a turn in keeps everything. It returns `{events, sessions,
+bytes_before, bytes_after, result}`, where `result` is `shrunk`, `not_shrunk` or
+`delete_failed`.
+Disconnecting does not cancel it. A lost reply means the result is unknown, and
+sending the request again is safe.
+
 ## POST /api/sessions/{id}/restart
 
 Explicitly relaunch a session, including a running agent. Unlike `/start`, which

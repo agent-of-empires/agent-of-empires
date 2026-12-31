@@ -22,6 +22,7 @@ mod history;
 mod install;
 mod pane;
 mod prompt;
+mod prune;
 mod quickstart;
 mod view;
 mod worker;
@@ -44,6 +45,7 @@ pub use prompt::{
     acp_prompt, acp_prompt_diff_comments, resolve_approval, resolve_elicitation,
 };
 pub(crate) use prompt::{submit_prompt, PromptSubmission, PromptSubmitError, PromptSubmitted};
+pub use prune::{apply_acp_prune, plan_acp_prune};
 pub use quickstart::apply_quickstart;
 pub use view::{acp_disable, acp_enable, acp_terminal_check};
 pub(crate) use view::{
