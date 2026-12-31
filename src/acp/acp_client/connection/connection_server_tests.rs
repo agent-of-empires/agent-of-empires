@@ -2010,15 +2010,16 @@ async fn a_confirmed_mode_is_applied_only_when_the_adapter_accepts_it() {
 #[tokio::test]
 #[serial_test::serial]
 async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
-    let (new, refused) = (Some("new"), "not offered");
+    let (new, high, refused) = (Some("new"), Some("high"), "not offered");
     // (options only in an update, refuses, model, picked, effort notice, model notice)
     let cases = [
-        (false, true, None, true, Some(refused), None),
-        (false, true, new, true, Some(refused), Some(refused)),
-        (true, true, new, true, Some(refused), Some(refused)),
-        (false, false, new, true, Some("no effort setting"), None),
-        (false, false, None, true, None, None),
-        (false, true, None, false, None, None),
+        (false, true, None, high, Some(refused), None),
+        (false, true, new, high, Some(refused), Some(refused)),
+        (true, true, new, high, Some(refused), Some(refused)),
+        (false, false, new, high, Some("no effort setting"), None),
+        (false, false, new, Some("default"), None, None),
+        (false, false, None, high, None, None),
+        (false, true, None, None, None, None),
     ];
     crate::server::managed::with_managed(|scope| {
         Box::pin(async move {
@@ -2048,16 +2049,21 @@ async fn a_picked_effort_that_does_not_take_is_reported_at_the_start() {
                         Some(serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}))
                     });
                 config.default_model = model.map(Into::into);
-                config.default_effort = Some("high".into());
-                config.default_effort_explicit = picked;
+                config.default_effort = picked.or(high).map(Into::into);
+                config.default_effort_explicit = picked.is_some();
                 let (client, ()) = tokio::join!(scope.spawn(config, "s-effort"), async {
                     if in_update {
                         let id = open.recv().await.unwrap();
-                        peer.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update",
-                            "params":{"sessionId":"s-effort","update":{
-                                "sessionUpdate":"config_option_update",
-                                "configOptions":start_options()}}}))
-                            .await;
+                        for (session, options) in [
+                            ("s-effort", start_options()),
+                            ("s-other", serde_json::json!([])),
+                        ] {
+                            peer.send(serde_json::json!({"jsonrpc":"2.0","method":"session/update",
+                                "params":{"sessionId":session,"update":{
+                                    "sessionUpdate":"config_option_update",
+                                    "configOptions":options}}}))
+                                .await;
+                        }
                         let result = serde_json::json!({"sessionId":"s-effort"});
                         peer.send(serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}))
                             .await;

@@ -133,8 +133,9 @@ describe("applyReducedState (Tier 1.2)", () => {
     let state = applyReducedState(emptyAcpState(), both);
     expect(shown(state)).toEqual(["effort", "model"]);
     state = reducer(state, { kind: "dismiss_config_option_switch_failed" });
-    // The state is rebuilt once the daemon has dropped the events after its cursor.
-    state = applyReducedState(reducer(state, { kind: "reset" }), both);
+    // The state is rebuilt once the daemon has dropped the events after its cursor, then older events arrive.
+    state = applyReducedState(reducer(state, { kind: "reset" }), both, [], 3);
+    state = ev(state, 3, { ConfigOptionSwitchFailed: refused("model", "new") });
     expect(shown(state)).toEqual([]);
     for (const seq of [4, 5]) state = ev(state, seq, { ConfigOptionSwitchFailed: refused("model", "new") });
     expect(shown(state)).toEqual(["model"]);
@@ -781,7 +782,7 @@ describe("current native snapshot authority", () => {
         raw = ev(raw, index + 1, event);
         covered = ev(covered, index + 1, event);
         for (const field of replayFields) expect(covered[field], field).toEqual(raw[field]);
-        for (const field of ["modeSwitchFailed", "configOptionSwitchFailed", "lastAgentSwitch"] as const) {
+        for (const field of ["modeSwitchFailed", "lastAgentSwitch"] as const) {
           const expected = raw[field];
           if (expected) expect(covered[field]).toEqual({ ...expected, at: expect.any(String) });
           else expect(covered[field]).toBeNull();

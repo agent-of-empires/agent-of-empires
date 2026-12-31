@@ -1781,6 +1781,7 @@ export function applyEvent(state: AcpState, frame: AcpFrame): AcpState {
   next.availableCommands = state.availableCommands;
   next.availableModes = state.availableModes;
   next.currentModeId = state.currentModeId;
+  next.configOptionSwitchFailed = state.configOptionSwitchFailed;
   next.authStatus = state.authStatus;
   next.lastErrorEvidence = state.lastErrorEvidence;
   next.connectionReady = state.connectionReady;

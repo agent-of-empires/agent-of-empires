@@ -186,12 +186,11 @@ async fn config_option(
 /// Whether the session has no worker, not even one starting, and its next one
 /// starts with the stored picks. A runner that a previous Daemon left is
 /// attached as it is, an unfinished create overwrites the row, an unfinished
-/// switch is only undone if the picks are unchanged, and a requested launch may
-/// have read them already. A worker record that can't be read may belong to
-/// such a runner.
+/// switch counts on unchanged picks, and a requested launch may have read them
+/// already. A worker record that can't be read may belong to such a runner.
 async fn next_worker_takes_picks(state: &Arc<AppState>, id: &str) -> bool {
     super::super::find_instance(state, id).await.is_some_and(|i| {
-        i.is_structured() && i.launch_is_finalized() && i.unissued_acp_switch().is_none()
+        i.is_structured() && i.launch_is_finalized() && i.require_resolved_acp_selection().is_ok()
     }) && state.acp_supervisor.worker_state(id).await == crate::daemon::AcpWorkerState::Absent
         && !state.acp_supervisor.launch_requested(id)
         && no_runner_left(id).await
@@ -731,6 +730,7 @@ mod tests {
         let mut inst = crate::session::Instance::new(agent, "/tmp");
         inst.agent_name = Some(agent.to_string());
         inst.runtime = crate::session::View::Structured;
+        inst.acp_session_id = Some("saved".to_string());
         let id = inst.id.clone();
         let state = support::build_native_test_app_state(vec![inst]).await;
         if !own.is_empty() {
@@ -845,6 +845,10 @@ mod tests {
         crate::acp::supervisor::test_support::save_agent_record(&id, "claude", false);
         assert_eq!(pick(&state, "model", "pinned").await, StatusCode::NOT_FOUND);
         std::fs::remove_file(record).unwrap();
+        // No message could start this one, as after a switch that was cut off.
+        let saved = state.instances.write().await[0].acp_session_id.take();
+        assert_eq!(pick(&state, "model", "pinned").await, StatusCode::NOT_FOUND);
+        state.instances.write().await[0].acp_session_id = saved;
         assert_eq!(pick(&state, "model", "pinned").await, StatusCode::ACCEPTED);
 
         // A row that can't be read is passed over, so nothing would keep the pick.

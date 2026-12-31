@@ -639,7 +639,7 @@ impl Session {
         };
         let id = self.finish_establishment(result, failure).await?;
         // The updates before the reply, all handled by now, can have the options that it lacks.
-        if let (false, Some(options)) = (offered, self.shared.notified_options()) {
+        if let (false, Some(options)) = (offered, self.shared.notified_options(&id)) {
             let modes = self.channels.available_mode_ids.take();
             self.channels = SessionChannels::new(None, Some(&options));
             self.channels.available_mode_ids = modes;
@@ -921,6 +921,10 @@ impl Session {
                     session = %self.shared.session_label,
                     "structured view effort skipped; no thought_level option"
                 );
+                // Such a model does what "default" asks for.
+                if effort == "default" {
+                    return;
+                }
                 Err("This model has no effort setting".into())
             }
         };

@@ -162,8 +162,8 @@ pub(super) struct Shared {
     /// Native runtime uses only current-qualified updates; original history folds separately.
     compaction: std::sync::Mutex<CompactionTracker>,
     pub(super) tool_context_cache: ToolContextCache,
-    /// The agent's latest `config_option_update`, for a session response without options.
-    notified_options: std::sync::Mutex<Option<Vec<SessionConfigOption>>>,
+    /// Each session's latest `config_option_update`, for a session response without options.
+    notified_options: std::sync::Mutex<HashMap<SessionId, Vec<SessionConfigOption>>>,
     /// Card headers for calls whose envelope carries none.
     pub(super) tool_presentations: Arc<crate::acp::agent_profiles::ToolPresentations>,
     /// Merged snapshot per subagent session; see `subagents.rs`.
@@ -930,11 +930,9 @@ impl Shared {
         *ended_ms != 0 && now_ms() - ended_ms < LATE_ECHO_GRACE_MS && text.text.trim() == prompt
     }
 
-    pub(super) fn notified_options(&self) -> Option<Vec<SessionConfigOption>> {
-        self.notified_options
-            .lock()
-            .expect("notified options")
-            .take()
+    pub(super) fn notified_options(&self, id: &SessionId) -> Option<Vec<SessionConfigOption>> {
+        let mut notified = self.notified_options.lock().expect("notified options");
+        notified.remove(id)
     }
 
     pub(super) fn reset_message_dedup(&self) {
@@ -968,8 +966,9 @@ impl Shared {
                 local_prompt_signals && update.evidence.physical_source.is_some();
             // Child updates were taken out above.
             if let SessionUpdate::ConfigOptionUpdate(change) = &update.notification.update {
-                let options = Some(change.config_options.clone());
-                *self.notified_options.lock().expect("notified options") = options;
+                let id = update.notification.session_id.clone();
+                let mut notified = self.notified_options.lock().expect("notified options");
+                notified.insert(id, change.config_options.clone());
             }
             (update, local_prompt_signals)
         } else {
