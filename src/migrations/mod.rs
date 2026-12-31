@@ -590,7 +590,7 @@ fn run_migrations_inner(
         let _lifetime = transaction
             .try_lifetime()?
             .ok_or(DaemonBlocksMigration("A daemon still owns its lifetime"))?;
-        if crate::daemon::status::daemon_status() != crate::daemon::status::DaemonStatus::Absent {
+        if !crate::daemon::status::daemon_status().is_absent_or_self(std::process::id()) {
             return Err(
                 DaemonBlocksMigration("Existing daemon identity is live or ambiguous").into(),
             );
@@ -668,7 +668,7 @@ fn retry_unfinished(
         return Ok(());
     };
     if !matches!(transaction.try_lifetime(), Ok(Some(_)))
-        || crate::daemon::status::daemon_status() != crate::daemon::status::DaemonStatus::Absent
+        || !crate::daemon::status::daemon_status().is_absent_or_self(std::process::id())
     {
         return Ok(());
     }
