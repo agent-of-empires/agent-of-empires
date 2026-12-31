@@ -21,6 +21,7 @@ import {
   type ConfigOptionDescriptor,
   type ReducedState,
   type ToolCall,
+  type ToolOutputBlock,
 } from "./acpTypes";
 
 const runningIds = (state: AcpState) =>
@@ -395,6 +396,19 @@ describe("transcriptRowToActivity (Tier 4 wire mapping)", () => {
     expect("originPlugin" in transcriptRowToActivity(base, "s-1")).toBe(false);
     expect(transcriptRowToActivity({ ...base, origin_session: "s-2" }, "s-1").originSession).toBe("s-2");
     expect("originSession" in transcriptRowToActivity(base, "s-1")).toBe(false);
+  });
+
+  it("points a stored media block at the Session's media endpoint", () => {
+    const stored = { seq: 7, index: 2, hash: "0123456789abcdef" };
+    const output = [
+      { kind: "image", mime_type: "image/png", stored },
+      { kind: "text", text: "t" },
+    ] as unknown as ToolOutputBlock[];
+    const row = { id: "t-1", group_id: "g-1", kind: "tool_result" as const, at: "t", text: "", output };
+    expect(transcriptRowToActivity(row, "a b/c").output).toEqual([
+      { ...output[0], url: "/api/sessions/a%20b%2Fc/acp/media/7/2/0123456789abcdef" },
+      output[1],
+    ]);
   });
 });
 

@@ -650,6 +650,7 @@ describe("recent-first cold open + loadOlder (#2236)", () => {
     await act(() => vi.advanceTimersByTimeAsync(acpRetryDelayMs(1)));
     await flushAsync();
     expect(lastSocket().url).toContain("/acp/ws?since=50&handoffs=1&");
+    expect(lastSocket().url).toContain("&media=0");
   });
 
   it("keeps a live retry when lag recovery's page, read before it, arrives after it", async () => {
