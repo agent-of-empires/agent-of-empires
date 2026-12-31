@@ -545,6 +545,37 @@ pub struct WorktreeCleanupPlanBody {
     pub prepare_apply: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PruneHistoryBody {
+    pub before_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneHistoryPlan {
+    pub events: u64,
+    pub sessions: u64,
+    pub store_bytes: u64,
+    pub unused_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PruneHistoryResult {
+    Shrunk,
+    NotShrunk,
+    DeleteFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneHistoryOutcome {
+    pub events: u64,
+    pub sessions: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub result: PruneHistoryResult,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct CleanupCheckout {
     pub path: String,
