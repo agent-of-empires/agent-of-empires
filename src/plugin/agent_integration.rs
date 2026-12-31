@@ -627,6 +627,9 @@ impl DeclaredAgent {
             {
                 definition.fork_strategy = fallback.fork_strategy;
                 definition.fork_host_only = fallback.fork_host_only;
+                if definition.legacy_help_flag.is_none() {
+                    definition.legacy_help_flag = fallback.legacy_help_flag;
+                }
                 kept_fork_flags = fork_flags(fallback.fork_strategy);
             }
             definition.native_store = fallback.native_store;
@@ -634,6 +637,14 @@ impl DeclaredAgent {
         } else {
             definition.native_store = None;
         }
+        definition.spans_agent_generations = matches!(
+            definition.yolo,
+            Some(crate::agents::YoloMode::EitherGeneration { .. })
+        ) || matches!(
+            definition.fork_strategy,
+            crate::agents::ForkStrategy::EitherGeneration { .. }
+        ) || fallback
+            .is_some_and(|fallback| fallback.spans_agent_generations);
         // An undeclared table stays the bundled one, else the generic one. A declared table
         // replaces the switches, value options and refused subcommands; the bundled selector
         // and hook-disabling rules describe the binary, so declared ones only add to them.
@@ -663,7 +674,27 @@ impl DeclaredAgent {
             bundled.unwrap_or(crate::agents::ManagedArgv::EMPTY),
             &floor,
         );
-        definition.managed_argv = Some(merged.table(&table));
+        let effective_argv = merged.table(&table);
+        definition.managed_argv = Some(effective_argv);
+        // A declared startup-turn table replaces the bundled one. Without one, a launch
+        // that uses OMP's argv grammar keeps the bundled OMP tables. Either way, the
+        // effective managed-argv arities are merged in so validation and stripping read
+        // options such as `-m` the same way.
+        let declared_turns = entry
+            .launch
+            .as_ref()
+            .and_then(|launch| launch.startup_turns.as_ref());
+        let base_turns = match declared_turns {
+            Some(_) => definition.startup_turns,
+            None if grammar == Some(crate::agents::SessionCaptureBackend::Omp) => {
+                argv_source.and_then(|agent| agent.startup_turns)
+            }
+            _ => None,
+        };
+        let merged_turns = base_turns.map(|base| MergedStartupTurns::merged(base, effective_argv));
+        if let Some(turns) = &merged_turns {
+            definition.startup_turns = Some(turns.table());
+        }
         Some(use_agent(&definition))
     }
 
@@ -731,10 +762,16 @@ fn selector_floor<'a>(agent: &crate::agents::AgentDef<'a>) -> Vec<&'a str> {
     floor
 }
 
-/// The options a fork template passes.
-fn fork_flags(strategy: crate::agents::ForkStrategy<'_>) -> Vec<&str> {
+/// The options a fork template or flag passes, across both generation arms.
+fn fork_flags<'a>(strategy: crate::agents::ForkStrategy<'a>) -> Vec<&'a str> {
     match strategy {
         crate::agents::ForkStrategy::Template(args) => template_options(args),
+        crate::agents::ForkStrategy::Flag(flag) => vec![flag],
+        crate::agents::ForkStrategy::EitherGeneration { legacy, current } => {
+            let mut flags = fork_flags(*legacy);
+            flags.extend(fork_flags(*current));
+            flags
+        }
         _ => Vec::new(),
     }
 }
@@ -818,6 +855,52 @@ impl<'a> MergedArgv<'a> {
             selector_flags: &self.selector_flags,
             hook_disabling: &self.hook_disabling,
             hook_disabling_unless: &self.hook_disabling_unless,
+        }
+    }
+}
+
+/// An inherited startup-turn table with the takeover's managed-argv arities merged in.
+struct MergedStartupTurns<'a> {
+    value_options: Vec<&'a str>,
+    optional_value_options: Vec<&'a str>,
+    switches: Vec<&'a str>,
+}
+
+impl<'a> MergedStartupTurns<'a> {
+    fn merged(
+        base: crate::agents::StartupTurns<'a>,
+        managed: crate::agents::ManagedArgv<'a>,
+    ) -> Self {
+        let mut value_options: Vec<&'a str> = base.value_options.to_vec();
+        let mut optional_value_options: Vec<&'a str> = base.optional_value_options.to_vec();
+        let mut switches: Vec<&'a str> = base.switches.to_vec();
+        let push_unique = |list: &mut Vec<&'a str>, flag: &'a str| {
+            if !list.contains(&flag) {
+                list.push(flag);
+            }
+        };
+        for flag in managed.value_options.iter().copied() {
+            switches.retain(|listed| *listed != flag);
+            optional_value_options.retain(|listed| *listed != flag);
+            push_unique(&mut value_options, flag);
+        }
+        for flag in managed.switches.iter().copied() {
+            value_options.retain(|listed| *listed != flag);
+            optional_value_options.retain(|listed| *listed != flag);
+            push_unique(&mut switches, flag);
+        }
+        Self {
+            value_options,
+            optional_value_options,
+            switches,
+        }
+    }
+
+    fn table(&self) -> crate::agents::StartupTurns<'_> {
+        crate::agents::StartupTurns {
+            value_options: &self.value_options,
+            optional_value_options: &self.optional_value_options,
+            switches: &self.switches,
         }
     }
 }
@@ -1287,6 +1370,14 @@ pub(super) fn inherited_env_digest(mut inherited: Vec<(String, AcpEnv)>) -> Opti
     Some(aoe_plugin_api::PluginManifest::hash_bytes(&bytes))
 }
 
+fn quoted_list(values: &[String]) -> String {
+    values
+        .iter()
+        .map(|value| quoted(value))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// A literal in double quotes, so a value holding `, ` can't read as two.
 fn quoted(value: &str) -> String {
     format!(
@@ -1306,8 +1397,43 @@ pub fn runs_always_yolo(
     agent_detect_as: &std::collections::HashMap<String, String>,
 ) -> bool {
     match launch.filter(|_| view == crate::session::View::Terminal) {
-        Some(launch) => matches!(launch.yolo, Some(AgentYoloDeclaration::Always)),
+        Some(launch) => launch.yolo.as_ref().is_some_and(yolo_always_on),
         None => crate::acp::runs_always_yolo(tool, view, agent_acp_cmd, agent_detect_as),
+    }
+}
+
+/// As [`runs_always_yolo`], but true when any generation arm is always-on.
+/// The automatic-start refusal uses this so an unresolved generation is not started.
+pub fn runs_always_yolo_in_any_generation(
+    launch: Option<&aoe_plugin_api::agent_integration::AgentLaunchDeclaration>,
+    tool: &str,
+    view: crate::session::View,
+    agent_acp_cmd: &std::collections::HashMap<String, String>,
+    agent_detect_as: &std::collections::HashMap<String, String>,
+) -> bool {
+    match launch.filter(|_| view == crate::session::View::Terminal) {
+        Some(launch) => launch.yolo.as_ref().is_some_and(yolo_always_on_any_arm),
+        None => crate::acp::runs_always_yolo(tool, view, agent_acp_cmd, agent_detect_as),
+    }
+}
+
+pub(crate) fn yolo_always_on(yolo: &AgentYoloDeclaration) -> bool {
+    match yolo {
+        AgentYoloDeclaration::Always => true,
+        AgentYoloDeclaration::EitherGeneration {
+            legacy, current, ..
+        } => yolo_always_on(legacy) && yolo_always_on(current),
+        AgentYoloDeclaration::Flag { .. } | AgentYoloDeclaration::Env { .. } => false,
+    }
+}
+
+fn yolo_always_on_any_arm(yolo: &AgentYoloDeclaration) -> bool {
+    match yolo {
+        AgentYoloDeclaration::Always => true,
+        AgentYoloDeclaration::EitherGeneration {
+            legacy, current, ..
+        } => yolo_always_on_any_arm(legacy) || yolo_always_on_any_arm(current),
+        AgentYoloDeclaration::Flag { .. } | AgentYoloDeclaration::Env { .. } => false,
     }
 }
 
@@ -1386,6 +1512,25 @@ fn managed_argv_consent_lines(
     lines
 }
 
+fn yolo_description(yolo: &AgentYoloDeclaration) -> String {
+    match yolo {
+        AgentYoloDeclaration::Flag { flag } => display_command(flag),
+        AgentYoloDeclaration::Always => "always".to_string(),
+        AgentYoloDeclaration::Env { key, value } => {
+            format!("{}={}", display_command(key), display_command(value))
+        }
+        AgentYoloDeclaration::EitherGeneration {
+            legacy, current, ..
+        } => {
+            format!(
+                "{} (old) / {} (new)",
+                yolo_description(legacy),
+                yolo_description(current)
+            )
+        }
+    }
+}
+
 pub fn host_terminal_consent_line(
     plugin_id: &str,
     integration: &AgentIntegrationContribution,
@@ -1445,13 +1590,7 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             flags.push("oneshot flag takes the prompt".to_string());
         }
         if let Some(yolo) = &launch.yolo {
-            flags.push(match yolo {
-                AgentYoloDeclaration::Flag { flag } => format!("yolo {}", display_command(flag)),
-                AgentYoloDeclaration::Always => "yolo always".to_string(),
-                AgentYoloDeclaration::Env { key, value } => {
-                    format!("yolo {}={}", display_command(key), display_command(value))
-                }
-            });
+            flags.push(format!("yolo {}", yolo_description(yolo)));
         }
         if !flags.is_empty() {
             lines.push(format!("  launch flags: {}", flags.join("; ")));
@@ -1545,10 +1684,39 @@ pub fn consent_lines(plugin_id: &str, integration: &AgentIntegrationContribution
             };
             lines.push(format!("  resume: {resume}"));
         }
+        if let Some(turns) = &launch.startup_turns {
+            let join = |list: &[String]| {
+                list.iter()
+                    .map(|value| display_command(value))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut tables = Vec::new();
+            for (label, list) in [
+                ("value options", &turns.value_options),
+                ("optional value options", &turns.optional_value_options),
+                ("switches", &turns.switches),
+            ] {
+                if !list.is_empty() {
+                    tables.push(format!("{label}: {}", join(list)));
+                }
+            }
+            if tables.is_empty() {
+                lines.push("  startup turns: positional words are turns".to_string());
+            } else {
+                lines.push(format!("  startup turns: {}", tables.join("; ")));
+            }
+        }
         if let Some(capture) = &launch.capture {
+            let deprecated =
+                if capture.backend == aoe_plugin_api::agent_integration::AgentCaptureBackend::Omp {
+                    " (deprecated)"
+                } else {
+                    ""
+                };
             lines.push(format!(
-                "  capture: {:?} (host {:?}, sandbox {:?})",
-                capture.backend, capture.host, capture.sandbox
+                "  capture: {:?}{} (host {:?}, sandbox {:?})",
+                capture.backend, deprecated, capture.host, capture.sandbox
             ));
         }
         lines.push(format!(
@@ -1983,12 +2151,7 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
         lines.push(format!(
             "    free-text options (highlighted by {}): {}",
             quoted(&options.selected),
-            options
-                .labels
-                .iter()
-                .map(|label| quoted(label))
-                .collect::<Vec<_>>()
-                .join(", ")
+            quoted_list(&options.labels)
         ));
     }
     if let Some(sign_in) = &profile.sign_in {
@@ -2023,6 +2186,17 @@ fn profile_consent_lines(profile: &AgentProfileDeclaration) -> Vec<String> {
         lines.push(format!(
             "    profile use agent wording: {}",
             if wording { "on" } else { "off" }
+        ));
+    }
+    if let Some(banner) = &profile.startup_banner {
+        let when = banner
+            .gate
+            .as_deref()
+            .map(|gate| format!(" (when the text matches {})", quoted(gate)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "    startup banner lines dropped before auto-naming{when}: {}",
+            quoted_list(&banner.lines)
         ));
     }
     if profile.declares_execution() {
@@ -5009,6 +5183,49 @@ oneshot_flag = "-p"
         );
     }
 
+    /// The declaration has no pane rules, so only the sandbox fallback can hand the
+    /// status back to the pane here (#5406).
+    #[test]
+    #[serial_test::serial(hook_base)]
+    fn a_sandboxed_session_shows_its_launch_report_and_otherwise_keeps_the_pane() {
+        let (_base, _, _tmp) = crate::hooks::test_support::BaseGuard::ready();
+        let temp = tempfile::tempdir().unwrap();
+        let _reload = super::super::ReloadRegistryOnDrop;
+        let _app = crate::session::test_support::isolate_app_dir_at(temp.path());
+        let _featured = crate::session::test_support::EnvGuard::unset(&["AOE_FEATURED_INDEX_PATH"]);
+        install_test_integration("acme.sandboxed", "helper");
+        super::super::reload_registry();
+
+        let mut instance = Instance::new("sandboxed-status", "/tmp");
+        instance.tool = "helper".into();
+        instance.status = crate::session::Status::Running;
+        instance.sandbox_info = Some(crate::session::test_support::sandbox_fixture());
+        instance.sandbox_launch = Some(crate::session::test_support::sandbox_launch_record(
+            temp.path(),
+            "launch-a",
+        ));
+        assert_eq!(owned_status(&instance, false), None, "no report yet");
+
+        let dir = dir_guard::open_instance_dir(&instance.id).unwrap();
+        let mut report = snapshot();
+        report.instance_id = instance.id.clone();
+        // A container pid names no host process.
+        report.writer_pid = i32::MAX as u32;
+        for (launch, expected) in [
+            ("launch-a", Some((crate::session::Status::Waiting, true))),
+            ("launch-b", None),
+        ] {
+            report.launch_id = Some(launch.into());
+            dir_guard::write_atomic(
+                dir.as_fd(),
+                "integration-acme.sandboxed.json",
+                &serde_json::to_vec(&report).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(owned_status(&instance, false), expected, "{launch}");
+        }
+    }
+
     /// A dead pane outranks a declared fallback, as it does every other signal:
     /// the last screen can still show a status the ended pane cannot mean.
     #[test]
@@ -5764,12 +5981,16 @@ api_version = 36
             ),
             clear_aliases: vec!["/reset".into()],
             yolo_mode_id: Some("bypass".into()),
-            ..Default::default()
+            ..toml::from_str::<AgentProfileDeclaration>(
+                r#"startup_banner = { gate = "helper cli", lines = ["^\\s*[|]", "tips, news"] }"#,
+            )
+            .unwrap()
         });
         let lines = consent_lines("acme.helper", &integration);
         for expected in [
             "  profile: todos, skills",
             "    subagent tools: Task",
+            r#"    startup banner lines dropped before auto-naming (when the text matches "helper cli"): "^\\s*[|]", "tips, news""#,
             "    memory path regex (runs in the browser):",
             r#"    mcp title separator: ": ""#,
             r#"    free-text options (highlighted by ">"): "No, and tell me", "Say \"stop\"""#,
@@ -6214,19 +6435,25 @@ api_version = 36
         )
     }
 
-    fn test_registry(plugins: &[(String, bool)]) -> std::sync::Arc<super::super::PluginRegistry> {
+    pub(crate) fn loaded_plugin(manifest: &str, enabled: bool) -> super::super::LoadedPlugin {
+        super::super::LoadedPlugin {
+            manifest: toml::from_str(manifest).unwrap(),
+            enabled,
+            trust: aoe_plugin_api::TrustLevel::Community,
+            validation: super::super::registry::ValidationState::Local,
+            source: None,
+            dir: None,
+            manifest_hash: String::new(),
+            granted: true,
+        }
+    }
+
+    pub(crate) fn test_registry(
+        plugins: &[(String, bool)],
+    ) -> std::sync::Arc<super::super::PluginRegistry> {
         let loaded = plugins
             .iter()
-            .map(|(manifest, enabled)| super::super::LoadedPlugin {
-                manifest: toml::from_str(manifest).unwrap(),
-                enabled: *enabled,
-                trust: aoe_plugin_api::TrustLevel::Community,
-                validation: super::super::registry::ValidationState::Local,
-                source: None,
-                dir: None,
-                manifest_hash: String::new(),
-                granted: true,
-            })
+            .map(|(manifest, enabled)| loaded_plugin(manifest, *enabled))
             .collect();
         std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(loaded))
     }
@@ -6282,6 +6509,24 @@ sandbox = "unsupported"
         }
     }
 
+    #[test]
+    fn an_opencode_takeover_without_yolo_or_fork_keeps_generation_probing() {
+        use crate::agents::ForkStrategy;
+        let manifest = bundled_manifest("aoe.x", 75, "opencode", "launch command");
+        let registry = test_registry(&[(manifest, true)]);
+        declared_agent(registry, "opencode", std::iter::empty())
+            .unwrap()
+            .with_definition(|agent| {
+                assert!(agent.spans_agent_generations);
+                assert_eq!(agent.legacy_help_flag(), "--fork");
+                assert!(matches!(
+                    agent.fork_strategy,
+                    ForkStrategy::EitherGeneration { .. }
+                ));
+            })
+            .unwrap();
+    }
+
     /// A declared resume or fork flag stays a selector when the table is inherited or generic.
     #[test]
     fn declared_selectors_leave_an_inherited_argv_table() {
@@ -6318,6 +6563,7 @@ sandbox = "unsupported"
         for (tool, fork, flags, kept) in [
             ("claude", "", &claude[..], true),
             ("omp", "", &["--fork"][..], true),
+            ("opencode", "", &["--fork"][..], true),
             ("claude", own_fork, &["--session-id"][..], false),
         ] {
             let manifest = format!(
@@ -6427,7 +6673,7 @@ switches = ["--verbose", "--session"]
     /// declaration probe and the fallback listing, for both bundled tools.
     #[test]
     fn only_an_active_reserved_api21_launch_declaration_takes_over_a_fallback() {
-        for tool in ["claude", "omp", "antigravity"] {
+        for tool in ["claude", "omp", "opencode", "antigravity"] {
             let full = |id: &str| bundled_manifest(id, 28, tool, "launch command");
             const AMBIGUOUS: usize = 7;
             // (plugins, taken over)
@@ -6468,9 +6714,13 @@ switches = ["--verbose", "--session"]
                     "{context}"
                 );
                 assert_eq!(
-                    catalog(&registry, std::iter::empty(), std::iter::empty())
-                        .iter()
-                        .any(|agent| agent.tool == tool),
+                    catalog(
+                        &registry,
+                        crate::agents::builtin_tool_names(),
+                        std::iter::empty()
+                    )
+                    .iter()
+                    .any(|agent| agent.tool == tool),
                     // The catalog lists each eligible declaration; ambiguity drops both.
                     *expected,
                     "{context}"
@@ -6521,9 +6771,9 @@ switches = ["--verbose", "--session"]
         }
     }
 
-    fn profile_manifest(id: &str, tool: &str, extra_profile: &str) -> String {
+    pub(crate) fn profile_manifest(id: &str, tool: &str, extra_profile: &str) -> String {
         format!(
-            "id = \"{id}\"\nname = \"Profiled\"\nversion = \"1.0.0\"\napi_version = 49\n\n\
+            "id = \"{id}\"\nname = \"Profiled\"\nversion = \"1.0.0\"\napi_version = 75\n\n\
              [[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"{tool}-next\"\n\
              [agent_integrations.launch]\noneshot_flag = \"-p\"\n\
              [agent_integrations.profile]\n{extra_profile}"
@@ -6589,7 +6839,7 @@ switches = ["--verbose", "--session"]
             let context = format!("case {index} {tool}");
             assert_eq!(resolved.source, source, "{context}");
             assert_eq!(resolved.profile.subagent_tool_names, names, "{context}");
-            let wire = to_wire(&resolved.profile, false);
+            let wire = to_wire(&resolved.profile);
             assert_eq!(wire.subagent_tool_names, names, "{context}");
         }
     }
@@ -6655,15 +6905,13 @@ switches = ["--verbose", "--session"]
             .is_empty());
 
         // The wire profile every endpoint serves goes through the same names.
-        let probes = crate::json_probe::Memo::default();
         let wire = |session: &crate::session::config::SessionConfig| {
-            crate::acp::agent_profiles::wire_for(
+            crate::acp::agent_profiles::to_wire(&client_profile(
                 registry.clone(),
                 &agents,
                 "fresh",
                 session,
-                &probes,
-            )
+            ))
         };
         assert!(wire(&session).subagent_tool_names.is_empty());
         assert!(wire(&session).free_text_options.is_none());
@@ -6694,8 +6942,7 @@ switches = ["--verbose", "--session"]
         assert!(profile.todos);
         assert_eq!(profile.mcp_prefixes, ["mcp__"]);
         assert!(profile.native_config_agent.is_none());
-        assert!(!profile.expands_mcp_env_refs);
-        assert!(profile.oneshot_gate.is_none() && profile.oneshot_strip_patterns.is_empty());
+        assert!(profile.mcp_env_refs.is_none());
     }
 
     struct IsolatedRegistry {
@@ -6727,7 +6974,7 @@ switches = ["--verbose", "--session"]
     #[serial_test::serial]
     fn a_reserved_takeover_hides_the_fallback_until_it_is_disabled_or_removed() {
         let isolated = isolated_registry();
-        for tool in ["claude", "omp", "antigravity"] {
+        for tool in ["claude", "omp", "opencode", "antigravity"] {
             let manifest = |id: &str| bundled_manifest(id, 28, tool, "launch command");
             let listed = || crate::agents::listed_agents().any(|agent| agent.name == tool);
             let mut instance = Instance::new("takeover", isolated.home.path().to_str().unwrap());
@@ -6859,6 +7106,69 @@ switches = ["--verbose", "--session"]
                 config.plugins.remove("aoe.x");
             })
             .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_takeover_inherits_startup_turns_for_omp_grammar_or_replaces_them() {
+        let tables = |tool: &str, launch: &str| {
+            let manifest = toml::from_str(&format!(
+                "id = \"aoe.omp-test\"\nname = \"OMP test\"\nversion = \"1.0.0\"\n\
+                 api_version = 75\n[[agent_integrations]]\ntool = \"{tool}\"\ncommand = \"omp\"\n\
+                 [agent_integrations.launch]\n{launch}"
+            ))
+            .unwrap();
+            let registry =
+                std::sync::Arc::new(super::super::PluginRegistry::from_test_plugins(vec![
+                    super::super::LoadedPlugin {
+                        manifest,
+                        enabled: true,
+                        trust: aoe_plugin_api::TrustLevel::Community,
+                        validation: super::super::registry::ValidationState::Local,
+                        source: None,
+                        dir: None,
+                        manifest_hash: String::new(),
+                        granted: true,
+                    },
+                ]));
+            declared_agent(registry, tool, std::iter::empty())
+                .unwrap()
+                .with_definition(|definition| {
+                    definition.startup_turns.map(|turns| {
+                        let owned = |list: &[&str]| {
+                            list.iter()
+                                .map(|flag| (*flag).to_owned())
+                                .collect::<Vec<_>>()
+                        };
+                        (owned(turns.value_options), owned(turns.switches))
+                    })
+                })
+                .unwrap()
+                .unwrap()
+        };
+        let omp_capture = "resume = { kind = \"flag\", flag = \"--resume\" }\n\
+             capture = { backend = \"omp\", host = \"pane_scoped\", sandbox = \"pane_scoped\" }";
+        let managed = "[agent_integrations.launch.managed_argv]\n\
+             value_options = [\"-t\"]\nswitches = [\"--custom\"]\n";
+        let declared = "[agent_integrations.launch.startup_turns]\nswitches = [\"--custom\"]\n";
+        for (tool, launch, model, t_option, yolo, custom) in [
+            ("omp", "", true, false, true, false),
+            ("omp", managed, true, true, true, true),
+            ("omp", declared, true, false, true, true),
+            ("my-omp", omp_capture, true, false, true, false),
+            ("my-helper", declared, true, false, true, true),
+        ] {
+            let (values, switches) = tables(tool, launch);
+            for (expected, list, flag) in [
+                (model, &values, "--model"),
+                (model, &values, "-m"),
+                (true, &values, "--agent"),
+                (t_option, &values, "-t"),
+                (yolo, &switches, "--yolo"),
+                (custom, &switches, "--custom"),
+            ] {
+                assert_eq!(expected, list.iter().any(|f| f == flag), "{tool}: {flag}");
+            }
         }
     }
 

@@ -519,23 +519,42 @@ impl Instance {
         native_alive.then_some(Status::Unknown)
     }
 
-    fn prime_fork_parent_handoff<'a>(
+    /// The parent a pending fork still records in another store than this launch's, for the
+    /// agents whose conversation can be handed over: Prime, and a sandboxed launch of an agent
+    /// that names its conversation file.
+    fn fork_parent_handoff<'a>(
         &'a self,
-        execution: &super::execution::NativeExecution,
-    ) -> anyhow::Result<Option<(&'a ConversationBinding, &'a std::path::Path)>> {
+        execution: &'a super::execution::NativeExecution,
+    ) -> anyhow::Result<Option<ForkHandoff<'a>>> {
+        let kind = match &execution.capture {
+            Some(CaptureContext::Prime { plan, .. }) => ForkStore::Prime(plan),
+            _ => match crate::session::capture::store::transcript_layout(&execution.binding.agent)
+                .filter(|_| self.is_sandboxed() && execution.binding.filesystem == "host")
+            {
+                Some(layout) => ForkStore::Transcripts(layout),
+                None => return Ok(None),
+            },
+        };
         let ResumeIntent::Fork { from } = &self.resume_intent else {
             return Ok(None);
         };
         let parent = self
             .resume_binding
             .as_ref()
-            .filter(|binding| binding.session_id == *from)
-            .context("Prime fork has no parent conversation binding")?;
+            .filter(|binding| binding.session_id == *from);
         let parent_execution = parent
-            .execution
-            .as_ref()
-            .filter(|bound| bound.agent == execution.binding.agent)
-            .context("Prime fork needs a qualified parent conversation")?;
+            .and_then(|parent| parent.execution.as_ref())
+            .filter(|bound| bound.agent == execution.binding.agent);
+        // Anything but the store differing is left to the launch check to refuse.
+        if matches!(kind, ForkStore::Transcripts(_))
+            && !parent_execution
+                .is_some_and(|bound| Self::execution_matches_destination(bound, &execution.binding))
+        {
+            return Ok(None);
+        }
+        let parent = parent.context("Prime fork has no parent conversation binding")?;
+        let parent_execution =
+            parent_execution.context("Prime fork needs a qualified parent conversation")?;
         if Self::execution_identity_matches(parent_execution, &execution.binding) {
             return Ok(None);
         }
@@ -547,55 +566,79 @@ impl Instance {
             parent_execution.filesystem == execution.binding.filesystem,
             "the parent's Prime store is not on this launch's filesystem"
         );
-        let [parent_sessions] = parent_execution.stores.as_slice() else {
-            anyhow::bail!("the parent records no single Prime sessions directory");
+        let [parent_store] = parent_execution.stores.as_slice() else {
+            anyhow::bail!("the parent records no single conversation store");
         };
-        Ok(Some((parent, parent_sessions)))
+        Ok(Some(ForkHandoff {
+            kind,
+            parent,
+            parent_store,
+        }))
     }
 
-    pub(super) fn validate_prime_fork_handoff(
+    pub(super) fn validate_fork_handoff(
         &self,
         execution: &super::execution::NativeExecution,
     ) -> anyhow::Result<bool> {
-        let Some(CaptureContext::Prime { plan, .. }) = &execution.capture else {
+        let Some(handoff) = self.fork_parent_handoff(execution)? else {
             return Ok(false);
         };
-        let Some((parent, parent_sessions)) = self.prime_fork_parent_handoff(execution)? else {
-            return Ok(false);
-        };
-        crate::session::capture::validate_prime_root_transcript(
-            parent_sessions,
-            &parent.session_id,
-            &plan.container_cwd,
-        )?;
+        if let ForkStore::Prime(plan) = handoff.kind {
+            crate::session::capture::validate_prime_root_transcript(
+                handoff.parent_store,
+                &handoff.parent.session_id,
+                &plan.container_cwd,
+            )?;
+        }
         Ok(true)
     }
 
     /// Copy only after read-only preflight; publish the rebound target after launch.
-    pub(super) fn hand_off_prime_fork_parent(
+    pub(super) fn hand_off_fork_parent(
         &mut self,
         execution: &super::execution::NativeExecution,
     ) -> anyhow::Result<Option<ConversationState>> {
-        let Some(CaptureContext::Prime { plan, .. }) = &execution.capture else {
+        let Some(ForkHandoff {
+            kind,
+            parent,
+            parent_store,
+        }) = self.fork_parent_handoff(execution)?
+        else {
             return Ok(None);
         };
-        let Some((parent, parent_sessions)) = self.prime_fork_parent_handoff(execution)? else {
-            return Ok(None);
-        };
-        crate::session::capture::hand_off_prime_root_transcript(
-            parent_sessions,
-            &plan.store,
-            &plan.session_dir,
-            &parent.session_id,
-            &plan.container_cwd,
-        )
-        .context("cannot hand the parent's Prime conversation to the fork")?;
-        let parent = parent.clone();
-        let prior = self.conversation_state();
-        let rebound = ConversationBinding {
+        let mut rebound = ConversationBinding {
             execution: Some(execution.binding.clone()),
-            ..parent
+            ..parent.clone()
         };
+        match kind {
+            ForkStore::Prime(plan) => {
+                crate::session::capture::hand_off_prime_root_transcript(
+                    parent_store,
+                    &plan.store,
+                    &plan.session_dir,
+                    &parent.session_id,
+                    &plan.container_cwd,
+                )
+                .context("cannot hand the parent's Prime conversation to the fork")?;
+            }
+            ForkStore::Transcripts(layout) => {
+                let [store] = execution.binding.stores.as_slice() else {
+                    anyhow::bail!("the fork's launch records no single conversation store");
+                };
+                let sandbox = self.sandbox_info.as_ref();
+                crate::session::conversation_carry::copy_conversation(
+                    parent_store,
+                    store,
+                    layout,
+                    &parent.session_id,
+                    &sandbox.context("the fork has no sandbox")?.image,
+                    crate::session::conversation_carry::selinux_relabel(self),
+                    crate::session::conversation_carry::Existing::Keep,
+                )?;
+                rebound.transcript_path = None;
+            }
+        }
+        let prior = self.conversation_state();
         self.retroactive_capture_excludes.insert(rebound.clone());
         self.resume_binding = Some(rebound);
         Ok(Some(prior))
@@ -682,6 +725,17 @@ impl Instance {
             validated_prime_root_publication(&plan, runtime.as_ref()?.observe(false)?.as_ref())
         }))
     }
+}
+
+struct ForkHandoff<'a> {
+    kind: ForkStore<'a>,
+    parent: &'a ConversationBinding,
+    parent_store: &'a Path,
+}
+
+enum ForkStore<'a> {
+    Prime(&'a PrimeAgentCapturePlan),
+    Transcripts(aoe_plugin_api::agent_integration::TranscriptLayout<'static>),
 }
 
 #[cfg(test)]

@@ -965,7 +965,7 @@ impl Instance {
     }
 
     /// The last launch, when its plugin reported that `sid` was never written.
-    pub(super) fn launch_reported_unwritten(&self, sid: &str) -> Option<&ActiveExecution> {
+    pub(crate) fn launch_reported_unwritten(&self, sid: &str) -> Option<&ActiveExecution> {
         let pin = self.unwritten_pin.as_ref()?;
         self.active_execution
             .as_ref()
@@ -1056,7 +1056,7 @@ impl Instance {
                         .conversation_target()
                         .and_then(|(_, binding, _)| binding)
                         .is_some_and(ConversationBinding::is_known);
-                if validate_target && !self.validate_prime_fork_handoff(&execution)? {
+                if validate_target && !self.validate_fork_handoff(&execution)? {
                     self.validate_conversation_target(
                         &execution.binding,
                         execution.target_session_id.as_deref(),
@@ -2062,23 +2062,26 @@ command = "prime-agent"
     #[test]
     #[serial]
     fn a_sandboxed_resume_is_watched_until_its_screen_reads_idle() {
+        use ProbeResult::{Alive, Dead};
+
         if !crate::tmux::is_tmux_available() {
             return;
         }
         let _app = crate::session::test_support::isolate_app_dir();
         const LIVES: &str = "exec cat";
         const PROMPT: &str = "printf '%s\\n%s\\n%s\\n' ──────── '❯ ' ────────; exec cat";
-        // (script, sandboxed, end the agent once the probe is past the host grace, want, whether the
-        // probe accepted an idle screen rather than waiting out its deadline, a pinned fresh launch)
-        for (script, sandboxed, end_past_grace, want, read_idle, pinned) in [
-            (LIVES, true, true, ProbeResult::Dead, false, false),
-            (LIVES, false, false, ProbeResult::Alive, false, false),
-            (PROMPT, true, false, ProbeResult::Alive, true, false),
-            (LIVES, true, true, ProbeResult::Dead, false, true),
+        // (agent, script, sandboxed, end the agent once the probe is past the host grace, want, whether
+        // the probe accepted an idle screen rather than waiting out its deadline, a pinned fresh launch)
+        for (tool, script, sandboxed, end_past_grace, want, read_idle, pinned) in [
+            ("claude", LIVES, true, true, Dead, false, false),
+            ("claude", LIVES, false, false, Alive, false, false),
+            ("claude", PROMPT, true, false, Alive, true, false),
+            ("copilot", PROMPT, true, false, Alive, true, false),
+            ("claude", LIVES, true, true, Dead, false, true),
         ] {
             READ_IDLE.with(|seen| seen.set(false));
             let mut inst = Instance::new("probe-idle", "/tmp");
-            inst.tool = "claude".to_string();
+            inst.tool = tool.to_string();
             if sandboxed {
                 inst.sandbox_info = Some(crate::session::SandboxInfo {
                     provider: None,
@@ -2170,17 +2173,17 @@ command = "prime-agent"
             };
             assert_eq!(
                 probed, want,
-                "{script} sandboxed={sandboxed} pinned={pinned}"
+                "{tool}: {script} sandboxed={sandboxed} pinned={pinned}"
             );
             assert_eq!(
                 ended.get(),
                 end_past_grace,
-                "{script} sandboxed={sandboxed}"
+                "{tool}: {script} sandboxed={sandboxed}"
             );
             assert_eq!(
                 READ_IDLE.with(std::cell::Cell::get),
                 read_idle,
-                "{script} sandboxed={sandboxed}: idle accepted"
+                "{tool}: {script} sandboxed={sandboxed}: idle accepted"
             );
             PAST_GRACE_OBSERVER.with(|slot| slot.borrow_mut().take());
         }

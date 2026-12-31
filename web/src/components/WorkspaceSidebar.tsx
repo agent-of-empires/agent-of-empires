@@ -51,7 +51,7 @@ import { FilterChips } from "./sidebar/FilterChips";
 import { useMenuFilters } from "./sidebar/useMenuFilters";
 import { loadFilterBar, saveFilterBar } from "./sidebar/savedFilterBar";
 import { SidebarNav } from "./sidebar/SidebarNav";
-import { PluginPageDrawerRows } from "./plugin/PluginPageButtons";
+import { PluginPageDrawerRows, PluginPageSidebarRows } from "./plugin/PluginPageButtons";
 import { NewGroupDialog } from "./sidebar/NewGroupDialog";
 import { TrashMenu } from "./sidebar/TrashMenu";
 import { UnusedLine } from "./sidebar/UnusedLine";
@@ -465,18 +465,8 @@ export function WorkspaceSidebar(props: Props) {
         {/* New session and Search scroll away with the list, as Claude's do; the list's title row, with its list options
             and filters, stays at the top. */}
         <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden">
-          <SidebarNav
-            compact={compact}
-            offline={offline}
-            open={open}
-            onNew={() => props.onNew()}
-            onSearch={props.onOpenPalette}
-          />
-          {/* The canvas gradient, fixed to the viewport, so the pinned row matches what it scrolls over. */}
-          <div
-            ref={padScrollerForPinnedRow}
-            className="sticky top-0 z-10 max-md:bg-surface-950 md:chrome-canvas md:bg-fixed md:border-b md:border-surface-700/40"
-          >
+          <SidebarNav compact={compact} offline={offline} onNew={() => props.onNew()} onSearch={props.onOpenPalette} />
+          <div ref={padScrollerForPinnedRow} className="sticky top-0 z-10 bg-surface-950">
             <SidebarToolbar
               compact={compact}
               groupBy={groupBy}
@@ -488,6 +478,8 @@ export function WorkspaceSidebar(props: Props) {
               onNewGroup={() => setNewGroupOpen(true)}
               newGroupDisabled={offline}
               newGroupLocked={!!readOnly}
+              // Gated as the Projects section's + is.
+              onAddProject={(props.canManageProjects ?? true) && !readOnly && !offline ? props.onAddProject : undefined}
               pluginSorts={pluginSorts}
               pluginSortRef={props.pluginSortRef}
               onPluginSortChange={props.onPluginSortChange}
@@ -626,8 +618,8 @@ export function WorkspaceSidebar(props: Props) {
                   // A header for the arrow keys like a Group's, so Left on one of its rows comes back here.
                   aria-controls={SUNK_ROWS}
                   {...{ [NAV_ITEM]: "" }}
-                  className={`w-full flex items-center gap-2 py-1.5 rounded-md md:text-meta font-medium text-text-dim hover:text-text-secondary hover:bg-surface-800/60 cursor-pointer transition-colors border-t border-surface-800/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 max-md:mt-4 max-md:border-t-0 max-md:text-[12px] max-md:uppercase max-md:tracking-[0.06em] max-md:font-semibold ${
-                    compact ? "px-2" : "px-3 md:tracking-widest"
+                  className={`w-full flex items-center gap-2 py-1.5 rounded-md md:text-meta font-medium text-text-dim hover:text-text-secondary hover:bg-surface-800/60 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 max-md:mt-4 max-md:text-[12px] max-md:uppercase max-md:tracking-[0.06em] max-md:font-semibold ${
+                    compact ? "px-2" : "px-3"
                   }`}
                 >
                   <FoldChevron
@@ -696,6 +688,7 @@ export function WorkspaceSidebar(props: Props) {
           </div>
         </div>
 
+        <PluginPageSidebarRows compact={compact} visible={open} />
         {/* The rail is a fixed 88px, so its controls stack to fit a scaled root font. */}
         <div
           className={`relative p-2 max-md:px-4 max-md:pb-[max(0.75rem,env(safe-area-inset-bottom))] max-md:sticky max-md:bottom-0 max-md:bg-surface-950 max-md:gap-2 flex items-center ${

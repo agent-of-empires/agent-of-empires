@@ -313,7 +313,7 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
         "--color-text-on-status-error".into(),
         hex(readable_on(theme.error)),
     );
-    let backdrops = group_header_backdrops(bg, deeper, elevated_2);
+    let backdrops = group_header_backdrops(deeper, elevated_2);
     for (role, hue, row_fills, count_tint) in [
         ("error", theme.error, 0, Some(10)),
         ("warning", theme.waiting, 0, None),
@@ -329,6 +329,10 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
         if role == "error" {
             surfaces.extend(top_bar_surfaces(bg, deeper, theme.border, elevated_2));
         }
+        // A plugin page's row, hovered (`NAV_ROW_IDLE`) or in the top bar's "+N" menu.
+        if role == "waiting" {
+            surfaces.push(elevated_2);
+        }
         let text = lift_until(hue, bg, &surfaces, TEXT_CONTRAST_RATIO);
         css.insert(format!("--color-status-{role}-text"), hex(text));
         if let Some(percent) = count_tint {
@@ -336,10 +340,21 @@ fn web_projection(theme: &Theme, appearance: ThemeAppearance) -> CssVarProjectio
             css.insert(format!("--color-status-{role}-count"), fill);
             css.insert(format!("--color-status-{role}-count-text"), hex(count_text));
         }
-        // The top bar's sidebar toggle counts on the page colour alone (`TopBar.tsx`).
-        if role == "unread" {
-            let badge = first_readable(text, &[bg]).unwrap_or_else(|| readable_on(bg));
-            css.insert("--color-status-unread-badge-text".into(), hex(badge));
+        // The top bar's toggles count on the page colour alone (`TopBar.tsx`).
+        if matches!(role, "unread" | "waiting") {
+            let readable =
+                |fill: Color| first_readable(text, &[fill]).unwrap_or_else(|| readable_on(fill));
+            css.insert(
+                format!("--color-status-{role}-badge-text"),
+                hex(readable(bg)),
+            );
+            // A phone's ☰ itself, on its own surface-800 (`float-control`).
+            if role == "waiting" {
+                css.insert(
+                    "--color-status-waiting-control-text".into(),
+                    hex(readable(elevated_2)),
+                );
+            }
         }
     }
     css.insert(
@@ -525,26 +540,19 @@ fn status_text_surfaces(hue: Color, bg: Color, elevated_1: Color, deeper: Color)
     ]
 }
 
-/// What a group header's count pill sits on (`SidebarGroupHeader.tsx`): the sidebar, which `chrome-canvas` lightens
-/// toward the page at its top, at rest and under the header's hover fill.
-fn group_header_backdrops(bg: Color, deeper: Color, elevated_2: Color) -> [Color; 4] {
-    let top = mix(bg, deeper, 0.45);
-    [
-        deeper,
-        top,
-        composite(elevated_2, deeper, 0.5),
-        composite(elevated_2, top, 0.5),
-    ]
+/// What a group header's count pill sits on (`SidebarGroupHeader.tsx`): the sidebar, at rest and under the header's
+/// hover fill.
+fn group_header_backdrops(deeper: Color, elevated_2: Color) -> [Color; 2] {
+    [deeper, composite(elevated_2, deeper, 0.5)]
 }
 
-/// What the top bar's error count sits on (`ErrorBar.tsx`): the canvas's top on a wide screen, each also under the
+/// What the top bar's error count sits on (`ErrorBar.tsx`): the canvas on a wide screen, each also under the
 /// count's hover fill, and on a phone its own surface-800 (`float-control`), which a tap replaces or keeps.
 fn top_bar_surfaces(bg: Color, deeper: Color, border: Color, elevated_2: Color) -> [Color; 5] {
-    let top = mix(bg, deeper, 0.45);
     [
-        top,
+        deeper,
         bg,
-        composite(border, top, 0.5),
+        composite(border, deeper, 0.5),
         composite(border, bg, 0.5),
         elevated_2,
     ]
@@ -629,7 +637,7 @@ fn toward(color: Color, pole: Color) -> [Color; 51] {
 /// A group header's count (`SidebarGroupHeader.tsx`): its fill, `hue` at `percent` over the header's backdrops, and
 /// its text, from `first_readable`, since a mid-grey theme's sidebar can want the pole its page does not. Where no step
 /// reads, the count is the hue opaque.
-fn count_pill(hue: Color, text: Color, percent: u8, backdrops: [Color; 4]) -> (String, Color) {
+fn count_pill(hue: Color, text: Color, percent: u8, backdrops: [Color; 2]) -> (String, Color) {
     // The fill's alpha as a byte, so the model composites what the browser paints.
     let byte = (f32::from(percent) * 2.55).round() as u8;
     let pills = backdrops.map(|b| composite(hue, b, f32::from(byte) / 255.0));
@@ -1032,8 +1040,9 @@ mod tests {
     /// OKLab distance kept between the four role colours: the accent, waiting, unread and running.
     const ROLE_GAP: f32 = 0.05;
 
-    /// The sidebar toggle's count on the page, and each group header count's text on its fill over every header
-    /// backdrop, the fill's alpha as the browser reads it, and, where `tinted` names it, whether a count kept its tint.
+    /// The toggles' counts on the page, a waiting ☰ on its own fill, and each group header count's text on its fill
+    /// over every header backdrop, the fill's alpha as the browser reads it, and, where `tinted` names it, whether a
+    /// count kept its tint.
     fn assert_counts_readable(
         name: &str,
         vars: &BTreeMap<String, String>,
@@ -1042,10 +1051,17 @@ mod tests {
         let var = |k: &str| color_from_hex(&vars[k]);
         let [page, sidebar, hover] =
             ["900", "950", "800"].map(|s| var(&format!("--color-surface-{s}")));
-        let badge = contrast_ratio(var("--color-status-unread-badge-text"), page);
+        for role in ["unread", "waiting"] {
+            let badge = contrast_ratio(var(&format!("--color-status-{role}-badge-text")), page);
+            assert!(
+                badge >= TEXT_CONTRAST_RATIO,
+                "{name}: the {role} toggle count on surface-900 is {badge:.2}"
+            );
+        }
+        let menu = contrast_ratio(var("--color-status-waiting-control-text"), hover);
         assert!(
-            badge >= TEXT_CONTRAST_RATIO,
-            "{name}: the sidebar toggle's count on surface-900 is {badge:.2}"
+            menu >= TEXT_CONTRAST_RATIO,
+            "{name}: a waiting ☰ on surface-800 is {menu:.2}"
         );
         for role in ["error", "unread", "waiting"] {
             let fill = &vars[&format!("--color-status-{role}-count")];
@@ -1060,7 +1076,7 @@ mod tests {
                 );
             }
             let text = var(&format!("--color-status-{role}-count-text"));
-            for backdrop in group_header_backdrops(page, sidebar, hover) {
+            for backdrop in group_header_backdrops(sidebar, hover) {
                 let ratio = contrast_ratio(text, composite(color_from_hex(fill), backdrop, alpha));
                 assert!(
                     ratio >= TEXT_CONTRAST_RATIO,
@@ -1073,15 +1089,15 @@ mod tests {
 
     #[test]
     fn user_themes_group_counts_stay_readable() {
-        // Dark user themes whose counts fell short: the error count by 0.1 hovered near the top of the sidebar; at 2:1
-        // at rest on mid grey, where the sidebar wants the pole the page does not; on a lighter grey with a white
-        // error, where no text reads on the tint and the count turns opaque; and the toggle's white unread count at
-        // 4.17:1 on a grey page with a darker sidebar.
+        // Dark user themes whose counts fell short: the error count at 2:1 at rest on mid grey, where the sidebar wants
+        // the pole the page does not; on a lighter grey with a white error, where no text reads on the tint and the
+        // count turns opaque; the toggle's white unread count at 4.17:1 on a grey page with a darker sidebar; and a
+        // waiting ☰ at 4.23:1 on its own fill.
         for (palette, tinted) in [
-            ("#101010/#c34141/", Some(true)),
             ("#808080/#000000/", Some(true)),
             ("#8a8a8a/#ffffff/", Some(false)),
             ("#7c7c7c/#000000/#ffffff", None),
+            ("#707070/#000000/", None),
         ] {
             let mut parts = palette.split('/');
             let [background, error, unread] = [(); 3].map(|_| parts.next().unwrap());
@@ -1096,6 +1112,16 @@ mod tests {
             let vars = web_projection(&theme, ThemeAppearance::Dark).css_vars;
             assert_counts_readable(palette, &vars, |role| tinted.filter(|_| role == "error"));
         }
+        // A hovered plugin page row's waiting title read 4.22:1 here.
+        let theme = Theme {
+            background: Color::Rgb(0x40, 0x40, 0x40),
+            waiting: Color::Rgb(0x80, 0x80, 0x80),
+            ..Theme::default()
+        };
+        let vars = web_projection(&theme, ThemeAppearance::Dark).css_vars;
+        let [title, hover] = ["--color-status-waiting-text", "--color-surface-800"]
+            .map(|k| color_from_hex(&vars[k]));
+        assert!(contrast_ratio(title, hover) >= TEXT_CONTRAST_RATIO);
         // The top bar's error count on dark user themes: the first read 4.39:1 hovered, the second 4.27:1 on a phone.
         for (background, error, border) in [
             (

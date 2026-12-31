@@ -120,9 +120,10 @@ pub fn drop_daemon_servers(
         .collect()
 }
 
-/// What happens to the `${NAME}` credential references aoe minted. A reference belongs to the
-/// one entry aoe minted it for, with its transport unchanged; it is never honoured anywhere
-/// else, and an entry that mentions the credential namespace without owning it is dropped.
+/// What happens to the credential references aoe minted (see `McpEnvRefs`). A reference
+/// belongs to the one entry aoe minted it for, with its transport unchanged; it is never
+/// honoured anywhere else, and an entry that mentions the credential namespace without owning
+/// it is dropped.
 #[derive(Clone, Copy)]
 pub enum PluginCredentials<'a> {
     /// The agent expands references from its own environment: an owner's references pass
@@ -147,15 +148,17 @@ pub fn project_servers_to_acp(
     };
     servers
         .into_iter()
-        .filter_map(|resolved| project_server(resolved, session_env, vars))
+        .filter_map(|resolved| project_server(resolved, session_env, vars, true))
         .collect()
 }
 
 /// The ACP form of one resolved server, or `None` when it is not forwarded.
+/// `warn` is false where the result is not sent.
 pub(crate) fn project_server(
     resolved: ResolvedMcpServer,
     session_env: &[(String, String)],
     vars: &[McpCredentialVar],
+    warn: bool,
 ) -> Option<McpServer> {
     let session_env = if matches!(
         &resolved.provenance,
@@ -170,38 +173,31 @@ pub(crate) fn project_server(
         .iter()
         .filter(|var| var.owns(&server.name, &server.transport))
         .collect();
-    if owned.is_empty()
-        && (in_credential_namespace(&server.name)
-            || mentions_credential_namespace(&server.transport))
-    {
-        warn_dropped(&server.name);
+    if owned.is_empty() && mentions_credential_namespace(&server) {
+        if warn {
+            warn_dropped(&server.name);
+        }
         return None;
     }
     let kept: Vec<&str> = owned.iter().map(|var| var.name.as_str()).collect();
-    let projected = match server.transport {
+    Some(match server.transport {
         ProjectMcpTransport::Stdio { command, args, env } => McpServer::Stdio(
             McpServerStdio::new(server.name, command)
                 .args(args)
                 .env(to_env(env)),
         ),
         ProjectMcpTransport::Http { url, headers } => {
-            let headers = to_headers(&server.name, headers, session_env, &kept);
+            let headers = to_headers(&server.name, headers, session_env, &kept, warn)?;
             McpServer::Http(McpServerHttp::new(server.name, url).headers(headers))
         }
         ProjectMcpTransport::Sse { url, headers } => {
-            let headers = to_headers(&server.name, headers, session_env, &kept);
+            let headers = to_headers(&server.name, headers, session_env, &kept, warn)?;
             McpServer::Sse(McpServerSse::new(server.name, url).headers(headers))
         }
-    };
-    // Session env expansion can assemble the namespace after the raw check.
-    if owned.is_empty() && projected_mentions_namespace(&projected) {
-        warn_dropped(server_name(&projected));
-        return None;
-    }
-    Some(projected)
+    })
 }
 
-fn warn_dropped(server: &str) {
+pub(crate) fn warn_dropped(server: &str) {
     warn!(
         target: "acp.mcp",
         server,
@@ -213,48 +209,33 @@ fn in_credential_namespace(text: &str) -> bool {
     text.contains(crate::plugin::mcp_serve::CREDENTIAL_VAR_PREFIX)
 }
 
-/// The same check on the projected server, after session env expansion.
-fn projected_mentions_namespace(server: &McpServer) -> bool {
-    let hit = |text: &str| in_credential_namespace(text);
-    match server {
-        McpServer::Stdio(s) => {
-            hit(&s.name)
-                || hit(&s.command.to_string_lossy())
-                || s.args.iter().any(|a| hit(a))
-                || s.env.iter().any(|e| hit(&e.name) || hit(&e.value))
-        }
-        McpServer::Http(s) => {
-            hit(&s.name) || hit(&s.url) || s.headers.iter().any(|h| hit(&h.name) || hit(&h.value))
-        }
-        McpServer::Sse(s) => {
-            hit(&s.name) || hit(&s.url) || s.headers.iter().any(|h| hit(&h.name) || hit(&h.value))
-        }
-        _ => false,
-    }
-}
-
-/// Whether any field of the transport mentions the namespace of minted credential variables.
-fn mentions_credential_namespace(transport: &ProjectMcpTransport) -> bool {
+/// Whether any field of the entry mentions the namespace of minted credential variables.
+pub(crate) fn mentions_credential_namespace(server: &ProjectMcpServer) -> bool {
     let hit = in_credential_namespace;
     let map_hit = |map: &BTreeMap<String, String>| map.iter().any(|(k, v)| hit(k) || hit(v));
-    match transport {
-        ProjectMcpTransport::Stdio { command, args, env } => {
-            hit(command) || args.iter().any(|a| hit(a)) || map_hit(env)
+    hit(&server.name)
+        || match &server.transport {
+            ProjectMcpTransport::Stdio { command, args, env } => {
+                hit(command) || args.iter().any(|a| hit(a)) || map_hit(env)
+            }
+            ProjectMcpTransport::Http { url, headers }
+            | ProjectMcpTransport::Sse { url, headers } => hit(url) || map_hit(headers),
         }
-        ProjectMcpTransport::Http { url, headers } | ProjectMcpTransport::Sse { url, headers } => {
-            hit(url) || map_hit(headers)
-        }
-    }
 }
 
-/// Whether any env or header value of `server` mentions `needle`.
-pub fn mentions(server: &McpServer, needle: &str) -> bool {
-    match server {
-        McpServer::Stdio(s) => s.env.iter().any(|e| e.value.contains(needle)),
-        McpServer::Http(s) => s.headers.iter().any(|h| h.value.contains(needle)),
-        McpServer::Sse(s) => s.headers.iter().any(|h| h.value.contains(needle)),
-        _ => false,
-    }
+/// Whether any env or header value of `server` carries `refs`' reference to `name`.
+pub fn references(
+    server: &McpServer,
+    refs: crate::acp::mcp_rewrite::McpEnvRefs,
+    name: &str,
+) -> bool {
+    let values: Vec<&str> = match server {
+        McpServer::Stdio(s) => s.env.iter().map(|e| e.value.as_str()).collect(),
+        McpServer::Http(s) => s.headers.iter().map(|h| h.value.as_str()).collect(),
+        McpServer::Sse(s) => s.headers.iter().map(|h| h.value.as_str()).collect(),
+        _ => Vec::new(),
+    };
+    values.iter().any(|value| refs.references(value, name))
 }
 
 fn to_env(env: BTreeMap<String, String>) -> Vec<EnvVariable> {
@@ -263,25 +244,34 @@ fn to_env(env: BTreeMap<String, String>) -> Vec<EnvVariable> {
         .collect()
 }
 
+/// `None` when session env expansion put a credential reference into a header, which no entry,
+/// an owner included, may carry.
 fn to_headers(
     server: &str,
     headers: BTreeMap<String, String>,
     session_env: &[(String, String)],
     kept: &[&str],
-) -> Vec<HttpHeader> {
+    warn: bool,
+) -> Option<Vec<HttpHeader>> {
     headers
         .into_iter()
         .filter_map(|(header_name, value)| {
             let (expanded, has_unresolved_reference) =
-                expand_env_references(server, &header_name, &value, session_env, kept);
+                expand_env_references(server, &header_name, &value, session_env, kept, warn);
             if has_unresolved_reference && header_name.eq_ignore_ascii_case("authorization") {
                 return None;
             }
             let value = match expanded {
                 Cow::Borrowed(_) => value,
-                Cow::Owned(value) => value,
+                Cow::Owned(expanded) if in_credential_namespace(&expanded) => {
+                    if warn {
+                        warn_dropped(server);
+                    }
+                    return Some(None);
+                }
+                Cow::Owned(expanded) => expanded,
             };
-            Some(HttpHeader::new(header_name, value))
+            Some(Some(HttpHeader::new(header_name, value)))
         })
         .collect()
 }
@@ -292,6 +282,7 @@ fn expand_env_references<'a>(
     value: &'a str,
     session_env: &[(String, String)],
     kept: &[&str],
+    warn: bool,
 ) -> (Cow<'a, str>, bool) {
     let mut cursor = 0;
     let mut copied_until = 0;
@@ -316,13 +307,15 @@ fn expand_env_references<'a>(
             .map(|(_, value)| value)
             .filter(|value| !value.is_empty());
         let Some(replacement) = replacement else {
-            warn!(
-                target: "acp.mcp",
-                server,
-                header,
-                env_var = name,
-                "MCP header environment reference could not be resolved or is not allowed for this config source"
-            );
+            if warn {
+                warn!(
+                    target: "acp.mcp",
+                    server,
+                    header,
+                    env_var = name,
+                    "MCP header environment reference could not be resolved or is not allowed for this config source"
+                );
+            }
             has_unresolved_reference = true;
             continue;
         };
@@ -361,7 +354,8 @@ pub(crate) fn expand_headers_as_sent(
         &mut server.transport
     {
         headers.retain(|header, value| {
-            let (expanded, unresolved) = expand_env_references(&name, header, value, env, &kept);
+            let (expanded, unresolved) =
+                expand_env_references(&name, header, value, env, &kept, false);
             if unresolved && header.eq_ignore_ascii_case("authorization") {
                 return false;
             }
@@ -616,8 +610,8 @@ mod tests {
         }
     }
 
-    /// The entry key is checked too, and so is the projected entry: session env expansion
-    /// can assemble the reserved prefix after the raw check.
+    /// The entry key is checked too, and so are expanded headers: session env expansion can
+    /// assemble the reserved prefix after the raw check.
     #[test]
     fn the_reserved_prefix_is_caught_in_keys_and_after_session_env_expansion() {
         let (_, vars) = minted();
