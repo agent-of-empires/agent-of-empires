@@ -3900,7 +3900,8 @@ mod tests {
                 ],
             ),
         ] {
-            let (line, buttons) = approval_actions_line(&Theme::default(), true, choice, false, true);
+            let (line, buttons) =
+                approval_actions_line(&Theme::default(), true, choice, false, true);
             let text = line_text(&line);
             assert!(
                 !text.contains('[') && !text.contains(']'),
