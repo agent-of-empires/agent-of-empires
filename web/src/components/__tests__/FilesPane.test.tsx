@@ -160,6 +160,27 @@ describe("FilesPane", () => {
     expect(screen.queryByRole("button", { name: `${folder}/notes.txt` })).toBeNull();
   });
 
+  it("does not carry an open folder moved through a link to a folder, whose entries no draft is keyed by", async () => {
+    editingOn();
+    vi.mocked(api.listSessionDir).mockImplementation(async (_id, path) =>
+      path === ""
+        ? listing([
+            { name: "link", kind: "symlink" },
+            { name: "a", kind: "dir" },
+          ])
+        : listing([{ name: "f.txt", kind: "file" }]),
+    );
+    vi.spyOn(api, "moveSessionEntry").mockResolvedValue({ ok: true });
+    const onEntryMoved = vi.fn();
+    render(<FilesPane sessionId="s36" onOpenFile={vi.fn()} onEntryMoved={onEntryMoved} />);
+    fireEvent.click(await screen.findByRole("button", { name: "a" }));
+    fireEvent.keyDown(await screen.findByRole("button", { name: "a" }), { key: "F2" });
+    fireEvent.change(screen.getByRole("textbox", { name: "New name" }), { target: { value: "link/a" } });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "New name" }), { key: "Enter" });
+    await waitFor(() => expect(onEntryMoved).toHaveBeenCalledWith("a", "link/a"));
+    expect(api.listSessionDir).not.toHaveBeenCalledWith("s36", "link/a");
+  });
+
   it("sends a tree change only once the one before it was answered and followed", async () => {
     editingOn();
     const first = Promise.withResolvers<{ ok: boolean }>();

@@ -139,15 +139,17 @@ export function useFileTree(sessionId: string) {
       setFolders((prev) => new Map([...prev].filter(([path]) => !isWithin(from, path))));
       // A listing still in flight there would bring the old entries back.
       for (const path of [...requests.current.keys()]) if (isWithin(from, path)) requests.current.delete(path);
+      // Only into a folder this tree listed: through a link to a folder, they would be listed under the link's name.
+      const carried = to !== null && (parentOf(to) === "" || folders.has(parentOf(to))) ? to : null;
       const next = new Set<string>();
       for (const path of openNow()) {
         if (!isWithin(from, path)) next.add(path);
-        else if (to !== null) next.add(to + path.slice(from.length));
+        else if (carried !== null) next.add(carried + path.slice(from.length));
       }
       saveExpanded(next);
-      if (to !== null) for (const path of next) if (isWithin(to, path)) load(path);
+      if (carried !== null) for (const path of next) if (isWithin(carried, path)) load(path);
     },
-    [openNow, load, saveExpanded],
+    [openNow, load, saveExpanded, folders],
   );
 
   // A change reloads only the folders a tree listed or is listing: a typed path through a link to a folder would
