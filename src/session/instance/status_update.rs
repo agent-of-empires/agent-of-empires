@@ -1877,6 +1877,26 @@ mod tests {
         assert!(wait_for_pane(&name, "safety-ready"));
         write_hook_status(&inst.id, "running");
         assert!(!inst.terminal_worktree_edit_is_safe(), "busy legacy agent");
+        // Idle once exited, so a pick of this pane alone would read as safe.
+        let other = tmux::Session::generate_name(&inst.id, "another name");
+        let other_pane = spawn_pane(&other, "sleep 300");
+        let pane = tmux::first_pane_id(&other).unwrap();
+        assert!(tmux::tmux_command()
+            .args(["set-option", "-p", "-t", &pane, "remain-on-exit", "on"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(tmux::tmux_command()
+            .args(["respawn-pane", "-k", "-t", &pane, "exit 0"])
+            .status()
+            .unwrap()
+            .success());
+        tmux::test_helpers::wait_for_pane_dead(&pane);
+        assert!(
+            !inst.terminal_worktree_edit_is_safe(),
+            "two names for one agent"
+        );
+        drop(other_pane);
         assert!(tmux::tmux_command()
             .args(["set-option", "-t", &name, "@aoe_kind", "term"])
             .status()

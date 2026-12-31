@@ -1534,20 +1534,15 @@ fn with_unique_agent_session_name<T>(
     let shape = NameShape::agent(&suffix);
     let mut candidates = sessions.iter().filter(|(name, session)| {
         shape.matches_marked(name, session.kind.map(SessionKind::as_marker))
+            || (derived == Some(name.as_str())
+                && session.kind.is_none_or(|kind| kind == SessionKind::Agent))
     });
     let selected = candidates.next();
     anyhow::ensure!(
         candidates.next().is_none(),
         LaunchIndeterminateCause::OwnershipUnproven
     );
-    let selected = selected.map(|(name, _)| name.as_str()).or_else(|| {
-        derived.filter(|derived| {
-            sessions
-                .get(*derived)
-                .is_some_and(|session| session.kind.is_none_or(|kind| kind == SessionKind::Agent))
-        })
-    });
-    Ok(read(selected))
+    Ok(read(selected.map(|(name, _)| name.as_str())))
 }
 
 /// Select a fresh, unique Agent candidate, including corpses; unknown or
@@ -1556,8 +1551,8 @@ pub fn unique_agent_session_name(id: &str) -> anyhow::Result<Option<String>> {
     with_unique_agent_session_name(id, None, |name| name.map(str::to_owned))
 }
 
-/// [`unique_agent_session_name`], or else a live `derived` name that no marker gives to another
-/// kind: unmarked, an agent titled `term Foo` has the shape of a paired terminal.
+/// [`unique_agent_session_name`], also counting a live `derived` name that no marker gives to
+/// another kind: unmarked, an agent titled `term Foo` has the shape of a paired terminal.
 pub(crate) fn unique_or_derived_agent_session_name(
     id: &str,
     derived: &str,
