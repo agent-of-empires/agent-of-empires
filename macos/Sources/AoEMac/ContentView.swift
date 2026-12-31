@@ -105,16 +105,30 @@ struct ContentView: View {
                     }
                     row("Mode", modeLabel)
                     row("Address", model.status.primaryURL ?? "Not published")
+                    if model.status.running {
+                        row("Control", model.daemonOwnedByApp ? "This app" : "Started outside this app")
+                    }
                 }
+            }
+
+            if model.status.running && !model.daemonOwnedByApp {
+                Text("This Daemon was started by another terminal or app. Use `aoe serve --stop` to stop it.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            if model.upgradePending {
+                Text("The Daemon is running an older version. It will restart when no session is running.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
 
             HStack(spacing: 10) {
                 Button("Start") { model.startDaemon() }
                     .disabled(model.status.running || model.busy || model.binaryMissing)
                 Button("Stop") { model.stopDaemon() }
-                    .disabled(!model.status.running || model.busy)
+                    .disabled(!model.status.running || !model.daemonOwnedByApp || model.busy)
                 Button("Restart") { model.restartDaemon() }
-                    .disabled(model.busy || model.binaryMissing)
+                    .disabled(model.busy || model.binaryMissing || (model.status.running && !model.daemonOwnedByApp))
                 Spacer()
             }
 

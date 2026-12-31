@@ -14,20 +14,27 @@ final class AppModel: ObservableObject {
     @Published private(set) var onboarding: OnboardingState?
     @Published private(set) var onboardingBusy = false
     @Published private(set) var pairing: PairingPhase = .idle
+    @Published private(set) var daemonOwnedByApp = false
+    @Published private(set) var upgradePending = false
 
     private let controller: DaemonController?
     private let loginItem: LoginItemControlling
     private let probe = OnboardingProbe()
+    private let markerURL: URL
     private var timer: Timer?
     private var didAutoStart = false
     private var refreshing = false
     private var onboardingRefreshing = false
+    private var upgrading = false
     private var pairingTask: Task<Void, Never>?
 
     init(
         controller: DaemonController? = nil,
         loginItem: LoginItemControlling = SystemLoginItem()
     ) {
+        let supportDirectory = MacAppStorage.supportDirectory()
+        self.markerURL = supportDirectory.appendingPathComponent("daemon.json")
+        var installMessage: String?
         if let controller {
             self.controller = controller
         } else {
@@ -39,8 +46,19 @@ final class AppModel: ObservableObject {
                 homeDirectory: home,
                 pathEnvironment: pathEnvironment
             ) {
+                var binaryToUse = binary
+                if binary.path.hasPrefix(bundleURL.path) {
+                    do {
+                        binaryToUse = try BinaryInstaller.install(
+                            bundled: binary,
+                            supportDirectory: supportDirectory
+                        )
+                    } catch {
+                        installMessage = "Could not copy the bundled aoe program. The app will use the copy inside the app. \(error.localizedDescription)"
+                    }
+                }
                 self.controller = DaemonController(
-                    binary: binary,
+                    binary: binaryToUse,
                     vault: PassphraseVault(store: KeychainStore())
                 )
             } else {
@@ -50,6 +68,7 @@ final class AppModel: ObservableObject {
         self.loginItem = loginItem
         self.binaryPath = self.controller?.binary.path
         self.loginItemState = loginItem.state
+        self.message = installMessage
     }
 
     var binaryMissing: Bool {
@@ -99,33 +118,103 @@ final class AppModel: ObservableObject {
             case .success(let (status, version)):
                 self.status = status
                 self.version = version
+                self.syncOwnership(status: status, version: version)
+                if status.running {
+                    self.maybeAutoUpgrade()
+                } else {
+                    self.upgradePending = false
+                }
             case .failure(let error):
                 self.status = .stopped
+                self.daemonOwnedByApp = false
+                self.upgradePending = false
                 self.message = error.localizedDescription
             }
         }
     }
 
+    private func syncOwnership(status: DaemonStatus, version: String?) {
+        guard status.running,
+              let pid = status.pid,
+              let marker = DaemonMarker.load(from: markerURL),
+              marker.pid == pid
+        else {
+            daemonOwnedByApp = false
+            upgradePending = false
+            return
+        }
+        daemonOwnedByApp = true
+        upgradePending = version != nil && marker.version != version
+    }
+
+    private func maybeAutoUpgrade() {
+        guard upgradePending, daemonOwnedByApp, !busy, !upgrading, let controller else { return }
+        upgrading = true
+        Task { @MainActor [weak self] in
+            let idle = await Task.detached(priority: .utility) { () -> Bool in
+                (try? controller.isIdle()) ?? false
+            }.value
+            guard let self else { return }
+            self.upgrading = false
+            guard idle, self.upgradePending, self.daemonOwnedByApp, !self.busy else { return }
+            self.restartOwnedDaemon()
+        }
+    }
+
     func startDaemon() {
         let tailnet = tailnetAvailable
+        let markerURL = markerURL
         perform { controller in
-            let status = try controller.start(tailnet: tailnet)
-            return (status, try? controller.version())
+            let start = try controller.startOrAttach(tailnet: tailnet)
+            let version = try? controller.version()
+            var owned = start.ownedByApp
+            if let pid = start.status.pid {
+                if start.ownedByApp {
+                    DaemonMarker.save(OwnedDaemon(pid: pid, version: version), to: markerURL)
+                } else if DaemonMarker.load(from: markerURL)?.pid == pid {
+                    owned = true
+                } else {
+                    owned = false
+                }
+            }
+            return (start.status, version, owned)
         }
     }
 
     func stopDaemon() {
+        guard daemonOwnedByApp else {
+            message = "This Daemon was started outside Agent of Empires. Stop it with `aoe serve --stop`."
+            return
+        }
+        let markerURL = markerURL
         perform { controller in
             try controller.stop()
-            return (try controller.status(), try? controller.version())
+            DaemonMarker.clear(at: markerURL)
+            return (try controller.status(), try? controller.version(), false)
         }
     }
 
     func restartDaemon() {
+        guard !status.running || daemonOwnedByApp else {
+            message = "This Daemon was started outside Agent of Empires. Use `aoe serve --stop` and start it again from this app."
+            return
+        }
+        restartOwnedDaemon()
+    }
+
+    private func restartOwnedDaemon() {
         let tailnet = tailnetAvailable
+        let markerURL = markerURL
         perform { controller in
-            let status = try controller.restart(tailnet: tailnet)
-            return (status, try? controller.version())
+            try controller.stop()
+            let start = try controller.startOrAttach(tailnet: tailnet)
+            let version = try? controller.version()
+            if start.ownedByApp, let pid = start.status.pid {
+                DaemonMarker.save(OwnedDaemon(pid: pid, version: version), to: markerURL)
+            } else {
+                DaemonMarker.clear(at: markerURL)
+            }
+            return (start.status, version, start.ownedByApp)
         }
     }
 
@@ -143,12 +232,12 @@ final class AppModel: ObservableObject {
         loginItemState = loginItem.state
     }
 
-    private func perform(_ action: @escaping @Sendable (DaemonController) throws -> (DaemonStatus, String?)) {
+    private func perform(_ action: @escaping @Sendable (DaemonController) throws -> (DaemonStatus, String?, Bool)) {
         guard let controller, !busy else { return }
         busy = true
         message = nil
         Task { @MainActor [weak self] in
-            let result = await Task.detached(priority: .userInitiated) { () -> Result<(DaemonStatus, String?), Error> in
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<(DaemonStatus, String?, Bool), Error> in
                 do {
                     return .success(try action(controller))
                 } catch {
@@ -158,9 +247,14 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             self.busy = false
             switch result {
-            case .success(let (status, version)):
+            case .success(let (status, version, ownedByApp)):
                 self.status = status
                 if let version { self.version = version }
+                self.daemonOwnedByApp = ownedByApp
+                self.upgradePending = false
+                if status.running {
+                    self.syncOwnership(status: status, version: self.version)
+                }
                 self.refreshOnboarding()
             case .failure(let error):
                 self.message = error.localizedDescription

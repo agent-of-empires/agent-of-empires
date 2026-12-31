@@ -123,6 +123,17 @@ public enum DaemonLaunch {
     }
 }
 
+/// The result of starting or attaching: whether this call started the Daemon.
+public struct DaemonStart: Equatable, Sendable {
+    public let status: DaemonStatus
+    public let ownedByApp: Bool
+
+    public init(status: DaemonStatus, ownedByApp: Bool) {
+        self.status = status
+        self.ownedByApp = ownedByApp
+    }
+}
+
 /// Starts, stops and reads the local Daemon through the `aoe` CLI it bundles.
 public final class DaemonController: @unchecked Sendable {
     public let binary: URL
@@ -163,9 +174,14 @@ public final class DaemonController: @unchecked Sendable {
 
     /// Starts the Daemon, or attaches to one that is already running.
     public func start(tailnet: Bool) throws -> DaemonStatus {
+        try startOrAttach(tailnet: tailnet).status
+    }
+
+    /// Like `start`, and says whether this call started the Daemon.
+    public func startOrAttach(tailnet: Bool) throws -> DaemonStart {
         let current = try status()
         if current.running {
-            return current
+            return DaemonStart(status: current, ownedByApp: false)
         }
         let passphrase = try vault.passphrase()
         let result = try run(DaemonLaunch.arguments(tailnet: tailnet), stdin: passphrase + "\n")
@@ -176,7 +192,14 @@ public final class DaemonController: @unchecked Sendable {
         guard started.running else {
             throw DaemonControllerError.startFailed(detail: Self.detail(result))
         }
-        return started
+        return DaemonStart(status: started, ownedByApp: true)
+    }
+
+    /// True when no live session is running, waiting or starting.
+    public func isIdle() throws -> Bool {
+        let result = try run(["list", "--json", "--state=live"], stdin: nil)
+        guard result.exitCode == 0 else { return false }
+        return SessionIdleParser.isIdle(json: result.stdout)
     }
 
     public func stop() throws {

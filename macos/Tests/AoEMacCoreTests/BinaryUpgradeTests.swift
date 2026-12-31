@@ -1,0 +1,116 @@
+import XCTest
+@testable import AoEMacCore
+
+final class BinaryUpgradeTests: XCTestCase {
+    func testBinaryInstallerCopiesAndReplacesWhenTheBundledBinaryChanges() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aoe-binary-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bundled = root.appendingPathComponent("bundle/aoe")
+        try FileManager.default.createDirectory(
+            at: bundled.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data("v1".utf8).write(to: bundled)
+        let support = root.appendingPathComponent("support", isDirectory: true)
+
+        let first = try BinaryInstaller.install(bundled: bundled, supportDirectory: support)
+        XCTAssertEqual(first.path, support.appendingPathComponent("bin/aoe").path)
+        XCTAssertEqual(try Data(contentsOf: first), Data("v1".utf8))
+        let permissions = try FileManager.default
+            .attributesOfItem(atPath: first.path)[.posixPermissions] as? Int
+        XCTAssertNotNil(permissions)
+        XCTAssertNotEqual((permissions ?? 0) & 0o111, 0)
+
+        try Data("v2".utf8).write(to: bundled)
+        let second = try BinaryInstaller.install(bundled: bundled, supportDirectory: support)
+        XCTAssertEqual(second, first)
+        XCTAssertEqual(try Data(contentsOf: second), Data("v2".utf8))
+    }
+
+    func testOwnedDaemonMarkerRoundTripsAndClears() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aoe-marker-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("daemon.json")
+        let marker = OwnedDaemon(pid: 4242, version: "1.32.0")
+        DaemonMarker.save(marker, to: url)
+        XCTAssertEqual(DaemonMarker.load(from: url), marker)
+        DaemonMarker.clear(at: url)
+        XCTAssertNil(DaemonMarker.load(from: url))
+    }
+
+    func testSessionIdleParserOnlyAcceptsIdleStoppedAndErrorRows() {
+        XCTAssertTrue(SessionIdleParser.isIdle(json: "[]"))
+        XCTAssertTrue(SessionIdleParser.isIdle(
+            json: #"[{"state":"idle"},{"state":"stopped"},{"state":"error"}]"#
+        ))
+        for state in ["running", "waiting", "starting", "creating", "deleting", "unknown"] {
+            XCTAssertFalse(SessionIdleParser.isIdle(
+                json: #"[{"state":"idle"},{"state":"\#(state)"}]"#
+            ))
+        }
+        XCTAssertFalse(SessionIdleParser.isIdle(json: "not json"))
+        XCTAssertFalse(SessionIdleParser.isIdle(json: #"[{"title":"missing state"}]"#))
+    }
+
+    func testStartOrAttachReportsOwnershipAndIdleUsesTheSessionList() throws {
+        let binary = URL(fileURLWithPath: "/Applications/AoE.app/Contents/Resources/bin/aoe")
+        let running = CommandResult(
+            stdout: "Daemon: running (PID 77)\nMode:   local\nURL:    http://127.0.0.1:8080\n",
+            stderr: "",
+            exitCode: 0
+        )
+        let runner = FakeRunner()
+        runner.handler = { invocation in
+            switch invocation.arguments {
+            case ["serve", "--status"]:
+                return running
+            case ["list", "--json", "--state=live"]:
+                return CommandResult(
+                    stdout: #"[{"title":"one","state":"idle"}]"#,
+                    stderr: "",
+                    exitCode: 0
+                )
+            default:
+                return CommandResult(stdout: "", stderr: "", exitCode: 0)
+            }
+        }
+        let controller = DaemonController(
+            binary: binary,
+            vault: PassphraseVault(store: InMemorySecretStore()),
+            runner: runner
+        )
+        let attached = try controller.startOrAttach(tailnet: false)
+        XCTAssertFalse(attached.ownedByApp)
+        XCTAssertTrue(attached.status.running)
+        XCTAssertTrue(try controller.isIdle())
+
+        let startRunner = FakeRunner()
+        var statusCalls = 0
+        startRunner.handler = { invocation in
+            if invocation.arguments == ["serve", "--status"] {
+                statusCalls += 1
+                return statusCalls == 1
+                    ? CommandResult(stdout: "", stderr: "Daemon: not running", exitCode: 1)
+                    : running
+            }
+            if invocation.arguments == ["list", "--json", "--state=live"] {
+                return CommandResult(
+                    stdout: #"[{"title":"one","state":"running"}]"#,
+                    stderr: "",
+                    exitCode: 0
+                )
+            }
+            return CommandResult(stdout: "", stderr: "", exitCode: 0)
+        }
+        let starting = DaemonController(
+            binary: binary,
+            vault: PassphraseVault(store: InMemorySecretStore()),
+            runner: startRunner
+        )
+        let started = try starting.startOrAttach(tailnet: false)
+        XCTAssertTrue(started.ownedByApp)
+        XCTAssertFalse(try starting.isIdle())
+    }
+}

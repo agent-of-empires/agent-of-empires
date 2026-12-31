@@ -34,13 +34,18 @@ macos/scripts/package.sh
 ## What it does
 
 - Finds `aoe` (bundled first) and runs `aoe serve --status` for the Daemon's
-  PID, mode, addresses and log path, plus `aoe --version`.
+  PID, mode, addresses and log path, plus `aoe --version`. A bundled `aoe` is
+  copied to `~/Library/Application Support/Agent of Empires/bin/aoe` and that
+  copy is replaced when an app update ships a different binary.
 - Generates a login passphrase once and keeps it in the login Keychain under
   service `com.agentofempires.mac`. It passes the passphrase to
   `aoe serve --auth passphrase --passphrase-stdin` over stdin, never in argv.
 - Starts the Daemon with `--tailnet` when Tailscale is installed, stops it with
   `aoe serve --stop`, and restarts it. It attaches to a Daemon that the CLI or
-  TUI already started instead of starting a second one.
+  TUI already started instead of starting a second one, and leaves stopping
+  and restarting to the app that started it. After an app update, an app-started
+  Daemon using the old binary restarts when `aoe list --json --state=live` shows
+  no running, waiting or starting session.
 - Registers the app itself as a login item with `SMAppService.mainApp`.
 - Shows an onboarding checklist for tmux (detect, or install with Homebrew when
   available), a signed-in agent CLI (Claude Code, Codex, OpenCode, OMP, Pi,
