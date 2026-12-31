@@ -19,6 +19,7 @@ use crate::server::api::sessions::{
 };
 
 use super::*;
+use crate::server::principal::{authorize, Capability, Principal};
 
 #[derive(Debug, Deserialize)]
 pub struct SpawnAcpRequest {
@@ -1296,8 +1297,17 @@ fn acp_agent_entries(
 }
 
 /// `GET /api/acp/launches`: how this Daemon starts each agent it finds on `PATH`, whatever
-/// the operator policy permits, and the version of each adapter it installs.
-pub async fn list_acp_launches(State(state): State<Arc<AppState>>) -> Response {
+/// the operator policy permits, and the version of each adapter it installs. In CityHall mode
+/// only the local owner may read it.
+pub async fn list_acp_launches(
+    State(state): State<Arc<AppState>>,
+    principal: Option<axum::Extension<Principal>>,
+) -> Response {
+    if !authorize(principal.as_deref(), Capability::RuntimeReadInCityHall) {
+        if let Some(resp) = cityhall_block(&state) {
+            return resp;
+        }
+    }
     let registry = state.acp_supervisor.registry_snapshot().await;
     let launches = tokio::task::spawn_blocking(move || {
         let path_tools = registry

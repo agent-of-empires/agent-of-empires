@@ -52,13 +52,13 @@ export function ProjectsSection({
 
   return (
     <div data-testid="sidebar-projects-section">
-      <div className="w-full flex items-center gap-2 border-t border-surface-800/60 max-md:mt-4 max-md:border-t-0">
+      <div className="w-full flex items-center gap-2 max-md:mt-4">
         <button
           onClick={() => !query && toggle()}
           data-testid="sidebar-projects-toggle"
           aria-expanded={open}
           className={`flex-1 min-w-0 flex items-center gap-2 py-1.5 rounded-md md:text-meta font-medium text-text-dim hover:text-text-secondary hover:bg-surface-800/60 cursor-pointer transition-colors max-md:text-[12px] max-md:uppercase max-md:tracking-[0.06em] max-md:font-semibold ${
-            compact ? "px-2" : "px-3 md:tracking-wider"
+            compact ? "px-2" : "px-3"
           }`}
         >
           <FoldChevron className={`shrink-0 transition-transform duration-75 ${open ? "" : "-rotate-90"}`} />
@@ -113,6 +113,7 @@ const ProjectRow = memo(function ProjectRow({
   onRemoveProject: (group: RepoGroup) => void;
 }) {
   const openedAtRef = useRef(0);
+  const rowRef = useRef<HTMLDivElement>(null);
   const { menu, menuRef, openMenu, closeMenu } = useContextMenu<{ x: number; y: number }>(openedAtRef);
   const baseBranch = project.registeredProjects[0]?.default_base_branch;
   const pinned = project.registeredProjects.some((p) => p.pinned);
@@ -125,6 +126,7 @@ const ProjectRow = memo(function ProjectRow({
   return (
     <>
       <div
+        ref={rowRef}
         data-testid="sidebar-project-row"
         data-repo-path={project.repoPath}
         tabIndex={canModify ? 0 : undefined}
@@ -186,7 +188,13 @@ const ProjectRow = memo(function ProjectRow({
       </div>
 
       {canModify && menu && (
-        <ContextMenu menu={menu} menuRef={menuRef} testId="sidebar-project-context-menu">
+        <ContextMenu
+          menu={menu}
+          menuRef={menuRef}
+          testId="sidebar-project-context-menu"
+          onClose={closeMenu}
+          returnFocusTo={rowRef}
+        >
           {project.registeredProjects.map((reg) => (
             <MenuItem
               key={`${reg.scope}:${reg.path}`}

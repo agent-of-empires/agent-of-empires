@@ -513,6 +513,13 @@ impl NativeAgent {
         }
     }
 
+    pub(super) fn with_definition<R>(&self, use_agent: impl FnOnce(&AgentDef) -> R) -> Option<R> {
+        match self {
+            Self::Builtin(agent) => Some(use_agent(agent)),
+            Self::Declared(agent) => agent.with_definition(use_agent),
+        }
+    }
+
     pub(super) fn capture_spec(&self) -> Option<crate::agents::SessionCaptureSpec> {
         match self {
             Self::Builtin(agent) => agent.session_support.and_then(|support| support.capture),
@@ -2371,8 +2378,10 @@ impl Instance {
         let sidecar_backend =
             capture_backend == Some(crate::agents::SessionCaptureBackend::ExtensionSidecar);
         // The per-agent namespace dispatch below has no entry for a plugin-provided
-        // tool, so a sidecar without a store skips it.
-        let storeless_sidecar = sidecar_backend && agent.native_store.is_none();
+        // tool, so a sidecar without a store skips it. OpenCode keeps its native
+        // database and configuration routing.
+        let storeless_sidecar =
+            sidecar_backend && agent.native_store.is_none() && agent.name != "opencode";
         let mut roots = if omp_backend || storeless_sidecar {
             Vec::new()
         } else if let Some(store) = agent.native_store {
