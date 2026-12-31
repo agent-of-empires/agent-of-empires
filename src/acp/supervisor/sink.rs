@@ -264,7 +264,7 @@ where
 {
     let (done, completion) = tokio::sync::oneshot::channel();
     let publication = WorkerPublication::new(move || {
-        let _ = done.send(attempt());
+        drop(done.send(attempt()));
     });
     if sink.publish_from_worker(publication).await.is_some() {
         return None;
