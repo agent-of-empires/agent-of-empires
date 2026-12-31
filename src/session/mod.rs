@@ -579,13 +579,15 @@ pub fn list_profiles() -> Result<Vec<String>> {
     if FAIL_NEXT_LIST_PROFILES.swap(false, std::sync::atomic::Ordering::SeqCst) {
         anyhow::bail!("list_profiles failure injected for test");
     }
-    let base = get_app_dir()?;
-    let profiles_dir = base.join("profiles");
+    list_profiles_in(&get_app_dir()?)
+}
 
+/// Profile directory names under `app_dir`.
+pub fn list_profiles_in(app_dir: &Path) -> Result<Vec<String>> {
+    let profiles_dir = app_dir.join("profiles");
     if !profiles_dir.exists() {
         return Ok(vec![]);
     }
-
     list_profile_names_in(&profiles_dir)
 }
 

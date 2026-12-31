@@ -25,9 +25,16 @@ pub mod service {
 
     pub const MANAGED_MARKER: &str = "<!-- aoe-managed-service -->";
     const LABEL_RELEASE: &str = "com.agentofempires.daemon";
-    const LABEL_DEBUG: &str = "com.agentofempires.daemon.dev";
+    // A segment no sanitized release profile can produce, so the namespaces
+    // never share a label or plist path.
+    const LABEL_DEBUG: &str = "com.agentofempires.dev.daemon";
     const UNLOAD_DEADLINE: Duration = Duration::from_secs(10);
     const UNLOAD_POLL: Duration = Duration::from_millis(200);
+
+    enum JobState {
+        Absent,
+        Loaded(CommandOutput),
+    }
 
     pub struct MacosBackend<R = SystemRunner> {
         runner: R,
@@ -55,10 +62,25 @@ pub mod service {
             self.runner.run("launchctl", &["print", target])
         }
 
+        fn job_state(&self, target: &str) -> Result<JobState> {
+            let output = self.print(target)?;
+            if output.success {
+                return Ok(JobState::Loaded(output));
+            }
+            let text = format!("{}\n{}", output.stdout, output.stderr);
+            if text.contains("Could not find service") || text.contains("service not found") {
+                return Ok(JobState::Absent);
+            }
+            bail!(
+                "launchctl print {target} failed: {}",
+                failure_detail(&output)
+            );
+        }
+
         fn wait_until_unloaded(&self, target: &str) -> Result<bool> {
             let deadline = Instant::now() + UNLOAD_DEADLINE;
             loop {
-                if !self.print(target)?.success {
+                if matches!(self.job_state(target)?, JobState::Absent) {
                     return Ok(true);
                 }
                 if Instant::now() >= deadline {
@@ -158,11 +180,6 @@ pub mod service {
              \x20 </array>\n\
              \x20 <key>RunAtLoad</key>\n\
              \x20 <true/>\n\
-             \x20 <key>KeepAlive</key>\n\
-             \x20 <dict>\n\
-             \x20   <key>SuccessfulExit</key>\n\
-             \x20   <false/>\n\
-             \x20 </dict>\n\
              \x20 <key>WorkingDirectory</key>\n\
              \x20 <string>{}</string>\n\
              \x20 <key>StandardOutPath</key>\n\
@@ -230,15 +247,11 @@ pub mod service {
             MANAGED_MARKER
         }
 
-        fn load(&self, name: &str, unit_path: &Path, changed: bool) -> Result<()> {
+        fn load(&self, name: &str, unit_path: &Path) -> Result<()> {
             let target = self.target(name);
-            let loaded = self.print(&target)?.success;
-            if loaded && !changed {
-                return Ok(());
-            }
-            if loaded {
+            if matches!(self.job_state(&target)?, JobState::Loaded(_)) {
                 let output = self.runner.run("launchctl", &["bootout", &target])?;
-                if !output.success && self.print(&target)?.success {
+                if !output.success && matches!(self.job_state(&target)?, JobState::Loaded(_)) {
                     bail!(
                         "launchctl bootout {target} failed: {}",
                         failure_detail(&output)
@@ -270,7 +283,7 @@ pub mod service {
         fn stop_and_disable(&self, name: &str) -> Result<()> {
             let target = self.target(name);
             let output = self.runner.run("launchctl", &["bootout", &target])?;
-            if !output.success && self.print(&target)?.success {
+            if !output.success && matches!(self.job_state(&target)?, JobState::Loaded(_)) {
                 bail!(
                     "launchctl bootout {target} failed: {}",
                     failure_detail(&output)
@@ -290,8 +303,10 @@ pub mod service {
 
         fn is_active(&self, name: &str) -> Result<bool> {
             let target = self.target(name);
-            let output = self.print(&target)?;
-            Ok(output.success && launchd_reports_running(&output.stdout))
+            Ok(match self.job_state(&target)? {
+                JobState::Loaded(output) => launchd_reports_running(&output.stdout),
+                JobState::Absent => false,
+            })
         }
     }
 
@@ -345,7 +360,7 @@ pub mod service {
             );
             assert_eq!(
                 backend.name(BuildNamespace::Debug, "main", true),
-                "com.agentofempires.daemon.dev"
+                "com.agentofempires.dev.daemon"
             );
             assert_eq!(
                 backend.name(BuildNamespace::Release, "work box", false),
@@ -353,16 +368,21 @@ pub mod service {
             );
             assert_eq!(
                 backend.name(BuildNamespace::Debug, "work box", false),
-                "com.agentofempires.daemon.dev.work-box"
+                "com.agentofempires.dev.daemon.work-box"
+            );
+            assert_ne!(
+                backend.name(BuildNamespace::Debug, "main", true),
+                backend.name(BuildNamespace::Release, "dev", false)
             );
         }
 
         #[test]
-        fn plist_restarts_only_failed_jobs_and_preserves_the_config_directory() {
+        fn plist_runs_at_login_without_a_restart_loop() {
             let backend = MacosBackend::system();
             let plist = backend.render(&definition("main", true));
             assert!(plist.contains(MANAGED_MARKER));
-            assert!(plist.contains("<key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>"));
+            assert!(plist.contains("<key>RunAtLoad</key>\n  <true/>"));
+            assert!(!plist.contains("KeepAlive"));
             assert!(plist.contains("<string>--foreground</string>"));
             assert!(plist
                 .contains("<key>PATH</key>\n    <string>/opt/homebrew/bin:/usr/bin:/bin</string>"));
@@ -380,33 +400,34 @@ pub mod service {
             assert!(!launchd_reports_running("last exit code = 1"));
         }
 
-        #[test]
-        fn load_waits_for_bootout_before_bootstrap() {
-            let booted_out = std::rc::Rc::new(RefCell::new(false));
-            let flag = booted_out.clone();
-            let runner = TestRunner {
+        fn stateful_runner(loaded: bool) -> TestRunner {
+            let loaded = std::rc::Rc::new(RefCell::new(loaded));
+            TestRunner {
                 calls: RefCell::new(Vec::new()),
                 script: Box::new(move |_, args| match args.first().copied() {
-                    Some("print") => Ok(if *flag.borrow() {
-                        output(false, "", "Could not find service")
-                    } else {
+                    Some("print") => Ok(if *loaded.borrow() {
                         output(true, "state = running", "")
+                    } else {
+                        output(false, "", "Could not find service")
                     }),
                     Some("bootout") => {
-                        *flag.borrow_mut() = true;
+                        *loaded.borrow_mut() = false;
                         Ok(output(true, "", ""))
                     }
-                    Some("bootstrap") => Ok(output(true, "", "")),
+                    Some("bootstrap") => {
+                        *loaded.borrow_mut() = true;
+                        Ok(output(true, "", ""))
+                    }
                     _ => unreachable!(),
                 }),
-            };
-            let backend = MacosBackend::with_runner(runner);
+            }
+        }
+
+        #[test]
+        fn load_restarts_a_loaded_job_before_bootstrap() {
+            let backend = MacosBackend::with_runner(stateful_runner(true));
             backend
-                .load(
-                    "com.agentofempires.daemon",
-                    Path::new("/tmp/aoe.plist"),
-                    true,
-                )
+                .load("com.agentofempires.daemon", Path::new("/tmp/aoe.plist"))
                 .unwrap();
             let calls = backend.runner.calls.borrow();
             assert!(calls[0].starts_with("launchctl print "));
@@ -416,20 +437,32 @@ pub mod service {
         }
 
         #[test]
-        fn unchanged_loaded_job_is_not_restarted() {
+        fn load_starts_an_absent_job_directly() {
+            let backend = MacosBackend::with_runner(stateful_runner(false));
+            backend
+                .load("com.agentofempires.daemon", Path::new("/tmp/aoe.plist"))
+                .unwrap();
+            let calls = backend.runner.calls.borrow();
+            assert!(calls[0].starts_with("launchctl print "));
+            assert!(calls[1].starts_with("launchctl bootstrap "));
+            assert_eq!(calls.len(), 2);
+        }
+
+        #[test]
+        fn manager_query_errors_are_not_treated_as_absence() {
             let runner = TestRunner {
                 calls: RefCell::new(Vec::new()),
-                script: Box::new(|_, _| Ok(output(true, "state = running", ""))),
+                script: Box::new(|_, args| match args.first().copied() {
+                    Some("bootout") => Ok(output(false, "", "Bootstrap failed: 5")),
+                    Some("print") => Ok(output(false, "", "Operation not permitted")),
+                    _ => unreachable!(),
+                }),
             };
             let backend = MacosBackend::with_runner(runner);
-            backend
-                .load(
-                    "com.agentofempires.daemon",
-                    Path::new("/tmp/aoe.plist"),
-                    false,
-                )
-                .unwrap();
-            assert_eq!(backend.runner.calls.borrow().len(), 1);
+            let error = backend
+                .stop_and_disable("com.agentofempires.daemon")
+                .unwrap_err();
+            assert!(error.to_string().contains("launchctl print"));
         }
 
         #[test]
