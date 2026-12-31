@@ -16,7 +16,7 @@ use tower::ServiceExt;
 fn structured_session(id: &str) -> Instance {
     let mut inst = Instance::new(id, "/tmp/aoe-cityhall-test");
     inst.id = id.to_string();
-    inst.view = View::Structured;
+    inst.runtime = View::Structured;
     inst
 }
 
@@ -323,7 +323,7 @@ async fn acp_metadata_is_limited_to_structured_targets_in_cityhall() {
         let session = |id, view| {
             let mut row = Instance::new(id, home.path().to_str().unwrap());
             row.id = id.to_string();
-            row.view = view;
+            row.runtime = view;
             row
         };
         let rows = vec![
