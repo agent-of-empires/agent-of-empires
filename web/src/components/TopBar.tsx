@@ -144,10 +144,10 @@ export function TopBar({
   const phoneFloat = phoneFloating && !onExitFocusMode;
   const idleDecayWindowMs = useIdleDecayWindowMs();
 
-  // The left zone only borrows the sidebar's width while that column is visible, so the compact rail only crowds
-  // the wordmark in that combination.
+  // The left zone borrows the sidebar's width while that column is visible, and a compact rail's leaves no room beside
+  // the logo.
   const { settings: webSettings } = useWebSettings();
-  const hideWordmark = sidebarColumnVisible && webSettings.sidebarCompact;
+  const besideRail = sidebarColumnVisible && webSettings.sidebarCompact;
   const toggleLabel = onExitFocusMode ? "All Sessions" : "Toggle sidebar";
   const countsShown = useSidebarCountsShown();
   const menuBadge = countsShown ? phoneNeedsYou.count : 0;
@@ -249,11 +249,7 @@ export function TopBar({
             aria-label="Go to dashboard"
           >
             <img src="/icon-192.png" alt="" width="18" height="18" className="rounded-sm shrink-0" />
-            {/* This zone matches the sidebar column, so a compact rail leaves no room for the wordmark next to the
-               toggle and the logo: it would sit flush against the divider and read as clipped. */}
-            <span className={`font-mono text-xs md:text-meta leading-none truncate ${hideWordmark ? "md:hidden" : ""}`}>
-              aoe
-            </span>
+            <span className="md:hidden font-mono text-xs leading-none truncate">aoe</span>
           </button>
         )}
         {page && (
@@ -279,20 +275,19 @@ export function TopBar({
               {page.title}
             </span>
           )}
-          {/* Capped, and hidden with the wordmark: the compact rail leaves no room beside the logo. */}
           <div
             data-testid="topbar-header-start"
-            className={`hidden ${hideWordmark ? "md:hidden" : "md:flex"} items-center gap-1.5 min-w-0 max-w-48 overflow-hidden`}
+            className={`hidden ${besideRail ? "md:hidden" : "md:flex"} items-center gap-1.5 min-w-0 max-w-48 overflow-hidden`}
           >
             <PluginHeaderStartSegments />
           </div>
         </div>
       </div>
 
-      {/* Center zone: on desktop the open session's `project / title`, as Claude Code desktop heads its pane, with
-          search in the sidebar; otherwise the palette trigger. The plugin strip follows, giving way to the title's
-          minimum width. Beside a page's title, or with the strip, the zone keeps room for that minimum and "+N", so
-          "+N" never spills onto the controls on its right. */}
+      {/* Center zone: on desktop the open session's `project / title`, as Claude Code desktop heads its pane;
+          otherwise the palette trigger, while no sidebar offers Search. The plugin strip follows, giving way to the
+          title's minimum width. Beside a page's title, or with the strip, the zone keeps room for that minimum and
+          "+N", so "+N" never spills onto the controls on its right. */}
       <div
         className={`flex-1 flex items-center px-3 max-md:px-1 min-w-0 ${page ? "md:min-w-80" : "md:has-[[data-plugin-strip]]:min-w-80"}`}
       >
@@ -381,13 +376,15 @@ export function TopBar({
               </span>
             </button>
           )}
-          {/* Search lives in the sidebar on desktop with a Session open, and on the phone's session list. */}
           {page || pageSlot ? (
             <div ref={setHeaderPageSlot} className="flex-1 min-w-0 flex items-center justify-end gap-3" />
           ) : (
-            <div className={activeSession ? "hidden" : "hidden md:contents"}>
-              <PaletteTriggerPill onClick={onOpenPalette} />
-            </div>
+            !activeSession && (
+              // Hidden rather than gone beside the sidebar, so its focus can go to the sidebar's toggle.
+              <div hidden={sidebarColumnVisible} className="hidden md:contents">
+                <PaletteTriggerPill onClick={onOpenPalette} />
+              </div>
+            )
           )}
           <LiveSlowNotice sessionId={activeSession?.id ?? null} />
         </div>

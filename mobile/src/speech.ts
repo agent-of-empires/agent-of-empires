@@ -105,7 +105,7 @@ export const PROBLEMS = {
   failed: (name: string) => `${name} could not turn this into text.`,
   changed: () => "The app's speech setting was changed in the meantime. Try again to use the new one.",
   "new-speech": (name: string) =>
-    `${name} uses a speech server or provider you have not allowed yet. Allow it in the app: open the list of servers, then Settings, then Speech.`,
+    `${name} uses a speech server or provider you have not allowed yet. Allow it in the app: This app, in Settings or in the list of servers, then Speech.`,
   hidden: () => "This page was not in front. Try again.",
   interrupted: () => "The app was interrupted. Try again.",
   "too-long": () => "The recording is too long.",
