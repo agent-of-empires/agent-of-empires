@@ -3139,13 +3139,46 @@ done
                     scope, project.path(), store, BINDING_ADAPTER, fork_target.clone(), "unexpected-new",
                 );
                 let mut child = Box::pin(scope.fork_after(parent, config, "deleted-child")).await;
-                let selected = assert_binding_assignment(scope, &mut child, fork_target, BINDING_CHILD, store).await;
+                assert_binding_assignment(scope, &mut child, fork_target, BINDING_CHILD, store).await;
                 let id = child.id.clone();
                 child.stop_session().await;
-                std::fs::remove_file(&transcript).unwrap();
-                assert!(!transcript.exists(), "delete the selected child's transcript before Load");
 
                 let target = EstablishmentTarget::Load { session_id: BINDING_CHILD.into(), import: false };
+                let (load_id, mut load_requested) = tokio::sync::mpsc::unbounded_channel();
+                let expected = target.clone();
+                let (mut config, native) = scope.native_peer(project.path().into(), "claude", "claude", move |request| {
+                    match request["method"].as_str().unwrap() {
+                        "initialize" => Some(json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "protocolVersion":1,"agentCapabilities":{"loadSession":true}
+                        }})),
+                        "session/load" => {
+                            assert!(expected.accepts_request("session/load", &request["params"]));
+                            load_id.send(request["id"].clone()).unwrap();
+                            None
+                        }
+                        method => panic!("unexpected resumed fork operation: {method}"),
+                    }
+                });
+                config.host_environment.push(("CLAUDE_CONFIG_DIR".into(), store.to_str().unwrap().into()));
+                let mut resumed = Box::pin(scope.resume_stopped(&id, config)).await;
+                let load = tokio::time::timeout(Duration::from_secs(10), load_requested.recv()).await.unwrap().unwrap();
+                let says = |text| json!({"jsonrpc":"2.0","method":"session/update","params":{
+                    "sessionId":BINDING_CHILD,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}
+                }});
+                native.send(says("fork child replay")).await;
+                native.send(json!({"jsonrpc":"2.0","id":load,"result":{}})).await;
+                let selected = assert_binding_assignment(scope, &mut resumed, target.clone(), BINDING_CHILD, store).await;
+                native.send(says("fork child continued without a prompt")).await;
+                events_until(&mut resumed, |event| matches!(event, Event::AgentMessageChunk { text, .. }
+                    if text == "fork child continued without a prompt")).await;
+                let history = scope.state.acp_event_store.replay_from(&id, 0).unwrap();
+                assert!(!history.iter().any(|frame| matches!(frame.event.as_ref(), Event::AgentMessageChunk { text, .. }
+                    if text == "fork child replay")));
+                assert_eq!(native.requests(), ["initialize", "session/load"]);
+                resumed.stop_session().await;
+
+                std::fs::remove_file(&transcript).unwrap();
+                assert!(!transcript.exists(), "delete the selected child's transcript before Load");
                 let (config, load_native) = fork_binding_peer(
                     scope, project.path(), store, BINDING_ADAPTER, target.clone(), "unexpected-new",
                 );

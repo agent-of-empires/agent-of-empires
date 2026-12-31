@@ -805,6 +805,7 @@ fn init_runner_logging(session_id: &str) -> Result<()> {
     );
     if let Some(c) = init.controller {
         crate::logging::install_controller(c);
+        crate::logging::log_started();
     }
     if let Some(w) = resolution.warning {
         tracing::warn!(target: "log.runtime", "{}", w);
