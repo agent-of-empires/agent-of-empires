@@ -22,3 +22,14 @@ it("sends a tree change once the one before settled, or once it is overdue, and 
   await oneAtATime("s1", async () => "quick");
   expect(await oneAtATime("s1", third)).toBe("third");
 });
+
+it("counts a queued change overdue from when it was sent", async () => {
+  const third = vi.fn(async () => "third");
+  oneAtATime("s2", () => new Promise(() => {}));
+  oneAtATime("s2", () => new Promise(() => {}));
+  const last = oneAtATime("s2", third);
+  await vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS);
+  expect(third).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS);
+  expect(await last).toBe("third");
+});
