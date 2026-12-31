@@ -1190,6 +1190,11 @@ impl PluginManagerDialog {
         }
     }
 
+    /// Whether an in-flight plugin manager task is awaiting completion.
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// Poll an in-flight task; true when the result landed.
     pub fn tick(&mut self) -> bool {
         use oneshot::error::TryRecvError;

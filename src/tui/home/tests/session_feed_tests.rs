@@ -3388,3 +3388,20 @@ fn a_refused_pick_falling_back_is_not_named_as_a_peer_change() {
     let flash = env.view.status_flash_text();
     assert!(flash.is_some_and(|t| t.contains("disk full")), "{flash:?}");
 }
+
+#[test]
+#[serial]
+fn running_diff_scan_requests_fast_tick_until_it_lands() {
+    let mut env = create_test_env_empty();
+    let diff = crate::tui::diff::DiffView::test_default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    env.view.diff_view = Some(diff);
+    assert!(!env.view.has_pending_async_work());
+
+    env.view.diff_view.as_mut().unwrap().scan = Some(rx);
+    assert!(env.view.has_pending_async_work());
+
+    drop(tx);
+    assert!(env.view.poll_diff_scan());
+    assert!(!env.view.has_pending_async_work());
+}

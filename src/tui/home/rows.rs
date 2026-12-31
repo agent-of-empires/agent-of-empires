@@ -257,11 +257,13 @@ impl HomeView {
         })
     }
 
-    /// Whether any interactive background action or reload kick is awaiting poll
-    /// on the main TUI event loop (excluding periodic/dwell timers that must not
-    /// pin the idle tier at 33ms).
+    /// Whether any interactive background action, reload kick, dialog poll,
+    /// background diff scan, or hover dwell timer needs the fast tick
+    /// (excluding periodic timers such as unread dwell or status flash).
     pub(in crate::tui) fn has_pending_async_work(&self) -> bool {
         self.pending_native_attachment.is_some()
+            || self.hover_preview.has_pending_due()
+            || self.diff_view.as_ref().is_some_and(|d| d.scan.is_some())
             || self.pending_plugin_page.is_some()
             || self.pending_extension_offer.is_some()
             || self.pending_extension_decision.is_some()
@@ -273,7 +275,19 @@ impl HomeView {
             || self.pending_legacy_tool_preparation.is_some()
             || self.structured_preview_pending
             || self.sandbox_login_poller.is_some()
-            || !self.sandbox_login_retiring.is_empty()
+            || self.sandbox_login_retiring.iter().any(|r| !r.is_done())
+            || self
+                .plugin_manager_dialog
+                .as_ref()
+                .is_some_and(crate::tui::dialogs::PluginManagerDialog::has_pending)
+            || self
+                .skills_manager_dialog
+                .as_ref()
+                .is_some_and(crate::tui::dialogs::SkillsManagerDialog::has_pending)
+            || self
+                .mcp_login_dialog
+                .as_ref()
+                .is_some_and(crate::tui::dialogs::McpLoginDialog::has_pending)
             || self.structured_approval_poller.has_pending()
             || self.suggestions_feed.has_pending()
             || self.session_feed.any_pending()
