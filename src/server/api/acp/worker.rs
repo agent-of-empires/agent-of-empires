@@ -2377,6 +2377,8 @@ async fn switch_provider_checked(
                 "The recorded switch is no longer available. Inspect its outcome without resubmitting.").into_response()));
     }
     *progress = ProviderSwitchProgress::Admitted;
+    #[cfg(test)]
+    admit_gate::pause(&id).await;
     // The writer receipt is awaited without lifecycle/submission/namespace guards. Reacquire
     // and prove the same launch target before doing anything irreversible.
     let exclusion = crate::server::acp_sandbox::LaunchExclusion::acquire(state.clone(), &id, true)
@@ -2387,6 +2389,8 @@ async fn switch_provider_checked(
         .ok_or_else(SwitchRefused::gone)?;
     if current.lifecycle_generation != instance.lifecycle_generation
         || state.acp_supervisor.worker_owner(&id) != owner
+        // A folder rename advances neither. A stopped Session is reloaded by `resume` below.
+        || (!BeforeSwitch::stopped(&instance) && current.project_path != instance.project_path)
     {
         return Err(SwitchRefused::changed("provider"));
     }
@@ -2548,9 +2552,126 @@ fn provider_confirmation_unavailable(
     }))).into_response())
 }
 
+/// Parks a provider switch of one session after its admission, while it holds no guard.
+#[cfg(test)]
+mod admit_gate {
+    use tokio::sync::oneshot::{channel, Receiver, Sender};
+
+    static GATE: std::sync::Mutex<Option<(String, Sender<()>, Receiver<()>)>> =
+        std::sync::Mutex::new(None);
+
+    pub(super) fn arm(id: &str) -> (Receiver<()>, Sender<()>) {
+        let (entered_tx, entered_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        *GATE.lock().unwrap() = Some((id.to_owned(), entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    pub(super) async fn pause(id: &str) {
+        let armed = GATE.lock().unwrap().take_if(|(session, ..)| session == id);
+        if let Some((_, entered, release)) = armed {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder rename between the admission and the relock refuses the switch of an idle
+    /// session. A stopped one still launches, in the new folder.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_folder_rename_during_a_provider_switch_admission() {
+        use crate::session::Status;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let _tie = crate::session::test_support::TieWorkdirToNameGuard::set(false);
+        for stopped in [false, true] {
+            let (main, _repo) = crate::git::test_support::init_repo();
+            let parent = tempfile::tempdir().unwrap();
+            let folder = parent.path().canonicalize().unwrap().join("before");
+            let branch = format!("stopped-{stopped}");
+            crate::git::GitWorktree::new(main.path().to_path_buf())
+                .unwrap()
+                .create_worktree(&branch, &folder, true, None)
+                .unwrap();
+            let mut row = crate::session::Instance::new("claude", folder.to_str().unwrap());
+            row.source_profile = "default".into();
+            row.view = crate::session::View::Structured;
+            row.status = if stopped {
+                Status::Stopped
+            } else {
+                Status::Idle
+            };
+            row.agent_provider = Some("vertex".into());
+            row.worktree_info = Some(crate::session::WorktreeInfo {
+                branch,
+                main_repo_path: main.path().to_string_lossy().into(),
+                managed_by_aoe: true,
+                created_at: crate::time::Timestamp::now(),
+                base_branch: None,
+            });
+            let id = row.id.clone();
+            crate::server::test_support::seed_instances_on_disk_for_test(
+                "default",
+                vec![row.clone()],
+            );
+            let (launcher, launched) = crate::server::test_support::workspace_capturing_launcher();
+            let state = crate::server::test_support::build_test_app_state_with_launcher(
+                vec![row],
+                launcher,
+            );
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+            let (entered, release) = admit_gate::arm(&id);
+            let request = serde_json::from_value(serde_json::json!({ "provider": "api" })).unwrap();
+            let switch = tokio::spawn(switch_provider(
+                state.clone(),
+                id.clone(),
+                Ok(Json(request)),
+            ));
+            entered.await.expect("the switch was admitted");
+            let rename = serde_json::from_value(
+                serde_json::json!({ "name": "after", "rename_branch": false }),
+            )
+            .unwrap();
+            let renamed = crate::server::api::sessions::set_worktree_name(
+                State(state.clone()),
+                Path(id),
+                Ok(Json(rename)),
+            )
+            .await
+            .into_response();
+            assert_eq!(renamed.status(), StatusCode::OK, "stopped: {stopped}");
+            release.send(()).unwrap();
+
+            let refused = switch.await.unwrap().unwrap_err().into_response();
+            // The launcher fails every start, so a stopped session that reaches it answers 500.
+            let expected = match stopped {
+                true => (StatusCode::INTERNAL_SERVER_ERROR, 1),
+                false => (StatusCode::CONFLICT, 0),
+            };
+            assert_eq!(
+                (refused.status(), launched.lock().unwrap().len()),
+                expected,
+                "stopped: {stopped}"
+            );
+            let body = axum::body::to_bytes(refused.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                body["error"],
+                if stopped {
+                    "start_failed"
+                } else {
+                    "switch_interrupted"
+                },
+            );
+        }
+    }
 
     #[tokio::test]
     #[serial_test::serial]
