@@ -117,8 +117,6 @@ pub mod service {
              [Service]\n\
              Type=notify\n\
              ExecStart={exec}\n\
-             Restart=on-failure\n\
-             RestartSec=2\n\
              TimeoutStartSec=120\n\
              TimeoutStopSec=30\n\
              KillMode=process\n\
@@ -194,18 +192,19 @@ pub mod service {
             MANAGED_MARKER
         }
 
-        fn load(&self, name: &str, _unit_path: &Path, changed: bool) -> Result<()> {
+        fn load(&self, name: &str, unit_path: &Path) -> Result<()> {
             self.run_checked(&["--user", "daemon-reload"])?;
             let active = self
                 .runner
                 .run("systemctl", &["--user", "is-active", "--quiet", name])?
                 .success;
-            if changed && active {
-                self.run_checked(&["--user", "enable", name])?;
-                self.run_checked(&["--user", "restart", name])?;
-            } else {
-                self.run_checked(&["--user", "enable", "--now", name])?;
-            }
+            // Enable by absolute path so the running user manager finds the
+            // unit even when the caller's XDG_CONFIG_HOME is not its own.
+            let unit = unit_path.display().to_string();
+            self.run_checked(&["--user", "enable", &unit])?;
+            self.run_checked(&["--user", "daemon-reload"])?;
+            let action = if active { "restart" } else { "start" };
+            self.run_checked(&["--user", action, name])?;
             Ok(())
         }
 
@@ -322,7 +321,7 @@ pub mod service {
             assert!(unit.starts_with(MANAGED_MARKER));
             assert!(unit.contains("Type=notify"));
             assert!(unit.contains("KillMode=process"));
-            assert!(unit.contains("Restart=on-failure"));
+            assert!(!unit.contains("Restart="));
             assert!(unit.contains("ExecStart=/opt/homebrew/bin/aoe serve --foreground --no-open"));
             assert!(unit.contains("Environment=\"PATH=/usr/local/bin:/usr/bin:/bin\""));
             assert!(unit.contains("Environment=\"XDG_CONFIG_HOME=/home/ada/custom\""));
@@ -356,28 +355,27 @@ pub mod service {
             };
             let backend = LinuxBackend::with_runner(runner);
             backend
-                .load("aoe.service", Path::new("/tmp/aoe.service"), true)
+                .load("aoe.service", Path::new("/tmp/aoe.service"))
                 .unwrap();
             let calls = backend.runner.calls.borrow();
             assert_eq!(calls[0], "systemctl --user daemon-reload");
             assert_eq!(calls[1], "systemctl --user is-active --quiet aoe.service");
-            assert_eq!(calls[2], "systemctl --user enable aoe.service");
-            assert_eq!(calls[3], "systemctl --user restart aoe.service");
+            assert_eq!(calls[2], "systemctl --user enable /tmp/aoe.service");
+            assert_eq!(calls[3], "systemctl --user daemon-reload");
+            assert_eq!(calls[4], "systemctl --user restart aoe.service");
 
             let runner = TestRunner {
                 calls: RefCell::new(Vec::new()),
-                script: Box::new(|_, args| {
-                    let active = args.contains(&"is-active");
-                    Ok(output(active, "", ""))
-                }),
+                script: Box::new(|_, args| Ok(output(!args.contains(&"is-active"), "", ""))),
             };
             let backend = LinuxBackend::with_runner(runner);
             backend
-                .load("aoe.service", Path::new("/tmp/aoe.service"), true)
+                .load("aoe.service", Path::new("/tmp/aoe.service"))
                 .unwrap();
             let calls = backend.runner.calls.borrow();
-            assert_eq!(calls[2], "systemctl --user enable --now aoe.service");
-            assert_eq!(calls.len(), 3);
+            assert_eq!(calls[2], "systemctl --user enable /tmp/aoe.service");
+            assert_eq!(calls[4], "systemctl --user start aoe.service");
+            assert_eq!(calls.len(), 5);
         }
 
         #[test]

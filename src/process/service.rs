@@ -87,9 +87,9 @@ pub trait ServiceBackend {
             .lines()
             .any(|line| line.trim() == self.managed_marker())
     }
-    /// Write is already done. Load the job, applying a changed definition when
-    /// the old job is already running.
-    fn load(&self, name: &str, unit_path: &Path, changed: bool) -> Result<()>;
+    /// Write is already done. Start the job, or restart it when it is already
+    /// running, so an applying install always uses the definition on disk.
+    fn load(&self, name: &str, unit_path: &Path) -> Result<()>;
     /// Stop and disable the job. Ok only when the job is confirmed absent.
     fn stop_and_disable(&self, name: &str) -> Result<()>;
     fn reload(&self) -> Result<()>;
