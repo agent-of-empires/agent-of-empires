@@ -41,7 +41,8 @@ pub struct Config {
     pub skills: SkillsConfig,
     #[serde(default)]
     pub speech: SpeechConfig,
-
+    #[serde(default)]
+    pub voice: VoiceConfig,
     #[serde(default)]
     pub worktree: WorktreeConfig,
 
@@ -3469,6 +3470,21 @@ impl Default for SpeechConfig {
             suggest_words: true,
         }
     }
+}
+
+/// Realtime duplex voice session: the feature switch (off by default).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, SettingsSection)]
+#[setting_section(name = "voice", category = "Voice")]
+pub struct VoiceConfig {
+    /// Enable realtime voice sessions with the GPT-Live provider.
+    #[serde(default)]
+    #[setting(
+        label = "Enable voice sessions",
+        widget = "toggle",
+        global_only,
+        summary = "Realtime duplex voice sessions with AoE tools. Off by default."
+    )]
+    pub enabled: bool,
 }
 
 /// Anonymous, opt-in usage telemetry. Off by default; mirrors the privacy

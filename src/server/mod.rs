@@ -76,6 +76,7 @@ mod test_helpers;
 pub mod test_support;
 pub mod tunnel;
 pub(crate) mod unused;
+pub(crate) mod voice;
 
 /// Re-export of the broadcast frame defined in `crate::acp::protocol`, kept under
 /// `crate::server::` so existing supervisor/WS call sites keep resolving without churn.

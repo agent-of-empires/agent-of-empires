@@ -795,6 +795,18 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
                 ))
                 .layer(read_only.clone()),
         )
+        // Voice configuration and session lifecycle.
+        .route(
+            "/api/voice",
+            get(api::get_voice)
+                .put(api::put_voice)
+                .delete(api::delete_voice)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/voice/sessions/{id}/ws",
+            get(api::voice_call_ws).layer(read_only.clone()),
+        )
         // Telemetry consent (browser manages opt-in via the daemon; it never
         // posts to the telemetry backend directly).
         .route("/api/telemetry/status", get(api::get_telemetry_status))
