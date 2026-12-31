@@ -3,7 +3,9 @@
 use serde::Serialize;
 
 use super::fetch::FetchedPlugin;
-use super::install::{FeaturedReleaseResolution, ReservedNamespaceRefusal};
+use super::install::{
+    FallbackVersionMismatch, FeaturedReleaseResolution, ReservedNamespaceRefusal,
+};
 use super::lockfile::{LockedPlugin, Lockfile};
 use super::source::PluginSource;
 
@@ -121,8 +123,8 @@ async fn github_available(
     };
     // The manifest version is authoritative, so a release tag only serves as
     // the ref to fetch; never decode it as a version.
-    let (target_ref, resolved_remote) = match reference {
-        Some(reference) => (reference.clone(), None),
+    let (target_ref, resolved_remote, expected_version) = match reference {
+        Some(reference) => (reference.clone(), None, None),
         None => {
             let Some(latest_tag) = super::fetch::latest_release_tag(owner, repo)
                 .await
@@ -145,8 +147,9 @@ async fn github_available(
                 FeaturedReleaseResolution::UseTag {
                     tag,
                     resolved_commit,
+                    expected_version,
                     ..
-                } => (tag, resolved_commit),
+                } => (tag, resolved_commit, expected_version),
             }
         }
     };
@@ -178,7 +181,7 @@ async fn github_available(
     // The ref may have moved since the probe, so report the commit the reviewed
     // candidate actually resolved to.
     let reported_commit = fetched.resolved_commit.clone().unwrap_or(remote);
-    let version = candidate_version(target, &fetched);
+    let version = candidate_version(target, &fetched, expected_version.as_deref());
     fetched.cleanup().await.map_err(|e| format!("{e:#}"))?;
     let Some(version) = version.map_err(|e| format!("{e:#}"))? else {
         return Ok(None);
@@ -206,16 +209,24 @@ fn release_is_newer(version: &str, locked_version: &str, commit_moved: bool) -> 
 
 /// The fetched candidate's version, or `None` when the update path would refuse
 /// it: an uninstallable candidate is not an update, and not a check error.
-fn candidate_version(target: &Target, fetched: &FetchedPlugin) -> anyhow::Result<Option<String>> {
+fn candidate_version(
+    target: &Target,
+    fetched: &FetchedPlugin,
+    expected_version: Option<&str>,
+) -> anyhow::Result<Option<String>> {
     anyhow::ensure!(
         fetched.manifest.id.as_str() == target.id,
         "source now resolves to plugin {:?}, not {}",
         fetched.manifest.id.as_str(),
         target.id
     );
-    match super::install::review_update_candidate(fetched, false) {
+    match super::install::review_update_candidate(fetched, false, expected_version) {
         Ok(_) => Ok(Some(fetched.manifest.version.clone())),
-        Err(error) if error.is::<ReservedNamespaceRefusal>() => Ok(None),
+        Err(error)
+            if error.is::<ReservedNamespaceRefusal>() || error.is::<FallbackVersionMismatch>() =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error),
     }
 }

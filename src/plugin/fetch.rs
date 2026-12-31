@@ -627,14 +627,56 @@ pub(super) fn ls_remote_with_operation(
     parse_ls_remote(&stdout, target)
 }
 
-/// Resolve every version in `versions` (newest first) whose `v<version>` or
-/// `<version>` tag exists on `url`, returning `(tag, resolved_commit)` pairs in
-/// candidate preference order.
+/// A pinned candidate version matched to an existing remote release tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MatchedReleaseTag {
+    pub(super) version: String,
+    pub(super) tag: String,
+    pub(super) commit: String,
+}
+
+/// Release tag spellings that name `version`, ordered from most specific to
+/// shortest equivalent partial form (for example `0.30.0` -> `v0.30.0`,
+/// `0.30.0`, `v0.30`, `0.30`; `1.0.0` -> `v1.0.0`, `1.0.0`, `v1.0`, `1.0`,
+/// `v1`, `1`).
+fn candidate_tag_names(version: &str) -> Vec<String> {
+    let bare = version.trim();
+    let bare = bare.strip_prefix('v').unwrap_or(bare);
+    let mut forms = Vec::new();
+    let mut push = |bare_form: String| {
+        for tag in [format!("v{bare_form}"), bare_form] {
+            if !forms.contains(&tag) {
+                forms.push(tag);
+            }
+        }
+    };
+    push(bare.to_owned());
+    if let Some(parsed) = super::featured::parse_orderable_version(bare) {
+        if parsed.pre.is_empty() && parsed.build.is_empty() {
+            push(format!(
+                "{}.{}.{}",
+                parsed.major, parsed.minor, parsed.patch
+            ));
+            if parsed.patch == 0 {
+                push(format!("{}.{}", parsed.major, parsed.minor));
+                if parsed.minor == 0 {
+                    push(parsed.major.to_string());
+                }
+            }
+        }
+    }
+    forms
+}
+
+/// Resolve every version in `versions` (newest first) whose release tag
+/// (`v<version>`, `<version>`, or an equivalent partial form such as `v0.30`
+/// for `0.30.0`) exists on `url`, returning matches in candidate preference
+/// order.
 pub(super) fn ls_remote_matching_tags(
     url: &str,
     versions: &[String],
     operation: Option<Arc<crate::session::StorageFlock>>,
-) -> Result<Vec<(String, String)>> {
+) -> Result<Vec<MatchedReleaseTag>> {
     if versions.is_empty() {
         return Ok(Vec::new());
     }
@@ -642,10 +684,9 @@ pub(super) fn ls_remote_matching_tags(
         Some(operation) => operation,
         None => super::install::begin_operation()?,
     };
-    let mut owned_patterns = Vec::with_capacity(versions.len() * 4);
+    let mut owned_patterns = Vec::new();
     for version in versions {
-        let bare = version.strip_prefix('v').unwrap_or(version);
-        for tag in [format!("v{bare}"), bare.to_owned()] {
+        for tag in candidate_tag_names(version) {
             owned_patterns.push(format!("refs/tags/{tag}"));
             owned_patterns.push(format!("refs/tags/{tag}^{{}}"));
         }
@@ -730,21 +771,21 @@ pub async fn latest_release_tag(owner: &str, repo: &str) -> Result<Option<String
     }
 }
 
-/// First `(tag, commit)` in `candidates` that still has a published,
-/// non-prerelease GitHub release for `owner/repo`.
+/// First candidate in `candidates` that still has a published, non-prerelease
+/// GitHub release for `owner/repo`.
 pub(super) async fn first_published_release_tag(
     owner: &str,
     repo: &str,
-    candidates: Vec<(String, String)>,
-) -> Result<Option<(String, String)>> {
+    candidates: Vec<MatchedReleaseTag>,
+) -> Result<Option<MatchedReleaseTag>> {
     if candidates.is_empty() {
         return Ok(None);
     }
     let client = github_client()?;
-    for (tag, commit) in candidates {
-        match client.release_by_tag(owner, repo, &tag).await {
+    for candidate in candidates {
+        match client.release_by_tag(owner, repo, &candidate.tag).await {
             Ok(release) if !release.draft && !release.prerelease => {
-                return Ok(Some((tag, commit)));
+                return Ok(Some(candidate));
             }
             Ok(_) | Err(GitHubError::NotFound { .. }) => continue,
             Err(e) => return Err(e.into()),
@@ -774,7 +815,7 @@ fn parse_ls_remote(out: &str, target: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("ref {target:?} not found on the remote"))
 }
 
-fn pick_matching_tags(out: &str, versions: &[String]) -> Vec<(String, String)> {
+fn pick_matching_tags(out: &str, versions: &[String]) -> Vec<MatchedReleaseTag> {
     let mut tags = std::collections::HashMap::<&str, &str>::new();
     for line in out.lines() {
         let Some((sha, name)) = line.split_once('\t') else {
@@ -793,10 +834,13 @@ fn pick_matching_tags(out: &str, versions: &[String]) -> Vec<(String, String)> {
     }
     let mut matched = Vec::new();
     for version in versions {
-        let bare = version.strip_prefix('v').unwrap_or(version);
-        for candidate in [format!("v{bare}"), bare.to_owned()] {
+        for candidate in candidate_tag_names(version) {
             if let Some(sha) = tags.get(candidate.as_str()) {
-                matched.push((candidate, (*sha).to_owned()));
+                matched.push(MatchedReleaseTag {
+                    version: version.clone(),
+                    tag: candidate,
+                    commit: (*sha).to_owned(),
+                });
             }
         }
     }
@@ -1644,17 +1688,57 @@ mod tests {
         assert_eq!(
             pick_matching_tags(ls_out, &versions),
             vec![
-                (
-                    "0.30.0".to_string(),
-                    "3333333333333333333333333333333333333333".to_string()
-                ),
-                (
-                    "v0.29.0".to_string(),
-                    "1111111111111111111111111111111111111111".to_string()
-                ),
+                MatchedReleaseTag {
+                    version: "0.30.0".to_string(),
+                    tag: "0.30.0".to_string(),
+                    commit: "3333333333333333333333333333333333333333".to_string(),
+                },
+                MatchedReleaseTag {
+                    version: "0.29.0".to_string(),
+                    tag: "v0.29.0".to_string(),
+                    commit: "1111111111111111111111111111111111111111".to_string(),
+                },
             ]
         );
         assert!(pick_matching_tags(ls_out, &["0.31.0".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn pick_matching_tags_matches_equivalent_partial_version_tags_only() {
+        assert_eq!(
+            candidate_tag_names("0.30.0"),
+            vec!["v0.30.0", "0.30.0", "v0.30", "0.30"]
+        );
+        assert_eq!(
+            candidate_tag_names("1.0.0"),
+            vec!["v1.0.0", "1.0.0", "v1.0", "1.0", "v1", "1"]
+        );
+        assert_eq!(candidate_tag_names("0.30.1"), vec!["v0.30.1", "0.30.1"]);
+        assert_eq!(
+            candidate_tag_names("0.30.0-rc.1"),
+            vec!["v0.30.0-rc.1", "0.30.0-rc.1"]
+        );
+
+        let ls_out = "\
+1111111111111111111111111111111111111111\trefs/tags/v0.30\n\
+2222222222222222222222222222222222222222\trefs/tags/v0.30.1\n\
+3333333333333333333333333333333333333333\trefs/tags/v0.30.0-rc.1\n\
+4444444444444444444444444444444444444444\trefs/tags/v1\n";
+        assert_eq!(
+            pick_matching_tags(ls_out, &["1.0.0".to_string(), "0.30.0".to_string()]),
+            vec![
+                MatchedReleaseTag {
+                    version: "1.0.0".to_string(),
+                    tag: "v1".to_string(),
+                    commit: "4444444444444444444444444444444444444444".to_string(),
+                },
+                MatchedReleaseTag {
+                    version: "0.30.0".to_string(),
+                    tag: "v0.30".to_string(),
+                    commit: "1111111111111111111111111111111111111111".to_string(),
+                },
+            ]
+        );
     }
 
     fn path_without_native_tools(directory: &Path) -> crate::session::test_support::EnvGuard {

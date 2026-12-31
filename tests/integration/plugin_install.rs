@@ -236,6 +236,10 @@ impl PluginReleaseRepo {
         agent_of_empires::plugin::integrity::tree_hash(&self.base.path().join("work")).unwrap()
     }
 
+    fn tag_current(&self, tag: &str) {
+        tag_bare_repo(self.base.path(), &self.owner, &self.repo, tag, false);
+    }
+
     fn pin(&self, versions: &[(&str, &str)]) {
         let source = self.source();
         write_featured_versions(self.base.path(), &self.id, &source, versions);
@@ -827,6 +831,95 @@ async fn featured_update_fallback_skips_withdrawn_pinned_releases() {
         UpdatePreview::NoUpdate { .. }
     ));
     server.abort();
+}
+
+#[tokio::test]
+#[serial]
+async fn featured_update_fallback_refuses_tag_pointing_to_older_pinned_version() {
+    const PINNED_V30_HASH: &str =
+        "sha256:3030303030303030303030303030303030303030303030303030303030303030";
+    let _home = isolate();
+    let id = "agent-of-empires.retagged";
+    let mut fixture = PluginReleaseRepo::new(id, "agent-of-empires", "plugin-retagged", "Retagged");
+    let source = fixture.source();
+
+    let v27_hash = fixture.commit_tag("0.27.0", "v0.27.0");
+    let v28_hash = fixture.commit_tag("0.28.0", "v0.28.0");
+    // Point fallback tag v0.30.0 at 0.28.0's pinned commit/tree.
+    fixture.tag_current("v0.30.0");
+    let v29_hash = fixture.commit_tag("0.29.0", "v0.29.0");
+    let _v31_hash = fixture.commit_tag("0.31.0", "v0.31.0");
+    fixture.pin(&[
+        ("0.27.0", v27_hash.as_str()),
+        ("0.28.0", v28_hash.as_str()),
+        ("0.29.0", v29_hash.as_str()),
+        ("0.30.0", PINNED_V30_HASH),
+    ]);
+
+    let v27_server = fixture.serve("v0.27.0", &[]).await;
+    install::install(&source, true, false).await.unwrap();
+    v27_server.abort();
+
+    let fallback_server = fixture
+        .serve(
+            "v0.31.0",
+            &[
+                ReleaseSpec::published("v0.28.0"),
+                ReleaseSpec::published("v0.29.0"),
+                ReleaseSpec::published("v0.30.0"),
+                ReleaseSpec::published("v0.31.0"),
+            ],
+        )
+        .await;
+    let status = status_of(id).await;
+    assert!(
+        !status.needs_update && status.available.is_none() && status.error.is_none(),
+        "retagged fallback release must not be advertised: {status:?}"
+    );
+    let err = install::preview_update(id, false).await.unwrap_err();
+    assert!(
+        err.to_string().contains("expected pinned version 0.30.0"),
+        "retagged fallback release must be refused: {err:#}"
+    );
+    fallback_server.abort();
+
+    // Update to 0.29.0 via normal latest release, then verify fallback refuses
+    // downgrading 0.29.0 to 0.28.0 when v0.30.0 points to 0.28.0.
+    let v29_server = fixture.serve("v0.29.0", &[]).await;
+    install::update(id, true).await.unwrap();
+    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "0.29.0");
+    v29_server.abort();
+
+    let fallback_server = fixture
+        .serve(
+            "v0.31.0",
+            &[
+                ReleaseSpec::published("v0.28.0"),
+                ReleaseSpec::published("v0.29.0"),
+                ReleaseSpec::published("v0.30.0"),
+                ReleaseSpec::published("v0.31.0"),
+            ],
+        )
+        .await;
+    let status = status_of(id).await;
+    assert!(
+        !status.needs_update && status.available.is_none() && status.error.is_none(),
+        "retagged fallback release must report no update: {status:?}"
+    );
+    let err = install::update(id, true).await.unwrap_err();
+    assert!(
+        err.to_string().contains("expected pinned version 0.30.0"),
+        "fallback must refuse installing older pinned 0.28.0: {err:#}"
+    );
+    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "0.29.0");
+    fallback_server.abort();
+
+    // Normal latest-release repair/rollback (no fallback) still installs 0.28.0.
+    let v28_server = fixture.serve("v0.28.0", &[]).await;
+    let report = install::update(id, true).await.unwrap();
+    assert_eq!(report.version, "0.28.0");
+    assert_eq!(Lockfile::load().unwrap().get(id).unwrap().version, "0.28.0");
+    v28_server.abort();
 }
 
 #[tokio::test]
