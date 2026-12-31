@@ -710,9 +710,9 @@ export interface EstablishmentRecovery {
   action: "same" | "fresh";
 }
 
-/** Fields this client adopts from the daemon's folded `AcpState`. */
 type ReportedSwitchFailure = { config_id: string; value: string; reason: string };
 
+/** Fields this client adopts from the daemon's folded `AcpState`. */
 export interface ReducedState {
   agent: string;
   model: string | null;

@@ -12,6 +12,7 @@ export function currentControlSnapshot(
   seq = state.lastSeq,
 ): { kind: "reduced_state"; seq: number; state: ReducedState; unchanged: string[] } {
   const unavailable = receipt.unavailable ?? null;
+  const refused = state.configOptionSwitchFailed;
   return {
     kind: "reduced_state",
     seq,
@@ -30,6 +31,9 @@ export function currentControlSnapshot(
       available_commands: state.availableCommands,
       available_modes: state.availableModes,
       current_mode_id: state.currentModeId,
+      config_option_switch_failed: refused
+        ? { config_id: refused.configId, value: refused.value, reason: refused.reason }
+        : undefined,
       auth_status: state.authStatus,
       turn_active: !unavailable && state.serverTurnActive,
       cancelling: !unavailable && state.cancelling,
