@@ -8,6 +8,7 @@ use crossterm::event::{
 };
 use futures_util::StreamExt;
 use ratatui::prelude::*;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -23,6 +24,7 @@ use crate::containers::image_update::ImageUpdate;
 use crate::session::config::AppStateConfig;
 use crate::session::{get_update_settings, update_app_state, Config};
 use crate::tmux::AvailableTools;
+use crate::tui::hyperlink::HyperlinkBackend;
 use crate::update::{check_for_update, UpdateInfo};
 use crate::util::open_url::open_url;
 
@@ -586,7 +588,10 @@ impl App {
         self.finish_startup_dialogs(true)
     }
 
-    fn sync_mouse_capture(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
+    fn sync_mouse_capture<W: Write>(
+        &mut self,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
+    ) -> Result<()> {
         let desired =
             self.mouse_capture_allowed && !self.mosh_active && !self.home.wants_text_selection();
         if desired == self.mouse_captured {
@@ -602,7 +607,10 @@ impl App {
     }
 
     /// Write OSC 0 after the frame, so it can't interleave with OSC 8 runs.
-    fn sync_host_title(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
+    fn sync_host_title<W: Write>(
+        &mut self,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
+    ) -> Result<()> {
         let Some(title) = self
             .host_title
             .sync(self.home.host_tab_title, self.home.selected_session_title())
@@ -625,7 +633,7 @@ impl App {
 
     /// Draw inside a synchronized update. The cursor is hidden first so an IME
     /// candidate window isn't dragged by transient cursor moves.
-    fn draw(&mut self, terminal: &mut Terminal<TuiBackend>) -> Result<()> {
+    fn draw<W: Write>(&mut self, terminal: &mut Terminal<HyperlinkBackend<W>>) -> Result<()> {
         super::draw_rate::note_draw();
         // A visible caret (active embedded view, or live-send without an
         // overlay) strobes if hidden before every redraw.
@@ -666,9 +674,9 @@ impl App {
 
     /// Leave TUI mode, run `f`, and restore it. The event stream is dropped so
     /// children get exclusive stdin.
-    fn with_raw_mode_disabled<F, R>(
+    fn with_raw_mode_disabled<W: Write, F, R>(
         &mut self,
-        terminal: &mut Terminal<TuiBackend>,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
         f: F,
     ) -> Result<R>
     where
@@ -1170,9 +1178,7 @@ impl App {
                                 mouse.row,
                             ) {
                                 let _ = self.home.clear_preview_selection();
-                                self.execute_action(action, terminal)?;
-                                self.drain_pending_view_actions(terminal).await?;
-                                self.draw(terminal)?;
+                                self.execute_and_redraw(action, terminal).await?;
                                 if let Some(session_id) =
                                     self.pending_structured_view_open.take()
                                 {
@@ -1343,18 +1349,14 @@ impl App {
                                 crate::tui::clipboard::copy_to_clipboard(&text);
                             }
                             if let Some(action) = click_action {
-                                self.execute_action(action, terminal)?;
-                                self.drain_pending_view_actions(terminal).await?;
-                                self.draw(terminal)?;
+                                self.execute_and_redraw(action, terminal).await?;
                                 if let Some(session_id) = self.pending_structured_view_open.take() {
                                     self.open_structured_view(&session_id).await?;
                                 }
                             }
                             // Actions stashed by dialog button clicks.
                             if let Some(action) = self.home.pending_dialog_click_action.take() {
-                                self.execute_action(action, terminal)?;
-                                self.drain_pending_view_actions(terminal).await?;
-                                self.draw(terminal)?;
+                                self.execute_and_redraw(action, terminal).await?;
                                 if let Some(session_id) = self.pending_smart_rename.take() {
                                     self.perform_smart_rename(&session_id);
                                 }
@@ -2198,11 +2200,11 @@ impl App {
     }
 
     /// Homebrew and sudo installs suspend the TUI so prompts can use the terminal.
-    fn spawn_update(
+    fn spawn_update<W: Write>(
         &mut self,
         method: crate::update::install::InstallMethod,
         version: String,
-        terminal: &mut Terminal<TuiBackend>,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
     ) -> Result<()> {
         use crate::update::install::InstallMethod;
 
@@ -2465,10 +2467,10 @@ pub(crate) fn e2e_render_ack(initial: bool) -> Result<()> {
 }
 
 impl App {
-    async fn handle_key(
+    async fn handle_key<W: Write>(
         &mut self,
         key: KeyEvent,
-        terminal: &mut Terminal<TuiBackend>,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
     ) -> Result<()> {
         #[cfg(debug_assertions)]
         if key.code == KeyCode::F(12) && std::env::var_os("AOE_E2E_INPUT_BARRIER").is_some() {
@@ -2658,12 +2660,12 @@ impl App {
     }
 
     /// Switch views against the located runtime without changing daemon exposure.
-    async fn perform_view_switch(
+    async fn perform_view_switch<W: Write>(
         &mut self,
         session_id: &str,
         to_structured: bool,
         terminal_request: Option<crate::acp::protocol::TerminalSwitchRequest>,
-        terminal: &mut Terminal<TuiBackend>,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
     ) {
         use crate::acp::client::{locate_daemon, HttpClient};
 
@@ -3567,10 +3569,10 @@ impl App {
             Some(&message),
         );
     }
-    fn execute_action(
+    fn execute_action<W: Write>(
         &mut self,
         action: Action,
-        terminal: &mut Terminal<TuiBackend>,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
     ) -> Result<()> {
         let target = match &action {
             Action::AttachSession(id)
@@ -3829,9 +3831,9 @@ impl App {
     }
 
     /// Drain the async work `execute_action` stashed for the event loop.
-    async fn drain_pending_view_actions(
+    async fn drain_pending_view_actions<W: Write>(
         &mut self,
-        terminal: &mut Terminal<TuiBackend>,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
     ) -> Result<()> {
         if let Some(session_id) = self.pending_terminal_open.take() {
             self.perform_terminal_open(&session_id).await;
@@ -3844,10 +3846,22 @@ impl App {
         Ok(())
     }
 
-    fn attach_session(
+    /// Execute an action and ensure the view is redrawn by draining pending actions and drawing.
+    async fn execute_and_redraw<W: Write>(
+        &mut self,
+        action: Action,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
+    ) -> Result<()> {
+        self.execute_action(action, terminal)?;
+        self.drain_pending_view_actions(terminal).await?;
+        self.draw(terminal)?;
+        Ok(())
+    }
+
+    fn attach_session<W: Write>(
         &mut self,
         session_id: &str,
-        terminal: &mut Terminal<TuiBackend>,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
     ) -> Result<()> {
         let instance = match self.home.get_instance(session_id) {
             Some(inst) => inst.clone(),
@@ -3945,10 +3959,10 @@ impl App {
     }
 
     /// Attach to `session_id`'s running tmux pane and settle the row on return.
-    fn attach_live_session(
+    fn attach_live_session<W: Write>(
         &mut self,
         session_id: &str,
-        terminal: &mut Terminal<TuiBackend>,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
     ) -> Result<()> {
         if !self.home.session_feed.native_interaction_available() {
             return Ok(());
@@ -4085,10 +4099,10 @@ impl App {
         self.set_status(status);
     }
 
-    fn edit_file(
+    fn edit_file<W: Write>(
         &mut self,
         path: &std::path::Path,
-        terminal: &mut Terminal<TuiBackend>,
+        terminal: &mut Terminal<HyperlinkBackend<W>>,
     ) -> Result<()> {
         let editor = std::env::var("EDITOR")
             .ok()
@@ -4295,6 +4309,21 @@ mod tests {
     use crate::containers::image_pull::PullState;
     use crate::tui::home::update_bar::PullLine;
     use crate::tui::home::PendingStructuredInput;
+
+    /// A writer that captures the bytes written to it, as `HyperlinkBackend`'s
+    /// inner writer would receive.
+    #[derive(Clone, Default)]
+    struct Tap(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Tap {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     /// An app whose selected row is a previewable structured session, with the
     /// row's id so a mount can name it.
@@ -5201,11 +5230,16 @@ mod tests {
         assert!(!app.home.pending_paste_for_structured_view.contains_key(&id));
     }
 
-    /// A landing mount for another row replaces the mounted preview; the
-    /// outgoing composer text must survive as that row's draft.
+    /// Sidebar double-click on a structured worker row queues the switch-to-terminal
+    /// confirmation dialog and draws its warning frame before processing any queued key.
+    /// Exercises the App's sidebar double-click path through the mouse event boundary
+    /// (execute_action → drain_pending_view_actions → draw) and the dialog-click dispatch,
+    /// observing the rendered warning frame before the queued key is handled. Fails without
+    /// the sidebar/dialog redraw fix (the `draw` after `drain_pending_view_actions` in the
+    /// mouse branches).
     #[tokio::test]
     #[serial_test::serial]
-    async fn sidebar_mouse_double_click_open_path_draws_confirmation_prompt() {
+    async fn sidebar_double_click_queued_key_observes_warning_frame() {
         let (mut app, _guard, id) = app_on_a_structured_row();
         let (url, _posts, server) = mock_terminal_daemon(serde_json::json!({
             "context": "starts_fresh",
@@ -5216,8 +5250,9 @@ mod tests {
         .await;
         let _env = crate::session::test_support::EnvGuard::set(&[("AOE_DAEMON_URL", url.as_str())])
             .and_unset(&["AOE_DAEMON_TOKEN", "AOE_DAEMON_PASSPHRASE"]);
-        let backend =
-            crate::tui::hyperlink::HyperlinkBackend::new(std::io::stdout(), Default::default());
+        // Use HyperlinkBackend with a capturing writer for the App's mouse-path methods
+        let tap = Tap::default();
+        let backend = crate::tui::hyperlink::HyperlinkBackend::new(tap.clone(), Default::default());
         let options = ratatui::TerminalOptions {
             viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 100, 40)),
         };
@@ -5226,19 +5261,42 @@ mod tests {
         app.home.selected_session = Some(id.clone());
         let _ = app.draw(&mut terminal);
 
+        // Simulate the sidebar double-click action through execute_and_redraw:
+        // OpenStructuredView → drain_pending_view_actions → draw. In production this
+        // is called from all three mouse event-loop branches. The draw writes the
+        // confirm dialog's warning frame before any subsequent key event is handled.
         let action = Action::OpenStructuredView(id.clone());
-        app.execute_action(action, &mut terminal).unwrap();
-        app.drain_pending_view_actions(&mut terminal).await.unwrap();
-        app.draw(&mut terminal).unwrap();
+        app.execute_and_redraw(action, &mut terminal).await.unwrap();
 
-        assert_eq!(
-            app.home.confirm_dialog.as_ref().map(|d| d.action()),
-            Some("switch_view"),
-            "sidebar double click open path draws confirmation dialog immediately"
+        // The warning frame ("Switch to terminal") was written to the Tap writer
+        // by the production draw call inside execute_and_redraw. Observe it here
+        // before the queued key is handled.
+        let captured: Vec<u8> = tap.0.lock().unwrap().clone();
+        let captured_text = String::from_utf8_lossy(&captured);
+        assert!(
+            captured_text.contains("Switch to terminal"),
+            "sidebar double-click should render warning frame before queued key is handled\n\
+             captured output: {:?}",
+            String::from_utf8_lossy(&captured)
+        );
+
+        // Feed a queued key ('y' to confirm the dialog) and verify the dialog handles it.
+        // handle_key takes KeyEvent directly (not wrapped in Event::Key).
+        let key = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('y'),
+            KeyModifiers::NONE,
+        );
+        app.handle_key(key, &mut terminal).await.unwrap();
+
+        assert!(
+            app.home.confirm_dialog.is_none(),
+            "queued key 'y' should be handled by the confirm dialog, clearing it"
         );
         server.abort();
     }
 
+    /// A landing mount for another row replaces the mounted preview; the
+    /// outgoing composer text must survive as that row's draft.
     #[tokio::test]
     #[serial_test::serial]
     async fn a_replacing_mount_parks_the_outgoing_previews_draft() {
