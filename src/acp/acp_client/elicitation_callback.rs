@@ -41,13 +41,24 @@ impl Drop for Forwarding {
 
 /// Freeze the exact responder as well as its native decision custody before any
 /// lock wait. A same-nonce replacement must never inherit an admitted delivery.
-struct CallbackRequest {
+pub(super) struct CallbackRequest {
     publication: Option<Arc<PendingRequestPublication>>,
-    in_flight: Arc<AtomicBool>,
+    pub(super) in_flight: Arc<AtomicBool>,
     removed: tokio_util::sync::CancellationToken,
 }
 
 impl CallbackRequest {
+    pub(super) fn matches_publication(
+        &self,
+        current: Option<&Arc<PendingRequestPublication>>,
+    ) -> bool {
+        match (self.publication.as_ref(), current) {
+            (Some(expected), Some(current)) => Arc::ptr_eq(expected, current),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     async fn with_responder<T>(
         &self,
         pending: &PendingResponders,
@@ -66,18 +77,13 @@ impl CallbackRequest {
             None => (pending.lock().await, None),
         };
         let responder = map.get(nonce).ok_or(AcpError::UnknownNonce)?;
-        let same_publication = match (&self.publication, &responder.publication) {
-            (Some(expected), Some(current)) => Arc::ptr_eq(expected, current),
-            (None, None) => true,
-            _ => false,
-        };
         let PendingResolver::Elicitation {
             callback_in_flight, ..
         } = &responder.resolver
         else {
             return Err(AcpError::UnknownNonce);
         };
-        if !same_publication
+        if !self.matches_publication(responder.publication.as_ref())
             || !responder.is_live()
             || !Arc::ptr_eq(&self.in_flight, &callback_in_flight.in_flight)
         {
@@ -271,6 +277,8 @@ pub async fn forward_elicitation_callback(
         CALLBACK_TIMEOUT,
         #[cfg(any(test, debug_assertions))]
         None,
+        #[cfg(any(test, debug_assertions))]
+        None,
     )
     .await
 }
@@ -282,6 +290,7 @@ pub(super) async fn forward_callback_with_timeout(
     blocked_ports: &[u16],
     timeout: Duration,
     #[cfg(any(test, debug_assertions))] before_send: Option<super::SdkTestGate>,
+    #[cfg(any(test, debug_assertions))] after_delivery: Option<super::SdkTestGate>,
 ) -> Result<(), AcpError> {
     let request = {
         let map = pending.lock().await;
@@ -315,10 +324,10 @@ pub(super) async fn forward_callback_with_timeout(
             Ok(target)
         }) => result?,
     };
-    let forwarding = Forwarding(Arc::clone(&request.in_flight));
+    let _forwarding = Forwarding(Arc::clone(&request.in_flight));
     tokio::select! {
         biased;
-        _ = request.cancelled() => return Err(AcpError::UnknownNonce),
+        _ = request.cancelled() => Err(AcpError::UnknownNonce),
         result = async {
             #[cfg(any(test, debug_assertions))]
             if let Some((entered, release)) = before_send {
@@ -329,16 +338,24 @@ pub(super) async fn forward_callback_with_timeout(
             // never cross the HTTP await. Cancellation also drops an in-flight
             // send; bytes already transmitted to Native cannot be unsent.
             request.with_responder(pending, &nonce, |_| Ok(())).await?;
-            deliver_callback(url, address, timeout).await.map_err(AcpError::from)
-        } => result?,
+            deliver_callback(url, address, timeout).await?;
+            #[cfg(any(test, debug_assertions))]
+            if let Some((entered, release)) = after_delivery {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+            // Resolution may wait for custody again after HTTP succeeds. Once
+            // it removes the responder, the synchronous send completes in the
+            // same poll, so the removal signal cannot cancel its own decision.
+            pending::resolve_elicitation_with_callback(
+                pending,
+                &nonce,
+                ElicitationResolution::Open,
+                Some(&request),
+            )
+            .await
+        } => result,
     }
-    pending::resolve_elicitation_with_callback(
-        pending,
-        &nonce,
-        ElicitationResolution::Open,
-        Some(&forwarding.0),
-    )
-    .await
 }
 
 #[cfg(test)]

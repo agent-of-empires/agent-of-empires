@@ -3610,7 +3610,12 @@ mod test_helpers {
                 for case in [
                     "lifecycle-release", "registry-release", "publication-replaced",
                     "lock-revoked", "presend-remove", "presend-revoke",
+                    "postdelivery-registry-release", "postdelivery-registry-revoke",
+                    "postdelivery-publication-replaced",
                 ] {
+                    let _diag = crate::test_diag::on_panic("managed Original URL callback", || {
+                        format!("case: {case}")
+                    });
                     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                     let redirect = format!("http://{}/callback", listener.local_addr().unwrap());
                     let mut authorization = reqwest::Url::parse("https://identity.example/authorize").unwrap();
@@ -3663,7 +3668,7 @@ mod test_helpers {
                     assert!(publication.is_original());
                     assert!(publication.published_at(u64::MAX));
                     assert_eq!(publication.metadata().scope, crate::acp::event_sender::EventScope::HistoryOnly);
-                    let replacement = if case == "publication-replaced" {
+                    let mut replacement = if case.ends_with("publication-replaced") {
                         peer.send(send_url_request("replacement-url")).await;
                         let replacement_nonce = tokio::time::timeout(Duration::from_secs(10), async {
                             loop {
@@ -3684,8 +3689,13 @@ mod test_helpers {
                     } else { None };
                     let (gate_entered_tx, gate_entered) = tokio::sync::oneshot::channel();
                     let (release, released) = tokio::sync::oneshot::channel();
+                    let (after_delivery, resolution_gate) = if case.starts_with("postdelivery-") {
+                        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+                        let (resume, resumed) = tokio::sync::oneshot::channel();
+                        (Some((entered_tx, resumed)), Some((entered, resume)))
+                    } else { (None, None) };
                     let delivery = actual.test_forward_elicitation_callback(
-                        nonce.clone(), &callback_url, (gate_entered_tx, released),
+                        nonce.clone(), &callback_url, (gate_entered_tx, released), after_delivery,
                     );
                     tokio::pin!(delivery);
                     if lifecycle_lock.is_some() || registry_lock.is_some() {
@@ -3693,7 +3703,7 @@ mod test_helpers {
                             "Original callback admission must wait for {case}");
                         let mut pending = responders.try_lock().expect("lock waits release the global responder map");
                         assert!(std::sync::Arc::ptr_eq(&publication, pending.get(&nonce).unwrap().publication.as_ref().unwrap()));
-                        if let Some(replacement) = replacement {
+                        if let Some(replacement) = replacement.take() {
                             pending.get_mut(&nonce).unwrap().publication = Some(replacement);
                         }
                         drop(pending);
@@ -3741,15 +3751,55 @@ mod test_helpers {
                                 assert!(request.starts_with(b"GET /callback?state=synthetic&code=synthetic HTTP/1.1\r\n"));
                                 socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
                             };
-                            let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-                                tokio::join!(delivery, serve)
-                            }).await.unwrap();
-                            result.unwrap();
-                            let reply = tokio::time::timeout(Duration::from_secs(10), peer.reply()).await.unwrap();
-                            assert_eq!(reply["id"], "original-url");
-                            assert_eq!(reply["result"]["action"], "accept");
+                            let result = if let Some((entered, resume)) = resolution_gate {
+                                tokio::time::timeout(Duration::from_secs(10), async {
+                                    tokio::select! {
+                                        result = &mut delivery => panic!("{case} bypassed the post-delivery gate: {result:?}"),
+                                        ((), entered) = async { tokio::join!(serve, entered) } => entered.unwrap(),
+                                    }
+                                }).await.unwrap();
+                                if let Some(replacement) = replacement.take() {
+                                    responders.lock().await.get_mut(&nonce).unwrap().publication = Some(replacement);
+                                    resume.send(()).unwrap();
+                                    tokio::time::timeout(Duration::from_secs(10), delivery).await.unwrap()
+                                } else {
+                                    let registry = crate::process::worker_registry::try_registry_lock(&client.id)
+                                        .unwrap().expect("HTTP delivery must not hold Native registry custody");
+                                    resume.send(()).unwrap();
+                                    // The HTTP response has been read and the gate released. This
+                                    // poll reaches real final registry contention before revocation.
+                                    assert!(futures_util::poll!(delivery.as_mut()).is_pending(),
+                                        "{case}: successful HTTP must still wait for final custody");
+                                    assert!(responders.try_lock().expect("final registry wait must release the responder map").contains_key(&nonce));
+                                    if case == "postdelivery-registry-revoke" {
+                                        actual.test_control().ingress.revoke_requests();
+                                        let result = tokio::time::timeout(Duration::from_secs(10), delivery)
+                                            .await.expect("revocation must stop final resolution without unlocking the registry");
+                                        drop(registry);
+                                        result
+                                    } else {
+                                        drop(registry);
+                                        tokio::time::timeout(Duration::from_secs(10), delivery).await.unwrap()
+                                    }
+                                }
+                            } else {
+                                let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                                    tokio::join!(delivery, serve)
+                                }).await.unwrap();
+                                result
+                            };
+                            if matches!(case, "postdelivery-registry-revoke" | "postdelivery-publication-replaced") {
+                                assert!(matches!(result, Err(AcpError::UnknownNonce)), "{case}: {result:?}");
+                                assert!(responders.lock().await.contains_key(&nonce),
+                                    "{case}: cancellation must not commit an Open decision");
+                            } else {
+                                result.unwrap();
+                                let reply = tokio::time::timeout(Duration::from_secs(10), peer.reply()).await.unwrap();
+                                assert_eq!(reply["id"], "original-url");
+                                assert_eq!(reply["result"]["action"], "accept");
+                            }
                             assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending(),
-                                "resuming Original admission must deliver exactly once");
+                                "Original callback must deliver exactly once even when final resolution fails");
                             assert!(actual.establishment_projection().unwrap().applied().is_none());
                         }
                     }

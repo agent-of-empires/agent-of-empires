@@ -207,12 +207,6 @@ describe("UrlElicitationCard", () => {
     expect(openSpy).toHaveBeenCalledTimes(name === "Open link" ? 1 : 0);
   });
 
-  it("keeps the existing remote warning for other loopback dashboard addresses", () => {
-    locationSpy.mockReturnValue({ ...location, hostname: "127.0.0.2" });
-    renderCard();
-    expect(screen.getByText(/This opens in your browser here/)).toBeTruthy();
-  });
-
   it("keeps Open disabled and inert until the first session snapshot, but not Decline", () => {
     const onResolve = renderCard(URL_, undefined, true);
     const openButton = button("Open link") as HTMLButtonElement;

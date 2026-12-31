@@ -12,6 +12,7 @@ use std::sync::{Arc, Weak};
 use tokio::sync::{oneshot, Mutex};
 
 pub use super::elicitation_callback::forward_elicitation_callback;
+use super::elicitation_callback::CallbackRequest;
 
 /// Resolution channel for a parked agent->client request awaiting a user
 /// decision. Stored in the pending-responders map keyed by the structured
@@ -379,13 +380,17 @@ pub(super) async fn resolve_elicitation_with_callback(
     pending: &PendingResponders,
     nonce: &Nonce,
     resolution: ElicitationResolution,
-    forwarding: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    callback: Option<&CallbackRequest>,
 ) -> Result<(), super::AcpError> {
     let mut map = pending.lock().await;
     let responder = map.get(nonce).ok_or(super::AcpError::UnknownNonce)?;
-    if !responder.is_live() {
+    if !responder.is_live()
+        || callback
+            .is_some_and(|request| !request.matches_publication(responder.publication.as_ref()))
+    {
         return Err(super::AcpError::UnknownNonce);
     }
+    let forwarding = callback.map(|request| &request.in_flight);
     let PendingResolver::Elicitation {
         elicitation,
         callback_in_flight,

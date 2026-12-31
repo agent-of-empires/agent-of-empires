@@ -2,6 +2,7 @@ use super::*;
 use crate::acp::acp_client::pending::{ElicitationResolutionMessage, PendingResponder};
 use crate::acp::elicitations::{Elicitation, ElicitationOutcome};
 use crate::acp::state::AcpSessionId;
+use std::cell::Cell;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
@@ -133,6 +134,10 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
 
 #[tokio::test]
 async fn callback_delivery_bypasses_proxy_refuses_redirects_and_retries_pending_errors() {
+    let phase = Cell::new("binding synthetic callback and proxy listeners");
+    let _diag = crate::test_diag::on_panic("callback delivery and retry", || {
+        format!("phase: {}", phase.get())
+    });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let redirect = format!(
         "http://localhost:{}/callback?fixed=yes",
@@ -165,6 +170,7 @@ async fn callback_delivery_bypasses_proxy_refuses_redirects_and_retries_pending_
                 .unwrap();
         }
     });
+    phase.set("awaiting failed HTTP response");
     assert!(matches!(
         client
             .forward_elicitation_callback(nonce.clone(), &callback(&redirect), &[])
@@ -177,12 +183,14 @@ async fn callback_delivery_bypasses_proxy_refuses_redirects_and_retries_pending_
         answer.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
     ));
+    phase.set("retrying against redirecting listener");
     client
         .forward_elicitation_callback(nonce.clone(), &callback(&redirect), &[])
         .await
         .unwrap();
     assert_eq!(answer.await.unwrap().outcome, ElicitationOutcome::Accepted);
     server.await.unwrap();
+    phase.set("checking proxy and consumed nonce");
     assert!(futures_util::poll!(Box::pin(proxy.accept())).is_pending());
     assert!(matches!(
         client
@@ -194,6 +202,10 @@ async fn callback_delivery_bypasses_proxy_refuses_redirects_and_retries_pending_
 
 #[tokio::test]
 async fn callback_localhost_reaches_an_ipv6_only_listener_once() {
+    let phase = Cell::new("binding the IPv6 listener");
+    let _diag = crate::test_diag::on_panic("IPv6-only localhost delivery", || {
+        format!("phase: {}", phase.get())
+    });
     let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let redirect = format!("http://localhost:{port}/callback");
@@ -212,18 +224,24 @@ async fn callback_localhost_reaches_an_ipv6_only_listener_once() {
     };
     let callback_url = callback(&redirect);
     let delivery = client.forward_elicitation_callback(nonce, &callback_url, &[]);
+    phase.set("awaiting callback delivery and listener response");
     let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(delivery, server)
     })
     .await
     .unwrap();
     result.unwrap();
+    phase.set("checking acceptance and no repeat delivery");
     assert_eq!(answer.await.unwrap().outcome, ElicitationOutcome::Accepted);
     assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending());
 }
 
 #[tokio::test]
 async fn callback_timeout_keeps_pending_and_blocks_competing_resolutions() {
+    let phase = Cell::new("binding the stall listener");
+    let _diag = crate::test_diag::on_panic("callback timeout and competing resolutions", || {
+        format!("phase: {}", phase.get())
+    });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let redirect = format!(
         "http://127.0.0.1:{}/callback",
@@ -253,8 +271,14 @@ async fn callback_timeout_keeps_pending_and_blocks_competing_resolutions() {
         &[],
         Duration::from_secs(1),
         None,
+        None,
     ));
-    tokio::select! { result = &mut send => panic!("completed before listener: {result:?}"), _ = seen_rx.recv() => {} }
+    phase.set("waiting for listener to see the first request");
+    tokio::select! {
+        result = &mut send => panic!("completed before listener: {result:?}"),
+        result = seen_rx.recv() => assert_eq!(result, Some(())),
+    }
+    phase.set("checking competing resolutions during stalled HTTP");
     assert!(matches!(
         client
             .resolve_elicitation(nonce.clone(), ElicitationResolution::Open)
@@ -271,6 +295,7 @@ async fn callback_timeout_keeps_pending_and_blocks_competing_resolutions() {
             ElicitationCallbackError::Busy
         ))
     ));
+    phase.set("waiting for the original delivery to time out");
     assert!(matches!(
         send.await,
         Err(AcpError::ElicitationCallback(
@@ -281,6 +306,7 @@ async fn callback_timeout_keeps_pending_and_blocks_competing_resolutions() {
         answer.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
     ));
+    phase.set("retrying after timeout");
     release.send(()).unwrap();
     client
         .forward_elicitation_callback(nonce, &callback(&redirect), &[])
@@ -292,6 +318,10 @@ async fn callback_timeout_keeps_pending_and_blocks_competing_resolutions() {
 
 #[tokio::test]
 async fn callback_removed_after_admission_never_connects() {
+    let phase = Cell::new("binding the listener");
+    let _diag = crate::test_diag::on_panic("callback removal after admission", || {
+        format!("phase: {}", phase.get())
+    });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let redirect = format!("http://{}/callback", listener.local_addr().unwrap());
     let (client, nonce, answer) = parked(&redirect).await;
@@ -305,12 +335,15 @@ async fn callback_removed_after_admission_never_connects() {
         &[],
         CALLBACK_TIMEOUT,
         Some((entered_tx, released)),
+        None,
     );
     tokio::pin!(delivery);
+    phase.set("waiting for pre-transmission gate");
     tokio::select! {
         result = &mut delivery => panic!("delivery bypassed its pre-transmission gate: {result:?}"),
         result = entered => result.unwrap(),
     }
+    phase.set("removing the responder before transmission");
     let removed = client
         .pending_responders
         .lock()
@@ -318,6 +351,7 @@ async fn callback_removed_after_admission_never_connects() {
         .remove(&nonce)
         .unwrap();
     drop(removed);
+    phase.set("checking cancelled delivery and listener");
     release.send(()).unwrap();
     assert!(matches!(delivery.await, Err(AcpError::UnknownNonce)));
     assert!(
@@ -332,10 +366,16 @@ async fn callback_removed_after_admission_never_connects() {
 
 #[tokio::test]
 async fn callback_stale_nonce_and_daemon_port_never_forward() {
+    let phase = Cell::new("binding the listener");
+    let _diag =
+        crate::test_diag::on_panic("callback rejects stale nonces and daemon ports", || {
+            format!("phase: {}", phase.get())
+        });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let redirect = format!("http://127.0.0.1:{port}/callback");
     let (client, nonce, mut answer) = parked(&redirect).await;
+    phase.set("checking state binding and blocked port");
     assert!(matches!(
         client
             .forward_elicitation_callback(
@@ -360,6 +400,7 @@ async fn callback_stale_nonce_and_daemon_port_never_forward() {
             ElicitationCallbackError::DaemonPort
         ))
     ));
+    phase.set("checking dead and unknown nonces without a connection");
     drop(answer);
     assert!(matches!(
         client

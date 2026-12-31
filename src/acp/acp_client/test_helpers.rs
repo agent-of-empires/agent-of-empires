@@ -190,6 +190,7 @@ impl super::AcpClient {
         nonce: crate::acp::approvals::Nonce,
         callback_url: &str,
         before_send: SdkTestGate,
+        after_delivery: Option<SdkTestGate>,
     ) -> Result<(), super::AcpError> {
         super::elicitation_callback::forward_callback_with_timeout(
             &self.pending_responders,
@@ -198,6 +199,7 @@ impl super::AcpClient {
             &[],
             std::time::Duration::from_secs(5),
             Some(before_send),
+            after_delivery,
         )
         .await
     }
