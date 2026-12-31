@@ -1337,8 +1337,8 @@ impl Session {
     }
 
     /// Wait for any known marker, or for two stable captures when no marker exists.
-    /// Each capture is cut off at the budget, so a wedged tmux server can't hold the wait past it.
-    /// Returns false when the budget ran out first.
+    /// The first read always gets a full command timeout, so a spent budget still reads once;
+    /// later reads are cut off at the budget. Returns false when the budget ran out first.
     pub fn wait_until_ready(
         &self,
         max_wait: std::time::Duration,
@@ -1418,9 +1418,14 @@ impl Session {
             .collect();
         let mut last: Option<String> = None;
         let mut pause = std::time::Duration::ZERO;
-        while std::time::Instant::now() < deadline {
+        // The first read always gets a full command timeout, so a spent budget still reads once.
+        let mut first = Some(crate::tmux::TmuxCommandDeadline::new());
+        while first.is_some() || std::time::Instant::now() < deadline {
             std::thread::sleep(std::mem::replace(&mut pause, poll_interval));
-            let Some(now) = capture(&crate::tmux::TmuxCommandDeadline::until(deadline))? else {
+            let read = first
+                .take()
+                .unwrap_or_else(|| crate::tmux::TmuxCommandDeadline::until(deadline));
+            let Some(now) = capture(&read)? else {
                 continue;
             };
             #[cfg(test)]
@@ -7020,6 +7025,38 @@ mod tests {
                 quickest < interval * (intervals + 1),
                 "{case}: {quickest:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_spent_deadline_still_reads_once_with_a_full_timeout() {
+        use std::time::{Duration, Instant};
+        let spent = Instant::now() - Duration::from_secs(1);
+        for (case, markers, screen, expected) in [
+            ("marker", &["ask anything"][..], "ask anything", Ok(true)),
+            ("unready", &["ask anything"][..], "starting...", Ok(false)),
+            (
+                "no marker",
+                &[][..],
+                "a stub agent's screen: stable",
+                Ok(false),
+            ),
+        ] {
+            let seen = std::cell::Cell::new(0);
+            let ready = Session::poll_until_ready(
+                spent,
+                markers,
+                |_| None::<()>,
+                |read| {
+                    seen.set(seen.get() + 1);
+                    assert!(
+                        read.remaining() > Duration::from_secs(1),
+                        "{case}: first read should get a full command timeout"
+                    );
+                    Ok(Some(screen.to_string()))
+                },
+            );
+            assert_eq!((ready, seen.get()), (expected, 1), "{case}");
         }
     }
 
