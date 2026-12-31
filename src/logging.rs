@@ -790,7 +790,6 @@ impl SizeRotatingWriter {
             file_inode(&meta) == self.fd_inode && meta.len() >= self.policy.max_size_bytes
         });
         if still_full {
-            let _ = self.file.sync_all();
             let keep = self.policy.keep_count.max(1);
             for i in (1..keep).rev() {
                 let src = path_with_suffix(&self.path, &format!(".{i}"));
@@ -814,9 +813,13 @@ impl SizeRotatingWriter {
             }
         }
         let (file, ino) = Self::open_and_stat(&self.path)?;
-        self.file = file;
+        let previous = std::mem::replace(&mut self.file, file);
         self.fd_inode = ino;
         // Removing the lockfile would race another process about to lock it.
+        drop(lock_file);
+        if still_full {
+            let _ = previous.sync_all();
+        }
         Ok(())
     }
 }
