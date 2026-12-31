@@ -1524,7 +1524,7 @@ impl Instance {
         // allowlisted host variables (an API key or token the daemon has set), after the
         // sandbox environment has claimed its own; the launch's own resolution decides which
         // of them cross, so this sees what the launch will run with.
-        if self.view == View::Structured {
+        if self.runtime == View::Structured {
             let agent = launch_agent
                 .or(self.agent_name.as_deref())
                 .unwrap_or(&self.tool);
@@ -1639,7 +1639,7 @@ impl Instance {
         self.build_container_config_with(config, container_config::CredentialFold::Freshest)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(super) fn build_container_config_for_test(
         &self,
     ) -> Result<crate::containers::ContainerConfig> {
@@ -2712,7 +2712,7 @@ mod tests {
         let _unset = hook_env_unset();
         hook_prelude(home.path());
         let mut inst = sandboxed_instance("claude");
-        inst.view = View::Structured;
+        inst.runtime = View::Structured;
         inst.sandbox_info.as_mut().unwrap().before_start_env = vec![(
             "ANTHROPIC_API_KEY".to_string(),
             "sekret-hook-key".to_string(),

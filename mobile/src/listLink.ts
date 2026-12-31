@@ -46,7 +46,7 @@ export function readList(text: string, servers: readonly Server[]): SentList | n
   const read: SentList = { ok: true, add: [], known: [], refused: [] };
   for (const { origin, name } of entries) {
     const known = servers.find((s) => s.origin === origin);
-    if (known) read.known.push(known);
+    if (known && !read.known.includes(known)) read.known.push(known);
     if (known || read.add.some((s) => s.origin === origin)) continue;
     const { host } = new URL(origin);
     const parsed = parseServer(origin, "", [...servers, ...read.add]);
