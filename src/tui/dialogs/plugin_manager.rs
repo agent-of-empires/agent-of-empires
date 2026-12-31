@@ -1127,7 +1127,16 @@ impl PluginManagerDialog {
         };
         if let Err(error) = std::fs::remove_file(&log_path) {
             if error.kind() != std::io::ErrorKind::NotFound {
-                self.error = Some(format!("Could not clear previous install log: {error}"));
+                tracing::warn!(
+                    target: "plugin.install",
+                    path = %log_path.display(),
+                    %error,
+                    "could not clear previous install log"
+                );
+                self.error = Some(
+                    "Install did not start. See `aoe logs` for the path. Move the old log aside and retry."
+                        .into(),
+                );
                 return;
             }
         }
@@ -2542,7 +2551,11 @@ mod mouse_tests {
         let buffer = draw(120, 25, |frame, theme| {
             dialog.render(frame, frame.area(), theme)
         });
-        find(&buffer, "Could not clear previous install log");
+        find(&buffer, "Install did not start.");
+        find(&buffer, "Move the old log aside and retry.");
+        let rendered = crate::tui::dialogs::test_render::text(&buffer);
+        assert!(!rendered.contains("os error"));
+        assert!(!rendered.contains("tui-install-acme.widget.log"));
         assert!(dialog.pending.is_none(), "installation must not start");
         assert!(log.is_dir());
     }
