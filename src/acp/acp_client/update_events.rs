@@ -86,7 +86,7 @@ pub(super) fn lifecycle_events(lifecycle: &Lifecycle) -> Vec<Event> {
             RunState::Ended => events.push(Event::WorkflowRunFinished {
                 run_id,
                 status: run.status.map(Into::into),
-                inferred: false,
+                inferred: Some(false),
             }),
         }
     }
@@ -2357,7 +2357,7 @@ mod tests {
         ));
         assert!(matches!(
             &ended[1],
-            Event::WorkflowRunFinished { run_id, status: Some(BackgroundTaskStatus::Failed), inferred: false }
+            Event::WorkflowRunFinished { run_id, status: Some(BackgroundTaskStatus::Failed), inferred: Some(false) }
                 if run_id == "w"
         ));
         let ended = lifecycle_events(&envelope(json!({

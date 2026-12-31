@@ -36,6 +36,11 @@ mod transcript_checkpoint;
 pub mod transcript_grouping;
 mod turns;
 mod wakeups;
+mod workflow_evidence;
+#[cfg(test)]
+mod workflow_evidence_tests;
+#[cfg(test)]
+mod workflow_parity_tests;
 
 pub use wakeups::rebuild_waits;
 
@@ -1253,13 +1258,13 @@ fn prune_superseded_turn_starts(
     conn.execute(&sql, rusqlite::params![session_id, cutoff])
 }
 
-/// The rows the fold needs to rebuild the finished runs it still lists in Recent:
-/// each one's opening row, its progress and its finishes.
+/// The rows the fold needs to rebuild the finished runs it still lists in Recent,
+/// and the full run state used to check the candidate pruned log.
 fn recent_run_rows(
     conn: &Connection,
     schema: &events::Schema,
     session_id: &str,
-) -> Result<Vec<i64>> {
+) -> Result<(Vec<i64>, Vec<super::state::LifecycleRunRecord>)> {
     let events = schema.events_table();
     // The clears are folded too: they drop open runs a late finish must not revive.
     let rows: Vec<(i64, String, i64, Option<String>)> = conn
@@ -1290,13 +1295,14 @@ fn recent_run_rows(
                 .lifecycle_runs
                 .iter()
                 .find(|r| Some(r.run_id.as_str()) == run_id)?;
-            Some((run.finished, run.owner))
+            Some((run.finished, run.owner, run.inferred, run.status))
         };
         let before = record(&state);
         state.apply_scoped_event(seq as u64, &event, &metadata)?;
         let Some(run_id) = run_id else { continue };
-        let opened = match (before, record(&state)) {
-            (Some((was_finished, was)), Some((finished, owner))) => {
+        let after = record(&state);
+        let opened = match (before, after) {
+            (Some((was_finished, was, ..)), Some((finished, owner, ..))) => {
                 was != owner || (was_finished && !finished)
             }
             _ => before.is_none(),
@@ -1305,18 +1311,24 @@ fn recent_run_rows(
         if opened {
             rows.clear();
         }
-        // A lease renewal adds nothing to the fold.
-        if opened || !matches!(event, Event::WorkflowRunStarted { .. }) {
+        // Lease renewals and redundant finishes add nothing to the fold.
+        let changed = match event {
+            Event::WorkflowRunStarted { .. } => opened,
+            Event::WorkflowRunFinished { .. } => before != after,
+            _ => true,
+        };
+        if changed {
             rows.push(seq);
         }
     }
-    Ok(state
+    let protected = state
         .lifecycle_runs
         .iter()
         .filter(|r| r.finished)
         .filter_map(|r| rows_of.remove(&r.run_id))
         .flatten()
-        .collect())
+        .collect();
+    Ok((protected, state.lifecycle_runs))
 }
 
 /// Deletes paired lifecycle events that have ended and fell past the retention
@@ -1330,102 +1342,184 @@ fn prune_completed_pairs(
     cutoff: i64,
 ) -> Result<usize> {
     let events = schema.events_table();
-    let recent = serde_json::to_string(&recent_run_rows(conn, schema, session_id)?)?;
-    // Pinned progress goes once its run ended, before that end can be deleted, or
-    // once another worker's start replaced it.
-    let delete_progress = format!(
-        "DELETE FROM {events} AS progress
-         WHERE progress.session_id = ?1 AND progress.seq <= ?2
-           AND progress.seq NOT IN (SELECT value FROM json_each(?3))
-           AND progress.discriminant = 'WorkflowRunProgress'
-           AND (EXISTS (
-               SELECT 1 FROM {events} AS ended
-               WHERE ended.session_id = ?1 AND ended.discriminant = 'WorkflowRunFinished'
-                 AND ended.seq > progress.seq
-                 AND COALESCE(json_extract(ended.qualification_json, '$.native_origin.owner') =
-                              json_extract(progress.qualification_json, '$.native_origin.owner'), 1)
-                 AND json_extract(ended.event_json, '$.WorkflowRunFinished.run_id') =
-                     json_extract(progress.event_json, '$.WorkflowRunProgress.run_id'))
-             OR EXISTS (
-               SELECT 1 FROM {events} AS later
-               WHERE later.session_id = ?1 AND later.discriminant = 'WorkflowRunStarted'
-                 AND later.seq > progress.seq
-                 AND json_extract(later.qualification_json, '$.native_origin.owner')
-                     IS NOT json_extract(progress.qualification_json, '$.native_origin.owner')
-                 AND json_extract(later.event_json, '$.WorkflowRunStarted.run_id') =
-                     json_extract(progress.event_json, '$.WorkflowRunProgress.run_id')))"
+    let (mut protected, runs_before) = recent_run_rows(conn, schema, session_id)?;
+    // Neither Stop nor expiry consumes first-report identity. Keep the latest
+    // admitted start too: a late report for it must not join an older generation.
+    let mut reports = conn.prepare(&format!(
+        "{}, latest_starts AS (
+             SELECT MAX(s.seq) AS seq,
+                    json_extract(s.event_json, '$.WorkflowRunStarted.run_id') AS run_id,
+                    json_extract(s.qualification_json, '$.native_origin.owner') AS owner
+             FROM {events} s
+             WHERE s.session_id = ?1 AND s.discriminant = 'WorkflowRunStarted'
+               AND s.scope IN (2, 3)
+               AND EXISTS (SELECT 1 FROM first_reports r
+                           WHERE r.run_id = json_extract(s.event_json, '$.WorkflowRunStarted.run_id')
+                             AND r.owner IS json_extract(s.qualification_json, '$.native_origin.owner'))
+             GROUP BY run_id, owner
+         ), anchors AS (
+             SELECT start_seq AS seq, run_id, owner FROM first_reports WHERE start_seq IS NOT NULL
+             UNION SELECT seq, run_id, owner FROM latest_starts
+         )
+         SELECT seq FROM first_reports
+         UNION SELECT seq FROM anchors
+         UNION SELECT MIN(closed.seq) FROM anchors a JOIN {events} closed
+           ON closed.session_id = ?1 AND closed.discriminant = 'WorkflowRunFinished'
+          AND closed.seq > a.seq
+          AND json_extract(closed.event_json, '$.WorkflowRunFinished.run_id') = a.run_id
+          AND COALESCE(json_extract(closed.qualification_json, '$.native_origin.owner') = a.owner, 1)
+         GROUP BY a.seq HAVING MIN(closed.seq) IS NOT NULL",
+        workflow_evidence::first_reports(schema)
+    ))?;
+    protected.extend(
+        reports
+            .query_map([session_id], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
     );
-    let mut deleted = conn
-        .execute(
-            &delete_progress,
-            rusqlite::params![session_id, cutoff, recent],
-        )
-        .context("prune run progress")?;
-    // Another worker's start under the same run id supersedes this one, which would
-    // otherwise read as open once that worker's pair is pruned.
-    let delete_superseded = format!(
-        "DELETE FROM {events} AS started
-         WHERE started.session_id = ?1 AND started.seq <= ?2
-           AND started.seq NOT IN (SELECT value FROM json_each(?3))
-           AND started.discriminant = 'WorkflowRunStarted'
-           AND EXISTS (
-               SELECT 1 FROM {events} AS later
-               WHERE later.session_id = ?1 AND later.discriminant = 'WorkflowRunStarted'
-                 AND later.seq > started.seq
-                 AND json_extract(later.qualification_json, '$.native_origin.owner')
-                     IS NOT json_extract(started.qualification_json, '$.native_origin.owner')
-                 AND json_extract(later.event_json, '$.WorkflowRunStarted.run_id') =
-                     json_extract(started.event_json, '$.WorkflowRunStarted.run_id'))"
-    );
-    deleted += conn
-        .execute(
-            &delete_superseded,
-            rusqlite::params![session_id, cutoff, recent],
-        )
-        .context("prune superseded runs")?;
-    for (start, start_id, end, end_id) in PAIRED_RETENTION_EVENTS {
-        // Another worker's finish does not close a workflow run.
-        let same_owner = if *start == "WorkflowRunStarted" {
-            "AND COALESCE(json_extract(ended.qualification_json, '$.native_origin.owner') =
-                          json_extract(started.qualification_json, '$.native_origin.owner'), 1)"
-        } else {
-            ""
-        };
-        // An end closes only the starts before it: ids may be reused.
-        let delete_started = format!(
+    let recent = serde_json::to_string(&protected)?;
+    conn.execute_batch("SAVEPOINT prune_workflow_pairs")?;
+    let pruned = (|| -> Result<Option<usize>> {
+        // Pinned progress goes once its run ended, before that end can be deleted, or
+        // once another worker's start replaced it.
+        let delete_progress = format!(
+            "DELETE FROM {events} AS progress
+             WHERE progress.session_id = ?1 AND progress.seq <= ?2
+               AND progress.seq NOT IN (SELECT value FROM json_each(?3))
+               AND progress.discriminant = 'WorkflowRunProgress'
+               AND (EXISTS (
+                   SELECT 1 FROM {events} AS ended
+                   WHERE ended.session_id = ?1 AND ended.discriminant = 'WorkflowRunFinished'
+                     AND ended.seq > progress.seq
+                     AND COALESCE(json_extract(ended.qualification_json, '$.native_origin.owner') =
+                                  json_extract(progress.qualification_json, '$.native_origin.owner'), 1)
+                     AND json_extract(ended.event_json, '$.WorkflowRunFinished.run_id') =
+                         json_extract(progress.event_json, '$.WorkflowRunProgress.run_id'))
+                 OR EXISTS (
+                   SELECT 1 FROM {events} AS later
+                   WHERE later.session_id = ?1 AND later.discriminant = 'WorkflowRunStarted'
+                     AND later.seq > progress.seq
+                     AND json_extract(later.qualification_json, '$.native_origin.owner')
+                         IS NOT json_extract(progress.qualification_json, '$.native_origin.owner')
+                     AND json_extract(later.event_json, '$.WorkflowRunStarted.run_id') =
+                         json_extract(progress.event_json, '$.WorkflowRunProgress.run_id')))"
+        );
+        let mut deleted = conn
+            .execute(
+                &delete_progress,
+                rusqlite::params![session_id, cutoff, recent],
+            )
+            .context("prune run progress")?;
+        // Another worker's start under the same run id supersedes this one, which would
+        // otherwise read as open once that worker's pair is pruned.
+        let delete_superseded = format!(
             "DELETE FROM {events} AS started
              WHERE started.session_id = ?1 AND started.seq <= ?2
                AND started.seq NOT IN (SELECT value FROM json_each(?3))
-               AND started.discriminant = '{start}'
+               AND started.discriminant = 'WorkflowRunStarted'
                AND EXISTS (
-                   SELECT 1 FROM {events} AS ended
-                   WHERE ended.session_id = ?1 AND ended.discriminant = '{end}'
-                     AND ended.seq > started.seq
-                     AND json_extract(ended.qualification_json, '$.resource_ref')
-                         IS json_extract(started.qualification_json, '$.resource_ref')
-                     {same_owner}
-                     AND json_extract(ended.event_json, '$.{end_id}') =
-                         json_extract(started.event_json, '$.{start_id}'))"
+                   SELECT 1 FROM {events} AS later
+                   WHERE later.session_id = ?1 AND later.discriminant = 'WorkflowRunStarted'
+                     AND later.seq > started.seq
+                     AND json_extract(later.qualification_json, '$.native_origin.owner')
+                         IS NOT json_extract(started.qualification_json, '$.native_origin.owner')
+                     AND json_extract(later.event_json, '$.WorkflowRunStarted.run_id') =
+                         json_extract(started.event_json, '$.WorkflowRunStarted.run_id'))"
         );
-        let delete_ended = format!(
-            "DELETE FROM {events} AS ended
-             WHERE ended.session_id = ?1 AND ended.seq <= ?2
-               AND ended.seq NOT IN (SELECT value FROM json_each(?3))
-               AND ended.discriminant = '{end}'
-               AND NOT EXISTS (
-                   SELECT 1 FROM {events} AS started
-                   WHERE started.session_id = ?1 AND started.discriminant = '{start}'
-                     AND started.seq < ended.seq
-                     AND json_extract(ended.qualification_json, '$.resource_ref')
-                         IS json_extract(started.qualification_json, '$.resource_ref')
-                     {same_owner}
-                     AND json_extract(ended.event_json, '$.{end_id}') =
-                         json_extract(started.event_json, '$.{start_id}'))"
-        );
-        for sql in [delete_started, delete_ended] {
-            deleted += conn.execute(&sql, rusqlite::params![session_id, cutoff, recent])?;
+        deleted += conn
+            .execute(
+                &delete_superseded,
+                rusqlite::params![session_id, cutoff, recent],
+            )
+            .context("prune superseded runs")?;
+        for (start, start_id, end, end_id) in PAIRED_RETENTION_EVENTS {
+            // Another worker's finish does not close a workflow run.
+            let same_owner = if *start == "WorkflowRunStarted" {
+                "AND COALESCE(json_extract(ended.qualification_json, '$.native_origin.owner') =
+                              json_extract(started.qualification_json, '$.native_origin.owner'), 1)"
+            } else {
+                ""
+            };
+            // An end closes only the starts before it: ids may be reused.
+            let delete_started = format!(
+                "DELETE FROM {events} AS started
+                 WHERE started.session_id = ?1 AND started.seq <= ?2
+                   AND started.seq NOT IN (SELECT value FROM json_each(?3))
+                   AND started.discriminant = '{start}'
+                   AND EXISTS (
+                       SELECT 1 FROM {events} AS ended
+                       WHERE ended.session_id = ?1 AND ended.discriminant = '{end}'
+                         AND ended.seq > started.seq
+                         AND json_extract(ended.qualification_json, '$.resource_ref')
+                             IS json_extract(started.qualification_json, '$.resource_ref')
+                         {same_owner}
+                         AND json_extract(ended.event_json, '$.{end_id}') =
+                             json_extract(started.event_json, '$.{start_id}'))"
+            );
+            let mut delete_ended = format!(
+                "DELETE FROM {events} AS ended
+                 WHERE ended.session_id = ?1 AND ended.seq <= ?2
+                   AND ended.seq NOT IN (SELECT value FROM json_each(?3))
+                   AND ended.discriminant = '{end}'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM {events} AS started
+                       WHERE started.session_id = ?1 AND started.discriminant = '{start}'
+                         AND started.seq < ended.seq
+                         AND json_extract(ended.qualification_json, '$.resource_ref')
+                             IS json_extract(started.qualification_json, '$.resource_ref')
+                         {same_owner}
+                         AND json_extract(ended.event_json, '$.{end_id}') =
+                             json_extract(started.event_json, '$.{start_id}'))"
+            );
+            if *start == "WorkflowRunStarted" {
+                // Its opening row may stay solely for duplicate suppression. Unpinned
+                // finishes (including duplicates) do not need to stay with it.
+                delete_ended = format!(
+                    "DELETE FROM {events} WHERE session_id = ?1 AND seq <= ?2
+                       AND seq NOT IN (SELECT value FROM json_each(?3))
+                       AND discriminant = 'WorkflowRunFinished'"
+                );
+            }
+            for sql in [delete_started, delete_ended] {
+                deleted += conn.execute(&sql, rusqlite::params![session_id, cutoff, recent])?;
+            }
         }
-    }
+        let (_, runs_after) = recent_run_rows(conn, schema, session_id)?;
+        if runs_after != runs_before {
+            debug!(
+                target: "acp.event_store",
+                "kept the paired log of {session_id} unpruned: the pruned log would not replay to the live run state"
+            );
+            return Ok(None);
+        }
+        conn.execute_batch("RELEASE prune_workflow_pairs")
+            .context("release paired pruning savepoint")?;
+        Ok(Some(deleted))
+    })();
+    let cleanup = if matches!(pruned, Ok(Some(_))) {
+        Ok(())
+    } else {
+        let rollback = conn
+            .execute_batch("ROLLBACK TO prune_workflow_pairs")
+            .context("roll back paired pruning");
+        // Release even if the candidate fold or rollback failed. The caller may
+        // own a transaction, so failures must not leave our savepoint behind.
+        let release = conn
+            .execute_batch("RELEASE prune_workflow_pairs")
+            .context("release paired pruning savepoint");
+        rollback.and(release)
+    };
+    let mut deleted = match pruned {
+        Ok(deleted) => {
+            cleanup?;
+            deleted.unwrap_or(0)
+        }
+        Err(error) => {
+            return Err(match cleanup {
+                Ok(()) => error,
+                Err(cleanup) => error.context(format!("clean up paired pruning: {cleanup:#}")),
+            });
+        }
+    };
     deleted += conn
         .execute(
             &format!(
@@ -2465,7 +2559,7 @@ mod tests {
             "WorkflowRunFinished" => Event::WorkflowRunFinished {
                 run_id: "w-1".into(),
                 status: None,
-                inferred: false,
+                inferred: Some(false),
             },
             "WorkflowRunProgress" => Event::WorkflowRunProgress {
                 run_id: "w-1".into(),

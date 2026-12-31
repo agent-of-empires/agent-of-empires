@@ -426,7 +426,7 @@ fn finish_events(open: Vec<(LeaseNamespace, String)>) -> Vec<Event> {
             LeaseNamespace::WorkflowRun => Some(Event::WorkflowRunFinished {
                 run_id: id,
                 status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
-                inferred: true,
+                inferred: Some(true),
             }),
             LeaseNamespace::Explicit => None,
         })
@@ -815,7 +815,7 @@ mod tests {
                 Event::BackgroundTaskFinished { task_id, .. } => format!("task:{task_id}"),
                 Event::WorkflowRunFinished {
                     run_id,
-                    inferred: true,
+                    inferred: Some(true),
                     ..
                 } => format!("run:{run_id}"),
                 _ => panic!("unexpected event"),

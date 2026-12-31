@@ -2505,8 +2505,8 @@ pub enum Event {
     },
     WorkflowRunFinished {
         run_id: String,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        inferred: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inferred: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<BackgroundTaskStatus>,
     },
@@ -3448,7 +3448,7 @@ impl AcpState {
                 {
                     let mut run = self.lifecycle_runs.remove(index);
                     run.finished = true;
-                    run.inferred = *inferred;
+                    run.inferred = *inferred == Some(true);
                     run.status = *status;
                     self.lifecycle_runs.push(run);
                     let finished = self.lifecycle_runs.iter().filter(|r| r.finished).count();
@@ -3459,7 +3459,7 @@ impl AcpState {
                             true
                         })
                     });
-                } else if !inferred {
+                } else if *inferred != Some(true) {
                     if let Some(run) = self
                         .lifecycle_runs
                         .iter_mut()
@@ -5273,22 +5273,31 @@ mod tests {
         let back = serde_json::to_string(&ConfigOptionCategory::Other("x".into())).unwrap();
         assert_eq!(back, "\"x\"");
 
-        // Old WorkflowRunFinished without `inferred` is authoritative (false).
-        let old: Event = serde_json::from_value(serde_json::json!({
+        // Legacy finishes retain unknown provenance when replayed and serialized.
+        let old_json = serde_json::json!({
             "WorkflowRunFinished": {
                 "run_id": "r-1",
                 "status": "failed"
             }
-        }))
-        .unwrap();
+        });
+        let old: Event = serde_json::from_value(old_json.clone()).unwrap();
         assert!(matches!(
-            old,
+            &old,
             Event::WorkflowRunFinished {
                 run_id,
-                inferred: false,
+                inferred: None,
                 status: Some(BackgroundTaskStatus::Failed),
             } if run_id == "r-1"
         ));
+        assert_eq!(serde_json::to_value(old).unwrap(), old_json);
+        let reported = Event::WorkflowRunFinished {
+            run_id: "r-1".into(),
+            inferred: Some(false),
+            status: Some(BackgroundTaskStatus::Failed),
+        };
+        let mut reported_json = old_json;
+        reported_json["WorkflowRunFinished"]["inferred"] = serde_json::json!(false);
+        assert_eq!(serde_json::to_value(reported).unwrap(), reported_json);
     }
 
     #[test]
@@ -5685,7 +5694,7 @@ mod tests {
         };
         let finished = |id: &str, inferred| Event::WorkflowRunFinished {
             run_id: id.into(),
-            inferred,
+            inferred: Some(inferred),
             status: Some(BackgroundTaskStatus::Failed),
         };
         let view = |s: &AcpState| {
@@ -5735,7 +5744,7 @@ mod tests {
             finished("unknown", false),
             Event::WorkflowRunFinished {
                 run_id: "b2".into(),
-                inferred: false,
+                inferred: Some(false),
                 status: Some(BackgroundTaskStatus::Completed),
             },
         ] {
@@ -5756,7 +5765,7 @@ mod tests {
         };
         let finished = Event::WorkflowRunFinished {
             run_id: "w".into(),
-            inferred: false,
+            inferred: Some(false),
             status: Some(BackgroundTaskStatus::Failed),
         };
         let by = |pid| {
@@ -5793,7 +5802,7 @@ mod tests {
         let finish = |status, inferred| Event::WorkflowRunFinished {
             run_id: "a".into(),
             status,
-            inferred,
+            inferred: Some(inferred),
         };
         for status in [
             Some(Failed),
@@ -5840,7 +5849,7 @@ mod tests {
         };
         let finish = |inferred| Event::WorkflowRunFinished {
             run_id: "a".into(),
-            inferred,
+            inferred: Some(inferred),
             status: Some(if inferred {
                 BackgroundTaskStatus::Stopped
             } else {

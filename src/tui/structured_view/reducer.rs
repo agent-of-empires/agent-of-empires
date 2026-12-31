@@ -843,7 +843,7 @@ mod tests {
             Event::WorkflowRunFinished {
                 run_id: "r".into(),
                 status: None,
-                inferred: false,
+                inferred: Some(false),
             },
         ]);
         t.apply_reduced_state(2, ended, &[]);

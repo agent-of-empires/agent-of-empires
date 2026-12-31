@@ -4507,7 +4507,7 @@ mod tests {
         let finished = crate::acp::Event::WorkflowRunFinished {
             run_id: "w".into(),
             status: None,
-            inferred: false,
+            inferred: Some(false),
         };
         state
             .acp_event_store

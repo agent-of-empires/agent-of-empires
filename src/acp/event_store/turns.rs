@@ -1188,36 +1188,17 @@ impl EventStore {
                 Indeterminate => None,
             };
             let recent: bool = conn.query_row(
-                "SELECT EXISTS (
-                     SELECT 1 FROM acp_events f
-                     WHERE f.session_id = ?1
-                       AND f.created_at >= ?3
-                       AND (?2 IS NULL OR f.seq > ?2)
-                       AND (f.discriminant IN ('BackgroundTaskFinished', 'BackgroundAgentCompleted')
-                            OR (f.discriminant = 'WorkflowRunFinished'
-                                -- Current scope (2, 3): history and stale reports never hold.
-                                AND f.scope IN (2, 3)
-                                AND COALESCE(json_extract(f.event_json, '$.WorkflowRunFinished.inferred'), 0) = 0
-                                AND NOT EXISTS (
-                                    SELECT 1 FROM acp_events p
-                                    WHERE p.session_id = ?1
-                                      AND p.discriminant = 'WorkflowRunFinished'
-                                      AND p.scope IN (2, 3)
-                                      AND COALESCE(json_extract(p.event_json, '$.WorkflowRunFinished.inferred'), 0) = 0
-                                      AND json_extract(p.event_json, '$.WorkflowRunFinished.run_id')
-                                          = json_extract(f.event_json, '$.WorkflowRunFinished.run_id')
-                                      AND json_extract(p.qualification_json, '$.native_origin.owner')
-                                          IS json_extract(f.qualification_json, '$.native_origin.owner')
-                                      AND p.seq < f.seq
-                                      AND p.seq > COALESCE((
-                                          SELECT MAX(s.seq) FROM acp_events s
-                                          WHERE s.session_id = ?1
-                                            AND s.discriminant = 'WorkflowRunStarted'
-                                            AND s.seq < f.seq
-                                            AND json_extract(s.event_json, '$.WorkflowRunStarted.run_id')
-                                                = json_extract(f.event_json, '$.WorkflowRunFinished.run_id')
-                                            AND json_extract(s.qualification_json, '$.native_origin.owner')
-                                                IS json_extract(f.qualification_json, '$.native_origin.owner')), 0)))))",
+                &format!(
+                    "{} SELECT EXISTS (
+                         SELECT 1 FROM acp_events f
+                         WHERE f.session_id = ?1
+                           AND f.discriminant IN ('BackgroundTaskFinished', 'BackgroundAgentCompleted')
+                           AND f.created_at >= ?3 AND (?2 IS NULL OR f.seq > ?2)
+                         UNION ALL
+                         SELECT 1 FROM first_reports
+                         WHERE created_at >= ?3 AND (?2 IS NULL OR seq > ?2))",
+                    super::workflow_evidence::first_reports(&self.schema)
+                ),
                 params![session_id, stopped, stale_cutoff],
                 |row| row.get(0),
             )?;
@@ -1801,7 +1782,7 @@ mod tests {
         let run_finished = |inferred| Event::WorkflowRunFinished {
             run_id: "w".into(),
             status: Some(crate::acp::state::BackgroundTaskStatus::Stopped),
-            inferred,
+            inferred: Some(inferred),
         };
         // (events, holds live work)
         let cases = [
@@ -1919,7 +1900,7 @@ mod tests {
         let finished = Event::WorkflowRunFinished {
             run_id: "w".into(),
             status: None,
-            inferred: false,
+            inferred: Some(false),
         };
         let live = EventScope::SessionCurrent;
         record_projection(
@@ -1942,6 +1923,21 @@ mod tests {
         assert_eq!(holds(), ControlKnowledge::Known(false), "history");
         record(8, &finished, owned_by(2, live));
         assert_eq!(holds(), ControlKnowledge::Known(true));
+        record_projection(&store, "s", 9, [stopped("prompt_complete")]);
+        record(10, &started, owned_by(2, EventScope::HistoryOnly));
+        record(11, &finished, owned_by(2, live));
+        assert_eq!(
+            holds(),
+            ControlKnowledge::Known(false),
+            "history cannot reset the first finish"
+        );
+        record(12, &started, owned_by(2, live));
+        record(13, &finished, owned_by(2, live));
+        assert_eq!(
+            holds(),
+            ControlKnowledge::Known(true),
+            "a genuine new start"
+        );
     }
 
     /// A child's latest snapshot decides; a switch drops the old agent's children.
@@ -2608,7 +2604,7 @@ mod tests {
         let finish = |id: &str, inferred| Event::WorkflowRunFinished {
             run_id: id.into(),
             status: None,
-            inferred,
+            inferred: Some(inferred),
         };
         let progress = Event::WorkflowRunProgress {
             run_id: "w".into(),

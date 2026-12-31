@@ -1111,7 +1111,7 @@ mod tests {
                 Work::WorkflowRun => Event::WorkflowRunFinished {
                     run_id: "run".into(),
                     status: None,
-                    inferred: false,
+                    inferred: Some(false),
                 },
                 Work::BackgroundTask => Event::BackgroundTaskFinished {
                     task_id: "server".into(),
