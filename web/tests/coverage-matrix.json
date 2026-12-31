@@ -446,14 +446,19 @@
       "kind": "live-playwright",
       "risk": "high",
       "specs": ["tests/live/settings-panels.spec.ts"],
-      "components": ["web/src/components/SkillsManager.tsx"]
+      "components": ["web/src/components/SkillsManager.tsx", "web/src/components/SettingsView.tsx"],
+      "notes": "Skills sharing requires elevation and persists across reloads and profiles. In read-only mode, Retry recovers a failed schema read without enabling sharing or creation."
     },
     {
       "id": "settings.skills-management.handlers",
       "kind": "vitest",
       "risk": "high",
-      "specs": ["src/components/__tests__/SkillsManager.test.tsx", "src/lib/api.test.ts"],
-      "components": ["web/src/components/SkillsManager.tsx"]
+      "specs": [
+        "src/components/__tests__/SkillsManager.test.tsx",
+        "src/components/__tests__/SettingsView.schema-load.test.tsx",
+        "src/lib/api.test.ts"
+      ],
+      "components": ["web/src/components/SkillsManager.tsx", "web/src/components/SettingsView.tsx"]
     },
     {
       "id": "dashboard.golden-path",
