@@ -41,6 +41,7 @@ import { SettingsGroup } from "./settings/SettingsGroup";
 import { SelectField } from "./settings/FormFields";
 import { DiffSettings } from "./settings/DiffSettings";
 import { PanelsSettings } from "./settings/PanelsSettings";
+import { ThisApp } from "./settings/ThisApp";
 import { TelemetrySettings } from "./settings/TelemetrySettings";
 import { CityHallSettings } from "./settings/CityHallSettings";
 import { PluginsSettings } from "./settings/PluginsSettings";
@@ -1171,6 +1172,7 @@ export function SettingsView({
           className="md:hidden flex-1 overflow-y-auto px-4 pt-1 pb-3"
           style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
         >
+          <ThisApp />
           {groupSidebar(sidebar).map((group) => (
             <div key={group.label ?? "top"} className="mb-5">
               {group.label && (
@@ -1214,6 +1216,7 @@ export function SettingsView({
         {/* Side tabs (desktop only) */}
         {/* Styled as the session sidebar is: quiet captions, and the open section a filled pill. */}
         <nav ref={sidebarRef} className="hidden md:flex flex-col w-48 shrink-0 px-2 py-2 overflow-y-auto">
+          <ThisApp wide />
           {sidebar.map((item, i) =>
             item.kind === "divider" ? (
               <div

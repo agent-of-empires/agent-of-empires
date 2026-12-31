@@ -65,6 +65,14 @@ describe("TopBar", () => {
     expect(onToggleSidebar).not.toHaveBeenCalled();
   });
 
+  it("offers search only while no sidebar does", () => {
+    const { queryAllByRole, rerender } = render(<TopBar {...topBarProps()} />, { wrapper: MemoryRouter });
+    const search = () => queryAllByRole("button", { name: "Open command palette" });
+    expect(search()).not.toEqual([]);
+    rerender(<TopBar {...topBarProps()} sidebarColumnVisible />);
+    expect(search()).toEqual([]);
+  });
+
   it("drops the number, its label and its announcement while sidebar counts are off", () => {
     const bar = (shown: boolean) => (
       <SidebarCountsShownContext.Provider value={shown}>

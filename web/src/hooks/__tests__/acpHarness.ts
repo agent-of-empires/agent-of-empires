@@ -6,6 +6,7 @@ import { vi } from "vitest";
 import { AgentProfileProvider } from "../../lib/agentProfileContext";
 import { RUNTIME_PROTOCOL_VERSION } from "../../lib/generated/runtimeProtocol";
 import { CLAUDE_PROFILE } from "../../lib/__tests__/agentProfileFixtures";
+export { currentControlSnapshot } from "../../../tests/helpers/acpControlSnapshot";
 
 export class FakeWebSocket {
   static CONNECTING = 0;

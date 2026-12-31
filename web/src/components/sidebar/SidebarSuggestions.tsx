@@ -67,8 +67,8 @@ export function SidebarSuggestions({
         aria-expanded={expanded}
         aria-controls={SUGGESTED_ROWS}
         {...{ [NAV_ITEM]: "" }}
-        className={`w-full flex items-center gap-2 py-1.5 text-[11px] md:text-meta font-mono uppercase text-text-muted hover:text-text-secondary hover:bg-surface-800/40 cursor-pointer transition-colors border-t border-surface-800/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 ${
-          compact ? "px-2" : "px-3 tracking-widest"
+        className={`w-full flex items-center gap-2 py-1.5 text-[11px] md:text-meta font-mono uppercase text-text-muted hover:text-text-secondary hover:bg-surface-800/40 cursor-pointer transition-colors max-md:border-t max-md:border-surface-800/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 ${
+          compact ? "px-2" : "px-3 max-md:tracking-widest"
         }`}
       >
         <FoldChevron className={`shrink-0 transition-transform duration-75 ${expanded ? "" : "-rotate-90"}`} />
