@@ -2636,6 +2636,7 @@ method = "{tool}.session_id"
         let parsed = aoe_plugin_api::PluginManifest::from_toml_str(manifest).unwrap();
         let env_policy = crate::plugin::agent_integration::inherited_env_policy(
             plugin_id,
+            parsed.api_version,
             &parsed.agent_integrations,
         );
         crate::session::update_config(|config| {
@@ -3303,8 +3304,34 @@ sandbox = "pane_scoped"
                 ..
             }
         ));
+        // A sidecar can publish the id before any conversation exists.
+        storage_update_provenance(&id, crate::session::ConversationProvenance::Observed);
+        report(&state, &id, "launch-1", false).unwrap();
+        let mut absent = row(&id);
+        assert!(matches!(
+            refusal(&absent),
+            crate::session::fork::ForkDenied::UnqualifiedParent {
+                preallocated: true,
+                ..
+            }
+        ));
+        // Clearing the target asserts nothing about the recorded id.
+        absent.resume_intent = crate::session::ResumeIntent::Cleared;
+        assert!(matches!(
+            refusal(&absent),
+            crate::session::fork::ForkDenied::UnqualifiedParent {
+                preallocated: true,
+                ..
+            }
+        ));
+        absent.resume_intent = crate::session::ResumeIntent::Use("minted".into());
+        absent.resume_binding = absent.agent_session_binding.clone();
+        assert!(matches!(
+            refusal(&absent),
+            crate::session::fork::ForkDenied::AgentCannotFork { .. }
+        ));
         report(&state, &id, "launch-1", true).unwrap();
-        // The reservation no longer refuses; this declaration has no `launch.fork`.
+        // The id no longer refuses; this declaration has no `launch.fork`.
         assert!(matches!(
             refusal(&row(&id)),
             crate::session::fork::ForkDenied::AgentCannotFork { .. }

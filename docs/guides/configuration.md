@@ -71,6 +71,12 @@ color_mode = "truecolor"  # truecolor | palette (TUI only)
 | `color_mode` | `"truecolor"` | TUI only. `palette` downsamples to xterm-256 for transports that mangle 24-bit RGB (e.g. some `mosh` setups). The web dashboard always renders truecolor. |
 | `idle_decay_minutes` | `0` | TUI only. Minutes a freshly idle session keeps its highlight and breathing icon. 0 turns it off. |
 
+Agents that ask their terminal for light or dark follow the theme. In Claude Code, choose **Auto (match terminal)** in `/theme` once.
+
+With tmux 3.6 or later, running agents switch too; with older tmux, an agent keeps what it saw when it started. If the dashboard and the TUI have different themes, an agent starts with the theme of the one that created its session, then follows the one it was last used in. Tools, host terminals and page views start with the TUI's theme. While you are attached with your own terminal, its background counts.
+
+To turn this off, put `set -g window-style default` in your `tmux.conf`. A style of your own there is kept as well.
+
 Custom themes are TOML files in `<app_dir>/themes/`, listed in the picker under their filename stem. Run `aoe theme dir` for the active directory; see [File Locations](#file-locations) for Linux and macOS resolution.
 
 ```bash
@@ -452,7 +458,7 @@ A launch runs exactly one of `before_start` (sandboxed) and `before_session` (ho
 
 `before_destroy` is not a launch hook: it runs on the host for every session, sandboxed or not, when the session is purged, before container and worktree cleanup. With `session.delete_to_trash` on (the default), moving a session to trash does not run it; it runs when retention expires, on `empty-trash`, or on `aoe remove --purge`. Its output is ignored and never logged. A failure is logged without blocking removal, and a command still running after 2 minutes is killed.
 
-`before_start` runs when a container is created or restarted, including after a runtime restart. An already-running container reuses its last values, backfilling only when none are stored. Values for a variable the agent's [providers](../plugin-api.md#provider-routing-api-75) declare count when AoE decides whether to keep the container: one that emits a new value for it on each run calls for a [new container](sandbox.md#when-aoe-replaces-a-container) each time it comes up. A replacement uses the run it was decided on, and a result the sandbox login check refuses keeps the container. Stdout `KEY=VALUE` lines become inherited container environment variables, never Docker argv; other lines are ignored and stdout is never logged. A non-zero exit aborts startup. Invalid identifier keys are warned and dropped; diagnostic keys containing spaces are ignored.
+`before_start` runs when a container is created or restarted, including after a runtime restart. An already-running container reuses its last values, backfilling only when none are stored. Values for a variable the agent's [providers](../plugin-api.md#provider-routing-api-76) declare count when AoE decides whether to keep the container: one that emits a new value for it on each run calls for a [new container](sandbox.md#when-aoe-replaces-a-container) each time it comes up. A replacement uses the run it was decided on, and a result the sandbox login check refuses keeps the container. Stdout `KEY=VALUE` lines become inherited container environment variables, never Docker argv; other lines are ignored and stdout is never logged. A non-zero exit aborts startup. Invalid identifier keys are warned and dropped; diagnostic keys containing spaces are ignored.
 
 Sandbox preparation retains its durable lifecycle reservation while host hooks run, but releases title, lifecycle and store-transition flocks, including native-content admission. Native HTTP and WebSocket entrypoints release their API locks too, so hooks can call the Daemon. Competing lifecycle operations receive a conflict. Before runtime effects, AoE reacquires locks, revalidates the reservation and session, and re-admits native content.
 

@@ -155,6 +155,7 @@ This document contains the help content for the `aoe` command-line program.
 * [`aoe acp switch-agent`↴](#aoe-acp-switch-agent)
 * [`aoe acp switch-account`↴](#aoe-acp-switch-account)
 * [`aoe acp switch-provider`↴](#aoe-acp-switch-provider)
+* [`aoe acp provider-switch-outcome`↴](#aoe-acp-provider-switch-outcome)
 * [`aoe uninstall`↴](#aoe-uninstall)
 * [`aoe update`↴](#aoe-update)
 * [`aoe migrate`↴](#aoe-migrate)
@@ -2223,6 +2224,7 @@ Manage the ACP structured-view workers (doctor, ps, logs, prompt, approve, ...)
 * `switch-agent` — Switch an agent session to a different ACP agent, keeping the transcript. Valid targets are built-in registry agents and any custom agent configured in `[session.agent_acp_cmd]`. The new agent starts fresh; use `aoe acp agents` to list built-in targets. Handy for returning to claude after a rate-limit handoff to codex
 * `switch-account` — Switch a structured session to another account of the same agent, keeping the conversation. Accounts are tool names with their own `[session.agent_config_dir]`; the transcript is copied into the new account's store and the worker resumes it. A session parked on a rate limit continues with the interrupted prompt. Refuses, changing nothing, where the swap would start a fresh conversation (not Claude, no recorded conversation, other agent)
 * `switch-provider` — Re-route a session to another LLM provider its agent declares, such as Claude's api, bedrock or vertex, keeping the transcript. Refused mid-turn; once idle the worker restarts and resumes the same conversation, with a warning when it had to start a new one because it could not load it. Credentials are not provisioned by this: the target provider's own variables must already be set on the host (for example `ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION` for vertex). The session's chosen model resets, because model ids differ between providers; the adapter's configured default or a pin can still decide the next one
+* `provider-switch-outcome` — Inspect a provider-switch outcome without submitting another switch
 
 
 
@@ -2512,12 +2514,35 @@ Switch a structured session to another account of the same agent, keeping the co
 
 Re-route a session to another LLM provider its agent declares, such as Claude's api, bedrock or vertex, keeping the transcript. Refused mid-turn; once idle the worker restarts and resumes the same conversation, with a warning when it had to start a new one because it could not load it. Credentials are not provisioned by this: the target provider's own variables must already be set on the host (for example `ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION` for vertex). The session's chosen model resets, because model ids differ between providers; the adapter's configured default or a pin can still decide the next one
 
-**Usage:** `aoe acp switch-provider <SESSION> <PROVIDER>`
+**Usage:** `aoe acp switch-provider [OPTIONS] <SESSION> <PROVIDER>`
 
 ###### **Arguments:**
 
 * `<SESSION>` — Acp session id
 * `<PROVIDER>` — Provider id to route through; the daemon checks it against the agent
+
+###### **Options:**
+
+* `--no-follow` — Return after startup, without waiting for a real message to confirm access
+* `--json` — Emit complete outcome snapshots as NDJSON; diagnostics go to stderr
+
+
+
+## `aoe acp provider-switch-outcome`
+
+Inspect a provider-switch outcome without submitting another switch
+
+**Usage:** `aoe acp provider-switch-outcome [OPTIONS] <SESSION> <SWITCH_ID>`
+
+###### **Arguments:**
+
+* `<SESSION>`
+* `<SWITCH_ID>`
+
+###### **Options:**
+
+* `--follow` — Resume observation until confirmed, reset or interrupted. Ctrl-C only detaches
+* `--json` — Emit complete outcome snapshots as NDJSON
 
 
 

@@ -11,6 +11,8 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use super::handshake::build_initialize_request;
 use super::spawn::{spawn_subprocess, SpawnConfig};
+use crate::acp::agent_compat::{validate_declared, DeclaredCompat};
+use crate::acp::state::StartupErrorDetail;
 use crate::session::import::{
     sort_newest_first, ImportableList, ImportableSession, Owned, MAX_SESSIONS,
 };
@@ -33,6 +35,13 @@ pub enum ListSessionsError {
     NotAllowed,
     #[error("agent does not advertise session/list and session/load")]
     Unsupported,
+    #[error(
+        "Your settings or the project's start this agent with a different command than its plugin \
+         does, so AoE can't import its sessions. Remove that setting to import them."
+    )]
+    OtherAdapter,
+    #[error("This agent's plugin changed while its sessions were listed. Try again.")]
+    PluginChanged,
     #[error("agent timed out during {0}")]
     Timeout(&'static str),
     #[error("{0}")]
@@ -62,6 +71,10 @@ async fn list_with_timeout(
             .await
             .map_err(|e| ListSessionsError::Failed(e.to_string()))?;
     }
+    super::check_admitted_plugin_adapter(&mut config).map_err(|e| {
+        tracing::warn!(target: "acp.protocol.spawn", agent = %config.agent_key, error = %e, "native sessions not listed");
+        ListSessionsError::PluginChanged
+    })?;
     let (mut child, _, _prime_runtime, lease) =
         spawn_subprocess(&config).map_err(|e| ListSessionsError::Failed(e.to_string()))?;
     let stdio = (child.stdin.take(), child.stdout.take());
@@ -71,13 +84,14 @@ async fn list_with_timeout(
         return Err(ListSessionsError::Failed("agent has no stdio".into()));
     };
     let newest_first = NEWEST_FIRST_AGENTS.contains(&config.agent_key.as_str());
+    let compat = config.adapter_compat.as_ref();
     let (read_half, write_half) = tokio::io::split(super::batch::wrap(stdout, stdin));
     let transport = ByteStreams::new(write_half.compat_write(), read_half.compat());
     let result = Client
         .v1()
         .name("aoe-acp")
         .connect_with(transport, async move |connection: ConnectionTo<Agent>| {
-            Ok(list_pages(&connection, owned, newest_first, step_timeout).await)
+            Ok(list_pages(&connection, owned, compat, newest_first, step_timeout).await)
         })
         .await
         .unwrap_or_else(|e| Err(ListSessionsError::Failed(e.to_string())));
@@ -85,9 +99,28 @@ async fn list_with_timeout(
     result
 }
 
+/// Why the adapter's plugin does not support it, for the user.
+fn incompatible(error: StartupErrorDetail) -> ListSessionsError {
+    tracing::warn!(target: "acp.protocol", error = %error.user_message(), "native sessions not listed");
+    ListSessionsError::Failed(match error {
+        StartupErrorDetail::IncompatibleAgentVersion {
+            installed,
+            required,
+            ..
+        } => format!(
+            "This agent is version {installed}, but its plugin needs {required} or newer. \
+             Update the agent, then try again."
+        ),
+        _ => "This agent's plugin does not support the installed version of the agent. \
+              Update the agent and the plugin, then try again."
+            .into(),
+    })
+}
+
 async fn list_pages(
     connection: &ConnectionTo<Agent>,
     owned: &Owned,
+    compat: Option<&DeclaredCompat>,
     newest_first: bool,
     step_timeout: Duration,
 ) -> Result<ImportableList, ListSessionsError> {
@@ -103,6 +136,10 @@ async fn list_pages(
     .await
     .map_err(|_| ListSessionsError::Timeout("initialize"))?
     .map_err(failed)?;
+    // As at launch, which would refuse to load what this adapter lists.
+    if let Some(compat) = compat {
+        validate_declared(compat, &init).map_err(incompatible)?;
+    }
     let caps = &init.agent_capabilities;
     if !caps.load_session || caps.session_capabilities.list.is_none() {
         return Err(ListSessionsError::Unsupported);
@@ -391,6 +428,36 @@ done
                 "{caps}"
             );
             assert_eq!(methods(dir.path()), ["initialize"], "{caps}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_adapter_outside_its_plugins_compat_is_not_listed() {
+        for (name, version, refusal) in [
+            ("zeta", "2.0.0", None),
+            ("zeta", "1.0.0", Some("needs 2.0.0 or newer")),
+            ("other", "2.0.0", Some("does not support")),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let init =
+                format!(r#"{LISTING},"agentInfo":{{"name":"{name}","version":"{version}"}}"#);
+            stub(dir.path(), &init, 1, 1, "none");
+            let mut config = reset_fake_spawn_config(&dir.path().join("agent.sh"), dir.path());
+            config.adapter_compat = Some(DeclaredCompat {
+                expected_agent_name: Some("zeta".into()),
+                min_version: Some(semver::Version::new(2, 0, 0)),
+                steering_min_version: None,
+            });
+            let listed =
+                list_with_timeout(config, &Owned::default(), Duration::from_millis(1500)).await;
+            match refusal {
+                None => assert_eq!(listed.unwrap().sessions.len(), 1),
+                Some(why) => {
+                    let error = listed.unwrap_err().to_string();
+                    assert!(error.contains(why), "{error}");
+                    assert_eq!(methods(dir.path()), ["initialize"]);
+                }
+            }
         }
     }
 

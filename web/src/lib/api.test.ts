@@ -863,6 +863,37 @@ const requestCases: RequestCase[] = [
 ];
 
 describe("request shapes", () => {
+  it("reads a provider switch snapshot independently and treats a missing id as unknown", async () => {
+    const outcome = {
+      version: 1,
+      switch_id: "op/1",
+      session_id: "s 1",
+      provider: "vertex",
+      revision: 3,
+      state: "pending",
+      committed: true,
+      context_reset: null,
+      reason: "awaiting_prompt",
+      validation: null,
+      successor_switch_id: null,
+    };
+    fetchSpy.mockResolvedValueOnce(json(outcome));
+    expect(await api.fetchProviderSwitchOutcome("s 1", "op/1")).toEqual(outcome);
+    expect(lastCall().url).toBe("/api/sessions/s%201/acp/provider-switches/op%2F1");
+    fetchSpy.mockResolvedValueOnce(json({ error: "ProviderSwitchOutcomeNotFound" }, 404));
+    expect(await api.fetchProviderSwitchOutcome("s 1")).toBeNull();
+    expect(lastCall().url).toBe("/api/sessions/s%201/acp/provider-switches/latest");
+    fetchSpy.mockResolvedValueOnce(json({ ...outcome, session_id: "other" }));
+    await expect(api.fetchProviderSwitchOutcome("s 1")).rejects.toThrow("unavailable");
+  });
+
+  it("keeps legacy provider startup responses optional and sends a pre-minted operation id", async () => {
+    const startup = { session_id: "s-1", provider: "vertex", status: "running", model_cleared: false };
+    fetchSpy.mockResolvedValueOnce(json(startup));
+    expect(await api.switchAcpProvider("s-1", "vertex", "op-1")).toEqual(startup);
+    expect(bodyOf(lastCall().init)).toEqual({ provider: "vertex", switch_id: "op-1" });
+  });
+
   it.each([
     ["switch-agent", () => api.switchAcpAgent("s-1", "codex")],
     ["switch-provider", () => api.switchAcpProvider("s-1", "vertex")],
@@ -1339,6 +1370,8 @@ describe("ensureSession", () => {
       { ok: false, error: "boom", message: "no good" },
     ],
     ["empty error body", empty(502), { ok: false, message: "Server error (502)" }],
+    ["JSON null error body", json(null, 502), { ok: false, message: "Server error (502)" }],
+    ["unknown status", json({ status: "unknown", message: "details" }), { ok: true, message: "details" }],
   ])("%s", async (_name, response, expected) => {
     fetchSpy.mockResolvedValueOnce(response);
     expect(await api.ensureSession("s1")).toEqual(expected);
@@ -1490,8 +1523,14 @@ describe("fetchProfileAgents", () => {
   });
 });
 
-describe("createSession errors", () => {
+describe("createSession", () => {
   const body = { path: "/repo", tool: "claude" } as CreateSessionRequest;
+
+  it("names the dashboard, whose theme the session starts with", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ id: "s1" }));
+    await api.createSession(body);
+    expect(lastCall().init?.headers).toMatchObject({ "X-Aoe-Prompt-Origin": "dashboard" });
+  });
 
   it.each([
     [
@@ -1499,9 +1538,9 @@ describe("createSession errors", () => {
       {
         error: "hooks_need_trust",
         message: "trust me",
-        on_create: ["a"],
-        on_launch: ["b"],
-        on_destroy: ["c"],
+        on_create: ["a", 9],
+        on_launch: ["b", null],
+        on_destroy: ["c", {}],
         needs_mcp_trust: true,
       },
       { onCreate: ["a"], onLaunch: ["b"], onDestroy: ["c"], needsMcpTrust: true },
@@ -1624,6 +1663,22 @@ describe("createSession errors", () => {
     expect(await api.createSession(body)).toEqual({ ok: false, error: "restarted", outcomeUnknown: true });
     offline();
     expect(await api.createSession(body)).toEqual({ ok: false, error: "Network error: offline", network: true });
+  });
+
+  it("distinguishes a daemon refusal from an unconfirmed create behind a proxy", async () => {
+    fetchSpy.mockResolvedValueOnce(json({ error: 503, message: "proxy" }, 503));
+    expect(await api.createSession(body)).toEqual({
+      ok: false,
+      error: "No answer from the server (503)",
+      network: true,
+    });
+
+    fetchSpy.mockResolvedValueOnce(json({ error: "create_failures_full", message: { detail: "not text" } }, 503));
+    expect(await api.createSession(body)).toEqual({
+      ok: false,
+      error: "Server error (503)",
+      failure: { code: "create_failures_full", message: "Server error (503)", stage: null, reference: null },
+    });
   });
 
   it("resets a preset by query, without a DELETE body", async () => {
@@ -2282,6 +2337,12 @@ it("keeps the code of a Speech refusal whose body breaks off", async () => {
   const cut = new ReadableStream({ pull: (body) => body.error(new TypeError("network error")) });
   fetchSpy.mockResolvedValueOnce(new Response(cut, { status: 409, headers: { "AoE-Error-Code": "speech_changed" } }));
   expect(await api.transcribeSpeech(new Blob(), [], "own")).toMatchObject({ ok: false, code: "speech_changed" });
+});
+
+it("leaves a Speech request unanswered if reading its successful response is aborted", async () => {
+  const cut = new ReadableStream({ pull: (body) => body.error(new DOMException("", "AbortError")) });
+  fetchSpy.mockResolvedValueOnce(new Response(cut));
+  expect(await api.transcribeSpeech(new Blob(), [], "own")).toEqual({ ok: false, code: null, message: null });
 });
 
 const speechWord = (word: string, ...heard: string[]) => ({ word, heard });

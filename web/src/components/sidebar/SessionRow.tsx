@@ -114,13 +114,6 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
       );
     }
   };
-  // Focus can stay on the row or its ⋯ while the menu is open; Escape there closes it too.
-  const closeOnEscape = (e: KeyboardEvent) => {
-    if (e.key !== "Escape" || !menu) return false;
-    e.preventDefault();
-    closeMenu();
-    return true;
-  };
   // Shift+F10 or the Menu key on the row or its ⋯; handled on keydown so no contextmenu event follows.
   const openOnMenuKey = (e: KeyboardEvent<HTMLElement>) => {
     if (!sessionId || isDeleting || !(e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) return false;
@@ -130,7 +123,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
     return true;
   };
   const onRowKeyDown = (e: KeyboardEvent<HTMLAnchorElement>) => {
-    if (openOnMenuKey(e) || closeOnEscape(e)) return;
+    if (openOnMenuKey(e)) return;
     onSidebarArrowKey(e);
   };
   // The ⋯ sits beside the row link, not in it, so it takes the row's right-click too.
@@ -248,7 +241,6 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
           draggable={false}
           {...{ [NAV_ITEM]: "" }}
           onKeyDown={onRowKeyDown}
-          data-owns-escape={menu ? "open" : undefined}
           aria-keyshortcuts={sessionId ? "Shift+F10" : undefined}
           onFocus={(e) => {
             if (e.target === e.currentTarget && e.currentTarget.matches(":focus-visible")) setGlyphTip("focus");
@@ -380,7 +372,7 @@ export const SessionRow = memo(function SessionRow(props: SessionRowProps) {
             aria-expanded={!!menu}
             data-owns-escape
             aria-keyshortcuts="Shift+F10"
-            onKeyDown={(e) => openOnMenuKey(e) || closeOnEscape(e)}
+            onKeyDown={openOnMenuKey}
             onContextMenu={onRowContextMenu}
             onClick={(e) => {
               const rect = e.currentTarget.getBoundingClientRect();

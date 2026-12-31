@@ -71,6 +71,7 @@ async fn attach_in_flight_synthesizes_reattach_idle_stopped() {
         false,
         None,
         None,
+        None,
     )
     .await
     .expect("attach in_flight=true");
@@ -160,6 +161,7 @@ async fn attach_in_flight_disarms_after_first_inbound_notification() {
         false,
         None,
         None,
+        None,
     )
     .await
     .expect("attach in_flight=true");
@@ -190,31 +192,22 @@ async fn attach_in_flight_disarms_after_first_inbound_notification() {
     );
 }
 
-async fn read_typed_control(
-    stream: &mut tokio::net::UnixStream,
-) -> agent_of_empires::acp::control_protocol::ControlBody {
-    use agent_of_empires::acp::control_protocol::{self, ControlBody};
-
-    loop {
-        let frame = control_protocol::read_frame(stream)
-            .await
-            .expect("read control frame")
-            .expect("runner kept control socket open");
-        if !matches!(frame, ControlBody::Notify { .. }) {
-            return frame;
-        }
-    }
-}
-
-async fn replay_completion_after_disconnect(session: &str, in_flight_turn: bool) -> Option<String> {
-    use agent_of_empires::acp::control_protocol::{self, ControlBody};
+async fn replay_completion_after_disconnect(
+    session: &str,
+    in_flight_turn: bool,
+    prompt: &str,
+    expect_validation: bool,
+) -> Option<String> {
+    use agent_of_empires::acp::provider_switch::{PromptValidationKind, PromptValidationOrigin};
 
     let completion_dir = tempfile::tempdir().expect("completion observation directory");
     let completed = completion_dir.path().join("completed");
     let completion_release = completion_dir.path().join("release-completion");
+    let acp_session_id = "cached-native".to_string();
     let (socket_path, _runner) = spawn_runner_with_shim(
         session,
         &[
+            ("SHIM_PRESEED_SESSION_ID", acp_session_id.clone()),
             (
                 "AOE_E2E_PROMPT_COMPLETED_FILE",
                 completed.display().to_string(),
@@ -226,74 +219,57 @@ async fn replay_completion_after_disconnect(session: &str, in_flight_turn: bool)
         ],
     )
     .await;
-    let control_path = agent_of_empires::process::worker::control_socket_sibling(&socket_path);
-    let mut first = tokio::net::UnixStream::connect(&control_path)
-        .await
-        .expect("connect first daemon");
-    assert!(matches!(
-        control_protocol::read_frame(&mut first).await.unwrap(),
-        Some(ControlBody::Hello { .. })
-    ));
-    control_protocol::write_frame(
-        &mut first,
-        &ControlBody::Attach {
-            control_protocol_version: control_protocol::CONTROL_PROTOCOL_VERSION,
-        },
+    // Capture the actual runner-assigned candidate, not an id inferred from a local token.
+    let mut sending = AcpClient::attach(
+        socket_path.clone(),
+        std::env::temp_dir(),
+        vec![],
+        acp_session_id.clone(),
+        false,
+        AcpSessionId(session.into()),
+        None,
+        "claude".into(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        None,
+        None,
+        None,
     )
     .await
-    .unwrap();
-    control_protocol::write_frame(
-        &mut first,
-        &ControlBody::Initialize {
-            request: serde_json::json!({"protocolVersion": 1}),
-        },
-    )
-    .await
-    .unwrap();
-    assert!(matches!(
-        read_typed_control(&mut first).await,
-        ControlBody::Initialized { .. }
-    ));
-    control_protocol::write_frame(
-        &mut first,
-        &ControlBody::EstablishSession {
-            method: "session/new".into(),
-            request: serde_json::json!({
-                "cwd": std::env::temp_dir(),
-                "mcpServers": [],
-            }),
-        },
-    )
-    .await
-    .unwrap();
-    let acp_session_id = match read_typed_control(&mut first).await {
-        ControlBody::SessionReady { acp_session_id, .. } => acp_session_id,
-        frame => panic!("expected SessionReady, got {frame:?}"),
+    .expect("attach original prompt sender");
+    let origin = PromptValidationOrigin {
+        seq: 42,
+        kind: PromptValidationKind::User,
     };
-    assert!(matches!(
-        control_protocol::read_frame(&mut first).await.unwrap(),
-        Some(ControlBody::Notify { method, .. }) if method == "_aoe/session_replayed"
-    ));
-    control_protocol::write_frame(
-        &mut first,
-        &ControlBody::Prompt {
-            request: serde_json::json!({
-                "sessionId": acp_session_id,
-                "prompt": [{"type": "text", "text": "MAX_TOKENS detached completion"}],
-            }),
-        },
-    )
+    sending
+        .send_prompt_observing(prompt, prompt, &[], Some(origin))
+        .await
+        .expect("dispatch real user prompt");
+    let candidate = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match sending
+                .next_event()
+                .await
+                .expect("original sender event stream")
+            {
+                Event::ProviderPromptStarted { candidate } => break candidate,
+                Event::Stopped { .. } => panic!("completion escaped its release gate"),
+                _ => {}
+            }
+        }
+    })
     .await
-    .unwrap();
-    assert!(matches!(
-        control_protocol::read_frame(&mut first).await.unwrap(),
-        Some(ControlBody::PromptStarted { .. })
-    ));
-    assert!(matches!(
-        control_protocol::read_frame(&mut first).await.unwrap(),
-        Some(ControlBody::Notify { .. })
-    ));
-    drop(first);
+    .expect("canonical prompt start");
+    assert_eq!(candidate.origin, origin);
+    assert_eq!(candidate.native_session_id, acp_session_id);
+    sending
+        .shutdown()
+        .await
+        .expect("detach original prompt sender");
     std::fs::write(&completion_release, b"release").expect("release completion after detach");
 
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -320,11 +296,48 @@ async fn replay_completion_after_disconnect(session: &str, in_flight_turn: bool)
         false,
         None,
         None,
+        in_flight_turn.then_some(candidate.clone()),
     )
     .await
     .expect("resume after detached completion");
-    let reason =
-        drain_for_stopped_reason(&mut resumed, Instant::now() + Duration::from_millis(1200)).await;
+    let reason = if in_flight_turn {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut observed = false;
+            loop {
+                match resumed
+                    .next_event()
+                    .await
+                    .expect("adopted prompt event stream")
+                {
+                    Event::ProviderPromptCompleted { request_id } => {
+                        assert_eq!(request_id, candidate.request_id);
+                        observed = true;
+                    }
+                    Event::Stopped {
+                        reason,
+                        prompt_response,
+                        ..
+                    } => {
+                        assert!(observed, "canonical completion must precede its terminal");
+                        assert_eq!(prompt_response.is_some(), expect_validation);
+                        if let Some(evidence) = prompt_response {
+                            assert_eq!(evidence.request_id, candidate.request_id);
+                            assert_eq!(evidence.original_turn_identity, candidate.turn);
+                            assert_eq!(evidence.origin, candidate.origin);
+                            assert_eq!(evidence.native_session_id, candidate.native_session_id);
+                            assert_eq!(evidence.raw_stop_reason, "end_turn");
+                        }
+                        break Some(reason);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("adopted canonical completion terminal")
+    } else {
+        drain_for_stopped_reason(&mut resumed, Instant::now() + Duration::from_millis(1200)).await
+    };
     resumed.shutdown().await.expect("shutdown resumed client");
     let closed = tokio::time::timeout(Duration::from_secs(3), async {
         while resumed.next_event().await.is_some() {}
@@ -349,11 +362,26 @@ async fn replay_completion_after_disconnect(session: &str, in_flight_turn: bool)
         false,
         None,
         None,
+        None,
     )
     .await
     .expect("runner accepts a new daemon after clean shutdown");
     reopened.shutdown().await.expect("shutdown reopened client");
     reason
+}
+
+#[tokio::test]
+#[serial_test::parallel]
+async fn cached_raw_end_turn_preserves_real_prompt_provenance_after_attach() {
+    shim_ready().expect("model-free ACP shim must be installed for this regression");
+    let reason = replay_completion_after_disconnect(
+        "cached-prompt-evidence",
+        true,
+        "real user message",
+        true,
+    )
+    .await;
+    assert_eq!(reason.as_deref(), Some("prompt_complete"));
 }
 
 #[tokio::test]
@@ -364,14 +392,26 @@ async fn cached_completion_obeys_durable_in_flight_state_on_attach() {
         return;
     }
 
-    let adopted = replay_completion_after_disconnect("cached-completion-live", true).await;
+    let adopted = replay_completion_after_disconnect(
+        "cached-completion-live",
+        true,
+        "MAX_TOKENS detached completion",
+        false,
+    )
+    .await;
     assert_eq!(
         adopted.as_deref(),
         Some("max_tokens"),
         "an adopted turn must surface the runner's cached native completion"
     );
 
-    let durable = replay_completion_after_disconnect("cached-completion-durable", false).await;
+    let durable = replay_completion_after_disconnect(
+        "cached-completion-durable",
+        false,
+        "MAX_TOKENS detached completion",
+        false,
+    )
+    .await;
     assert!(
         durable.is_none(),
         "an already-durable terminal must suppress the stale cached completion, got {durable:?}"

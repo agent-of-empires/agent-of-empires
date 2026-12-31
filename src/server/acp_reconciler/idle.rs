@@ -420,6 +420,7 @@ mod tests {
                     &Event::Stopped {
                         reason: "rate_limited".into(),
                         initiator: None,
+                        prompt_response: None,
                     },
                     stale_ms,
                 )
@@ -923,6 +924,7 @@ mod tests {
                 Event::Stopped {
                     reason: "prompt_complete".to_string(),
                     initiator: None,
+                    prompt_response: None,
                 },
                 Event::ToolCallStarted {
                     tool_call: tool_call("t1"),
@@ -934,6 +936,7 @@ mod tests {
                     output: Vec::new(),
                     completed_at: Timestamp::now(),
                     async_subagent: false,
+                    output_redacted: false,
                 },
                 Event::AgentMessageChunk {
                     text: "Done.".to_string(),
@@ -969,6 +972,7 @@ mod tests {
             Event::Stopped {
                 reason: "prompt_complete".to_string(),
                 initiator: None,
+                prompt_response: None,
             },
             limit_text(),
             usage(true),
@@ -1107,6 +1111,7 @@ mod tests {
             let stop = |reason: &str| Event::Stopped {
                 reason: reason.to_string(),
                 initiator: None,
+                prompt_response: None,
             };
             let want = match expected {
                 None => vec![],
@@ -1159,6 +1164,7 @@ mod tests {
                 Event::Stopped {
                     reason: "prompt_complete".to_string(),
                     initiator: None,
+                    prompt_response: None,
                 },
                 Event::AgentMessageChunk {
                     text: "You've hit your 5-hour limit · resets 10pm (America/New_York)"
@@ -1215,6 +1221,7 @@ mod tests {
                     &Event::Stopped {
                         reason: "rate_limited".to_string(),
                         initiator: None,
+                        prompt_response: None,
                     },
                     Timestamp::now().as_millis(),
                 )

@@ -306,7 +306,7 @@ function StartupWaitDisplay({
 }
 
 const PULSE_TONES = {
-  warning: ["border-status-warning/30 bg-status-warning/10 text-status-warning", "bg-status-warning"],
+  warning: ["border-status-warning/30 bg-status-warning/10 text-status-warning-text", "bg-status-warning"],
   sky: ["border-sky-900/60 bg-sky-950/40 text-sky-200", "bg-sky-400"],
 } as const;
 
@@ -447,13 +447,13 @@ function StoppedPanel({
 }) {
   return (
     <div
-      className="border-b border-status-warning/30 bg-status-warning/10 px-4 py-3 text-status-warning"
+      className="border-b border-status-warning/30 bg-status-warning/10 px-4 py-3 text-status-warning-text"
       data-testid={testId}
     >
       <div className="flex items-start justify-between gap-3">
         <div className="flex-1 min-w-0">
           <div className="text-sm font-medium">{title}</div>
-          <div className="mt-1 text-xs md:text-meta text-status-warning/90">{children}</div>
+          <div className="mt-1 text-xs md:text-meta">{children}</div>
         </div>
         {action}
       </div>

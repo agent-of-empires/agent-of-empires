@@ -570,7 +570,8 @@ async fn spawn_worker(
     id: &str,
     restore: Option<(&std::path::Path, Option<crate::session::DirectoryIdentity>)>,
 ) -> WorkerOutcome {
-    let request = {
+    let agent_name;
+    let mut request = {
         let instances = state.instances.read().await;
         let Some(inst) = instances.iter().find(|i| i.id == id) else {
             return WorkerOutcome::RestartFailed("session disappeared mid-restart".to_string());
@@ -584,6 +585,7 @@ async fn spawn_worker(
                 return WorkerOutcome::RestartFailed(format!("{error:#}"));
             }
         }
+        agent_name = inst.agent_name.clone();
         crate::acp::supervisor::SpawnRequest {
             launch_admission: None,
             expected_lifecycle_generation: inst.lifecycle_generation,
@@ -623,6 +625,16 @@ async fn spawn_worker(
             minted_host_env: None,
         }
     };
+    // After an agent switch, `tool` still names the old agent.
+    request.agent = state
+        .acp_supervisor
+        .pick_agent_for_tool(
+            &request.tool,
+            agent_name.as_deref(),
+            request.source_profile.as_deref().unwrap_or_default(),
+            &request.config_path,
+        )
+        .await;
 
     match state
         .acp_supervisor
@@ -927,5 +939,40 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1, "the worker was launched once");
         support::assert_carries_workspace(seen[0].as_ref(), &inst, "attach_project::spawn_worker");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn worker_restart_uses_switched_agent_name() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let mut inst =
+            crate::session::Instance::new("attach-switched-agent", dir.path().to_str().unwrap());
+        inst.view = crate::session::View::Structured;
+        inst.status = crate::session::Status::Idle;
+        inst.tool = "claude".to_string();
+        inst.agent_name = Some("codex".to_string());
+        let id = inst.id.clone();
+        support::seed_instances_on_disk_for_test(&inst.source_profile, vec![inst.clone()]);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let launcher: crate::acp::supervisor::Launcher = Arc::new(move |config, _id| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((config.agent_key.clone(), config.tool.clone()));
+            Box::pin(async {
+                Err::<crate::acp::acp_client::AcpClient, _>(
+                    crate::acp::acp_client::AcpError::Spawn("test launcher".into()),
+                )
+            })
+        });
+        let state = support::build_test_app_state_with_launcher(vec![inst], launcher);
+
+        spawn_worker(&state, &id, None).await;
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "the worker was launched once");
+        assert_eq!(seen[0], ("codex".to_string(), "claude".to_string()));
     }
 }

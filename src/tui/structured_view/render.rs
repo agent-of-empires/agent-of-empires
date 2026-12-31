@@ -378,14 +378,23 @@ pub(super) fn compute_layout(area: Rect, state: &StructuredViewState) -> ViewLay
     let queue_height = queued_strip_height(state);
     // A tall shelf on a short terminal would crowd out the transcript behind it.
     let approval_height = approval_shelf_height(state, area.width).min(area.height / 2);
+    let composer_height = composer_height(state);
+    let existing_notice_height = notices_strip_height(state, area.width);
+    // This observational notice only takes spare rows: existing warnings, the
+    // transcript minimum and the composer retain their space on short terminals.
+    let provider_notice_height = (provider_switch_lines(state, area.width, Style::default()).len()
+        as u16)
+        .min(area.height.saturating_sub(
+            5 + approval_height + existing_notice_height + queue_height + composer_height + 1,
+        ));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(5), // transcript
             Constraint::Length(approval_height),
-            Constraint::Length(notices_strip_height(state, area.width)), // 0 when none
+            Constraint::Length(existing_notice_height + provider_notice_height),
             Constraint::Length(queue_height), // queued prompts strip (0 when empty)
-            Constraint::Length(composer_height(state)),
+            Constraint::Length(composer_height),
             Constraint::Length(1), // status line
         ])
         .split(area);
@@ -543,6 +552,36 @@ fn integration_lost_lines(
     lines
 }
 
+/// Keep long status text from obscuring the transcript or message box on narrow panes.
+fn provider_switch_lines(
+    state: &StructuredViewState,
+    width: u16,
+    style: Style,
+) -> Vec<Line<'static>> {
+    let Some(text) = state.transcript.provider_switch_notice() else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    wrap_line_into(
+        Line::from(Span::styled(format!(" {text}"), style)),
+        width,
+        &mut lines,
+    );
+    if lines.len() > INTEGRATION_LOST_MAX_ROWS {
+        let last: String = lines[INTEGRATION_LOST_MAX_ROWS - 1]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        lines.truncate(INTEGRATION_LOST_MAX_ROWS);
+        lines[INTEGRATION_LOST_MAX_ROWS - 1] = Line::from(Span::styled(
+            truncate_to_width(&format!("{last}\u{2026}"), width as usize),
+            style,
+        ));
+    }
+    lines
+}
+
 /// The wrapped lost-integration rows, then one line per undismissed advisory.
 /// Advisories are capped daemon-side, so this never starves the transcript.
 fn notices_strip_height(state: &StructuredViewState, width: u16) -> u16 {
@@ -627,6 +666,14 @@ fn render_notices(
             );
             buttons.push((close, Intent::DismissNotice(Some(notice.id.clone()))));
         }
+    }
+    let y = area
+        .y
+        .saturating_add((first_notice_row + state.visible_notices().count()) as u16);
+    let height = area.bottom().saturating_sub(y);
+    if height > 0 {
+        let lines = provider_switch_lines(state, area.width, Style::default().fg(theme.hint));
+        frame.render_widget(Paragraph::new(lines), Rect { y, height, ..area });
     }
     buttons
 }
@@ -2721,6 +2768,7 @@ impl ToolBlocks<'_> {
                                 _ => ToolOutcome::Ok,
                             },
                             content: String::new(),
+                            output_redacted: false,
                         });
                     }
                     _ => {}
@@ -2864,6 +2912,9 @@ fn retained_tool_lines(
     if let Some(completion) = completion {
         if completion.async_subagent {
             lines.push(Line::from("runs in background"));
+            if completion.output_redacted {
+                lines.extend(styled_output_lines(&completion.text));
+            }
         } else if completion.output.is_empty() {
             lines.extend(styled_output_lines(&completion.text));
         } else {
@@ -2923,6 +2974,7 @@ fn tool_completion_from_row(term: &TranscriptRow) -> ToolCompletion {
             _ => ToolOutcome::Error,
         },
         content,
+        output_redacted: term.output_redacted,
     }
 }
 
@@ -3061,6 +3113,12 @@ fn compact_tool_line(
     for chip in presentation(tool).into_iter().flat_map(|p| &p.chips) {
         spans.push(Span::styled(
             format!(" [{chip}]"),
+            Style::default().fg(theme.dimmed),
+        ));
+    }
+    if tool.completed.as_ref().is_some_and(|c| c.output_redacted) {
+        spans.push(Span::styled(
+            " [reply withheld]",
             Style::default().fg(theme.dimmed),
         ));
     }
@@ -3504,6 +3562,37 @@ mod tests {
             m.apply_event(i as u64 + 1, e);
         }
         m.rows().to_vec()
+    }
+
+    #[test]
+    fn provider_switch_pending_notice_wraps_without_obscuring_the_composer() {
+        use crate::acp::provider_switch::{ProviderSwitchOutcome, ProviderSwitchOutcomeState};
+        let mut state = test_state();
+        state
+            .transcript
+            .apply_provider_switch_outcome(ProviderSwitchOutcome {
+                version: 1,
+                switch_id: "switch".into(),
+                session_id: "s-1".into(),
+                provider: "vertex".into(),
+                revision: 3,
+                state: ProviderSwitchOutcomeState::Pending,
+                committed: true,
+                context_reset: None,
+                reason: None,
+                validation: None,
+                successor_switch_id: None,
+            });
+        state.composer.insert_str("Draft stays editable");
+        for width in [40, 100] {
+            let rows = render_rows(&state, width, 24, true);
+            let painted = rows.join("\n");
+            assert!(painted.contains("Waiting for a message"));
+            assert!(painted.contains("Draft stays editable"));
+            let layout = compute_layout(Rect::new(0, 0, width, 24), &state);
+            assert!(layout.composer.height > 0);
+            assert!(layout.notices.height <= 3);
+        }
     }
 
     #[test]
@@ -4264,17 +4353,21 @@ mod tests {
             completed: Some(ToolCompletion {
                 outcome: ToolOutcome::Ok,
                 content: String::new(),
+                output_redacted: true,
             }),
         };
         let memo = RefCell::new(DiffMemo::default());
         let line = compact_tool_line(&tool, &Theme::default(), None, &memo);
-        assert_eq!(line_text(&line), "✓ Search · needle [3 hits]");
+        assert_eq!(
+            line_text(&line),
+            "✓ Search · needle [3 hits] [reply withheld]"
+        );
         let edit = ToolCallRow {
             kind: "edit".into(),
             ..tool
         };
         let line = compact_tool_line(&edit, &Theme::default(), None, &memo);
-        assert_eq!(line_text(&line), "✓ mcp__x__do");
+        assert_eq!(line_text(&line), "✓ mcp__x__do [reply withheld]");
     }
 
     fn tool_event(id: &str, name: &str, parent: Option<&str>) -> Event {
@@ -4491,9 +4584,27 @@ mod tests {
             diff_comments: None,
             elicitation_answers: Vec::new(),
             async_subagent: false,
+            output_redacted: false,
             message_start: false,
             unprompted_turn: None,
             imported: false,
+        }
+    }
+
+    #[test]
+    fn a_retained_async_launch_says_its_reply_was_withheld() {
+        let start = bench_row(0, 0, TranscriptRowKind::ToolStart, "Task".into());
+        let mut done = bench_row(1, 0, TranscriptRowKind::ToolComplete, "not shared".into());
+        done.async_subagent = true;
+        for redacted in [false, true] {
+            done.output_redacted = redacted;
+            let text = retained_tool_lines(&start, Some(&done), &Theme::default(), None)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("runs in background"), "{text}");
+            assert_eq!(text.contains("not shared"), redacted, "{text}");
         }
     }
 

@@ -3,7 +3,7 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
-import { emptyAcpState, type PromptAttachmentInput } from "../lib/acpTypes";
+import { emptyAcpState, type PromptAttachmentInput, type ProviderSwitchOutcome } from "../lib/acpTypes";
 import {
   PENDING_DONE_KEY_PREFIX,
   PENDING_KEY_PREFIX,
@@ -42,7 +42,6 @@ import {
   clearAcpCache,
   pendingRowIds,
   pendingRowsChanged,
-  subscribeQueueDrops,
   useAcpSession,
   type PromptSendOutcome,
 } from "./useAcpSession";
@@ -88,6 +87,102 @@ async function openSession(...args: HookArgs) {
 }
 
 const posts = (fragment: string) => calls.filter((c) => c.method === "POST" && c.url.includes(fragment));
+
+const pendingProviderSwitch: ProviderSwitchOutcome = {
+  version: 1,
+  switch_id: "switch-a",
+  session_id: "s-1",
+  provider: "vertex",
+  revision: 7,
+  state: "pending",
+  committed: true,
+  context_reset: null,
+  reason: "awaiting_prompt",
+  validation: null,
+  successor_switch_id: null,
+};
+
+it("rehydrates latest provider switch status after remount and leaves real sends usable", async () => {
+  let latest = pendingProviderSwitch;
+  calls = installAcpFakes(({ url }) => {
+    if (url.endsWith("/provider-switches/latest")) return json(latest);
+    if (url.endsWith("/acp/prompt")) return json({ disposition: "sent" }, 202);
+    return undefined;
+  });
+  const first = await openSession("s-1");
+  await waitFor(() => expect(first.result.current.state.providerSwitchOutcome).toEqual(pendingProviderSwitch));
+  expect(posts("/acp/prompt")).toHaveLength(0);
+  const send = await act(() => first.result.current.sendPrompt("A real message"));
+  expect(send).toMatchObject({ kind: "accepted", queued: false });
+  expect(JSON.parse(posts("/acp/prompt")[0]!.body!)).toMatchObject({ text: "A real message" });
+  expect(first.result.current.state.providerSwitchOutcome).toEqual(pendingProviderSwitch);
+  first.unmount();
+  clearAcpCache();
+  latest = { ...latest, revision: 8, state: "interrupted", reason: "session_stopped" };
+  const second = await openSession("s-1");
+  await waitFor(() => expect(second.result.current.state.providerSwitchOutcome).toEqual(latest));
+  expect(posts("/acp/prompt")).toHaveLength(1);
+});
+
+it("repairs provider outcomes independently when transcript retention discards the cursor", async () => {
+  let latest = pendingProviderSwitch;
+  calls = installAcpFakes(({ url }) => (url.endsWith("/provider-switches/latest") ? json(latest) : undefined));
+  const { result } = await openSession("s-1");
+  await waitFor(() => expect(result.current.state.providerSwitchOutcome).toEqual(pendingProviderSwitch));
+  latest = { ...latest, revision: 8, state: "reset", context_reset: true, reason: "resumed_session_refused" };
+  lastSocket().message({ kind: "cursor_outside_retained_history" });
+  await waitFor(() => expect(result.current.state.providerSwitchOutcome).toEqual(latest));
+  expect(posts("/acp/prompt")).toHaveLength(0);
+});
+
+it("does not replace a latest HTTP snapshot with a queued initial socket snapshot of an unknown older switch", async () => {
+  const newer = { ...pendingProviderSwitch, switch_id: "switch-b", provider: "api", revision: 1 };
+  let reads = 0;
+  calls = installAcpFakes(({ url }) => {
+    if (!url.endsWith("/provider-switches/latest")) return;
+    reads += 1;
+    return json(newer);
+  });
+  const { result } = await openSession("s-1");
+  await waitFor(() => expect(result.current.state.providerSwitchOutcome).toEqual(newer));
+  lastSocket().message({ kind: "provider_switch_outcome", outcome: pendingProviderSwitch });
+  expect(result.current.state.providerSwitchOutcome).toEqual(newer);
+  await waitFor(() => expect(reads).toBe(2));
+  await flushAsync();
+  lastSocket().message({ kind: "provider_switch_outcome", outcome: { ...newer, revision: 2 } });
+  expect(result.current.state.providerSwitchOutcome).toMatchObject({ switch_id: "switch-b", revision: 2 });
+});
+
+it("ignores stale provider switch revisions and an older switch's late HTTP and socket snapshots", async () => {
+  const held = Promise.withResolvers<Response>();
+  let reads = 0;
+  calls = installAcpFakes(({ url }) => {
+    if (url.endsWith("/provider-switches/latest")) return ++reads === 1 ? json(pendingProviderSwitch) : held.promise;
+    return undefined;
+  });
+  const { result } = await openSession("s-1");
+  await waitFor(() => expect(result.current.state.providerSwitchOutcome).toEqual(pendingProviderSwitch));
+  act(() => result.current.manualReconnect());
+  await flushAsync();
+  const ws = lastSocket();
+  ws.open();
+  const newer = { ...pendingProviderSwitch, switch_id: "switch-b", provider: "api", revision: 2 };
+  ws.message({ kind: "provider_switch_outcome", outcome: newer });
+  ws.message({ kind: "provider_switch_outcome", outcome: pendingProviderSwitch });
+  const validated: ProviderSwitchOutcome = {
+    ...newer,
+    revision: 3,
+    state: "validated",
+    reason: null,
+    context_reset: false,
+    validation: { kind: "agent_prompt_completed", request_id: "8", stop_reason: "end_turn", evidence_seq: 42 },
+  };
+  ws.message({ kind: "provider_switch_outcome", outcome: validated });
+  ws.message({ kind: "provider_switch_outcome", outcome: newer });
+  held.resolve(json(pendingProviderSwitch));
+  await flushAsync();
+  expect(result.current.state.providerSwitchOutcome).toEqual(validated);
+});
 
 describe("reconnect (#1130)", () => {
   beforeEach(() => {
@@ -965,9 +1060,9 @@ describe("pendingRowsChanged", () => {
 });
 
 describe("sendPrompt outcomes", () => {
-  // A caller that has to follow this one send (voice mode) waits for the row the prompt lands
-  // under, so the id has to come back with the submission, and a refusal has to come back as
-  // one with its reason rather than as an id.
+  // A caller that has to follow this one send waits for the row the prompt lands under, so the
+  // id has to come back with the submission, and a refusal has to come back as one with its
+  // reason rather than as an id.
   it.each<[string, () => Response, (outcome: PromptSendOutcome) => void]>([
     [
       "an accepted prompt",
@@ -1448,18 +1543,21 @@ describe("sendPrompt outcomes", () => {
     async (action) => {
       const reply = Promise.withResolvers<Response>();
       const started = Promise.withResolvers<string>();
-      const removed = Promise.withResolvers<void>();
+      const removalAnswer = Promise.withResolvers<Response>();
+      const removalRequested = Promise.withResolvers<void>();
       calls = installAcpFakes(({ url, method, body }) => {
         if (url.includes("/acp/prompt")) return new Response("worker_not_ready", { status: 503 });
         if (url.endsWith("/queue") && method === "POST") {
           started.resolve(JSON.parse(body!).id);
           return reply.promise;
         }
-        if (method === "DELETE" || method === "PATCH") return new Response(null, { status: 204 });
+        if (method === "DELETE" || method === "PATCH") {
+          removalRequested.resolve();
+          return removalAnswer.promise;
+        }
       });
       const sessionId = `s-late-unknown-${action}`;
       const hook = await openSession(sessionId);
-      onTestFinished(subscribeQueueDrops(sessionId, () => removed.resolve()));
       let sending!: Promise<PromptSendOutcome>;
       act(() => void (sending = hook.result.current.sendPrompt("hello")));
       const id = await started.promise;
@@ -1468,7 +1566,9 @@ describe("sendPrompt outcomes", () => {
         action === "removed" ? hook.result.current.removeQueuedPrompt(id) : hook.result.current.clearQueue([id]),
       );
       // The Daemon has confirmed the removal before the earlier queue response reaches the browser.
-      await removed.promise;
+      await removalRequested.promise;
+      removalAnswer.resolve(new Response(null, { status: 204 }));
+      await flushAsync(50);
       await act(async () => reply.resolve(json({ id, delivery_unknown: true })));
       expect(await sending).toMatchObject({ kind: "refused" });
       expect(hook.result.current.state.queuedPrompts).toEqual([]);
@@ -3600,28 +3700,6 @@ describe("server queue", () => {
     }
   });
 
-  it("reports a confirmed removal and only the cleared ids to a caller waiting on the queue", async () => {
-    const id = "sess-queue-drops";
-    serverQueue.set("q1", row("q1", "first"));
-    serverQueue.set("q2", row("q2", "second"));
-    serverQueue.set("q3", row("q3", "kept"));
-    const dropped: string[][] = [];
-    const unsubscribe = subscribeQueueDrops(id, (promptIds) => dropped.push([...promptIds]));
-    const hook = await openSession(id);
-    await waitFor(() =>
-      expect(hook.result.current.state.queuedPrompts.map((q) => q.text)).toEqual(["first", "second", "kept"]),
-    );
-
-    act(() => hook.result.current.removeQueuedPrompt("q1"));
-    await waitFor(() => expect(dropped).toEqual([["q1"]]));
-
-    act(() => hook.result.current.clearQueue(["q2"]));
-    await waitFor(() => expect(dropped).toEqual([["q1"], ["q2"]]));
-    expect(serverQueue.has("q3")).toBe(true);
-    unsubscribe();
-    hook.unmount();
-  });
-
   const REMOVE_FAILED = "Could not remove the queued message. It may still be sent.";
 
   it.each([
@@ -3868,12 +3946,10 @@ describe("server queue", () => {
   it.each([
     ["its late answer", "answer"],
     ["keep", "keep"],
-  ] as const)("reports a removal confirmed by %s to a caller waiting on the queue", async (_, by) => {
+  ] as const)("clears the row when its removal is confirmed by %s", async (_, by) => {
     vi.useFakeTimers();
     serverQueue.set("q1", row("q1", "first"));
     const id = `sess-remove-drop-${by}`;
-    const dropped: string[][] = [];
-    const unsubscribe = subscribeQueueDrops(id, (promptIds) => dropped.push([...promptIds]));
     const hook = await openSession(id);
     const release = Promise.withResolvers<void>();
     if (by === "answer") {
@@ -3887,10 +3963,8 @@ describe("server queue", () => {
     await flushAsync();
     await act(async () => release.resolve());
     await flushAsync();
-    expect(dropped).toEqual([["q1"]]);
     expect(hook.result.current.state.queuedPrompts).toEqual([]);
     expect(hook.result.current.state.interactionError).toBeNull();
-    unsubscribe();
     hook.unmount();
   });
 
@@ -4259,8 +4333,6 @@ describe("server queue", () => {
       dropQueuePostReply = true;
       workerDown = true;
       const hook = await openSession(`sess-outage-long-${cleared}`);
-      const dropped: string[] = [];
-      const stop = subscribeQueueDrops(`sess-outage-long-${cleared}`, (ids) => dropped.push(...ids));
       let sending!: Promise<PromptSendOutcome>;
       act(() => void (sending = hook.result.current.sendPrompt("run the tests")));
       await flushAsync();
@@ -4276,16 +4348,12 @@ describe("server queue", () => {
       await act(() => vi.advanceTimersByTimeAsync(2 * WRITE_RECEIPT_DEADLINE_MS));
       await flushAsync();
       expect(await sending).toMatchObject({ kind: "uncertain", message: expect.stringContaining("may still be sent") });
-      expect(dropped).toEqual([]);
 
       queueRemovalOffline = false;
       queueKeepHeld = null;
       await act(() => vi.advanceTimersByTimeAsync(2 * WRITE_RECEIPT_DEADLINE_MS));
       await flushAsync();
-      // Once from the user's own removal, once from the one after the POST.
-      expect(dropped).toEqual(cleared ? [id, id] : []);
       expect(hook.result.current.state.unresolvedRemovals).toEqual([]);
-      stop();
       hook.unmount();
     },
   );
@@ -4308,24 +4376,19 @@ describe("server queue", () => {
     hook.unmount();
   });
 
-  it("reports an uncertain send at once on keep's 405, and its removal once keep answers", async () => {
-    const dropped: string[] = [];
-    const stop = subscribeQueueDrops("sess-after-post-405", (ids) => dropped.push(...ids));
-    const { hook, sending, id, keeps } = await removedDuringPost("sess-after-post-405", (removed) => {
+  it("reports an uncertain send at once on keep's 405, and asks keep again once it is back", async () => {
+    const { hook, sending, keeps } = await removedDuringPost("sess-after-post-405", (removed) => {
       noKeepRoute = true;
       clearedIds.add(removed);
       serverQueue.delete(removed);
     });
     expect((await sending).kind).toBe("uncertain");
     expect(keeps()).toHaveLength(1);
-    expect(dropped).toEqual([]);
 
     noKeepRoute = false;
     await act(() => vi.advanceTimersByTimeAsync(2000));
     await flushAsync();
     expect(keeps()).toHaveLength(2);
-    expect(dropped).toEqual([id]);
-    stop();
     hook.unmount();
   });
 
@@ -4411,8 +4474,6 @@ describe("server queue", () => {
     const { hook, sending, id, deletes, keeps } = await removedDuringPost("sess-after-post-cut", () => {
       queueRemovalReplies = ["stalled", "late"];
     });
-    const dropped: string[] = [];
-    const stop = subscribeQueueDrops("sess-after-post-cut", (ids) => dropped.push(...ids));
     await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS + 2000));
     expect(serverQueue.has(id)).toBe(false);
     await act(() => vi.advanceTimersByTimeAsync(WRITE_RECEIPT_DEADLINE_MS + 5000));
@@ -4420,9 +4481,7 @@ describe("server queue", () => {
     expect(deletes()).toHaveLength(5);
     expect(keeps()).toEqual([]);
     expect((await sending).kind).not.toBe("refused");
-    expect(dropped).toEqual([id]);
     expect(hook.result.current.state.queuedPrompts).toEqual([]);
-    stop();
     hook.unmount();
   });
 

@@ -739,7 +739,10 @@ pub(crate) async fn start_server(
     let push_state = if push_enabled {
         match crate::session::get_app_dir() {
             Ok(dir) => match PushState::init(&dir) {
-                Ok(s) => Some(Arc::new(s)),
+                Ok(mut s) => {
+                    s.expo.shutdown = shutdown.clone();
+                    Some(Arc::new(s))
+                }
                 Err(e) => {
                     tracing::warn!(target: "http.middleware",
                         "Push notifications disabled: failed to init VAPID/state: {}",
@@ -797,6 +800,9 @@ pub(crate) async fn start_server(
         // Seed the seq counter from disk so fresh publishes don't collide with restored
         // history.
         supervisor.hydrate_seqs(acp_event_store.all_session_seqs());
+        supervisor
+            .recover_provider_switches(&loaded.instances)
+            .await?;
         supervisor
     };
     let cityhall_mode = std::env::var_os("AOE_CITYHALL_MODE").is_some();
@@ -1383,6 +1389,21 @@ pub(crate) async fn start_server(
     if !state.read_only {
         let work = &state.runtime.work;
         work.spawn("server.unused", super::unused::watch(state.clone()));
+        work.spawn("server.dead_worker_logs", async {
+            let removed =
+                tokio::task::spawn_blocking(crate::process::worker_registry::remove_dead_logs)
+                    .await
+                    .unwrap_or_else(|error| Err(error.into()));
+            match removed {
+                Ok(0) => {}
+                Ok(removed) => {
+                    tracing::info!(target: "acp.registry", removed, "deleted logs of deleted sessions");
+                }
+                Err(error) => {
+                    tracing::warn!(target: "acp.registry", "failed to delete logs of deleted sessions: {error:#}");
+                }
+            }
+        });
     }
 
     // Trash retention sweep.
@@ -1534,6 +1555,7 @@ pub(crate) async fn start_server(
     push::spawn_consumer(state.clone()).await;
     push::spawn_login_required_consumer(state.clone(), login_notices).await;
     super::plugin_push::spawn_consumer(state.clone());
+    super::push_expo::spawn_receipts(state.clone());
     {
         let profile = state.served_profile().clone();
         let scopes = login_helper_scopes(&state).await;

@@ -327,6 +327,20 @@ describe("presentation icon", () => {
   });
 });
 
+describe("withheld reply", () => {
+  const note = "The agent did not share this reply.";
+  it.each<[string, Partial<ToolCall>, string]>([
+    ["presented", { kind: "other", tool_presentation: { label: "Consult" } }, "Consult"],
+    ["search", { kind: "search", args_preview: args({ pattern: "TODO" }) }, "TODO"],
+    ["think", { kind: "think", name: "Reasoning" }, "Reasoning"],
+  ])("a collapsed %s card says so once and never counts it as output", (_name, fields, header) => {
+    const { text } = renderCard(makeToolCall(fields), makeCompletion({ text: note, outputRedacted: true }));
+    expect(text()).toContain(header);
+    expect(text().split(note)).toHaveLength(2);
+    expect(text()).not.toContain("1 match");
+  });
+});
+
 describe("ToolCard expanded bodies", () => {
   it.each<[string, ToolCall, ActivityRow | undefined, RenderOpts, string[], string[]]>([
     ["bash output", fixtures.bash, makeCompletion({ text: "hello world\n" }), {}, ["hello world"], []],

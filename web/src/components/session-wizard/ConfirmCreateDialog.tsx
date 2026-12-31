@@ -109,7 +109,7 @@ export function ConfirmCreateDialog({
       id={`${id}-dialog`}
       layer={layer}
       title={title}
-      titleClassName="text-status-warning"
+      titleClassName="text-status-warning-text"
       rootRef={dialogRef}
       rootTabIndex={-1}
       noBareShortcuts

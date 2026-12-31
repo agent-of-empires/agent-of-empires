@@ -1604,7 +1604,11 @@ impl PluginManagerDialog {
                 Style::default().fg(theme.waiting),
             )));
             for agent in &consent.agent_integrations {
-                for line in crate::plugin::agent_integration::consent_lines(&consent.id, agent) {
+                for line in crate::plugin::agent_integration::consent_lines(
+                    &consent.id,
+                    consent.api_version,
+                    agent,
+                ) {
                     lines.push(Line::from(Span::styled(
                         format!("  {line}"),
                         Style::default().fg(theme.dimmed),
@@ -1692,7 +1696,11 @@ impl PluginManagerDialog {
                 Style::default().fg(theme.waiting),
             )));
             for agent in &consent.agent_integrations {
-                for line in crate::plugin::agent_integration::consent_lines(&consent.id, agent) {
+                for line in crate::plugin::agent_integration::consent_lines(
+                    &consent.id,
+                    consent.api_version,
+                    agent,
+                ) {
                     lines.push(Line::from(Span::styled(
                         format!("  {line}"),
                         Style::default().fg(theme.dimmed),
@@ -1770,7 +1778,11 @@ impl PluginManagerDialog {
                 Style::default().fg(theme.waiting),
             )));
             for agent in &consent.agent_integrations {
-                for line in crate::plugin::agent_integration::consent_lines(&consent.id, agent) {
+                for line in crate::plugin::agent_integration::consent_lines(
+                    &consent.id,
+                    consent.api_version,
+                    agent,
+                ) {
                     lines.push(Line::from(Span::styled(
                         format!("  {line}"),
                         Style::default().fg(theme.dimmed),
@@ -2460,6 +2472,7 @@ mod mouse_tests {
                 UpdatePreview::ConsentRequired {
                     consent: Box::new(UpdateConsent {
                         id: "acme.notice".into(),
+                        api_version: 76,
                         from_version: "1.0.0".into(),
                         to_version: "2.0.0".into(),
                         prior_capabilities: vec![],
@@ -2512,6 +2525,7 @@ mod mouse_tests {
         dialog.open_popup(Popup::Install(Box::new(
             crate::plugin::install::InstallConsent {
                 id: "acme.widget".into(),
+                api_version: 76,
                 version: "1.0.0".into(),
                 source: "gh:acme/widget".into(),
                 notice: String::new(),
@@ -2543,6 +2557,7 @@ mod mouse_tests {
         let mut dialog = PluginManagerDialog::new();
         dialog.open_popup(Popup::Reapprove(crate::plugin::install::ReapproveConsent {
             id: "acme.widget".into(),
+            api_version: 76,
             version: "1.0.0".into(),
             validation: "verified".into(),
             capabilities: Vec::new(),

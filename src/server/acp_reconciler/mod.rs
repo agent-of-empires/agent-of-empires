@@ -1235,6 +1235,7 @@ mod tests {
             Event::Stopped {
                 reason: "rate_limited".into(),
                 initiator: None,
+                prompt_response: None,
             },
         ];
         state.acp_supervisor.flush_events();
