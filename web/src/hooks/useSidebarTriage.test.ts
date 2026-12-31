@@ -1,14 +1,20 @@
 // @vitest-environment jsdom
 
-import { act, renderHook } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, renderHook } from "@testing-library/react";
+import { useMemo } from "react";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import type { SessionResponse, Workspace } from "../lib/types";
+import type * as ApiModule from "../lib/api";
 import { useSidebarTriage } from "./useSidebarTriage";
-import { setSessionArchive, setSessionHidden, setSessionPin, setSessionUnread } from "../lib/api";
+import { fetchSessions, setSessionArchive, setSessionHidden, setSessionPin, setSessionUnread } from "../lib/api";
+import { effectivePinnedOf } from "../lib/sidebarOptimistic";
+import { useSessions } from "./useSessions";
 import { reportFeatureUse } from "../lib/featureUse";
 
-vi.mock("../lib/api", () => ({
+vi.mock("../lib/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof ApiModule>()),
+  fetchSessions: vi.fn(),
   setSessionArchive: vi.fn(),
   setSessionHidden: vi.fn(),
   setSessionPin: vi.fn(),
@@ -42,6 +48,48 @@ beforeEach(() => {
 });
 
 describe("useSidebarTriage pending actions", () => {
+  it("reconciles an unpin on an unchanged read before another client pins the row", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      cleanup();
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    });
+    const row = { id: "a", pinned_at: null } as SessionResponse;
+    const read = { sessions: [row], workspace_ordering: [], cursor: { epoch: "e", revision: 1n } };
+    vi.mocked(fetchSessions).mockResolvedValue(read);
+    vi.mocked(setSessionPin).mockResolvedValue(accepted);
+    const { result } = renderHook(() => {
+      const polled = useSessions();
+      const workspaces = useMemo(() => [{ ...archivedSlice, sessions: polled.sessions }], [polled.sessions]);
+      return { workspace: workspaces[0]!, triage: useSidebarTriage(workspaces, polled.onSessionRead) };
+    });
+    const poll = async () =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await result.current.triage.pinToggle(result.current.workspace, true);
+    });
+    await act(async () => {
+      await result.current.triage.pinToggle(result.current.workspace, false);
+    });
+    const before = result.current.workspace;
+    await poll();
+    expect(result.current.workspace).toBe(before);
+    vi.mocked(fetchSessions).mockResolvedValue({
+      ...read,
+      sessions: [{ ...row, pinned_at: "2026-12-31T12:00:00Z" }],
+      cursor: { epoch: "e", revision: 2n },
+    });
+    await poll();
+    const { workspace, triage } = result.current;
+    expect(effectivePinnedOf(triage.optimisticFor(workspace), workspace.sessions[0]!.pinned_at != null)).toBe(true);
+  });
+
   it("reverts a failed action without clearing the other session's pending action", async () => {
     vi.mocked(setSessionArchive).mockResolvedValue(null);
     const { result } = renderHook(() => useSidebarTriage(slices));

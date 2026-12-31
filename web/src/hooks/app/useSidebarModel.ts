@@ -204,13 +204,13 @@ export function useSidebarModel({
   onSharedRead,
   refresh,
 }: Options) {
-  const pluginUiEntries = usePluginSidebarSortEntries();
   const pluginPages = usePluginPages();
   // Plugin entries die with the Daemon, so a restored ref may have no entry: it is inert and the shared sort
   // applies until the entry appears. A focus window shows no list, so it restores nothing.
   const [pluginSortRef, setPluginSortRef] = useState<PluginSortRef | null>(() =>
     loadedFocusSessionId() === null ? storedPluginSort() : null,
   );
+  const pluginUiEntries = usePluginSidebarSortEntries(pluginSortRef);
   const activePluginSort = useMemo(
     () =>
       (pluginSortRef &&

@@ -62,6 +62,8 @@ export interface SharedRead {
   sort?: SidebarView["sort"];
 }
 
+export type SessionReadSubscribe = (listener: (sessions: readonly SessionResponse[]) => void) => () => void;
+
 interface SessionState {
   sessions: SessionResponse[];
   observedById: Record<string, RuntimeCursor>;
@@ -213,6 +215,20 @@ export function useSessions() {
     if (!receipt || !floor || floor.epoch === receipt.epoch || abandonedEpochs.current.has(receipt.epoch)) return;
     abandonedEpochs.current.add(floor.epoch);
   }, []);
+  const sessionReadListeners = useRef(new Set<(sessions: readonly SessionResponse[]) => void>());
+  const onSessionRead = useCallback<SessionReadSubscribe>((listener) => {
+    sessionReadListeners.current.add(listener);
+    return () => void sessionReadListeners.current.delete(listener);
+  }, []);
+  const notifySessionRead = useCallback((sessions: readonly SessionResponse[], cursor: RuntimeCursor) => {
+    if (sessionReadListeners.current.size === 0) return;
+    const observed = sessions.filter((row) => {
+      const seen = seenRef.current.get(row.id);
+      return !seen || seen.epoch !== cursor.epoch || seen.revision <= cursor.revision;
+    });
+    for (const listener of sessionReadListeners.current) listener(observed);
+  }, []);
+
   const sharedReadListeners = useRef(new Set<(read: SharedRead) => void>());
   /** Calls `listener` with each read's shared values, as installed; returns the unsubscribe. */
   const onSharedRead = useCallback((listener: (read: SharedRead) => void) => {
@@ -414,6 +430,7 @@ export function useSessions() {
           setSidebarView((prev) => (sameView(prev, view) ? prev : view));
         }
         for (const listener of sharedReadListeners.current) listener(read);
+        notifySessionRead(sessions, cursor);
       } else {
         setError(true);
         if (!authRejected) {
@@ -426,7 +443,7 @@ export function useSessions() {
         }
       }
     },
-    [idleDecayWindowMs, noteSeen],
+    [idleDecayWindowMs, noteSeen, notifySessionRead],
   );
 
   // One trash read at a time, so a slow link still completes one instead of every poll superseding the last.
@@ -494,6 +511,7 @@ export function useSessions() {
           if (liveIdsRef.current.has(id)) continue;
           if (!covered.has(id) || !(outranks(held, cursor) || waiting)) pushed.delete(id);
         }
+        notifySessionRead(data.sessions, cursor);
         setTrashEpoch(cursor.epoch);
         setTrashError(false);
       } catch {
@@ -506,7 +524,7 @@ export function useSessions() {
       trashInFlightRef.current = null;
     });
     return run;
-  }, [noteSeen]);
+  }, [noteSeen, notifySessionRead]);
 
   const loadTrash = useCallback(() => {
     trashWantedRef.current = true;
@@ -751,6 +769,7 @@ export function useSessions() {
     orderingSaving,
     changeSidebarView,
     onSharedRead,
+    onSessionRead,
     error,
     loaded,
     trashedCount,

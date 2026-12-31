@@ -49,6 +49,26 @@ afterEach(() => {
 });
 
 describe("useSessions polling", () => {
+  it("notifies read subscribers for an unchanged admitted snapshot, not an older one", async () => {
+    vi.mocked(fetchSessions)
+      .mockResolvedValueOnce(envelope(["A"], 10n))
+      .mockResolvedValueOnce(envelope(["A"], 9n))
+      .mockResolvedValue(envelope(["A"], 10n));
+    const { result } = renderHook(() => useSessions());
+    await settle();
+    const original = result.current.sessions;
+    const read = vi.fn();
+    const off = result.current.onSessionRead(read);
+    await settle(GAP);
+    expect(read).not.toHaveBeenCalled();
+    await settle(GAP);
+    expect(read).toHaveBeenCalledWith(original);
+    expect(result.current.sessions).toBe(original);
+    off();
+    await settle(GAP);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
   it("aborts every deadline, marks offline, and starts exactly one successor", async () => {
     const signals: AbortSignal[] = [];
     let active = 0;

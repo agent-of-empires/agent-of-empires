@@ -1,4 +1,5 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { SessionReadSubscribe } from "./useSessions";
 
 import {
   reclaimSessionOwnership,
@@ -17,6 +18,7 @@ import {
   optimisticForRow,
   optimisticKey,
   reconcileOptimistic,
+  reconcileSessionRead,
   withOverride,
   type OptimisticTriage,
   type RowOptimistic,
@@ -33,8 +35,16 @@ function reportFailure(result: TriageResult, message: string): void {
   if (!result.ok && !result.skipped) reportError(message);
 }
 
-export function useSidebarTriage(workspaces: readonly Workspace[]) {
+export function useSidebarTriage(workspaces: readonly Workspace[], subscribeToReads?: SessionReadSubscribe) {
   const [overlay, setOverlay] = useState<Map<string, OptimisticTriage>>(() => new Map());
+  const reconcileRead = useCallback((sessions: readonly SessionResponse[]) => {
+    setOverlay((prev) => reconcileSessionRead(prev, sessions));
+  }, []);
+  useEffect(() => {
+    if (!subscribeToReads) return;
+    const unsubscribe = subscribeToReads(reconcileRead);
+    return unsubscribe;
+  }, [subscribeToReads, reconcileRead]);
   const [trackedWorkspaces, setTrackedWorkspaces] = useState(workspaces);
   if (workspaces !== trackedWorkspaces) {
     setTrackedWorkspaces(workspaces);

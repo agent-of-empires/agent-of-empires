@@ -1,24 +1,31 @@
 // @vitest-environment jsdom
 
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { createElement, useLayoutEffect } from "react";
+import { act, render, renderHook, waitFor } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginUiEntry, SidebarView, WorkspaceOrderingPatch } from "../../lib/api";
 import { reportFeatureUse } from "../../lib/featureUse";
+import { PluginUiProvider } from "../../lib/pluginUiContext";
 import { toastBus, type ToastApi } from "../../lib/toastBus";
 import type { SessionResponse } from "../../lib/types";
-import { useSidebarModel } from "../app/useSidebarModel";
+import { useSidebarModel, type PluginSortRef } from "../app/useSidebarModel";
 import { useSessions } from "../useSessions";
 import { useWorkspaces } from "../useWorkspaces";
 import { session } from "./fixtures";
 
 let pluginEntries: PluginUiEntry[] = [];
 const pluginPages: never[] = [];
-vi.mock("../../lib/pluginUiContext", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../lib/pluginUiContext")>()),
-  usePluginSidebarSortEntries: () => pluginEntries,
-  usePluginPages: () => pluginPages,
+vi.mock("../usePluginUiState", () => ({
+  usePluginUiState: () => ({
+    entries: structuredClone(pluginEntries),
+    revisions: {},
+    generation: 0,
+    pages: pluginPages,
+    isRefreshing: false,
+    poke: () => {},
+  }),
 }));
 
 /** What the Daemon serves; each write bumps the revision like a published snapshot. */
@@ -206,27 +213,30 @@ beforeEach(() => {
 });
 
 function mount({ viewWritable = true } = {}) {
-  return renderHook(() => {
-    const sessions = useSessions();
-    const workspaces = useWorkspaces(sessions.sessions);
-    const model = useSidebarModel({
-      workspaces,
-      projects: [],
-      view: sessions.sidebarView,
-      polledView: sessions.polledSidebarView,
-      viewWritable,
-      workspaceOrdering: sessions.workspaceOrdering,
-      repositoryOrder: sessions.repositoryOrder,
-      groupOrder: sessions.groupOrder,
-      moveGroup: sessions.moveGroup,
-      changeOrdering: sessions.changeOrdering,
-      orderingSaving: sessions.orderingSaving,
-      changeSidebarView: sessions.changeSidebarView,
-      onSharedRead: sessions.onSharedRead,
-      refresh: sessions.refresh,
-    });
-    return { sessions, model };
-  });
+  return renderHook(
+    () => {
+      const sessions = useSessions();
+      const workspaces = useWorkspaces(sessions.sessions);
+      const model = useSidebarModel({
+        workspaces,
+        projects: [],
+        view: sessions.sidebarView,
+        polledView: sessions.polledSidebarView,
+        viewWritable,
+        workspaceOrdering: sessions.workspaceOrdering,
+        repositoryOrder: sessions.repositoryOrder,
+        groupOrder: sessions.groupOrder,
+        moveGroup: sessions.moveGroup,
+        changeOrdering: sessions.changeOrdering,
+        orderingSaving: sessions.orderingSaving,
+        changeSidebarView: sessions.changeSidebarView,
+        onSharedRead: sessions.onSharedRead,
+        refresh: sessions.refresh,
+      });
+      return { sessions, model };
+    },
+    { wrapper: PluginUiProvider },
+  );
 }
 type Mounted = ReturnType<typeof mount>["result"];
 
@@ -350,6 +360,92 @@ describe("plugin sorts", () => {
     act(() => third.result.current.model.selectSort("name"));
     expect(storedPick()).toBeNull();
     await waitFor(() => expect(daemon.sidebar_view.sort).toBe("name"));
+  });
+
+  it("does not commit for unused sort values and keeps the selected sort reactive", () => {
+    const committed = vi.fn();
+    let selectPluginSort!: (ref: PluginSortRef) => void;
+    let latest!: { pluginSortRef: PluginSortRef | null; rows: string[] };
+    const options: Omit<Parameters<typeof useSidebarModel>[0], "workspaces"> = {
+      projects: [],
+      view: daemon.sidebar_view,
+      polledView: daemon.sidebar_view,
+      viewWritable: false,
+      workspaceOrdering: daemon.workspace_ordering,
+      repositoryOrder: daemon.repository_order,
+      groupOrder: daemon.group_order,
+      moveGroup: vi.fn(),
+      changeOrdering: vi.fn(),
+      orderingSaving: () => false,
+      changeSidebarView: vi.fn(),
+      onSharedRead: () => () => {},
+      refresh: vi.fn(),
+    };
+    function Shell() {
+      const workspaces = useWorkspaces(daemon.sessions);
+      const model = useSidebarModel({ ...options, workspaces });
+      selectPluginSort = model.selectPluginSort;
+      useLayoutEffect(() => {
+        latest = {
+          pluginSortRef: model.pluginSortRef,
+          rows: model.nestedGroups.flatMap((n) => n.subgroups.flatMap((g) => g.workspaces.map((v) => v.workspace.id))),
+        };
+        committed();
+      });
+      return null;
+    }
+    const child = createElement(Shell);
+    const tree = () => createElement(PluginUiProvider, null, child);
+    const view = render(tree());
+    const publish = (entries: PluginUiEntry[]) => {
+      pluginEntries = entries;
+      view.rerender(tree());
+    };
+    const unused = (sort_value: number, plugin_id = "p", id = "other"): PluginUiEntry => ({
+      plugin_id,
+      slot: "row-column",
+      id,
+      session_id: "b1",
+      payload: { sort_value },
+    });
+    committed.mockClear();
+    publish(
+      costEntries().map((entry) => (entry.slot === "row-column" ? { ...entry, payload: { sort_value: 20 } } : entry)),
+    );
+    expect(committed).not.toHaveBeenCalled();
+    expect(latest.rows).toEqual(sharedCustomRows);
+
+    publish([...costEntries(), unused(1), unused(1, "other", "cost")]);
+    expect(committed).not.toHaveBeenCalled();
+    act(() => selectPluginSort(cost));
+    expect(latest.rows).toEqual(costRows);
+    committed.mockClear();
+    publish([
+      ...costEntries(),
+      unused(9),
+      unused(9, "other", "cost"),
+      { plugin_id: "p", slot: "sort-key", id: "unused", payload: { label: "Unused", column: "other" } },
+    ]);
+    expect(committed).not.toHaveBeenCalled();
+
+    publish(
+      costEntries().map((entry) => (entry.session_id === "b1" ? { ...entry, payload: { sort_value: 5 } } : entry)),
+    );
+    expect(committed).toHaveBeenCalledTimes(1);
+    expect(latest.rows).toEqual(["/r/beta::b2", "/r/beta::b1", "/r/Alpha::a1"]);
+    committed.mockClear();
+    publish(
+      costEntries().map((entry) =>
+        entry.slot === "sort-key"
+          ? { ...entry, payload: { label: "Reverse", column: "cost", direction: "desc" } }
+          : entry,
+      ),
+    );
+    expect(committed).toHaveBeenCalledTimes(1);
+    expect(latest.rows).toEqual(["/r/Alpha::a1", "/r/beta::b2", "/r/beta::b1"]);
+    publish([]);
+    expect(latest.pluginSortRef).toBeNull();
+    expect(latest.rows).toEqual(sharedCustomRows);
   });
 
   it("writes no marker where the Daemon refuses view changes", async () => {

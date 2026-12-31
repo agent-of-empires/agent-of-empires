@@ -21,6 +21,7 @@ import { useServerDown } from "../lib/connectionState";
 import { sessionNeedsYou } from "../lib/sidebarSort";
 import { useUnreadIndicatorEnabled } from "../lib/unreadIndicator";
 import { useSidebarTriage } from "../hooks/useSidebarTriage";
+import type { SessionReadSubscribe } from "../hooks/useSessions";
 import { sessionWorkspaces } from "../lib/sessionWorkspace";
 import { ProjectsSection } from "./ProjectsSection";
 import { FoldChevron, PlusIcon, StrokeIcon } from "./icons";
@@ -67,6 +68,7 @@ const DRAWER_MOTION = "max-md:duration-[400ms] max-md:ease-[cubic-bezier(0.32,0.
 const SUNK_ROWS = "sidebar-sunk-rows";
 
 interface Props {
+  onSessionRead?: SessionReadSubscribe;
   runtimeEpoch: string | null;
   onSessionMutation: (mutation: SessionMutation) => void;
   groupBy: SidebarGroupBy;
@@ -261,7 +263,7 @@ export function WorkspaceSidebar(props: Props) {
       .flatMap((g) => g.workspaces.map((v) => v.workspace));
     return [...slices, ...sessionWorkspaces(slices)];
   }, [groups, nestedGroups]);
-  const triage = useSidebarTriage(triageWorkspaces);
+  const triage = useSidebarTriage(triageWorkspaces, props.onSessionRead);
   // Rows, not workspaces: Groups renders a workspace once per Group, and each row's actions belong to its
   // own session. Filtering keeps the selection, so ranges use `filtered`.
   const [orderedIds, rows] = useMemo(() => {

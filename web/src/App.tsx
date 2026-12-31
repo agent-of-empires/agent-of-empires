@@ -752,6 +752,7 @@ function AppContent({
     orderingSaving,
     changeSidebarView,
     onSharedRead,
+    onSessionRead,
     error,
     loaded: sessionsLoaded,
     trashedCount,
@@ -3873,6 +3874,7 @@ function AppContent({
                     menuItems={appMenu}
                     runtimeEpoch={runtimeEpoch}
                     onSessionMutation={applySessionMutation}
+                    onSessionRead={onSessionRead}
                     groupBy={sidebar.groupBy}
                     sort={sidebar.sort}
                     onGroupByChange={sidebar.selectGroupBy}

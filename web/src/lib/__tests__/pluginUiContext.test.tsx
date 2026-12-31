@@ -1,10 +1,15 @@
 // @vitest-environment jsdom
 
-import { useLayoutEffect } from "react";
-import { cleanup, render, renderHook } from "@testing-library/react";
+import { useLayoutEffect, useState } from "react";
+import { act, cleanup, render, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PluginPage, PluginUiEntry } from "../api";
-import { PluginUiProvider, usePluginAttention, usePluginSidebarSortEntries } from "../pluginUiContext";
+import {
+  PluginUiProvider,
+  usePluginAttention,
+  usePluginPaneEntries,
+  usePluginSidebarSortEntries,
+} from "../pluginUiContext";
 import { usePluginPanes } from "../pluginPanes";
 import { SessionPluginPaneBody } from "../../components/plugin/PluginPane";
 import { PluginRowBadges } from "../../components/plugin/PluginSlots";
@@ -72,11 +77,120 @@ describe("usePluginAttention (#4446)", () => {
 });
 
 describe("plugin shell subscriptions", () => {
+  it("caches scoped snapshots across repeated reads and equivalent provider polls", () => {
+    const committed = vi.fn<(panes: PluginUiEntry[], sort: PluginUiEntry[]) => void>();
+    let reread!: () => void;
+    function Shell() {
+      const [, setRead] = useState(0);
+      reread = () => setRead((read) => read + 1);
+      const panes = usePluginPaneEntries("a");
+      const sort = usePluginSidebarSortEntries({ pluginId: "gh", entryId: "sort" });
+      useLayoutEffect(() => {
+        committed(panes, sort);
+      });
+      return null;
+    }
+    const initial = [
+      pane("GitHub", "Body"),
+      { plugin_id: "gh", slot: "sort-key", id: "sort", payload: { label: "PR", column: "pr" } },
+      { ...toned("a", "neutral"), payload: { sort_value: 1 } },
+    ] as PluginUiEntry[];
+    stateRef.current = initial;
+    const child = <Shell />;
+    const view = render(<PluginUiProvider>{child}</PluginUiProvider>);
+    const first = committed.mock.lastCall!;
+    act(reread);
+    expect(committed.mock.lastCall![0]).toBe(first[0]);
+    expect(committed.mock.lastCall![1]).toBe(first[1]);
+    committed.mockClear();
+
+    stateRef.current = structuredClone(initial);
+    view.rerender(<PluginUiProvider>{child}</PluginUiProvider>);
+    expect(committed).not.toHaveBeenCalled();
+    act(reread);
+    expect(committed.mock.lastCall![0]).toBe(first[0]);
+    expect(committed.mock.lastCall![1]).toBe(first[1]);
+  });
+
+  it("ignores inactive and other-column sorts while publishing selected declaration and value changes", () => {
+    const inactive = vi.fn();
+    const selected = vi.fn<(entries: PluginUiEntry[]) => void>();
+    function Inactive() {
+      const entries = usePluginSidebarSortEntries(null);
+      useLayoutEffect(() => {
+        inactive(entries);
+      });
+      return null;
+    }
+    function Selected() {
+      const entries = usePluginSidebarSortEntries({ pluginId: "gh", entryId: "sort" });
+      useLayoutEffect(() => {
+        selected(entries);
+      });
+      return null;
+    }
+    const declaration = (column = "pr", label = "PR", direction = "asc"): PluginUiEntry => ({
+      plugin_id: "gh",
+      slot: "sort-key",
+      id: "sort",
+      payload: { column, label, direction },
+    });
+    const column = (id: string, value: number, plugin_id = "gh"): PluginUiEntry => ({
+      plugin_id,
+      slot: "row-column",
+      id,
+      session_id: "a",
+      payload: { sort_value: value },
+    });
+    stateRef.current = [declaration(), column("pr", 1), column("other", 2), column("pr", 3, "other")];
+    const child = (
+      <>
+        <Inactive />
+        <Selected />
+      </>
+    );
+    const view = render(<PluginUiProvider>{child}</PluginUiProvider>);
+    inactive.mockClear();
+    selected.mockClear();
+    const publish = (...entries: PluginUiEntry[]) => {
+      stateRef.current = entries;
+      view.rerender(<PluginUiProvider>{child}</PluginUiProvider>);
+    };
+    publish(declaration(), column("pr", 1), column("other", 4), column("pr", 5, "other"), {
+      plugin_id: "gh",
+      slot: "sort-key",
+      id: "unused",
+      payload: { label: "Unused", column: "other" },
+    });
+    expect(inactive).not.toHaveBeenCalled();
+    expect(selected).not.toHaveBeenCalled();
+
+    publish(declaration(), column("pr", 7));
+    expect(selected).toHaveBeenCalledTimes(1);
+    expect(selected.mock.lastCall![0][1]!.payload.sort_value).toBe(7);
+    publish(declaration("other", "Changed", "desc"), column("pr", 7), column("other", 8));
+    expect(selected).toHaveBeenCalledTimes(2);
+    expect(selected.mock.lastCall![0][0]!.payload).toEqual({
+      column: "other",
+      label: "Changed",
+      direction: "desc",
+    });
+    expect(selected.mock.lastCall![0][1]!.payload.sort_value).toBe(8);
+    publish(declaration("other", "Changed", "desc"), column("pr", 9), column("other", 8));
+    expect(selected).toHaveBeenCalledTimes(2);
+    publish(column("other", 8));
+    expect(selected.mock.lastCall![0]).toEqual([]);
+    expect(selected).toHaveBeenCalledTimes(3);
+    publish(declaration(), column("pr", 10));
+    expect(selected).toHaveBeenCalledTimes(4);
+    expect(inactive).not.toHaveBeenCalled();
+  });
+
   it("skips shell commits for badge and body updates but delivers page, plugin set and layout changes", () => {
     const committed = vi.fn<(readCapability: () => string, capability: string) => void>();
     function Shell() {
       const panes = usePluginPanes("a");
-      const sort = usePluginSidebarSortEntries();
+      const sort = usePluginSidebarSortEntries({ pluginId: "gh", entryId: "sort" });
       const phone = usePhoneNeedsYou([]);
       const readCapability = useSurfaceCapabilityReader();
       const { capability } = useSessionSurfaces(null);
@@ -86,7 +200,9 @@ describe("plugin shell subscriptions", () => {
       return (
         <>
           <h1>{panes[0]?.title ?? "No pane"}</h1>
-          <output aria-label="Sort value">{String(sort[0]?.payload.sort_value ?? "")}</output>
+          <output aria-label="Sort value">
+            {String(sort.find((entry) => entry.slot === "row-column")?.payload.sort_value ?? "")}
+          </output>
           <output aria-label="Phone count">{phone.count}</output>
           <PluginRowBadges sessionId="a" />
           {panes[0] && <SessionPluginPaneBody paneId={panes[0].id} sessionId="a" />}
@@ -110,10 +226,16 @@ describe("plugin shell subscriptions", () => {
     const child = <Shell />;
     const tree = <PluginUiProvider>{child}</PluginUiProvider>;
     const initialPane = pane("GitHub", "First body");
-    stateRef.current = [badge("Old badge"), initialPane, column(1), pageCount(2)];
+    const declaration: PluginUiEntry = {
+      plugin_id: "gh",
+      slot: "sort-key",
+      id: "sort",
+      payload: { label: "PR", column: "pr" },
+    };
+    stateRef.current = [declaration, badge("Old badge"), initialPane, column(1), pageCount(2)];
     const view = render(tree);
     const publish = (...entries: PluginUiEntry[]) => {
-      stateRef.current = entries;
+      stateRef.current = [declaration, ...entries];
       view.rerender(<PluginUiProvider>{child}</PluginUiProvider>);
     };
     expect(committed).toHaveBeenCalledTimes(1);

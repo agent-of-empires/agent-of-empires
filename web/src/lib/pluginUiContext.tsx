@@ -1,17 +1,29 @@
 /* eslint-disable react-refresh/only-export-components */
 // One plugin UI-state poll shared by the whole dashboard.
 
-import { createContext, useContext, useMemo, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useLayoutEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import { usePluginUiState } from "../hooks/usePluginUiState";
 import { fetchPluginUiState, type PluginPage, type PluginUiEntry, type PluginUiState } from "./api";
-import { entrySortValue, pluginAttentionSessionIds } from "./pluginUi";
+import { entrySortValue, pluginAttentionSessionIds, sessionEntries } from "./pluginUi";
 
 // Separate contexts so poll-driven flag and revision changes don't re-render every entry consumer.
 const PluginUiEntriesContext = createContext<PluginUiEntry[]>([]);
 const PluginPageCountEntriesContext = createContext<PluginUiEntry[]>([]);
 const PluginUiPluginIdsKeyContext = createContext("");
-const PluginPaneEntriesContext = createContext<PluginUiEntry[]>([]);
-const PluginSidebarSortEntriesContext = createContext<PluginUiEntry[]>([]);
+interface ProjectedEntriesStore {
+  getEntries: () => PluginUiEntry[];
+  subscribe: (listener: () => void) => () => void;
+  publish: (entries: PluginUiEntry[]) => void;
+}
+const PluginProjectedEntriesContext = createContext<ProjectedEntriesStore | null>(null);
 const PluginUiAttentionContext = createContext<ReadonlySet<string>>(new Set());
 const PluginUiRefreshingContext = createContext(false);
 const PluginUiRevisionsContext = createContext<Record<string, Record<string, number>>>({});
@@ -32,63 +44,127 @@ function useStableAttention(entries: PluginUiEntry[]): ReadonlySet<string> {
 }
 
 /** Only scalar presentation fields reach the shell; body payloads stay with the pane body. */
-function paneEntries(entries: PluginUiEntry[]): PluginUiEntry[] {
-  return entries
-    .filter((entry) => entry.slot === "pane")
-    .map((entry) => ({
-      plugin_id: entry.plugin_id,
-      slot: entry.slot,
-      id: entry.id,
-      session_id: entry.session_id,
-      payload: {
-        title: typeof entry.payload.title === "string" ? entry.payload.title : undefined,
-        icon: typeof entry.payload.icon === "string" ? entry.payload.icon : undefined,
-        default_location: entry.payload.default_location === "bottom" ? "bottom" : "right",
-      },
-    }));
+function paneEntries(entries: PluginUiEntry[], sessionId: string | null): PluginUiEntry[] {
+  return sessionEntries(entries, "pane", sessionId ?? undefined).map((entry) => ({
+    plugin_id: entry.plugin_id,
+    slot: entry.slot,
+    id: entry.id,
+    session_id: entry.session_id,
+    payload: {
+      title: typeof entry.payload.title === "string" ? entry.payload.title : undefined,
+      icon: typeof entry.payload.icon === "string" ? entry.payload.icon : undefined,
+      default_location: entry.payload.default_location === "bottom" ? "bottom" : "right",
+    },
+  }));
 }
 
-function sidebarSortEntries(entries: PluginUiEntry[]): PluginUiEntry[] {
-  return entries
-    .filter((entry) => entry.slot === "sort-key" || entry.slot === "row-column")
-    .map((entry) => ({
-      plugin_id: entry.plugin_id,
-      slot: entry.slot,
-      id: entry.id,
-      session_id: entry.session_id,
-      payload:
-        entry.slot === "sort-key"
-          ? {
-              label: typeof entry.payload.label === "string" ? entry.payload.label : undefined,
-              column: typeof entry.payload.column === "string" ? entry.payload.column : undefined,
-              direction: entry.payload.direction === "desc" ? "desc" : "asc",
-            }
-          : { sort_value: entrySortValue(entry) },
-    }));
+function sidebarSortEntries(
+  entries: PluginUiEntry[],
+  selected: { pluginId: string; entryId: string } | null,
+): PluginUiEntry[] {
+  if (!selected) return [];
+  // Match pluginSortSpecs' first valid global declaration before subscribing to its column values.
+  const declaration = entries.find(
+    (entry) =>
+      entry.slot === "sort-key" &&
+      entry.session_id == null &&
+      entry.plugin_id === selected.pluginId &&
+      entry.id === selected.entryId &&
+      typeof entry.payload.label === "string" &&
+      entry.payload.label.length > 0 &&
+      typeof entry.payload.column === "string" &&
+      entry.payload.column.length > 0,
+  );
+  if (!declaration) return [];
+  return [
+    declaration,
+    ...entries.filter(
+      (entry) =>
+        entry.slot === "row-column" &&
+        entry.plugin_id === selected.pluginId &&
+        entry.id === declaration.payload.column &&
+        entry.session_id != null,
+    ),
+  ].map((entry) => ({
+    plugin_id: entry.plugin_id,
+    slot: entry.slot,
+    id: entry.id,
+    session_id: entry.session_id,
+    payload:
+      entry.slot === "sort-key"
+        ? {
+            label: typeof entry.payload.label === "string" ? entry.payload.label : undefined,
+            column: typeof entry.payload.column === "string" ? entry.payload.column : undefined,
+            direction: entry.payload.direction === "desc" ? "desc" : "asc",
+          }
+        : { sort_value: entrySortValue(entry) },
+  }));
 }
 
-/** As with attention, preserve the context identity when a poll changes only unrelated fields. */
-function useStableEntries(entries: PluginUiEntry[], project: (entries: PluginUiEntry[]) => PluginUiEntry[]) {
-  const next = useMemo(() => project(entries), [entries, project]);
-  const [stable, setStable] = useState(next);
-  const same =
-    next.length === stable.length &&
+/** Projections have fixed scalar payload fields, so body objects never need comparing. */
+function sameProjectedEntries(next: PluginUiEntry[], previous: PluginUiEntry[]): boolean {
+  return (
+    next.length === previous.length &&
     next.every((entry, i) => {
-      const previous = stable[i]!;
+      const before = previous[i]!;
       if (
-        entry.plugin_id !== previous.plugin_id ||
-        entry.slot !== previous.slot ||
-        entry.id !== previous.id ||
-        entry.session_id !== previous.session_id
+        entry.plugin_id !== before.plugin_id ||
+        entry.slot !== before.slot ||
+        entry.id !== before.id ||
+        entry.session_id !== before.session_id
       )
         return false;
       for (const key in entry.payload) {
-        if (!Object.is(entry.payload[key], previous.payload[key])) return false;
+        if (!Object.is(entry.payload[key], before.payload[key])) return false;
       }
       return true;
-    });
-  if (!same) setStable(next);
-  return same ? stable : next;
+    })
+  );
+}
+
+function projectedEntriesStore(initial: PluginUiEntry[]): ProjectedEntriesStore {
+  let entries = initial;
+  const listeners = new Set<() => void>();
+  return {
+    getEntries: () => entries,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    publish: (next) => {
+      if (next === entries) return;
+      entries = next;
+      listeners.forEach((listener) => listener());
+    },
+  };
+}
+
+function projectedSelection(
+  store: ProjectedEntriesStore | null,
+  project: (entries: PluginUiEntry[]) => PluginUiEntry[],
+) {
+  let source: PluginUiEntry[] | undefined;
+  let snapshot: PluginUiEntry[] = [];
+  return {
+    subscribe: store?.subscribe ?? (() => () => {}),
+    getSnapshot: () => {
+      const entries = store?.getEntries();
+      if (entries !== source) {
+        source = entries;
+        const next = project(entries ?? []);
+        if (!sameProjectedEntries(next, snapshot)) snapshot = next;
+      }
+      return snapshot;
+    },
+  };
+}
+
+function useProjectedEntries(project: (entries: PluginUiEntry[]) => PluginUiEntry[]): PluginUiEntry[] {
+  const store = useContext(PluginProjectedEntriesContext);
+  const selection = useMemo(() => projectedSelection(store, project), [store, project]);
+  return useSyncExternalStore(selection.subscribe, selection.getSnapshot, selection.getSnapshot);
 }
 
 function useStablePageCountEntries(entries: PluginUiEntry[]): PluginUiEntry[] {
@@ -125,8 +201,8 @@ export function PluginUiProvider({ children }: { children: ReactNode }) {
   const { entries, revisions, generation, registryRevision, configRevision, pages, isRefreshing, poke, read } =
     usePluginUiState();
   const attention = useStableAttention(entries);
-  const panes = useStableEntries(entries, paneEntries);
-  const sidebarSort = useStableEntries(entries, sidebarSortEntries);
+  const [projectedStore] = useState(() => projectedEntriesStore(entries));
+  useLayoutEffect(() => projectedStore.publish(entries), [projectedStore, entries]);
   const pageCountEntries = useStablePageCountEntries(entries);
   const idsKey = useMemo(() => pluginIdsKey(entries), [entries]);
   return (
@@ -140,15 +216,13 @@ export function PluginUiProvider({ children }: { children: ReactNode }) {
                   <PluginUiReadContext.Provider value={read}>
                     <PluginUiRefreshingContext.Provider value={isRefreshing}>
                       <PluginUiPagesContext.Provider value={pages}>
-                        <PluginPaneEntriesContext.Provider value={panes}>
-                          <PluginSidebarSortEntriesContext.Provider value={sidebarSort}>
-                            <PluginPageCountEntriesContext.Provider value={pageCountEntries}>
-                              <PluginUiPluginIdsKeyContext.Provider value={idsKey}>
-                                {children}
-                              </PluginUiPluginIdsKeyContext.Provider>
-                            </PluginPageCountEntriesContext.Provider>
-                          </PluginSidebarSortEntriesContext.Provider>
-                        </PluginPaneEntriesContext.Provider>
+                        <PluginProjectedEntriesContext.Provider value={projectedStore}>
+                          <PluginPageCountEntriesContext.Provider value={pageCountEntries}>
+                            <PluginUiPluginIdsKeyContext.Provider value={idsKey}>
+                              {children}
+                            </PluginUiPluginIdsKeyContext.Provider>
+                          </PluginPageCountEntriesContext.Provider>
+                        </PluginProjectedEntriesContext.Provider>
                       </PluginUiPagesContext.Provider>
                     </PluginUiRefreshingContext.Provider>
                   </PluginUiReadContext.Provider>
@@ -177,14 +251,21 @@ export function usePluginUiPluginIdsKey(): string {
   return useContext(PluginUiPluginIdsKeyContext);
 }
 
-/** Pane identities and chrome only, stable across unrelated entry and body updates. */
-export function usePluginPaneEntries(): PluginUiEntry[] {
-  return useContext(PluginPaneEntriesContext);
+/** One session's pane identities and chrome, stable across other sessions and body updates. */
+export function usePluginPaneEntries(sessionId: string | null): PluginUiEntry[] {
+  const project = useMemo(() => (entries: PluginUiEntry[]) => paneEntries(entries, sessionId), [sessionId]);
+  return useProjectedEntries(project);
 }
 
-/** Sort declarations and row sort values only, stable across badge and presentation updates. */
-export function usePluginSidebarSortEntries(): PluginUiEntry[] {
-  return useContext(PluginSidebarSortEntriesContext);
+/** Only the selected sort declaration and its column's values; inactive sorts subscribe to nothing. */
+export function usePluginSidebarSortEntries(selected: { pluginId: string; entryId: string } | null): PluginUiEntry[] {
+  const pluginId = selected?.pluginId;
+  const entryId = selected?.entryId;
+  const project = useMemo(() => {
+    const ref = pluginId !== undefined && entryId !== undefined ? { pluginId, entryId } : null;
+    return (entries: PluginUiEntry[]) => sidebarSortEntries(entries, ref);
+  }, [pluginId, entryId]);
+  return useProjectedEntries(project);
 }
 
 /** Session ids with a plugin danger/warn `row-column` tone; keeps its identity across polls while the membership is unchanged. */

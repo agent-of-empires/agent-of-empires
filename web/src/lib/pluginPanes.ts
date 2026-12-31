@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import type { LucideIcon } from "lucide-react";
 
 import { usePluginPaneEntries } from "./pluginUiContext";
-import { lucideIcon, sessionEntries } from "./pluginUi";
+import { lucideIcon } from "./pluginUi";
 import type { PluginUiEntry } from "./api";
 import type { DockLocation } from "./panes";
 
@@ -40,16 +40,16 @@ export function resolvePaneIcon(
 
 /** Stable (plugin_id, entry id) order. */
 export function usePluginPanes(sessionId: string | null): PluginPane[] {
-  const entries = usePluginPaneEntries();
+  const entries = usePluginPaneEntries(sessionId);
   return useMemo(
     () =>
-      sessionEntries(entries, "pane", sessionId ?? undefined).map((entry) => ({
+      entries.map((entry) => ({
         id: `${PLUGIN_PANE_PREFIX}${entry.plugin_id}:${entry.id}`,
         pluginId: entry.plugin_id,
         title: paneTitle(entry),
         defaultDock: defaultDock(entry),
         icon: lucideIcon(typeof entry.payload["icon"] === "string" ? entry.payload["icon"] : undefined),
       })),
-    [entries, sessionId],
+    [entries],
   );
 }
