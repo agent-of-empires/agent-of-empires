@@ -129,6 +129,45 @@ test.describe("phone", () => {
     // The hold must not also open the file.
     await expect(page.getByRole("button", { name: /Back/ })).toHaveCount(0);
   });
+
+  test("a new file does not take the Diff view back after a switch to it while the Daemon created it", async ({
+    page,
+  }) => {
+    await mockTerminalApis(page);
+    await page.addInitScript(() =>
+      window.localStorage.setItem("aoe-web-settings", JSON.stringify({ fileEditing: true })),
+    );
+    await mockDiffFiles(page, diffFilesResponse([{ path: "app.rs" }]));
+    await page.route(/\/api\/sessions\/[^/]+\/diff\/file\?/, (r) =>
+      r.fulfill({ json: diffFileResponse({ path: "app.rs" }, "a\n", "b\n") }),
+    );
+    await page.route("**/api/sessions/*/files?*", (r) => r.fulfill({ json: { entries: [], truncated: false } }));
+    await page.route("**/api/sessions/*/file?*", (r) =>
+      r.fulfill({ json: { content: "", version: "v1", is_binary: false, truncated: false } }),
+    );
+    const created = Promise.withResolvers<void>();
+    await page.route("**/api/sessions/*/files", async (r) => {
+      if (r.request().method() !== "POST") return r.fallback();
+      await created.promise;
+      await r.fulfill({ status: 204 });
+    });
+
+    await page.goto("/session/pinch-test");
+    const read = filesRead(page);
+    await pickPhoneView(page, "Diff");
+    await page.getByRole("button", { name: "app.rs" }).click();
+    await pickPhoneView(page, "Files");
+    await newFile(page, "new.rs");
+    await pickPhoneView(page, "Diff");
+    const answered = page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/files"));
+    created.resolve();
+    await answered;
+    // One that started later and opens shows the first was handled by then.
+    await pickPhoneView(page, "Files");
+    await newFile(page, "later.rs");
+    await expect(page.getByRole("button", { name: /Back/ })).toBeVisible();
+    await expect.poll(() => read).toEqual(["later.rs"]);
+  });
 });
 
 test("closing a file from the Files sheet by its tab leaves the sheet closed", async ({ page }) => {

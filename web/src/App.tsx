@@ -2359,12 +2359,12 @@ function AppContent({
   const sheetClosedFor = useRef<string | null>(null);
   const clearTreeFocus = useCallback(() => setTreeFocusPath(null), []);
 
-  // Each change of the open file or of the main tab shown, and the open file's own row showing it again, counts as
-  // an opening.
+  // Each change of the open file, of the main tab shown or of a phone's view, and the open file's own row showing it
+  // again, counts as an opening.
   const [openings] = useState(openingGate);
   useEffect(() => {
     openings.opened();
-  }, [openings, selectedFile, agentTabFor]);
+  }, [openings, selectedFile, agentTabFor, agentView]);
 
   // The `/file` viewer resolves tree paths against the session root.
   const handleOpenProjectFile = useCallback(
