@@ -62,6 +62,7 @@ fn serve_unavailable_error(cli: &Cli) -> Option<clap::Error> {
 }
 
 fn main() -> Result<()> {
+    agent_of_empires::process::prepare_to_fork();
     agent_of_empires::build_info::build_version();
     agent_of_empires::register_builtins();
     let argv: Vec<_> = std::env::args_os().collect();
@@ -81,25 +82,6 @@ fn main() -> Result<()> {
             .and_then(|value| value.to_str())
             .unwrap_or_default();
         return agent_of_empires::tui::run_vt_pipe(sock).map_err(Into::into);
-    }
-    if helper == Some("__smart-rename") {
-        let mut args = argv[2..].iter();
-        let mut next = args.next().and_then(|value| value.to_str());
-        let force = next == Some("--force");
-        if force {
-            next = args.next().and_then(|value| value.to_str());
-        }
-        let profile = next.unwrap_or_default();
-        let session_id = args
-            .next()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default();
-        let _ = tokio::runtime::Runtime::new()?.block_on(
-            agent_of_empires::session::smart_rename::run_smart_rename_now(
-                profile, session_id, force,
-            ),
-        );
-        return Ok(());
     }
 
     let mut cli = match Cli::try_parse_from(&argv) {
@@ -138,7 +120,7 @@ fn main() -> Result<()> {
     agent_of_empires::cli::daemon_start::set_autostart_disabled(cli.no_autostart);
     if let Some(Commands::Serve(args)) = &mut cli.command {
         // SAFETY: no runtime or background work has started.
-        unsafe { args.take_env_secrets() };
+        unsafe { args.take_env_secrets() }?;
     }
     seed_cityhall_env(&cli);
     tokio::runtime::Runtime::new()?.block_on(run_cli(cli, read_source))
