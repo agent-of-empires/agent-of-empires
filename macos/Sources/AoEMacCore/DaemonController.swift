@@ -41,24 +41,43 @@ public struct SystemCommandRunner: CommandRunning {
         let errPipe = Pipe()
         process.standardOutput = outPipe
         process.standardError = errPipe
-        if let stdin {
-            let inPipe = Pipe()
+        let inPipe: Pipe?
+        if stdin != nil {
+            inPipe = Pipe()
             process.standardInput = inPipe
-            try process.run()
-            if let data = stdin.data(using: .utf8) {
-                inPipe.fileHandleForWriting.write(data)
-            }
-            try? inPipe.fileHandleForWriting.close()
         } else {
+            inPipe = nil
             process.standardInput = FileHandle.nullDevice
-            try process.run()
         }
-        let out = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let err = errPipe.fileHandleForReading.readDataToEndOfFile()
+        try process.run()
+
+        // Read both pipes at the same time. Reading stdout to EOF first can
+        // deadlock when a verbose child fills the stderr pipe.
+        final class DataBox: @unchecked Sendable {
+            var data = Data()
+        }
+        let outBox = DataBox()
+        let errBox = DataBox()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        if let stdin, let inPipe, let data = stdin.data(using: .utf8) {
+            inPipe.fileHandleForWriting.write(data)
+        }
+        try? inPipe?.fileHandleForWriting.close()
+        group.wait()
         process.waitUntilExit()
         return CommandResult(
-            stdout: String(decoding: out, as: UTF8.self),
-            stderr: String(decoding: err, as: UTF8.self),
+            stdout: String(decoding: outBox.data, as: UTF8.self),
+            stderr: String(decoding: errBox.data, as: UTF8.self),
             exitCode: process.terminationStatus
         )
     }

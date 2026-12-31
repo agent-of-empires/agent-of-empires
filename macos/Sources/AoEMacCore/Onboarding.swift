@@ -60,81 +60,43 @@ public struct OnboardingState: Equatable, Sendable {
     }
 }
 
-/// One agent CLI the checklist looks for.
-public struct AgentCandidate: Equatable, Sendable {
+/// One agent CLI the checklist looks for, from `aoe agents --json`.
+public struct AgentCandidate: Equatable, Sendable, Decodable {
     public let id: String
     public let displayName: String
     public let command: String
+    public let installHint: String?
+    public let signInCommand: String
     public let credentialPaths: [String]
     public let keychainService: String?
-    public let signInCommand: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case displayName = "display_name"
+        case command
+        case installHint = "install_hint"
+        case signInCommand = "sign_in_command"
+        case credentialPaths = "credential_paths"
+        case keychainService = "keychain_service"
+    }
 
     public init(
         id: String,
         displayName: String,
         command: String,
+        installHint: String? = nil,
+        signInCommand: String,
         credentialPaths: [String],
-        keychainService: String? = nil,
-        signInCommand: String
+        keychainService: String? = nil
     ) {
         self.id = id
         self.displayName = displayName
         self.command = command
+        self.installHint = installHint
+        self.signInCommand = signInCommand
         self.credentialPaths = credentialPaths
         self.keychainService = keychainService
-        self.signInCommand = signInCommand
     }
-}
-
-public enum OnboardingAgents {
-    public static let candidates: [AgentCandidate] = [
-        AgentCandidate(
-            id: "claude",
-            displayName: "Claude Code",
-            command: "claude",
-            credentialPaths: [".claude/.credentials.json"],
-            keychainService: "Claude Code-credentials",
-            signInCommand: "claude"
-        ),
-        AgentCandidate(
-            id: "codex",
-            displayName: "Codex",
-            command: "codex",
-            credentialPaths: [".codex/auth.json"],
-            signInCommand: "codex login"
-        ),
-        AgentCandidate(
-            id: "opencode",
-            displayName: "OpenCode",
-            command: "opencode",
-            credentialPaths: [
-                ".local/share/opencode/auth.json",
-                ".config/opencode/auth.json",
-            ],
-            signInCommand: "opencode auth login"
-        ),
-        AgentCandidate(
-            id: "omp",
-            displayName: "OMP",
-            command: "omp",
-            credentialPaths: [".omp/auth.json", ".config/omp/auth.json"],
-            signInCommand: "omp"
-        ),
-        AgentCandidate(
-            id: "pi",
-            displayName: "Pi",
-            command: "pi",
-            credentialPaths: [".pi/auth.json"],
-            signInCommand: "pi"
-        ),
-        AgentCandidate(
-            id: "gemini",
-            displayName: "Gemini CLI",
-            command: "gemini",
-            credentialPaths: [".gemini/oauth_creds.json"],
-            signInCommand: "gemini"
-        ),
-    ]
 }
 
 public enum TailscaleState: Equatable, Sendable {
@@ -186,6 +148,7 @@ public struct OnboardingProbe: @unchecked Sendable {
     private let pathEnvironment: String?
     private let fileExists: (String) -> Bool
     private let keychainHas: (String) -> Bool
+    private let declaredAgents: [AgentCandidate]?
 
     public init(
         runner: CommandRunning = SystemCommandRunner(),
@@ -193,7 +156,8 @@ public struct OnboardingProbe: @unchecked Sendable {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         pathEnvironment: String? = ProcessInfo.processInfo.environment["PATH"],
         fileExists: @escaping (String) -> Bool = FileManager.default.fileExists(atPath:),
-        keychainHas: @escaping (String) -> Bool = KeychainPresence.hasGenericPassword
+        keychainHas: @escaping (String) -> Bool = KeychainPresence.hasGenericPassword,
+        declaredAgents: [AgentCandidate]? = nil
     ) {
         self.runner = runner
         self.bundleURL = bundleURL
@@ -201,6 +165,7 @@ public struct OnboardingProbe: @unchecked Sendable {
         self.pathEnvironment = pathEnvironment
         self.fileExists = fileExists
         self.keychainHas = keychainHas
+        self.declaredAgents = declaredAgents
     }
 
     public func inspect() -> OnboardingState {
@@ -270,10 +235,14 @@ public struct OnboardingProbe: @unchecked Sendable {
     }
 
     private func agentItem() -> OnboardingItem {
-        let installed = OnboardingAgents.candidates.filter { locate($0.command) != nil }
-        let signedIn = installed.filter { isSignedIn($0) }
+        let candidates = declaredAgents ?? loadDeclaredAgents()
+        let installed = candidates.compactMap { candidate -> (AgentCandidate, URL)? in
+            guard let executable = locate(candidate.command) else { return nil }
+            return (candidate, executable)
+        }
+        let signedIn = installed.filter { isSignedIn($0.0) }
         if !signedIn.isEmpty {
-            let names = signedIn.map(\.displayName).joined(separator: ", ")
+            let names = signedIn.map(\.0.displayName).joined(separator: ", ")
             return OnboardingItem(
                 id: "agent",
                 title: "Agent CLI",
@@ -281,22 +250,60 @@ public struct OnboardingProbe: @unchecked Sendable {
                 status: .ready
             )
         }
-        if let first = installed.first {
+        if let (candidate, executable) = installed.first {
             return OnboardingItem(
                 id: "agent",
                 title: "Agent CLI",
-                detail: "\(first.displayName) is installed but not signed in yet.",
+                detail: "\(candidate.displayName) is installed but not signed in yet.",
                 status: .needsSetup,
                 actionTitle: "Sign in",
-                action: .openAgentSignIn(agent: first.displayName, command: first.signInCommand)
+                action: .openAgentSignIn(
+                    agent: candidate.displayName,
+                    command: signInCommand(candidate, executable: executable)
+                )
             )
         }
         return OnboardingItem(
             id: "agent",
             title: "Agent CLI",
-            detail: "Install Claude Code, Codex, OpenCode or OMP, then sign in here.",
-            status: .needsSetup
+            detail: "Install an agent CLI, then sign in here.",
+            status: .needsSetup,
+            actionTitle: "Open setup guide",
+            action: .openURL("https://www.agent-of-empires.com/docs/quick-start/")
         )
+    }
+
+    private func loadDeclaredAgents() -> [AgentCandidate] {
+        guard let aoe = locate("aoe") else { return [] }
+        do {
+            let result = try runner.run(
+                executable: aoe,
+                arguments: ["agents", "--json"],
+                stdin: nil,
+                environment: ChildEnvironment.localValue(
+                    current: ProcessInfo.processInfo.environment
+                )
+            )
+            guard result.exitCode == 0,
+                  let data = result.stdout.data(using: .utf8)
+            else {
+                return []
+            }
+            return try JSONDecoder().decode([AgentCandidate].self, from: data)
+        } catch {
+            return []
+        }
+    }
+
+    private func signInCommand(_ candidate: AgentCandidate, executable: URL) -> String {
+        let parts = candidate.signInCommand.split(separator: " ").map(String.init)
+        let arguments = parts.dropFirst().joined(separator: " ")
+        let quoted = shellQuote(executable.path)
+        return arguments.isEmpty ? quoted : "\(quoted) \(arguments)"
+    }
+
+    private func shellQuote(_ value: String) -> String {
+        "'\(value.replacingOccurrences(of: "'", with: "'\\''"))'"
     }
 
     private func isSignedIn(_ candidate: AgentCandidate) -> Bool {
@@ -312,12 +319,25 @@ public struct OnboardingProbe: @unchecked Sendable {
 
     private func tailscaleItem() -> OnboardingItem {
         let title = "Tailscale"
-        let cli = Tailscale.cliPath(
+        let hasApp = Tailscale.appInstalled(
             homeDirectory: homeDirectory,
+            fileExists: fileExists
+        )
+        let cli = Tailscale.cliPath(
             pathEnvironment: pathEnvironment,
             fileExists: fileExists
         )
         guard let cli else {
+            if hasApp {
+                return OnboardingItem(
+                    id: "tailscale",
+                    title: title,
+                    detail: "Tailscale is installed, but its `tailscale` command is not on PATH.",
+                    status: .needsSetup,
+                    actionTitle: "Open Tailscale",
+                    action: .openApplication("Tailscale")
+                )
+            }
             return OnboardingItem(
                 id: "tailscale",
                 title: title,
@@ -337,33 +357,44 @@ public struct OnboardingProbe: @unchecked Sendable {
                 status: .ready
             )
         case .needsLogin:
+            return tailscaleSignInItem(hasApp: hasApp, cli: cli)
+        case .unknown:
             return OnboardingItem(
                 id: "tailscale",
                 title: title,
+                detail: hasApp
+                    ? "Could not check Tailscale. Open Tailscale and sign in."
+                    : "Could not check Tailscale. Run `tailscale up` in Terminal.",
+                status: .needsSetup,
+                actionTitle: hasApp ? "Open Tailscale" : "Sign in with Terminal",
+                action: hasApp
+                    ? .openApplication("Tailscale")
+                    : .openAgentSignIn(agent: "Tailscale", command: "\(shellQuote(cli.path)) up")
+            )
+        case .notInstalled:
+            return tailscaleSignInItem(hasApp: hasApp, cli: cli)
+        }
+    }
+
+    private func tailscaleSignInItem(hasApp: Bool, cli: URL) -> OnboardingItem {
+        if hasApp {
+            return OnboardingItem(
+                id: "tailscale",
+                title: "Tailscale",
                 detail: "Open Tailscale and sign in.",
                 status: .needsSetup,
                 actionTitle: "Open Tailscale",
                 action: .openApplication("Tailscale")
             )
-        case .unknown:
-            return OnboardingItem(
-                id: "tailscale",
-                title: title,
-                detail: "Could not check Tailscale. Open Tailscale and sign in.",
-                status: .needsSetup,
-                actionTitle: "Open Tailscale",
-                action: .openApplication("Tailscale")
-            )
-        case .notInstalled:
-            return OnboardingItem(
-                id: "tailscale",
-                title: title,
-                detail: "Install Tailscale so your phone can reach this Mac.",
-                status: .needsSetup,
-                actionTitle: "Get Tailscale",
-                action: .openURL("https://tailscale.com/download/mac")
-            )
         }
+        return OnboardingItem(
+            id: "tailscale",
+            title: "Tailscale",
+            detail: "Sign in to Tailscale from Terminal.",
+            status: .needsSetup,
+            actionTitle: "Sign in with Terminal",
+            action: .openAgentSignIn(agent: "Tailscale", command: "\(shellQuote(cli.path)) up")
+        )
     }
 
     private func statusState(cli: URL) -> TailscaleState {

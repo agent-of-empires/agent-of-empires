@@ -104,10 +104,7 @@ pub enum Commands {
     Add(Box<AddArgs>),
 
     /// List supported agents and their install status
-    Agents {
-        #[command(subcommand)]
-        command: Option<crate::cli::agents::AgentsCommand>,
-    },
+    Agents(crate::cli::agents::AgentsArgs),
 
     /// Initialize .agent-of-empires/config.toml in a repository
     Init(InitArgs),

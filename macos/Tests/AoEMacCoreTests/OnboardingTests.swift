@@ -4,11 +4,43 @@ import XCTest
 final class OnboardingTests: XCTestCase {
     private let home = URL(fileURLWithPath: "/Users/ada")
     private let bundle = URL(fileURLWithPath: "/Applications/Agent of Empires.app")
+    private let agents: [AgentCandidate] = [
+        AgentCandidate(
+            id: "claude",
+            displayName: "Claude Code",
+            command: "claude",
+            signInCommand: "claude",
+            credentialPaths: [".claude/.credentials.json"],
+            keychainService: "Claude Code-credentials"
+        ),
+        AgentCandidate(
+            id: "codex",
+            displayName: "Codex",
+            command: "codex",
+            signInCommand: "codex login",
+            credentialPaths: [".codex/auth.json"]
+        ),
+        AgentCandidate(
+            id: "omp",
+            displayName: "OMP",
+            command: "omp",
+            signInCommand: "omp",
+            credentialPaths: [".omp/agent/auth.json", ".omp/auth.json", ".config/omp/auth.json"]
+        ),
+        AgentCandidate(
+            id: "pi",
+            displayName: "Pi",
+            command: "pi",
+            signInCommand: "pi",
+            credentialPaths: [".pi/agent/auth.json", ".pi/auth.json"]
+        ),
+    ]
 
     private func makeProbe(
         files: Set<String>,
         keychain: Set<String> = [],
-        runner: FakeRunner = FakeRunner()
+        runner: FakeRunner = FakeRunner(),
+        declaredAgents: [AgentCandidate]? = nil
     ) -> OnboardingProbe {
         OnboardingProbe(
             runner: runner,
@@ -16,7 +48,8 @@ final class OnboardingTests: XCTestCase {
             homeDirectory: home,
             pathEnvironment: "/usr/bin",
             fileExists: { files.contains($0) },
-            keychainHas: { keychain.contains($0) }
+            keychainHas: { keychain.contains($0) },
+            declaredAgents: declaredAgents ?? agents
         )
     }
 
@@ -61,7 +94,7 @@ final class OnboardingTests: XCTestCase {
         XCTAssertEqual(notSignedIn.status, .needsSetup)
         XCTAssertEqual(
             notSignedIn.action,
-            .openAgentSignIn(agent: "Claude Code", command: "claude")
+            .openAgentSignIn(agent: "Claude Code", command: "'/opt/homebrew/bin/claude'")
         )
 
         let credentials = home.appendingPathComponent(".claude/.credentials.json").path
@@ -76,13 +109,55 @@ final class OnboardingTests: XCTestCase {
         XCTAssertEqual(ready.status, .ready)
         XCTAssertTrue(ready.detail.contains("Claude Code"))
 
+        let ompAuth = makeProbe(files: [
+            "/opt/homebrew/bin/omp",
+            home.appendingPathComponent(".omp/agent/auth.json").path,
+        ])
+        XCTAssertEqual(ompAuth.inspect().agent.status, .ready)
+
+        let piAuth = makeProbe(files: [
+            "/opt/homebrew/bin/pi",
+            home.appendingPathComponent(".pi/agent/auth.json").path,
+        ])
+        XCTAssertEqual(piAuth.inspect().agent.status, .ready)
+
         let none = makeProbe(files: []).inspect().agent
         XCTAssertEqual(none.status, .needsSetup)
-        XCTAssertNil(none.action)
+        XCTAssertEqual(none.action, .openURL("https://www.agent-of-empires.com/docs/quick-start/"))
+    }
+
+    func testAgentListComesFromAoeAgentsJson() {
+        let aoe = bundle.appendingPathComponent("Contents/Resources/bin/aoe").path
+        let claude = "/opt/homebrew/bin/claude"
+        let credentials = home.appendingPathComponent(".claude/.credentials.json").path
+        let runner = FakeRunner()
+        runner.handler = { invocation in
+            XCTAssertEqual(invocation.arguments, ["agents", "--json"])
+            return CommandResult(
+                stdout: """
+                [{"id":"claude","display_name":"Claude Code","command":"claude",\
+                "install_hint":"","sign_in_command":"claude auth login",\
+                "credential_paths":[".claude/.credentials.json"],\
+                "keychain_service":"Claude Code-credentials"}]
+                """,
+                stderr: "",
+                exitCode: 0
+            )
+        }
+        let probe = OnboardingProbe(
+            runner: runner,
+            bundleURL: bundle,
+            homeDirectory: home,
+            pathEnvironment: "/usr/bin",
+            fileExists: { [aoe, claude, credentials].contains($0) },
+            keychainHas: { _ in false }
+        )
+        XCTAssertEqual(probe.inspect().agent.status, .ready)
     }
 
     func testTailscaleChecklistStates() {
-        let cli = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+        let cli = "/opt/homebrew/bin/tailscale"
+        let app = "/Applications/Tailscale.app"
         let missing = makeProbe(files: []).inspect().tailscale
         XCTAssertEqual(missing.status, .needsSetup)
         XCTAssertEqual(missing.action, .openURL("https://tailscale.com/download/mac"))
@@ -104,7 +179,13 @@ final class OnboardingTests: XCTestCase {
         loginRunner.handler = { _ in
             CommandResult(stdout: #"{"BackendState":"NeedsLogin"}"#, stderr: "", exitCode: 0)
         }
-        let needsLogin = makeProbe(files: [cli], runner: loginRunner).inspect().tailscale
-        XCTAssertEqual(needsLogin.action, .openApplication("Tailscale"))
+        let appLogin = makeProbe(files: [cli, app], runner: loginRunner).inspect().tailscale
+        XCTAssertEqual(appLogin.action, .openApplication("Tailscale"))
+
+        let cliLogin = makeProbe(files: [cli], runner: loginRunner).inspect().tailscale
+        XCTAssertEqual(
+            cliLogin.action,
+            .openAgentSignIn(agent: "Tailscale", command: "'/opt/homebrew/bin/tailscale' up")
+        )
     }
 }

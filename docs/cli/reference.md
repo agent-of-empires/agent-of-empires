@@ -283,9 +283,13 @@ Add a new session
 
 List supported agents and their install status
 
-**Usage:** `aoe agents`
+**Usage:** `aoe agents [OPTIONS]`
 
 
+
+###### **Options:**
+
+* `--json` — Print supported agents and onboarding metadata as JSON
 
 
 
