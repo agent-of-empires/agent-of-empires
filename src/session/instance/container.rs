@@ -457,8 +457,6 @@ impl Instance {
         &mut self,
         container: &containers::DockerContainer,
         config: &crate::containers::ContainerConfig,
-        command: &str,
-        session_config: &crate::session::config::SessionConfig,
     ) -> Result<()> {
         self.identity_publisher_launched = self.identity_publisher_launched_from(
             config.identity_publisher_installed,
@@ -473,7 +471,33 @@ impl Instance {
         if let Some(id) = id {
             self.sandbox_pin = container.pin(&id, self.sandbox_pin.as_ref(), None);
         }
-        self.reconcile_container_workdir(container);
+        Ok(())
+    }
+
+    fn inspect_reused(
+        container: &containers::DockerContainer,
+    ) -> Result<containers::InspectedContainer> {
+        container
+            .inspect()?
+            .context("The sandbox's mounts could not be checked, so it was not reused. Try again.")
+    }
+
+    /// The mounts of a reused container, read only when it may hold staged trust.
+    fn staged_trust_mounts(
+        &self,
+        container: &containers::DockerContainer,
+    ) -> Result<Option<containers::InspectedContainer>> {
+        container_config::has_staged_declared_trust(&self.id)?
+            .then(|| Self::inspect_reused(container))
+            .transpose()
+    }
+
+    fn prepare_reused_trust(
+        &self,
+        command: &str,
+        session_config: &crate::session::config::SessionConfig,
+        mounted: Option<&containers::InspectedContainer>,
+    ) -> Result<()> {
         container_config::ensure_folder_trust_config_for_active_agent(
             &self.tool,
             Some(command),
@@ -481,6 +505,7 @@ impl Instance {
             &self.id,
             &self.container_workdir(),
             self.is_yolo_mode(),
+            mounted,
         )
     }
 
@@ -699,7 +724,10 @@ impl Instance {
                 ),
             );
             let config = self.build_container_config_with(&launch_config, fold)?;
-            self.finish_container_reuse(&container, &config, &command, &profile_config.session)?;
+            self.reconcile_container_workdir(&container);
+            let mounted = self.staged_trust_mounts(&container)?;
+            self.prepare_reused_trust(&command, &profile_config.session, mounted.as_ref())?;
+            self.finish_container_reuse(&container, &config)?;
             return Ok((container, false));
         }
 
@@ -737,7 +765,23 @@ impl Instance {
                 // Built before its agent shared a credential file, so it
                 // mounts only the store, whose copy the come-up no longer
                 // refreshes.
+                let plans_trust = container_config::has_staged_declared_trust(&self.id)?
+                    || !container_config::declared_trust_mounts_present(
+                        &self.id,
+                        &config.volumes,
+                        &[],
+                    )?;
+                let mounted = plans_trust
+                    .then(|| Self::inspect_reused(&container))
+                    .transpose()?;
                 recreate = container.shared_credential_mounts_match(&config)? == Some(false);
+                if let Some(mounted) = &mounted {
+                    recreate |= !container_config::declared_trust_mounts_present(
+                        &self.id,
+                        &config.volumes,
+                        &mounted.bind_mounts,
+                    )?;
+                }
                 if recreate {
                     if acp_workspace_guard {
                         self.ensure_config_mounts_project(&config)?;
@@ -755,21 +799,9 @@ impl Instance {
                     // The workdir comes from `docker inspect`, which needs no running
                     // container.
                     self.reconcile_container_workdir(&container);
-                    container_config::ensure_folder_trust_config_for_active_agent(
-                        &self.tool,
-                        Some(command.as_str()),
-                        &profile_config.session,
-                        &self.id,
-                        &self.container_workdir(),
-                        self.is_yolo_mode(),
-                    )?;
+                    self.prepare_reused_trust(&command, &profile_config.session, mounted.as_ref())?;
                     container.start()?;
-                    self.finish_container_reuse(
-                        &container,
-                        &config,
-                        &command,
-                        &profile_config.session,
-                    )?;
+                    self.finish_container_reuse(&container, &config)?;
                     return Ok((container, false));
                 }
             }
@@ -840,6 +872,15 @@ impl Instance {
         container.remove_stranded_named_ignore_volumes(&self.id, &stranded);
         container_config::place_shadowed_credential_mountpoints(&config);
         checkpoint()?;
+        container_config::ensure_folder_trust_config_for_active_agent(
+            &self.tool,
+            Some(&command),
+            &profile_config.session,
+            &self.id,
+            &config.working_dir,
+            self.is_yolo_mode(),
+            None,
+        )?;
         // Held across create so the inode cannot be freed and reused meanwhile.
         let root_before = Self::open_workspace_root(&config);
         config.workspace_root_identity = root_before.as_ref().map(|(_, identity)| *identity);
