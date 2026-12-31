@@ -100,32 +100,40 @@ echo "== GET /"
 curl -fsS --max-time 20 -H "Authorization: Bearer $TOKEN" "$BASE/" -o "$TMP/index.html"
 echo "== GET /api/about"
 curl -fsS --max-time 20 -H "Authorization: Bearer $TOKEN" "$BASE/api/about" -o "$TMP/about.json"
-ASSET="$(python3 -I - "$TMP/index.html" "$TMP/about.json" <<'PY'
-import json, posixpath, sys
+ASSET="$(python3 -I - "$TMP/index.html" "$TMP/about.json" "$BASE/" <<'PY'
+import json, re, sys
 from html.parser import HTMLParser
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 class ModuleEntries(HTMLParser):
-    def __init__(self):
+    def __init__(self, base):
         super().__init__()
-        self.sources = []
+        self.base = base
+        self.origin = urlsplit(base)[:2]
+        self.entries = []
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        src = attrs.get("src") or ""
-        if tag == "script" and attrs.get("type") == "module" and src.startswith("/assets/") and urlsplit(src).path.endswith(".js"):
-            self.sources.append(src)
+        src = attrs.get("src")
+        if tag != "script" or attrs.get("type") != "module" or not src:
+            return
+        try:
+            url = urlsplit(urljoin(self.base, src))
+        except ValueError:
+            return  # An invalid URL cannot be the dashboard entry.
+        match = re.fullmatch(r"/assets/(index-[A-Za-z0-9_-]+\.js)", url.path)
+        if url[:2] == self.origin and match:
+            self.entries.append((urlunsplit(("", "", url.path, url.query, "")), match[1]))
 
-entries = ModuleEntries()
+entries = ModuleEntries(sys.argv[3])
 with open(sys.argv[1], encoding="utf-8") as index:
     entries.feed(index.read())
-if len(entries.sources) != 1:
-    sys.exit(f"expected one JavaScript module entry in index.html, found {entries.sources}")
-asset = entries.sources[0]
+if len(entries.entries) != 1:
+    sys.exit(f"expected one hashed dashboard module entry in index.html, found {entries.entries}")
+asset, expected = entries.entries[0]
 with open(sys.argv[2], encoding="utf-8") as about:
     build_id = json.load(about).get("web_build_id")
-expected = posixpath.basename(urlsplit(asset).path)
-if not build_id or build_id != expected:
+if build_id != expected:
     sys.exit(f"/api/about web_build_id {build_id!r} does not match module entry {expected!r}")
 print(asset)
 PY

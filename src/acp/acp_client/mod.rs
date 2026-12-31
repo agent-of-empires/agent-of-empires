@@ -1376,8 +1376,7 @@ impl AcpClient {
             .map_err(|_| AcpError::AgentExited)
     }
 
-    /// Parks an approval as a permission request does, and yields what it was answered with:
-    /// the decision and named option, or `None` for a cancel.
+    /// Parks an approval. Only explicit cancellation yields `None`; dropping the resolver closes the receiver.
     #[cfg(any(test, debug_assertions))]
     pub(crate) async fn test_park_approval(
         &self,
@@ -1397,7 +1396,8 @@ impl AcpClient {
                     decision,
                     option_id,
                 }) => Some((decision, option_id)),
-                _ => None,
+                Ok(ApprovalResolutionMessage::Cancelled) => None,
+                Err(_) => return,
             };
             let _ = answer_tx.send(answer);
         });
@@ -1646,6 +1646,19 @@ impl AcpClient {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_dropped_approval_resolver_closes_the_test_receiver() {
+        let (client, _) = AcpClient::fake_for_test(AcpSessionId("approval".into()));
+        let answer = client.test_park_approval(Nonce("unanswered".into())).await;
+        drop(client);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), answer)
+                .await
+                .expect("the parked receiver closes")
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn a_reset_handoff_without_a_reply_has_unknown_outcome() {

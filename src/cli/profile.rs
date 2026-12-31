@@ -162,7 +162,10 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    #[serial_test::serial]
     fn status_map_json_contract() {
+        let _app_dir = crate::session::test_support::isolate_app_dir();
+        let _registry = crate::plugin::install_test_registry(Vec::new());
         let mut config = Config::default();
         config.agents.entry("qwen".into()).or_default().status_map = BTreeMap::from([
             ("Stop".into(), HookStatus::Error),

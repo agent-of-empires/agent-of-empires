@@ -2137,9 +2137,13 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn resolve_approval_distinguishes_a_gone_nonce_from_an_unrelated_404() {
+        use crate::session::test_support::{isolate_app_dir, EnvGuard};
         use axum::{extract::Path, response::IntoResponse, routing::post, Router};
 
+        let _app_dir = isolate_app_dir();
+        let _env = EnvGuard::unset(&["AOE_DAEMON_PASSPHRASE"]);
         let app = Router::new().route(
             "/api/sessions/{id}/acp/approvals/{nonce}",
             post(|Path((_, nonce)): Path<(String, String)>| async move {
