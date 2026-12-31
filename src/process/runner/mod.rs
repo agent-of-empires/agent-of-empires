@@ -891,19 +891,19 @@ mod tests {
     async fn stderr_alone_rotates_the_worker_log_and_keeps_two_old_files() {
         let _home = crate::session::test_support::isolate_app_dir();
         let path = worker_registry::log_path_for("noisy").unwrap();
-        let mut log = worker_registry::open_log("noisy").unwrap();
-        for line in ["first\n", "second\n", "third\n"] {
-            let file = std::fs::File::options().write(true).open(&path).unwrap();
-            file.set_len(worker_registry::LOG_MAX_BYTES).unwrap();
-            drain_stderr(line.as_bytes(), "noisy", &mut log).await;
-        }
-        for (suffix, line) in [("", "third"), (".1", "second"), (".2", "first")] {
+        let log = worker_registry::open_log("noisy").unwrap();
+        let line = "x".repeat(1023) + "\n";
+        let fill = line.repeat(worker_registry::LOG_MAX_BYTES as usize / line.len());
+        let stderr = format!("first\n{fill}second\n{fill}third\n{fill}fourth\n");
+        drain_stderr(stderr.as_bytes(), "noisy", log).await;
+        for (suffix, line) in [("", "fourth"), (".1", "third"), (".2", "second")] {
             let file = crate::logging::path_with_suffix(&path, suffix);
             let content = std::fs::read_to_string(file).unwrap();
             assert!(
                 content.contains(line),
                 "{line} is not in the {suffix:?} file"
             );
+            assert!(content.len() < worker_registry::LOG_MAX_BYTES as usize + 2048);
         }
         assert!(!crate::logging::path_with_suffix(&path, ".3").exists());
     }
