@@ -1226,6 +1226,11 @@ pub(crate) async fn start_server(
         serve_mode,
         allowed_hosts,
         allowed_origins,
+        listening_ports: if local_port == 0 {
+            Vec::new()
+        } else {
+            vec![local_port]
+        },
         instance_locks,
         idempotency_locks,
         access_requests: Default::default(),

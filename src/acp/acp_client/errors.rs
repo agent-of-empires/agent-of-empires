@@ -72,6 +72,8 @@ pub enum AcpError {
     /// resubmit rather than the question aborting (#2100).
     #[error("submitted answer is invalid: {0}")]
     InvalidAnswer(String),
+    #[error("{0}")]
+    ElicitationCallback(#[from] super::elicitation_callback::ElicitationCallbackError),
     /// A driven `session/new` reset failed (#2979); the conversation keeps
     /// its prior context.
     #[error("conversation reset failed: {0}")]

@@ -13,6 +13,7 @@ mod config_options;
 mod connection;
 mod control;
 mod delete;
+mod elicitation_callback;
 mod errors;
 mod fs_handlers;
 mod handshake;
@@ -49,6 +50,7 @@ pub(crate) use commands::PromptInput;
 pub use connection::CANCEL_ESCALATION_GRACE;
 pub(crate) use control::ControlLoss;
 pub use delete::DeleteSessionOutcome;
+pub use elicitation_callback::ElicitationCallbackError;
 pub use errors::{is_authentication_failure, AcpError, IncompatibleAgentError};
 pub use list::{list_native_sessions, ListSessionsError};
 pub use pre_assignment::CarriedPrompts;
@@ -1416,11 +1418,28 @@ impl AcpClient {
         resolution: ElicitationResolution,
     ) -> Result<(), AcpError> {
         let mut map = self.pending_responders.lock().await;
-        let PendingResolver::Elicitation { elicitation, .. } =
-            &map.get(&nonce).ok_or(AcpError::UnknownNonce)?.resolver
+        Self::resolve_pending_elicitation(&mut map, nonce, resolution)
+    }
+
+    fn resolve_pending_elicitation(
+        map: &mut HashMap<Nonce, pending::PendingResponder>,
+        nonce: Nonce,
+        resolution: ElicitationResolution,
+    ) -> Result<(), AcpError> {
+        let PendingResolver::Elicitation {
+            elicitation,
+            resolver,
+            callback_in_flight,
+        } = &map.get(&nonce).ok_or(AcpError::UnknownNonce)?.resolver
         else {
             return Err(AcpError::UnknownNonce);
         };
+        if resolver.is_closed() {
+            return Err(AcpError::UnknownNonce);
+        }
+        if callback_in_flight.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(ElicitationCallbackError::Busy.into());
+        }
         let outcome = resolution.outcome();
         // Rendered for the transcript before `build_response` consumes it (#2209).
         let answers = match &resolution {

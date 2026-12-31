@@ -256,7 +256,7 @@ export type ElicitationOutcome = "Accepted" | "Declined" | "Cancelled";
 
 export type ElicitationResolution =
   | { action: "accept"; answers: Record<string, AnswerValue> }
-  | { action: "open" }
+  | { action: "open"; callback_url?: string }
   | { action: "decline" }
   | { action: "cancel" };
 

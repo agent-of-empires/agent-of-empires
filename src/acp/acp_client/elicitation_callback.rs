@@ -1,0 +1,229 @@
+//! Explicit paste-back delivery for a pending URL elicitation.
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use reqwest::Url;
+
+use super::pending::PendingResolver;
+use super::{AcpClient, AcpError};
+use crate::acp::approvals::Nonce;
+use crate::acp::elicitations::{ElicitationKind, ElicitationResolution};
+
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ElicitationCallbackError {
+    #[error("This link does not support pasting a sign-in address. The question is still waiting. Use the original link instead.")]
+    Unsupported,
+    #[error("That address does not match this sign-in request. The question is still waiting. Copy the full address from the failed redirect and try again.")]
+    Invalid,
+    #[error("Sign-in addresses cannot be forwarded for a sandboxed Session. The question is still waiting. Use a sign-in method supported inside the sandbox.")]
+    Sandbox,
+    #[error("This sign-in address points to the Daemon, so it was not sent. The question is still waiting. Use the original link instead.")]
+    DaemonPort,
+    #[error("The sign-in address could not be delivered. The question is still waiting. Check that the sign-in listener is running and try again.")]
+    Failed,
+    #[error("A sign-in address is already being sent for this question. Wait for it to finish before trying again.")]
+    Busy,
+}
+
+struct Forwarding(Arc<AtomicBool>);
+
+impl Drop for Forwarding {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn parse_url(input: &str) -> Option<Url> {
+    if input
+        .bytes()
+        .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        return None;
+    }
+    let (_, rest) = input.split_once("://")?;
+    if rest.split(['/', '?', '#']).next()?.contains('@') {
+        return None;
+    }
+    Url::parse(input).ok()
+}
+
+fn unique_query(url: &Url) -> Option<BTreeMap<String, String>> {
+    let mut values = BTreeMap::new();
+    for (key, value) in url.query_pairs() {
+        if values
+            .insert(key.into_owned(), value.into_owned())
+            .is_some()
+        {
+            return None;
+        }
+    }
+    Some(values)
+}
+
+fn without_userinfo_or_fragment(url: &Url) -> bool {
+    url.username().is_empty() && url.password().is_none() && url.fragment().is_none()
+}
+
+fn loopback_address(url: &Url) -> Option<SocketAddr> {
+    if url.scheme() != "http" || !without_userinfo_or_fragment(url) {
+        return None;
+    }
+    let host = url.host_str()?;
+    let ip = if host == "localhost" {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .ok()?
+    };
+    ip.is_loopback()
+        .then(|| SocketAddr::new(ip, url.port_or_known_default().unwrap()))
+}
+
+fn validate_callback(
+    authorization_url: &str,
+    callback_url: &str,
+    blocked_ports: &[u16],
+) -> Result<(Url, SocketAddr), ElicitationCallbackError> {
+    use ElicitationCallbackError::{Invalid, Unsupported};
+    let authorization = parse_url(authorization_url).ok_or(Unsupported)?;
+    if !matches!(authorization.scheme(), "http" | "https")
+        || !without_userinfo_or_fragment(&authorization)
+    {
+        return Err(Unsupported);
+    }
+    let query = unique_query(&authorization).ok_or(Unsupported)?;
+    let state = query
+        .get("state")
+        .filter(|state| !state.is_empty())
+        .ok_or(Unsupported)?;
+    let redirect = parse_url(query.get("redirect_uri").ok_or(Unsupported)?).ok_or(Unsupported)?;
+    let address = loopback_address(&redirect).ok_or(Unsupported)?;
+    if blocked_ports.contains(&address.port()) {
+        return Err(ElicitationCallbackError::DaemonPort);
+    }
+    let fixed = unique_query(&redirect).ok_or(Unsupported)?;
+    // These are response fields, not part of a registered redirect target.
+    if fixed.contains_key("code")
+        || fixed.contains_key("error")
+        || fixed.get("state").is_some_and(|value| value != state)
+    {
+        return Err(Unsupported);
+    }
+    let callback = parse_url(callback_url).ok_or(Invalid)?;
+    if !without_userinfo_or_fragment(&callback)
+        || callback.scheme() != redirect.scheme()
+        || callback.host_str() != redirect.host_str()
+        || callback.port_or_known_default() != redirect.port_or_known_default()
+        || callback.path() != redirect.path()
+    {
+        return Err(Invalid);
+    }
+    let response = unique_query(&callback).ok_or(Invalid)?;
+    if response.get("state") != Some(state)
+        || !response.get("code").is_some_and(|code| !code.is_empty())
+        || response.contains_key("error")
+        || fixed
+            .iter()
+            .any(|(key, value)| response.get(key) != Some(value))
+    {
+        return Err(Invalid);
+    }
+    Ok((callback, address))
+}
+
+async fn deliver_callback(
+    url: Url,
+    address: SocketAddr,
+    timeout: Duration,
+) -> Result<(), ElicitationCallbackError> {
+    // The URL remains intact for the Host header, but localhost never reaches DNS.
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .resolve("localhost", address)
+        .timeout(timeout)
+        .build()
+        .map_err(|_| ElicitationCallbackError::Failed)?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| ElicitationCallbackError::Failed)?;
+    // Never read or report a response body: it may contain credentials.
+    if !response.status().is_success() && !response.status().is_redirection() {
+        return Err(ElicitationCallbackError::Failed);
+    }
+    Ok(())
+}
+
+impl AcpClient {
+    pub(in crate::acp) async fn forward_elicitation_callback(
+        &self,
+        nonce: Nonce,
+        callback_url: &str,
+        blocked_ports: &[u16],
+    ) -> Result<(), AcpError> {
+        self.forward_callback_with_timeout(nonce, callback_url, blocked_ports, CALLBACK_TIMEOUT)
+            .await
+    }
+
+    async fn forward_callback_with_timeout(
+        &self,
+        nonce: Nonce,
+        callback_url: &str,
+        blocked_ports: &[u16],
+        timeout: Duration,
+    ) -> Result<(), AcpError> {
+        let (url, address, forwarding) = {
+            let map = self.pending_responders.lock().await;
+            let Some(PendingResolver::Elicitation {
+                elicitation,
+                resolver,
+                callback_in_flight,
+            }) = map.get(&nonce).map(|pending| &pending.resolver)
+            else {
+                return Err(AcpError::UnknownNonce);
+            };
+            if resolver.is_closed() || self.connection_shutdown.is_cancelled() {
+                return Err(AcpError::UnknownNonce);
+            }
+            let ElicitationKind::Url { url, .. } = &elicitation.kind else {
+                return Err(ElicitationCallbackError::Unsupported.into());
+            };
+            let (url, address) = validate_callback(url, callback_url, blocked_ports)?;
+            callback_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .map_err(|_| ElicitationCallbackError::Busy)?;
+            (url, address, Forwarding(callback_in_flight.clone()))
+        };
+        tokio::select! {
+            biased;
+            _ = self.connection_shutdown.cancelled() => return Err(AcpError::UnknownNonce),
+            result = deliver_callback(url, address, timeout) => result?,
+        }
+        let mut map = self.pending_responders.lock().await;
+        let Some(PendingResolver::Elicitation {
+            callback_in_flight, ..
+        }) = map.get(&nonce).map(|pending| &pending.resolver)
+        else {
+            return Err(AcpError::UnknownNonce);
+        };
+        if !Arc::ptr_eq(callback_in_flight, &forwarding.0) {
+            return Err(AcpError::UnknownNonce);
+        }
+        forwarding.0.store(false, Ordering::Release);
+        Self::resolve_pending_elicitation(&mut map, nonce, ElicitationResolution::Open)
+    }
+}
+
+#[cfg(test)]
+mod tests;

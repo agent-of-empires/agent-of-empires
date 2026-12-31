@@ -3,6 +3,61 @@ use std::time::Duration;
 use super::*;
 use crate::acp::state::Event;
 
+fn elicitation_req(
+    value: serde_json::Value,
+) -> Result<Json<ResolveElicitationRequest>, axum::extract::rejection::JsonRejection> {
+    Ok(Json(serde_json::from_value(value).unwrap()))
+}
+
+#[tokio::test]
+async fn callback_is_rejected_for_non_open_actions_without_echoing_secrets() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let state = crate::server::test_support::build_test_app_state(Vec::new());
+    for action in ["accept", "decline", "cancel"] {
+        let response = resolve_elicitation(
+            State(state.clone()), Path(("missing".into(), "stale".into())), None, None,
+            elicitation_req(serde_json::json!({"action": action, "callback_url": "http://localhost/cb?code=secret&state=secret"})),
+        ).await.into_response();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            response.headers()["aoe-error-code"],
+            "elicitation_callback_invalid"
+        );
+        assert!(!body_text(response).await.contains("secret"));
+    }
+}
+
+#[tokio::test]
+async fn callback_requires_elevation_but_plain_open_does_not() {
+    let _home = crate::session::test_support::isolate_app_dir();
+    let state = crate::server::test_support::build_test_app_state_configured(Vec::new(), |state| {
+        state.login_manager = Arc::new(crate::server::login::LoginManager::new(Some("pw")));
+    });
+    let login = state
+        .login_manager
+        .create_session(b"bind", "127.0.0.1", "test")
+        .await;
+    let response = resolve_elicitation(
+        State(state.clone()), Path(("missing".into(), "stale".into())),
+        Some(axum::Extension(crate::server::auth::AuthenticatedBrowserSession(login.clone()))), None,
+        elicitation_req(serde_json::json!({"action": "open", "callback_url": "http://localhost/cb?code=secret&state=secret"})),
+    ).await.into_response();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.headers()["aoe-error-code"], "elevation_required");
+    let response = resolve_elicitation(
+        State(state),
+        Path(("missing".into(), "stale".into())),
+        Some(axum::Extension(
+            crate::server::auth::AuthenticatedBrowserSession(login),
+        )),
+        None,
+        elicitation_req(serde_json::json!({"action": "open"})),
+    )
+    .await
+    .into_response();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
 async fn body_text(response: Response) -> String {
     let bytes = axum::body::to_bytes(response.into_body(), 4096)
         .await

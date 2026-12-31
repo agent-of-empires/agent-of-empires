@@ -88,6 +88,63 @@ async function openSession(...args: HookArgs) {
 
 const posts = (fragment: string) => calls.filter((c) => c.method === "POST" && c.url.includes(fragment));
 
+describe("remote sign-in address", () => {
+  it.each([
+    [422, "elicitation_callback_invalid"],
+    [403, "elicitation_callback_refused"],
+    [502, "elicitation_callback_failed"],
+    [409, "elicitation_callback_busy"],
+    [403, "elevation_required"],
+    [403, "cityhall_mode"],
+    [403, "read_only"],
+    [500, "elicitation_callback_invalid"],
+  ])("keeps a refused address pending (%s %s), then settles on a retry", async (status, code) => {
+    const sid = "sess-callback";
+    cacheSet(sid, {
+      ...emptyAcpState(),
+      pendingElicitations: [
+        {
+          mode: "url",
+          nonce: "link-1",
+          message: "Sign in",
+          url: "https://auth.example.com/",
+          elicitation_id: "e-1",
+          requested_at: "now",
+        },
+      ],
+    });
+    let refused = true;
+    calls = installAcpFakes(({ url }) =>
+      url.endsWith("/elicitations/link-1")
+        ? refused
+          ? new Response(JSON.stringify({ message: "The address was refused. Paste the correct address." }), {
+              status,
+              headers: { "AoE-Error-Code": code },
+            })
+          : new Response(null, { status: 204 })
+        : undefined,
+    );
+    const { result } = await openSession(sid);
+    const resolution = { action: "open" as const, callback_url: "http://127.0.0.1:49152/callback?code=secret&state=s" };
+    await act(async () => {
+      await expect(result.current.resolveElicitation("link-1", resolution)).rejects.toThrow(
+        code === "elevation_required"
+          ? "Confirm your passphrase"
+          : code === "cityhall_mode" || code === "read_only"
+            ? "This dashboard cannot forward"
+            : status === 500
+              ? "The address was not confirmed"
+              : "The address was refused",
+      );
+    });
+    expect(result.current.state.pendingElicitations.map((e) => e.nonce)).toContain("link-1");
+    expect(JSON.parse(posts("/elicitations/")[0]!.body!)).toEqual(resolution);
+    refused = false;
+    await act(() => result.current.resolveElicitation("link-1", resolution));
+    expect(result.current.state.pendingElicitations).toEqual([]);
+  });
+});
+
 describe("reconnect (#1130)", () => {
   beforeEach(() => {
     vi.useFakeTimers();

@@ -29,6 +29,7 @@ pub(super) enum PendingResolver {
     Elicitation {
         elicitation: Box<Elicitation>,
         resolver: oneshot::Sender<ElicitationResolutionMessage>,
+        callback_in_flight: Arc<std::sync::atomic::AtomicBool>,
     },
 }
 

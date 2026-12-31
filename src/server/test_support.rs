@@ -337,6 +337,7 @@ pub(crate) fn build_test_app_state_impl_with_event_store(
         serve_mode: "local",
         allowed_hosts,
         allowed_origins,
+        listening_ports: Vec::new(),
         instance_locks,
         idempotency_locks,
         access_requests: Default::default(),

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 import type { ElicitationResolution, UrlElicitation } from "../../lib/acpTypes";
 import { setServerDown } from "../../lib/connectionState";
@@ -9,16 +9,25 @@ import { UrlElicitationCard } from "./UrlElicitationCard";
 const launched = () => ({ opener: {} }) as unknown as Window;
 const openSpy = vi.spyOn(window, "open").mockImplementation(launched);
 const uaSpy = vi.spyOn(navigator, "userAgent", "get");
+const location = window.location;
+const locationSpy = vi.spyOn(window, "location", "get");
 
 afterEach(() => {
   setServerDown(false);
   vi.unstubAllGlobals();
   uaSpy.mockReset();
+  locationSpy.mockReturnValue(location);
   openSpy.mockClear();
   cleanup();
 });
 
 const URL_ = "https://auth.example.com/login?x=1";
+const CALLBACK = "http://127.0.0.1:49152/callback?state=flow-1&code=sample-code";
+const SIGN_IN = `https://auth.example.com/login?redirect_uri=${encodeURIComponent("http://127.0.0.1:49152/callback")}&state=flow-1`;
+
+function remoteDashboard() {
+  locationSpy.mockReturnValue({ ...location, hostname: "remote.example.com" });
+}
 
 function renderCard(
   url = URL_,
@@ -93,6 +102,59 @@ describe("UrlElicitationCard", () => {
     expect((screen.getByRole("link") as HTMLAnchorElement).href).toBe(`${window.location.origin}/session/1`);
     fireEvent.click(button("I opened the link"));
     await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "open" }));
+  });
+
+  it("keeps remote loopback sign-in pending and retries a refused pasted address without another tab", async () => {
+    remoteDashboard();
+    const onResolve = renderCard(SIGN_IN);
+    fireEvent.click(button("Open link"));
+    expect(openSpy).toHaveBeenCalledWith(SIGN_IN, "_blank");
+    expect(onResolve).not.toHaveBeenCalled();
+    const input = screen.getByLabelText("Address the browser ended up on") as HTMLInputElement;
+    onResolve.setStale(true);
+    expect(input.disabled).toBe(true);
+    expect((button("Send address") as HTMLButtonElement).disabled).toBe(true);
+    onResolve.setStale(false);
+    act(() => setServerDown(true));
+    expect((button("Send address") as HTMLButtonElement).disabled).toBe(true);
+    act(() => setServerDown(false));
+    fireEvent.change(input, { target: { value: CALLBACK } });
+    onResolve.mockRejectedValueOnce(
+      new Error("That address belongs to another sign-in. Paste the full return address."),
+    );
+    fireEvent.submit(screen.getByRole("form", { name: "Return sign-in address" }));
+    await screen.findByText(/That address belongs to another sign-in/);
+    expect(input.value).toBe(CALLBACK);
+    expect(onResolve).toHaveBeenCalledWith({ action: "open", callback_url: CALLBACK });
+    fireEvent.submit(screen.getByRole("form", { name: "Return sign-in address" }));
+    await waitFor(() => expect(onResolve).toHaveBeenCalledTimes(2));
+    expect(openSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])(
+    "keeps remote sign-in pending with a blocked popup or native navigation (native=%s)",
+    async (native) => {
+      remoteDashboard();
+      if (native) uaSpy.mockReturnValue("Mozilla/5.0 (iPhone) Mobile/15E148 AoEApp/1");
+      openSpy.mockReturnValueOnce(null);
+      const onResolve = renderCard(SIGN_IN);
+      fireEvent.click(button("Open link"));
+      expect(onResolve).not.toHaveBeenCalled();
+      expect(screen.getByLabelText("Address the browser ended up on")).toBeTruthy();
+      fireEvent.click(button("Continue without pasting"));
+      await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "open" }));
+    },
+  );
+
+  it.each([
+    ["localhost", SIGN_IN],
+    ["remote.example.com", URL_],
+  ])("keeps same-machine and ordinary link behavior on %s", async (hostname, url) => {
+    locationSpy.mockReturnValue({ ...location, hostname });
+    const onResolve = renderCard(url);
+    fireEvent.click(button("Open link"));
+    await waitFor(() => expect(onResolve).toHaveBeenCalledWith({ action: "open" }));
+    expect(screen.queryByLabelText("Address the browser ended up on")).toBeNull();
   });
 
   it("keeps Open disabled and inert until the first session snapshot, but not Decline", () => {

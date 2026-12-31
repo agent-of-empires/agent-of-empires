@@ -428,6 +428,7 @@ pub(super) async fn handle_elicitation_request(
             resolver: PendingResolver::Elicitation {
                 elicitation: Box::new(elicitation.clone()),
                 resolver: resolve_tx,
+                callback_in_flight: Default::default(),
             },
         },
     );

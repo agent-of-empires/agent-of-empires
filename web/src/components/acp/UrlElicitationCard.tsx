@@ -1,12 +1,12 @@
-// Inline card for a pending ACP URL-mode elicitation. "Open link" opens the URL and sends
-// an explicit `open` (consent, not completion); it never opens by itself.
+// Opening a link is consent, not proof that sign-in finished.
 
-import { useCallback, useMemo, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useId, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import { flushSync } from "react-dom";
 import { ExternalLink } from "lucide-react";
 import type { ElicitationResolution, UrlElicitation } from "../../lib/acpTypes";
 import { OFFLINE_TITLE, useServerDown } from "../../lib/connectionState";
 import { openWebTab } from "../../lib/openInNewTab";
+import { INPUT } from "../../lib/surfaces";
 import { useRequestState, type RequestPhase } from "./requestState";
 import {
   PROMPT_CARD,
@@ -35,30 +35,55 @@ function parseWebUrl(raw: string): URL | null {
   }
 }
 
-const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "[::1]", "::1"];
+function isLoopback(host: string): boolean {
+  return host === "localhost" || host === "[::1]" || /^127(?:\.\d+){3}$/.test(host);
+}
+
+function hasLoopbackCallback(url: URL | null): boolean {
+  const redirects = url?.searchParams.getAll("redirect_uri") ?? [];
+  const states = url?.searchParams.getAll("state") ?? [];
+  const redirect = redirects.length === 1 ? parseWebUrl(redirects[0]!) : null;
+  return (
+    !!redirect && redirect.protocol === "http:" && isLoopback(redirect.hostname) && states.length === 1 && !!states[0]
+  );
+}
 
 export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
   const offline = useServerDown();
   const [phase, setPhase] = useRequestState<RequestPhase>(elicitation.nonce, "phase", () => "pending");
   const url = useMemo(() => parseWebUrl(elicitation.url), [elicitation.url]);
   const cardRef = useRef<HTMLDivElement>(null);
+  const callbackRef = useRef<HTMLInputElement>(null);
+  const callbackId = useId();
+  const [callbackUrl, setCallbackUrl] = useRequestState(elicitation.nonce, "callback-url", () => "");
+  const [error, setError] = useRequestState<string | null>(elicitation.nonce, "callback-error", () => null);
   const [opened, setOpened] = useRequestState(elicitation.nonce, "opened", () => false);
   const [blocked, setBlocked] = useState(false);
-  const remote = !LOOPBACK_HOSTS.includes(window.location.hostname);
+  const [invalid, setInvalid] = useState(false);
+  const remote = !isLoopback(window.location.hostname);
+  const pasteBack = remote && hasLoopbackCallback(url);
 
   const run = useCallback(
     async (resolution: ElicitationResolution, trigger: HTMLElement) => {
+      setError(null);
       setPhase("submitting");
       try {
         await onResolve(resolution);
-      } catch {
-        flushSync(() => setPhase("rolled-back"));
+      } catch (e) {
+        flushSync(() => {
+          setPhase("rolled-back");
+          setError(
+            resolution.action === "open" && resolution.callback_url && e instanceof Error
+              ? e.message
+              : "Could not reach the server. Try again.",
+          );
+        });
         // The buttons are enabled again; give focus back unless the user moved it elsewhere.
         const active = document.activeElement;
         if (active === document.body || cardRef.current?.contains(active)) trigger.focus();
       }
     },
-    [onResolve, setPhase],
+    [onResolve, setPhase, setError],
   );
 
   const open = useCallback(
@@ -73,9 +98,9 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
         }
         setOpened(true);
       }
-      void run({ action: "open" }, e.currentTarget);
+      if (!pasteBack) void run({ action: "open" }, e.currentTarget);
     },
-    [url, stale, run, opened, setOpened],
+    [url, stale, run, opened, setOpened, pasteBack],
   );
 
   const confirmOpened = useCallback(
@@ -87,11 +112,16 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
   );
 
   const disabled = offline || phase === "submitting";
+  const submitCallback = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (disabled || stale || !callbackRef.current) return;
+    void run({ action: "open", callback_url: callbackUrl.trim() }, callbackRef.current);
+  };
 
   return (
     <div
       ref={cardRef}
-      className={`${PROMPT_CARD} border-surface-700/50 bg-surface-850`}
+      className={`${PROMPT_CARD} shrink-0 border-surface-700/50 bg-surface-850`}
       role="alertdialog"
       data-nonce={elicitation.nonce}
       aria-label="Link requested by the agent"
@@ -123,7 +153,7 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
         {url?.protocol === "http:" && (
           <p className="text-xs md:text-meta text-status-warning-text">This link is not encrypted (http).</p>
         )}
-        {remote && (
+        {remote && !pasteBack && (
           <p className="text-xs md:text-meta text-status-warning-text">
             This opens in your browser here. If the agent runs on another machine, sign-in that returns to localhost may
             not complete.
@@ -134,7 +164,45 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
         )}
       </div>
 
-      {phase === "rolled-back" && <p className={`${PROMPT_ERROR} pb-1`}>Could not reach the server. Try again.</p>}
+      {pasteBack && (
+        <form onSubmit={submitCallback} className="flex flex-col gap-2 px-3 pb-3" aria-label="Return sign-in address">
+          <p id={`${callbackId}-help`} className="text-meta text-text-secondary">
+            Sign in in the new tab. If it ends on a localhost address that does not load, paste that full address here.
+            AoE sends it to the agent's machine. Continue without pasting only if you do not need this step.
+          </p>
+          <label htmlFor={callbackId} className="text-meta text-text-primary">
+            Address the browser ended up on
+          </label>
+          <input
+            ref={callbackRef}
+            id={callbackId}
+            name="callback_url"
+            type="url"
+            required
+            aria-invalid={invalid}
+            onInvalid={() => setInvalid(true)}
+            aria-describedby={`${callbackId}-help${error ? ` ${callbackId}-error` : ""}`}
+            className={INPUT}
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="none"
+            spellCheck={false}
+            value={callbackUrl}
+            onChange={(e) => {
+              setCallbackUrl(e.target.value);
+              setError(null);
+              setInvalid(false);
+            }}
+            disabled={disabled || stale}
+          />
+          <button type="submit" className={`${PROMPT_PRIMARY} self-start`} disabled={disabled || stale}>
+            {phase === "submitting" ? "Submitting…" : "Send address"}
+          </button>
+        </form>
+      )}
+      <p id={`${callbackId}-error`} role="status" className={`${PROMPT_ERROR} ${error ? "pb-1" : ""}`}>
+        {error}
+      </p>
       {stale && (
         <p className="px-3 pb-1 text-meta text-text-secondary">
           Waiting for the session state before the link can open.
@@ -152,9 +220,15 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
           type="button"
           className={`${PROMPT_PRIMARY} flex-1 ${phase === "submitting" ? "opacity-70 cursor-wait" : disabled || !url || stale ? "opacity-60" : ""}`}
           disabled={disabled || !url || stale}
-          onClick={blocked ? confirmOpened : open}
+          onClick={blocked || (pasteBack && opened) ? confirmOpened : open}
         >
-          {phase === "submitting" ? "Submitting…" : blocked ? "I opened the link" : "Open link"}
+          {phase === "submitting"
+            ? "Submitting…"
+            : pasteBack && (opened || blocked)
+              ? "Continue without pasting"
+              : blocked
+                ? "I opened the link"
+                : "Open link"}
         </button>
         <button
           type="button"

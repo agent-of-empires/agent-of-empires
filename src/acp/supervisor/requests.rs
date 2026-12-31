@@ -472,6 +472,32 @@ impl<S: BroadcastSink> Supervisor<S> {
         Ok(())
     }
 
+    pub async fn forward_elicitation_callback(
+        &self,
+        session_id: &str,
+        nonce: Nonce,
+        callback_url: &str,
+        blocked_ports: &[u16],
+    ) -> Result<(), SupervisorError> {
+        let client = {
+            let workers = self.workers.lock().await;
+            let worker = workers
+                .get(session_id)
+                .ok_or_else(|| SupervisorError::UnknownSession(session_id.into()))?;
+            if worker.container.is_some() {
+                return Err(AcpError::from(
+                    crate::acp::acp_client::ElicitationCallbackError::Sandbox,
+                )
+                .into());
+            }
+            worker.client.clone()
+        };
+        client
+            .forward_elicitation_callback(nonce, callback_url, blocked_ports)
+            .await?;
+        Ok(())
+    }
+
     pub async fn resolve_elicitation(
         &self,
         session_id: &str,
@@ -578,6 +604,34 @@ mod tests {
             .expect("context acknowledgement must wake the waiter")
             .unwrap());
         sup.test_remove_worker("s-isolated").await;
+    }
+
+    #[tokio::test]
+    async fn callback_refuses_runtime_sandbox_after_reattach() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let sup = Supervisor::new(VecSink::new());
+        let (client, _) = AcpClient::fake_for_test(AcpSessionId("sandbox-callback".into()));
+        sup.test_install_handle("sandbox-callback", client, WorkerKind::Attached, None)
+            .await;
+        sup.workers
+            .lock()
+            .await
+            .get_mut("sandbox-callback")
+            .unwrap()
+            .container = Some("sandbox".into());
+        assert!(matches!(
+            sup.forward_elicitation_callback(
+                "sandbox-callback",
+                Nonce::new(),
+                "http://127.0.0.1:43210/callback?state=s&code=c",
+                &[],
+            )
+            .await,
+            Err(SupervisorError::Acp(AcpError::ElicitationCallback(
+                crate::acp::acp_client::ElicitationCallbackError::Sandbox,
+            )))
+        ));
+        sup.test_remove_worker("sandbox-callback").await;
     }
 
     #[tokio::test]

@@ -1,0 +1,293 @@
+use super::*;
+use crate::acp::acp_client::pending::{ElicitationResolutionMessage, PendingResponder};
+use crate::acp::elicitations::{Elicitation, ElicitationOutcome};
+use crate::acp::state::AcpSessionId;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot};
+
+fn authorization(redirect: &str) -> String {
+    let mut url = Url::parse("https://identity.example/authorize").unwrap();
+    url.query_pairs_mut()
+        .append_pair("redirect_uri", redirect)
+        .append_pair("state", "expected");
+    url.into()
+}
+
+fn callback(redirect: &str) -> String {
+    let mut url = Url::parse(redirect).unwrap();
+    url.query_pairs_mut()
+        .append_pair("state", "expected")
+        .append_pair("code", "secret");
+    url.into()
+}
+
+async fn parked(
+    redirect: &str,
+) -> (
+    AcpClient,
+    Nonce,
+    oneshot::Receiver<ElicitationResolutionMessage>,
+) {
+    let (client, _) = AcpClient::fake(AcpSessionId("callback-test".into()), None);
+    let nonce = Nonce::new();
+    let (tx, rx) = oneshot::channel();
+    client.pending_responders.lock().await.insert(
+        nonce.clone(),
+        PendingResponder {
+            resolver: PendingResolver::Elicitation {
+                elicitation: Box::new(Elicitation {
+                    nonce: nonce.clone(),
+                    message: "Sign in".into(),
+                    title: None,
+                    description: None,
+                    tool_call_id: None,
+                    requested_at: crate::time::Timestamp::now(),
+                    resolved: None,
+                    kind: ElicitationKind::Url {
+                        url: authorization(redirect),
+                        elicitation_id: "login".into(),
+                    },
+                }),
+                resolver: tx,
+                callback_in_flight: Arc::default(),
+            },
+        },
+    );
+    (client, nonce, rx)
+}
+
+#[test]
+fn callback_requires_exact_redirect_state_and_unambiguous_queries() {
+    let target = "http://localhost:43210/callback?fixed=yes";
+    let auth = authorization(target);
+    let good = callback(target);
+    assert_eq!(
+        validate_callback(&auth, &good, &[]).unwrap().1.ip(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    );
+    for bad in [
+        good.replace("localhost", "127.0.0.1"),
+        good.replace("43210", "43211"),
+        good.replace("/callback", "/other"),
+        good.replace("http:", "https:"),
+        good.replace("expected", "wrong"),
+        good.replace("fixed=yes", "fixed=no"),
+        good.replace("localhost", "example.com"),
+        good.replace("localhost", "user@localhost"),
+        good.replace("localhost", "@localhost"),
+        format!("{good}#fragment"),
+        format!("{good}&state=expected"),
+        format!("{good}&code=second"),
+        good.replace("code=secret", "error=access_denied"),
+        good.replace("code=secret", "code="),
+    ] {
+        assert_eq!(
+            validate_callback(&auth, &bad, &[]).unwrap_err(),
+            ElicitationCallbackError::Invalid
+        );
+    }
+    for bad in [
+        format!("{auth}&state=expected"),
+        format!("{auth}&redirect_uri=x"),
+        authorization("https://localhost:43210/callback"),
+        authorization("http://example.com/callback"),
+        authorization("http://localhost:43210/callback?a=1&a=2"),
+        auth.replace("state=expected", "state="),
+    ] {
+        assert_eq!(
+            validate_callback(&bad, &good, &[]).unwrap_err(),
+            ElicitationCallbackError::Unsupported
+        );
+    }
+    assert_eq!(
+        validate_callback(&auth, &good, &[43210]).unwrap_err(),
+        ElicitationCallbackError::DaemonPort
+    );
+    for target in ["http://127.12.0.1:43210/cb", "http://[::1]:43210/cb"] {
+        assert!(validate_callback(&authorization(target), &callback(target), &[]).is_ok());
+    }
+}
+
+async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        stream.read_exact(&mut byte).await.unwrap();
+        bytes.push(byte[0]);
+        assert!(bytes.len() < 8192);
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+#[tokio::test]
+async fn callback_delivery_bypasses_proxy_refuses_redirects_and_retries_pending_errors() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect = format!(
+        "http://localhost:{}/callback?fixed=yes",
+        listener.local_addr().unwrap().port()
+    );
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let _env = crate::session::test_support::EnvGuard::set(&[
+        ("HTTP_PROXY", proxy_url.as_str()),
+        ("http_proxy", proxy_url.as_str()),
+        ("ALL_PROXY", proxy_url.as_str()),
+        ("all_proxy", proxy_url.as_str()),
+        ("NO_PROXY", ""),
+        ("no_proxy", ""),
+    ]);
+    let (client, nonce, mut answer) = parked(&redirect).await;
+    let redirect_status = format!("302 Found\r\nLocation: {proxy_url}/must-not-follow");
+    let server = tokio::spawn(async move {
+        for status in ["500 Failed", redirect_status.as_str()] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut stream).await;
+            assert!(request
+                .starts_with("GET /callback?fixed=yes&state=expected&code=secret HTTP/1.1\r\n"));
+            stream
+                .write_all(
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    assert!(matches!(
+        client
+            .forward_elicitation_callback(nonce.clone(), &callback(&redirect), &[])
+            .await,
+        Err(AcpError::ElicitationCallback(
+            ElicitationCallbackError::Failed
+        ))
+    ));
+    assert!(matches!(
+        answer.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    client
+        .forward_elicitation_callback(nonce.clone(), &callback(&redirect), &[])
+        .await
+        .unwrap();
+    assert_eq!(answer.await.unwrap().outcome, ElicitationOutcome::Accepted);
+    server.await.unwrap();
+    assert!(futures_util::poll!(Box::pin(proxy.accept())).is_pending());
+    assert!(matches!(
+        client
+            .forward_elicitation_callback(nonce, &callback(&redirect), &[])
+            .await,
+        Err(AcpError::UnknownNonce)
+    ));
+}
+
+#[tokio::test]
+async fn callback_timeout_keeps_pending_and_blocks_competing_resolutions() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect = format!(
+        "http://127.0.0.1:{}/callback",
+        listener.local_addr().unwrap().port()
+    );
+    let (client, nonce, mut answer) = parked(&redirect).await;
+    let (seen_tx, mut seen_rx) = mpsc::channel(1);
+    let (release, stalled) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_request(&mut stream).await;
+        seen_tx.send(()).await.unwrap();
+        let _ = stalled.await;
+        drop(stream);
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_request(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let callback_url = callback(&redirect);
+    let mut send = Box::pin(client.forward_callback_with_timeout(
+        nonce.clone(),
+        &callback_url,
+        &[],
+        Duration::from_secs(1),
+    ));
+    tokio::select! { result = &mut send => panic!("completed before listener: {result:?}"), _ = seen_rx.recv() => {} }
+    assert!(matches!(
+        client
+            .resolve_elicitation(nonce.clone(), ElicitationResolution::Open)
+            .await,
+        Err(AcpError::ElicitationCallback(
+            ElicitationCallbackError::Busy
+        ))
+    ));
+    assert!(matches!(
+        client
+            .forward_elicitation_callback(nonce.clone(), &callback(&redirect), &[])
+            .await,
+        Err(AcpError::ElicitationCallback(
+            ElicitationCallbackError::Busy
+        ))
+    ));
+    assert!(matches!(
+        send.await,
+        Err(AcpError::ElicitationCallback(
+            ElicitationCallbackError::Failed
+        ))
+    ));
+    assert!(matches!(
+        answer.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    release.send(()).unwrap();
+    client
+        .forward_elicitation_callback(nonce, &callback(&redirect), &[])
+        .await
+        .unwrap();
+    answer.await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn callback_stale_nonce_and_daemon_port_never_forward() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let redirect = format!("http://127.0.0.1:{port}/callback");
+    let (client, nonce, mut answer) = parked(&redirect).await;
+    assert!(matches!(
+        client
+            .forward_elicitation_callback(
+                nonce.clone(),
+                &callback(&redirect).replace("expected", "wrong"),
+                &[]
+            )
+            .await,
+        Err(AcpError::ElicitationCallback(
+            ElicitationCallbackError::Invalid
+        ))
+    ));
+    assert!(matches!(
+        answer.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        client
+            .forward_elicitation_callback(nonce.clone(), &callback(&redirect), &[port])
+            .await,
+        Err(AcpError::ElicitationCallback(
+            ElicitationCallbackError::DaemonPort
+        ))
+    ));
+    drop(answer);
+    assert!(matches!(
+        client
+            .forward_elicitation_callback(nonce, &callback(&redirect), &[])
+            .await,
+        Err(AcpError::UnknownNonce)
+    ));
+    assert!(matches!(
+        client
+            .forward_elicitation_callback(Nonce::new(), &callback(&redirect), &[])
+            .await,
+        Err(AcpError::UnknownNonce)
+    ));
+    assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending());
+}

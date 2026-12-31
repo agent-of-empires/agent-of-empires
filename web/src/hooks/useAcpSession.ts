@@ -1014,6 +1014,30 @@ export function useAcpSession(
       }
       const detail = res.ok ? "" : await safeText(res);
       const outcome = classifyResolveResponse("elicitation", res.ok, res.status, detail, nonce);
+      if (outcome.kind === "error" && resolution.action === "open" && resolution.callback_url !== undefined) {
+        const statuses: Record<string, number> = {
+          elicitation_callback_invalid: 422,
+          elicitation_callback_refused: 403,
+          elicitation_callback_failed: 502,
+          elicitation_callback_busy: 409,
+        };
+        const code = res.headers.get("AoE-Error-Code") ?? "";
+        outcome.message =
+          "The address was not confirmed. The question is still open. Check the connection and try again.";
+        if (res.status === 403 && code === "elevation_required") {
+          outcome.message = "Confirm your passphrase, then send the address again.";
+        } else if (res.status === 403 && (code === "cityhall_mode" || code === "read_only")) {
+          outcome.message =
+            "This dashboard cannot forward sign-in addresses. Open the link on the agent's machine instead.";
+        } else if (statuses[code] === res.status) {
+          try {
+            const body = JSON.parse(detail) as { message?: unknown };
+            if (typeof body.message === "string" && body.message.trim()) outcome.message = body.message;
+          } catch {
+            // A proxy may have replaced the Daemon's body; keep the address for another try.
+          }
+        }
+      }
       if (outcome.kind === "resolved") {
         dispatch({ kind: "elicitation_resolved_locally", nonce, resolution });
         return;
