@@ -4218,12 +4218,19 @@ mod tests {
             );
             let command_root = scope.tempdir();
             let _claude = crate::session::test_support::install_login_shell_path_command(command_root.path(), "claude", &script);
-            let (store, _) = load_handoff_row(&state, "test", &id).await.unwrap();
-            (&store as &dyn SessionStore).update(|rows, _| {
-                let row = rows.iter_mut().find(|row| row.id == id).unwrap();
-                row.resume_probe_failed_sid = Some(final_sid.into());
-                Ok(())
-            }).unwrap();
+            let set_failed_probe = |marked: bool| {
+                let state = state.clone();
+                let id = id.clone();
+                tokio::task::spawn_blocking(move || {
+                    let store = NativeHandoffStore::open(state, "test", None)?;
+                    (&store as &dyn SessionStore).update(|rows, _| {
+                        let row = rows.iter_mut().find(|row| row.id == id).unwrap();
+                        row.resume_probe_failed_sid = marked.then(|| final_sid.to_owned());
+                        Ok(())
+                    })
+                })
+            };
+            set_failed_probe(true).await.unwrap().unwrap();
             for _ in 0..2 {
                 let refusal = acp_disable(
                     State(state.clone()),
@@ -4246,12 +4253,7 @@ mod tests {
                 assert_eq!(lease.spawned_runner(), Some(original));
                 assert!(crate::acp::runner_lifecycle::SystemProcessControl::default().is_alive(original));
             }
-            (&store as &dyn SessionStore).update(|rows, _| {
-                let row = rows.iter_mut().find(|row| row.id == id).unwrap();
-                row.resume_probe_failed_sid = None;
-                Ok(())
-            }).unwrap();
-            drop(store);
+            set_failed_probe(false).await.unwrap().unwrap();
             // Delay the exact genuine publication, not a synthetic second assignment.
             // Establishment has already committed its semantic identity independently.
             let gate = crate::server::acp_events::pause_assignment_listener_for_test(&id, final_frame.seq);
