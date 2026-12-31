@@ -1594,4 +1594,111 @@ done
         .into_response();
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
+
+    #[tokio::test]
+    async fn replay_references_media_in_rows_and_leaves_it_out_of_frames_on_request() {
+        use crate::acp::state::test_support::{image_block, raw_image_update, tool_completed};
+        use crate::acp::state::ToolOutputBlock;
+        let _home = crate::session::test_support::isolate_app_dir();
+        const IMAGE: &str = "aW1hZ2UtYnl0ZXM=";
+        const RAW: &str = "cmF3LWJ5dGVz";
+        let caption = ToolOutputBlock::Text {
+            text: "caption".into(),
+        };
+        let (state, id) = state_with_log(&numbered(vec![
+            prompt("look"),
+            tool_completed("t-1", vec![image_block("image/png", IMAGE), caption]),
+            raw_image_update(RAW),
+        ]));
+        let read = |query: &str| {
+            let uri = format!("/?{query}").parse().unwrap();
+            let q = axum::extract::Query::<ReplayQuery>::try_from_uri(&uri).unwrap();
+            let (state, id) = (Arc::clone(&state), id.clone());
+            async move {
+                let resp = acp_replay(State(state), Path(id), q).await.into_response();
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+        let carries =
+            |page: &serde_json::Value| [IMAGE, RAW].map(|bytes| page.to_string().contains(bytes));
+
+        let rows = read("view=rows").await;
+        let done = rows["rows"].as_array().unwrap().iter();
+        let output = done.map(|r| &r["output"]).find(|o| o.is_array()).unwrap();
+        let stored = serde_json::json!({"seq": 2, "index": 0, "hash": "e21dbd4a6e7ab529"});
+        assert_eq!(
+            output,
+            &serde_json::json!([
+                {"kind": "image", "mime_type": "image/png", "stored": stored},
+                {"kind": "text", "text": "caption"},
+            ])
+        );
+        assert_eq!(carries(&rows), [false, false], "{rows}");
+
+        let bare = read("media=0").await;
+        assert_eq!(carries(&bare), [false, false], "{bare}");
+        let frames = bare["frames"].as_array().unwrap();
+        let seqs: Vec<_> = frames.iter().map(|f| f["seq"].as_u64().unwrap()).collect();
+        assert_eq!(seqs, [1, 2, 3]);
+
+        assert_eq!(carries(&read("").await), [true, true]);
+    }
+
+    #[tokio::test]
+    async fn the_media_endpoint_serves_only_the_stored_block_a_reference_names() {
+        use crate::acp::state::test_support::{image_block, tool_completed};
+        use crate::acp::state::ToolOutputBlock;
+        use tower::ServiceExt;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let (state, id) = state_with_log(&numbered(vec![tool_completed(
+            "t-1",
+            vec![
+                image_block("image/png", "aW1hZ2UtYnl0ZXM="),
+                image_block("image/svg+xml", "PHN2Zy8+"),
+                ToolOutputBlock::Text {
+                    text: "caption".into(),
+                },
+            ],
+        )]));
+        let app = crate::server::test_support::build_router_for_test(state);
+        let png = Some(("image/png", None, "image-bytes"));
+        let svg = Some(("application/octet-stream", Some("attachment"), "<svg/>"));
+        for (session, path, expected) in [
+            (id.as_str(), "1/0/e21dbd4a6e7ab529", png),
+            (id.as_str(), "1/1/cf7d1cc27343f456", svg),
+            (id.as_str(), "1/0/0000000000000000", None),
+            (id.as_str(), "9/0/e21dbd4a6e7ab529", None),
+            (id.as_str(), "0/0/e21dbd4a6e7ab529", None),
+            (id.as_str(), "1/7/e21dbd4a6e7ab529", None),
+            (id.as_str(), "1/2/e21dbd4a6e7ab529", None),
+            ("another-session", "1/0/e21dbd4a6e7ab529", None),
+        ] {
+            let request = axum::http::Request::builder()
+                .uri(format!("/api/sessions/{session}/acp/media/{path}"))
+                .header("host", "127.0.0.1")
+                .extension(axum::extract::ConnectInfo(
+                    crate::server::peer::ConnectionPeer::UnixOwner {
+                        uid: nix::unistd::geteuid().as_raw(),
+                    },
+                ))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let Some((content_type, disposition, body)) = expected else {
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{session} {path}");
+                continue;
+            };
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let header = |name| response.headers().get(name).map(|v| v.to_str().unwrap());
+            assert_eq!(header("content-type"), Some(content_type), "{path}");
+            assert_eq!(header("content-disposition"), disposition, "{path}");
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(bytes, body.as_bytes(), "{path}");
+        }
+    }
 }

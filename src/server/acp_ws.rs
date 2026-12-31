@@ -5306,6 +5306,45 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_socket_with_media_0_carries_no_media_bytes() {
+        use crate::acp::state::test_support::{
+            image_block, prompt, raw_image_update, stopped, tool_completed,
+        };
+        let _home = crate::session::test_support::isolate_app_dir();
+        const IMAGE: &str = "aW1hZ2UtYnl0ZXM=";
+        let image = |id| tool_completed(id, vec![image_block("image/png", IMAGE)]);
+        let store = crate::acp::event_store::EventStore::temporary_for_test(0).unwrap();
+        let metadata = crate::acp::event_sender::EventMetadata::history();
+        let replayed = [prompt("look"), image("t-1"), raw_image_update(IMAGE)];
+        for (seq, event) in (1..).zip(replayed) {
+            store.record("s-1", seq, &event, &metadata).unwrap();
+        }
+        let state = state_with_store(store);
+        let (mut socket, server) =
+            connect_test_socket_query(state.clone(), "since=0&media=0").await;
+        let (mut seqs, mut live_row) = (Vec::new(), false);
+        while seqs.last() != Some(&6) {
+            let frame = next_text_frame(&mut socket).await;
+            assert!(!frame.to_string().contains(IMAGE), "{frame}");
+            if frame.get("event").is_some() {
+                seqs.push(frame["seq"].as_u64().unwrap());
+            }
+            live_row |= frame["delta"]["Append"]["output"].is_array();
+            if frame["kind"] == "transcript_snapshot" {
+                let live = [raw_image_update(IMAGE), image("t-2"), stopped("end_turn")];
+                for (seq, event) in (4..).zip(live) {
+                    publish(&state, fixture_frame(seq, event, &metadata));
+                }
+            }
+        }
+        assert_eq!(seqs, [1, 2, 3, 4, 5, 6]);
+        assert!(live_row, "no transcript_delta carried the live image row");
+        drop(socket);
+        server.abort();
+        let _ = server.await;
+    }
+
     /// The client reads nothing, so the replay waits in a send when its login ends.
     #[tokio::test]
     async fn a_login_that_ends_stops_a_replay_in_progress() {

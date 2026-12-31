@@ -3878,6 +3878,35 @@ pub mod test_support {
         }
     }
 
+    pub fn tool_completed(id: &str, output: Vec<super::ToolOutputBlock>) -> Event {
+        Event::ToolCallCompleted {
+            tool_call_id: id.into(),
+            is_error: false,
+            content: String::new(),
+            output,
+            completed_at: crate::time::Timestamp::default(),
+            async_subagent: false,
+            output_redacted: false,
+        }
+    }
+
+    pub fn image_block(mime_type: &str, data: &str) -> super::ToolOutputBlock {
+        super::ToolOutputBlock::Image {
+            mime_type: mime_type.into(),
+            data: Some(data.into()),
+            uri: None,
+        }
+    }
+
+    pub fn raw_image_update(data: &str) -> Event {
+        Event::RawAgentUpdate {
+            payload: serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "image", "mimeType": "image/png", "data": data},
+            }),
+        }
+    }
+
     #[cfg(test)]
     pub fn form_elicitation(tool_call_id: &str) -> Event {
         Event::ElicitationRequested {

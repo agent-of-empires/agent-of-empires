@@ -1895,7 +1895,7 @@ mod tests {
             "default-src 'self'",
             "script-src 'self' 'wasm-unsafe-eval'",
             "img-src 'self' data: blob: https://github.com https://avatars.githubusercontent.com https://raw.githubusercontent.com",
-            "media-src 'self';",
+            "media-src 'self' data:;",
             "connect-src 'self' ws: wss:",
             "frame-src 'self' blob:;",
             "frame-ancestors 'none'",
