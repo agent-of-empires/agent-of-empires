@@ -5,7 +5,7 @@ use super::jsonrpc::{
     parse_agent_call_outcome, parse_native_message, parse_prompt_outcome, NativeMessage,
 };
 use crate::acp::aoe_meta;
-use crate::acp::aoe_meta::lease::{LeaseNamespace, LeaseTable};
+use crate::acp::aoe_meta::lease::{LeaseNamespace, LeaseTable, MAX_RECOVERY_ID_BYTES};
 use crate::acp::control_protocol::{
     self, AgentErrorOrigin, ControlBody, HandshakeFailure, HandshakeFailureOrigin,
     NativeChannelAvailability, NativeChannelLossCause, NativeChannelLostMarker,
@@ -713,6 +713,9 @@ impl ControlChannel {
         let Some(lease) = envelope.lease else {
             return;
         };
+        if lease.id.len() > MAX_RECOVERY_ID_BYTES {
+            return;
+        }
         let ops = [(LeaseNamespace::Explicit, lease)];
         let now_ms = crate::time::Timestamp::now().as_millis();
         if let Ok(was_open) = self.leases.1.apply_all(&ops, now_ms) {
@@ -6190,6 +6193,42 @@ mod tests {
         );
         shared.disconnect_control(attachment_id, &stdin, "s").await;
         assert!(queued(&shared).await.is_empty());
+    }
+
+    #[test]
+    fn recovery_leases_enforce_id_byte_limit_before_retention() {
+        for (id, retained) in [
+            ("é".repeat(MAX_RECOVERY_ID_BYTES / 2 + 1), false),
+            ("é".repeat(MAX_RECOVERY_ID_BYTES / 2), true),
+        ] {
+            let mut channel = ControlChannel::default();
+            channel.leases.0 = "root".into();
+            let now_ms = crate::time::Timestamp::now().as_millis();
+            channel.observe_lease(&serde_json::json!({
+                "sessionId": "root",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": ""},
+                    "_meta": {"aoe": {
+                        "v": 4,
+                        "key": "recovery",
+                        "wakeup": {"at": "2030-01-01T00:00:00Z"},
+                        "lease": {
+                            "id": id,
+                            "kind": "task",
+                            "op": "acquire",
+                            "ttl_ms": 60000
+                        }
+                    }}
+                }
+            }));
+            assert_eq!(channel.leases.1.working(now_ms), retained);
+            assert!(!channel.leases.1.working_besides_wakeups(now_ms));
+            assert_eq!(
+                channel.leases.1.wakeup_only_ids(),
+                if retained { vec![id] } else { Vec::new() }
+            );
+        }
     }
 
     #[tokio::test]

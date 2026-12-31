@@ -9,8 +9,8 @@ use std::sync::Mutex;
 /// derived leases that lapsed and are not yet reported.
 pub const MAX_LEASES: usize = 256;
 
-/// Longer ids are not handed to another daemon, so the marks fit a control frame.
-const MAX_EXPORTED_ID_BYTES: usize = 128;
+/// Bounds retained recovery identifiers as well as the handoff frame.
+pub(crate) const MAX_RECOVERY_ID_BYTES: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("lease table is full ({MAX_LEASES})")]
@@ -45,8 +45,23 @@ pub struct LeaseTable {
 struct UntakenWork {
     /// Classification evidence only; these times never contribute a hold.
     until: HashMap<String, i64>,
-    /// Too many unexpired ids: grant no new wakeup exemptions until reset.
-    overflowed: bool,
+    /// Latest possible expiry of work ids not retained individually.
+    overflow_until: Option<i64>,
+}
+
+impl UntakenWork {
+    fn expire(&mut self, now_ms: i64) {
+        self.until.retain(|_, until| *until > now_ms);
+        if self.overflow_until.is_some_and(|until| until <= now_ms) {
+            self.overflow_until = None;
+        }
+    }
+
+    fn extend_overflow(&mut self, until: i64) {
+        if let Some(overflow) = &mut self.overflow_until {
+            *overflow = (*overflow).max(until);
+        }
+    }
 }
 
 /// The lease op a `started` or `ended` frame derives: `started` acquires or
@@ -82,7 +97,7 @@ impl LeaseTable {
             .expect("lease table mutex poisoned");
         let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
         Self::expire(&mut held, &mut lapsed, now_ms);
-        untaken_work.until.retain(|_, until| *until > now_ms);
+        untaken_work.expire(now_ms);
         let mut added = HashSet::new();
         let mut freed = HashSet::new();
         for (ns, op) in ops {
@@ -120,7 +135,11 @@ impl LeaseTable {
                     // The frame itself reports this id's state, so a lapse is stale.
                     lapsed.retain(|k| *k != key);
                     let ttl = op.ttl_ms.unwrap_or(0).min(i64::MAX as u64) as i64;
-                    held.insert(key, (op.kind, now_ms.saturating_add(ttl)));
+                    let until = now_ms.saturating_add(ttl);
+                    if *ns == LeaseNamespace::Explicit {
+                        untaken_work.extend_overflow(until);
+                    }
+                    held.insert(key, (op.kind, until));
                 }
             }
         }
@@ -167,12 +186,15 @@ impl LeaseTable {
     /// Records that an explicit lease was first acquired for a wakeup. At the
     /// bound, the mark of a lease no longer held makes room.
     fn mark_wakeup_only(&self, id: &str) {
+        if id.len() > MAX_RECOVERY_ID_BYTES {
+            return;
+        }
         let held = self.held.lock().expect("lease table mutex poisoned");
         let untaken_work = self
             .untaken_work
             .lock()
             .expect("lease table mutex poisoned");
-        if untaken_work.overflowed || untaken_work.until.contains_key(id) {
+        if untaken_work.overflow_until.is_some() || untaken_work.until.contains_key(id) {
             return;
         }
         let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
@@ -198,6 +220,9 @@ impl LeaseTable {
 
     /// Keeps the mark current for a frame whose lease is not taken.
     pub(crate) fn classify_untaken(&self, lease: &LeaseOp, wakeup: bool, now_ms: i64) {
+        if lease.id.len() > MAX_RECOVERY_ID_BYTES {
+            return;
+        }
         let key = (LeaseNamespace::Explicit, lease.id.clone());
         let held = self.held.lock().expect("lease table mutex poisoned");
         if held
@@ -211,41 +236,42 @@ impl LeaseTable {
             .untaken_work
             .lock()
             .expect("lease table mutex poisoned");
-        work.until.retain(|_, until| *until > now_ms);
+        work.expire(now_ms);
         let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
         if lease.op == LeaseVerb::Release {
             work.until.remove(&lease.id);
             wakeup_only.remove(&lease.id);
-        } else if work.until.contains_key(&lease.id)
-            || (!wakeup && !wakeup_only.contains(&lease.id))
-        {
-            if work.until.len() < MAX_LEASES || work.until.contains_key(&lease.id) {
-                let ttl = lease.ttl_ms.unwrap_or(0).min(i64::MAX as u64) as i64;
-                work.until
-                    .insert(lease.id.clone(), now_ms.saturating_add(ttl));
-            } else {
-                work.overflowed = true;
-            }
         } else {
-            drop(wakeup_only);
-            drop(work);
-            self.classify(lease, wakeup, false);
+            let ttl = lease.ttl_ms.unwrap_or(0).min(i64::MAX as u64) as i64;
+            let until = now_ms.saturating_add(ttl);
+            work.extend_overflow(until);
+            if work.until.contains_key(&lease.id) || (!wakeup && !wakeup_only.contains(&lease.id)) {
+                if work.until.len() < MAX_LEASES || work.until.contains_key(&lease.id) {
+                    work.until.insert(lease.id.clone(), until);
+                } else {
+                    work.overflow_until = Some(work.overflow_until.unwrap_or(until).max(until));
+                }
+            } else {
+                drop(wakeup_only);
+                drop(work);
+                self.classify(lease, wakeup, false);
+            }
         }
     }
 
     pub(crate) fn wakeup_only_ids(&self) -> Vec<String> {
         let wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
-        wakeup_only
-            .iter()
-            .filter(|id| id.len() <= MAX_EXPORTED_ID_BYTES)
-            .cloned()
-            .collect()
+        wakeup_only.iter().cloned().collect()
     }
 
     /// Takes over the marks a runner kept. Acquires no lease and sets no deadline.
     pub(crate) fn restore_wakeup_only(&self, ids: Vec<String>) {
         let mut wakeup_only = self.wakeup_only.lock().expect("lease table mutex poisoned");
-        wakeup_only.extend(ids.into_iter().take(MAX_LEASES));
+        wakeup_only.extend(
+            ids.into_iter()
+                .filter(|id| id.len() <= MAX_RECOVERY_ID_BYTES)
+                .take(MAX_LEASES),
+        );
     }
 
     fn live_besides_wakeups(&self, now_ms: i64, counts: impl Fn(LeaseKind) -> bool) -> bool {
@@ -336,7 +362,7 @@ mod tests {
         let late = op("late", LeaseKind::Task, LeaseVerb::Renew, Some(10));
         t.classify_untaken(&late, true, 400);
         assert_eq!(t.wakeup_only_ids(), ["late"]);
-        let long = "x".repeat(MAX_EXPORTED_ID_BYTES + 1);
+        let long = "x".repeat(MAX_RECOVERY_ID_BYTES + 1);
         let acquire = op(&long, LeaseKind::Task, LeaseVerb::Acquire, Some(10));
         apply(&t, &acquire, 400).unwrap();
         t.classify(&acquire, true, false);
@@ -391,27 +417,85 @@ mod tests {
     }
 
     #[test]
-    fn too_many_untaken_work_ids_add_no_wakeup_exemptions() {
-        let t = LeaseTable::default();
-        for id in 0..=MAX_LEASES {
-            t.classify_untaken(
-                &op(
-                    &id.to_string(),
-                    LeaseKind::Task,
-                    LeaseVerb::Acquire,
-                    Some(10),
-                ),
-                false,
-                100,
+    fn overflow_evidence_expires_after_its_latest_renewal() {
+        for (renew_admitted, admitted) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let t = LeaseTable::default();
+            for id in 0..=MAX_LEASES {
+                t.classify_untaken(
+                    &op(
+                        &id.to_string(),
+                        LeaseKind::Task,
+                        LeaseVerb::Acquire,
+                        Some(10),
+                    ),
+                    false,
+                    100,
+                );
+            }
+            let renew = op(
+                &MAX_LEASES.to_string(),
+                LeaseKind::Task,
+                LeaseVerb::Renew,
+                Some(20),
             );
+            if renew_admitted {
+                let was_open = t
+                    .apply_all(&[(LeaseNamespace::Explicit, renew.clone())], 109)
+                    .unwrap();
+                t.classify(&renew, true, was_open[0]);
+            } else {
+                t.classify_untaken(&renew, true, 109);
+            }
+            t.classify_untaken(
+                &op("tail", LeaseKind::Task, LeaseVerb::Acquire, Some(1)),
+                false,
+                109,
+            );
+            let wake = op("wake", LeaseKind::Task, LeaseVerb::Acquire, Some(1));
+            t.classify_untaken(&wake, true, 128);
+            assert!(
+                t.wakeup_only_ids().is_empty(),
+                "overflow renewal is still live"
+            );
+            if admitted {
+                let was_open = t
+                    .apply_all(&[(LeaseNamespace::Explicit, wake.clone())], 129)
+                    .unwrap();
+                t.classify(&wake, true, was_open[0]);
+            } else {
+                t.classify_untaken(&wake, true, 129);
+            }
+            assert_eq!(t.wakeup_only_ids(), ["wake"], "admitted={admitted}");
+            assert!(!t.working(130), "classification extends no held deadline");
         }
-        assert_eq!(t.untaken_work.lock().unwrap().until.len(), MAX_LEASES);
-        let wake = op("wake", LeaseKind::Task, LeaseVerb::Acquire, Some(10));
-        t.classify_untaken(&wake, true, 110);
-        assert!(t.wakeup_only_ids().is_empty());
-        t.clear();
-        t.classify_untaken(&wake, true, 110);
-        assert_eq!(t.wakeup_only_ids(), ["wake"]);
+    }
+
+    #[test]
+    fn recovery_identifiers_are_bounded_before_retention() {
+        for (id, retained) in [
+            ("é".repeat(MAX_RECOVERY_ID_BYTES / 2 + 1), false),
+            ("x".repeat(MAX_RECOVERY_ID_BYTES), true),
+        ] {
+            let t = LeaseTable::default();
+            let acquire = op(&id, LeaseKind::Task, LeaseVerb::Acquire, Some(10));
+            t.classify_untaken(&acquire, false, 100);
+            assert_eq!(
+                t.untaken_work.lock().unwrap().until.contains_key(&id),
+                retained
+            );
+            t.clear();
+            apply(&t, &acquire, 100).unwrap();
+            t.classify(&acquire, true, false);
+            assert_eq!(t.wakeup_only.lock().unwrap().contains(&id), retained);
+            assert!(t.working(109));
+            assert!(!t.working(110));
+            t.clear();
+            t.restore_wakeup_only(vec![id.clone()]);
+            assert_eq!(t.wakeup_only.lock().unwrap().contains(&id), retained);
+            assert!(!t.working(110), "restoring marks grants no lease");
+        }
     }
 
     #[test]
