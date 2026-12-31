@@ -787,16 +787,6 @@ async fn handle_terminal_event(
         // Resize needs no bookkeeping: the next frame recomputes the layout.
         _ => return Ok(false),
     };
-    apply_intent(state, toast_deadline, intent).await
-}
-
-/// One admission boundary for keyboard, mouse and already-open native pickers.
-async fn apply_intent(
-    state: &mut StructuredViewState,
-    toast_deadline: &mut Option<Instant>,
-    intent: Intent,
-) -> Result<bool> {
-    let has_pending = !state.transcript.pending_approvals.is_empty();
     if matches!(
         intent,
         Intent::ResolveApproval(_)
@@ -820,6 +810,16 @@ async fn apply_intent(
         );
         return Ok(false);
     }
+    apply_intent(state, toast_deadline, intent).await
+}
+
+/// One admission boundary for keyboard, mouse and already-open native pickers.
+async fn apply_intent(
+    state: &mut StructuredViewState,
+    toast_deadline: &mut Option<Instant>,
+    intent: Intent,
+) -> Result<bool> {
+    let has_pending = !state.transcript.pending_approvals.is_empty();
     // Check before taking composer/recall text or a native picker's selection.
     // Editing an existing queued row is management, not delivery of new intent.
     let admitted = match &intent {
@@ -2776,6 +2776,7 @@ pub(crate) fn approval_update_for_test(nonce: &str, seq: u64) -> WsMessage {
                 requested_at: at,
                 resolved: None,
             }],
+            connection_ready: true,
             ..Default::default()
         }),
     }
@@ -2833,6 +2834,7 @@ mod tests {
             HttpClient::new(endpoint).unwrap(),
             None,
         );
+        state.mark_native_ready_for_test();
         let mut toast = None;
         apply_ws_message(
             &mut state,
