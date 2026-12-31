@@ -1731,7 +1731,7 @@ mod tests {
         inst.acp_load_session_capable = Some(true);
 
         let json = serde_json::to_string(&inst).unwrap();
-        assert!(json.contains("\"view\":\"structured\""));
+        assert!(json.contains("\"runtime\":\"structured\""));
         for runtime in [
             "last_error_check",
             "last_start_time",
