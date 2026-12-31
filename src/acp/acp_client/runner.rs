@@ -424,6 +424,14 @@ async fn poll_runner_spawn(
             (None, None) => (config.spec.command.clone(), Vec::new()),
         };
     super::spawn::prepend_to_configured_path(&mut host_environment, &extra_path_dirs);
+    if let Some(binding) = sandbox_argv
+        .as_ref()
+        .and_then(|argv| argv.store_binding.as_ref())
+    {
+        let transport = binding.runtime.command(&[]);
+        host_environment
+            .retain(|(key, _)| !transport.get_envs().any(|(name, _)| name == key.as_str()));
+    }
 
     if let Some(proxy) = &config.proxy {
         let (id, command) = (proxy.plugin_id.clone(), proxy.command.clone());
@@ -604,6 +612,18 @@ async fn poll_runner_spawn(
         // them on the runner, which is docker's parent.
         for (key, value) in &s.inherit_env {
             cmd.env(key, value);
+        }
+        if let Some(binding) = &s.store_binding {
+            for (key, value) in binding.runtime.command(&[]).get_envs() {
+                match value {
+                    Some(value) => {
+                        cmd.env(key, value);
+                    }
+                    None => {
+                        cmd.env_remove(key);
+                    }
+                }
+            }
         }
     } else if let Some(dir) = &config.artifact_dir {
         // On the host, so point at the host dir; the sandbox path exports the

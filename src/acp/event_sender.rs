@@ -818,13 +818,35 @@ pub struct ProjectionState {
     changed: tokio::sync::Notify,
     received: std::sync::atomic::AtomicU64,
     replay: Mutex<Option<crate::acp::event_store::ReplayCommit>>,
+    #[cfg(test)]
+    origin_observer: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct WorkerOrigin {
     adapter: Option<String>,
     store: Option<std::path::PathBuf>,
     store_agent: String,
+}
+
+#[derive(Clone)]
+struct ObservedOrigin {
+    origin: crate::session::AcpOrigin,
+    saw_transcript: bool,
+}
+
+impl ObservedOrigin {
+    fn record(self, row: &mut crate::session::Instance) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            row.acp_session_id.as_deref() == Some(self.origin.session_id.as_str()),
+            super::establishment::EstablishmentRefusal::Superseded
+        );
+        row.acp_origin = Some(
+            self.origin
+                .keeping(row.acp_origin.as_ref(), || self.saw_transcript),
+        );
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for ProjectionState {
@@ -875,31 +897,35 @@ impl ProjectionState {
         state
     }
 
-    /// Records what made the conversation a commit selected, which a fork of it is held to.
-    fn record_origin(&self, row: &mut crate::session::Instance) {
+    /// Observe the receipt's conversation before entering metadata publication guards.
+    fn observe_origin(&self, session_id: &str) -> Option<ObservedOrigin> {
         use crate::session::capture::store::{holds_transcript, transcript_layout, DirId};
-        let observed = self.origin.lock().expect("worker origin lock");
-        let Some(session_id) = row.acp_session_id.clone() else {
-            return;
-        };
+        let observed = self.origin.lock().expect("worker origin lock").clone();
         if observed.adapter.is_none() && observed.store.is_none() {
-            return;
+            return None;
+        }
+        #[cfg(test)]
+        if let Some(observer) = self.origin_observer.lock().unwrap().take() {
+            observer();
         }
         let stored = observed
             .store
             .as_deref()
             .zip(transcript_layout(&observed.store_agent));
-        let origin = crate::session::AcpOrigin {
-            session_id: session_id.clone(),
-            adapter: observed.adapter.clone(),
-            store: observed.store.clone(),
-            transcript_root: stored
-                .and_then(|(store, layout)| DirId::leading_to(&store.join(layout.directory))),
-            other_stores: Vec::new(),
-        };
-        row.acp_origin = Some(origin.keeping(row.acp_origin.as_ref(), || {
-            stored.is_some_and(|(store, layout)| holds_transcript(layout, store, &session_id))
-        }));
+        let transcript_root =
+            stored.and_then(|(store, layout)| DirId::leading_to(&store.join(layout.directory)));
+        let saw_transcript =
+            stored.is_some_and(|(store, layout)| holds_transcript(layout, store, session_id));
+        Some(ObservedOrigin {
+            origin: crate::session::AcpOrigin {
+                session_id: session_id.to_owned(),
+                adapter: observed.adapter,
+                store: observed.store,
+                transcript_root,
+                other_stores: Vec::new(),
+            },
+            saw_transcript,
+        })
     }
 
     /// The canonical native store this launch writes its conversation to.
@@ -1665,6 +1691,10 @@ impl ProjectionState {
         let receipt = delivery.receipt.as_deref();
         let definitely_failed = delivery.definitive_failure();
         let blocked_reason = reason.unwrap_or(EstablishmentBlockReason::ReplayUnconfirmed);
+        let mut observed_origin = receipt
+            .filter(|_| reason.is_none())
+            .and_then(|receipt| receipt.session_id())
+            .and_then(|session_id| self.observe_origin(session_id));
         let mut resolved = None;
         let mut certified_clear_after_seq = None;
         let mut apply = |rows: &mut Vec<crate::session::Instance>,
@@ -1673,6 +1703,21 @@ impl ProjectionState {
                 .iter_mut()
                 .find(|row| row.id == *id)
                 .ok_or(crate::session::SessionGone)?;
+            anyhow::ensure!(
+                self.emissions
+                    .lock()
+                    .expect("SDK projection lock")
+                    .window
+                    .as_ref()
+                    .is_some_and(|window| {
+                        window
+                            .delivery
+                            .as_ref()
+                            .is_some_and(|known| Arc::ptr_eq(known, &delivery))
+                            && window.receipt.as_deref() == receipt
+                    }),
+                EstablishmentRefusal::Superseded
+            );
             anyhow::ensure!(
                 destination.context
                     == crate::acp::state::NativeEventContext::capture(row, store.storage())?
@@ -1768,7 +1813,9 @@ impl ProjectionState {
                     destination.context,
                 )?;
                 if !already_applied {
-                    self.record_origin(row);
+                    if let Some(observed) = observed_origin.take() {
+                        observed.record(row)?;
+                    }
                 }
                 EstablishmentResolution::Applied(Arc::new(postimage))
             } else if already_blocked || already_restored {
@@ -2423,6 +2470,294 @@ impl WeakEventSender {
 mod metadata_tests {
     use super::*;
     use crate::acp::state::BackgroundAgentStatus;
+    use crate::session::SessionStore;
+
+    struct OriginStore {
+        storage: crate::session::Storage,
+        rows: Mutex<Vec<crate::session::Instance>>,
+    }
+
+    impl SessionStore for OriginStore {
+        fn storage(&self) -> &crate::session::Storage {
+            &self.storage
+        }
+
+        fn load(&self) -> anyhow::Result<Vec<crate::session::Instance>> {
+            Ok(self.rows.lock().unwrap().clone())
+        }
+
+        fn check_available(&self) -> anyhow::Result<()> {
+            self.storage.check_available()
+        }
+
+        fn configuration(&self, profile: Option<&str>) -> anyhow::Result<crate::session::Config> {
+            self.storage.configuration(profile)
+        }
+
+        fn managed_capture_store_is_exclusive(
+            &self,
+            current: &crate::session::Instance,
+            backend: crate::agents::SessionCaptureBackend,
+            current_store: &std::path::Path,
+        ) -> anyhow::Result<bool> {
+            self.storage
+                .managed_capture_store_is_exclusive(current, backend, current_store)
+        }
+
+        fn commit_sandbox_checkpoint(
+            &self,
+            checkpoint: crate::migrations::v027_isolate_sandbox_stores::LockedSandboxCheckpoint<'_>,
+        ) -> anyhow::Result<()> {
+            self.storage.commit_sandbox_checkpoint(checkpoint)
+        }
+
+        fn migrate_sandbox_store(
+            &self,
+            id: &str,
+            runtime: &crate::containers::ContainerRuntime,
+        ) -> anyhow::Result<()> {
+            self.storage.migrate_sandbox_store(id, runtime)
+        }
+
+        fn commit(&self, mutation: &mut crate::session::SessionMutation<'_>) -> anyhow::Result<()> {
+            let mut rows = self.rows.lock().unwrap();
+            let mut next = rows.clone();
+            mutation(&mut next, &mut Vec::new())?;
+            *rows = next;
+            Ok(())
+        }
+    }
+
+    struct OriginSink(Arc<crate::acp::event_store::EventStore>);
+
+    impl crate::acp::supervisor::BroadcastSink for OriginSink {
+        fn publish(&self, _: &str, _: u64, _: &AcpEventData) {}
+
+        fn establishment_store(&self) -> Option<Arc<crate::acp::event_store::EventStore>> {
+            Some(Arc::clone(&self.0))
+        }
+    }
+
+    fn origin_checkpoint_fixture() -> (
+        Arc<OriginStore>,
+        Arc<ProjectionState>,
+        crate::acp::state::NativeObservationScope,
+        OriginSink,
+    ) {
+        use crate::acp::establishment::{
+            AcpEstablishment, AuthorityKey, AuthorityPhase, EstablishmentOrigin,
+            EstablishmentTarget, NativeEstablishmentOutcome,
+        };
+        use crate::acp::state::{NativeBindingState, NativeEventContext, NativeObservationScope};
+
+        let storage = crate::session::Storage::new_unwatched("default").unwrap();
+        let mut row = crate::session::Instance::new("origin", "/tmp");
+        row.source_profile = storage.profile().to_owned();
+        let context = NativeEventContext::capture(&row, &storage).unwrap();
+        let id = uuid::Uuid::new_v4().to_string().parse().unwrap();
+        let preimage = NativeBindingState::capture(&row);
+        let mut destination = preimage.clone();
+        destination.authority = Some(AuthorityKey {
+            id,
+            phase: AuthorityPhase::Pending,
+        });
+        let attempt = Arc::new(EstablishmentAttempt {
+            id,
+            profile: storage.profile().to_owned(),
+            session_id: row.id.clone(),
+            created_at: row.created_at,
+            source_context: context,
+            context,
+            generation: row.lifecycle_generation,
+            preimage,
+            destination,
+            target: EstablishmentTarget::New,
+            origin: EstablishmentOrigin::Fresh,
+            producer: Some(uuid::Uuid::new_v4()),
+            switch_source: None,
+        });
+        row.acp_establishment = Some(AcpEstablishment::Pending {
+            attempt: Box::new(attempt.as_ref().clone()),
+            dispatch: None,
+        });
+        let scope = NativeObservationScope::capture(&row, &storage).unwrap();
+        let receipt = Arc::new(NativeEstablishmentReceipt {
+            attempt: Arc::clone(&attempt),
+            owner: crate::acp::supervisor::test_support::attested_test_identity(1234, 1),
+            store: None,
+            transcript_shared_with_cli: Some(false),
+            outcome: NativeEstablishmentOutcome::Succeeded {
+                session_id: "selected".into(),
+            },
+            replay: NativeReplayClosure {
+                notifications: 0,
+                closed: true,
+                lost: false,
+            },
+        });
+        let projection = Arc::new(ProjectionState::new(Some(Arc::clone(&attempt))));
+        projection.observe_adapter(Some("recorded-adapter".into()));
+        let mut emissions = projection.emissions.lock().unwrap();
+        let window = emissions.window.as_mut().unwrap();
+        window.receipt = Some(Arc::clone(&receipt));
+        window.delivery = Some(Arc::new(EstablishmentDelivery {
+            attempt,
+            receipt: Some(receipt),
+            failure: None,
+            first: 0,
+            through: 0,
+            original: true,
+            complete: true,
+            sealed_unissued: false,
+            resolution: watch::channel(EstablishmentResolution::Pending).0,
+        }));
+        drop(emissions);
+        (
+            Arc::new(OriginStore {
+                storage,
+                rows: Mutex::new(vec![row, crate::session::Instance::new("other", "/tmp")]),
+            }),
+            projection,
+            scope,
+            OriginSink(Arc::new(
+                crate::acp::event_store::EventStore::temporary_for_test(100).unwrap(),
+            )),
+        )
+    }
+
+    fn gate_origin(
+        projection: &ProjectionState,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, observed) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        *projection.origin_observer.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            resume.recv().unwrap();
+        }));
+        (observed, release)
+    }
+
+    #[test]
+    fn blocked_origin_lookup_does_not_hold_publication_or_launch_metadata_locks() {
+        let (_home, _temp) = crate::acp::supervisor::test_support::isolate_home();
+        let (store, projection, scope, sink) = origin_checkpoint_fixture();
+        let (observed, release) = gate_origin(&projection);
+        std::thread::scope(|threads| {
+            let checkpoint = threads
+                .spawn(|| projection.checkpoint_under_native_lock(store.as_ref(), &sink, &scope));
+            observed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let (published, publication) = std::sync::mpsc::channel();
+            let store = &store;
+            let projection = &projection;
+            threads.spawn(move || {
+                projection.observe_adapter(Some("new-adapter".into()));
+                store
+                    .commit_metadata_checkpoint(&mut |rows, _| {
+                        rows[1].title = "published".into();
+                        Ok(())
+                    })
+                    .unwrap();
+                published.send(()).unwrap();
+            });
+            let result = publication.recv_timeout(std::time::Duration::from_secs(5));
+            release.send(()).unwrap();
+            let committed = checkpoint.join().unwrap().unwrap();
+            result.unwrap();
+            assert!(matches!(committed.0, EstablishmentResolution::Applied(_)));
+        });
+        let rows = store.load().unwrap();
+        assert_eq!(rows[1].title, "published");
+        let origin = rows[0].acp_origin.as_ref().unwrap();
+        assert_eq!(origin.session_id, "selected");
+        assert_eq!(origin.adapter.as_deref(), Some("recorded-adapter"));
+    }
+
+    #[test]
+    fn origin_observation_cannot_commit_after_generation_changes() {
+        let (_home, _temp) = crate::acp::supervisor::test_support::isolate_home();
+        let (store, projection, scope, sink) = origin_checkpoint_fixture();
+        let (observed, release) = gate_origin(&projection);
+        std::thread::scope(|threads| {
+            let checkpoint = threads
+                .spawn(|| projection.checkpoint_under_native_lock(store.as_ref(), &sink, &scope));
+            observed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let (changed, change) = std::sync::mpsc::channel();
+            let store = &store;
+            threads.spawn(move || {
+                store
+                    .commit(&mut |rows, _| {
+                        rows[0].lifecycle_generation += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+                changed.send(()).unwrap();
+            });
+            let result = change.recv_timeout(std::time::Duration::from_secs(5));
+            release.send(()).unwrap();
+            let checkpoint = checkpoint.join().unwrap();
+            result.unwrap();
+            let error = checkpoint.unwrap_err();
+            assert!(matches!(
+                error.downcast_ref(),
+                Some(super::super::establishment::EstablishmentRefusal::Superseded)
+            ));
+        });
+        let rows = store.load().unwrap();
+        assert!(rows[0].acp_origin.is_none());
+        assert!(rows[0].acp_session_id.is_none());
+    }
+
+    #[test]
+    fn observed_origin_keeps_unseen_root_and_rejects_another_selected_conversation() {
+        use crate::session::capture::store::DirId;
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        let old_root = DirId::leading_to(old.path()).unwrap();
+        let new_root = DirId::leading_to(new.path()).unwrap();
+        let mut row = crate::session::Instance::new("origin", "/tmp");
+        row.acp_session_id = Some("selected".into());
+        let observed = ObservedOrigin {
+            origin: crate::session::AcpOrigin {
+                session_id: "selected".into(),
+                adapter: None,
+                store: Some(new.path().into()),
+                transcript_root: Some(new_root.clone()),
+                other_stores: Vec::new(),
+            },
+            saw_transcript: false,
+        };
+        row.acp_origin = Some(crate::session::AcpOrigin {
+            adapter: Some("retained-adapter".into()),
+            transcript_root: Some(old_root.clone()),
+            ..observed.origin.clone()
+        });
+        observed.clone().record(&mut row).unwrap();
+        assert_eq!(
+            row.acp_origin.as_ref().unwrap().transcript_root,
+            Some(old_root)
+        );
+        assert_eq!(
+            row.acp_origin.as_ref().unwrap().adapter.as_deref(),
+            Some("retained-adapter")
+        );
+        let observed = ObservedOrigin {
+            saw_transcript: true,
+            ..observed
+        };
+        observed.clone().record(&mut row).unwrap();
+        assert_eq!(
+            row.acp_origin.as_ref().unwrap().transcript_root,
+            Some(new_root)
+        );
+        row.acp_session_id = Some("other-conversation".into());
+        let previous = row.acp_origin.clone();
+        assert!(observed.record(&mut row).is_err());
+        assert_eq!(row.acp_origin, previous);
+    }
 
     #[tokio::test]
     async fn proxy_fallback_seals_only_an_unissued_unverified_original_attempt() {

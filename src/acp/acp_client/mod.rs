@@ -1296,6 +1296,7 @@ impl AcpClient {
                                 store,
                                 root,
                                 sandboxed,
+                                sandbox_binding: launched_store.sandbox_binding.clone(),
                             })
                         })
                     },

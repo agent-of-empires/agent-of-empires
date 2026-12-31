@@ -381,4 +381,5 @@ pub(super) struct ForkCheck {
     /// The declared transcript directory of `store`.
     pub(super) root: Option<std::path::PathBuf>,
     pub(super) sandboxed: bool,
+    pub(super) sandbox_binding: Option<super::session_sandbox::SandboxStoreBinding>,
 }

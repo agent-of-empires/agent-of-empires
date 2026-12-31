@@ -203,6 +203,14 @@ impl RuntimeExecutionSnapshot {
         runtime: &ContainerRuntime,
         overrides: &[(String, String)],
     ) -> anyhow::Result<Self> {
+        Self::capture_with_cwd(runtime, overrides, &std::env::current_dir()?)
+    }
+
+    pub(crate) fn capture_with_cwd(
+        runtime: &ContainerRuntime,
+        overrides: &[(String, String)],
+        cwd: &std::path::Path,
+    ) -> anyhow::Result<Self> {
         use crate::session::ContainerRuntimeName as Name;
         let routing = RUNTIME_ROUTING_KEYS
             .iter()
@@ -224,7 +232,7 @@ impl RuntimeExecutionSnapshot {
             .iter()
             .find(|(key, _)| key == "PATH")
             .and_then(|(_, value)| value.as_deref());
-        let cwd = std::env::current_dir()?;
+        let cwd = cwd.to_path_buf();
         let program = which::which_in(runtime.base.binary, path, &cwd)?;
         anyhow::ensure!(
             program.to_str().is_some(),

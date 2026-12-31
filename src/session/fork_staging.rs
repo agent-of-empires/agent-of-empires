@@ -3,7 +3,7 @@
 //! A transcript-shaped file is never proof. Only a supported committed receipt, bound to
 //! the current seed and the descriptors used to read its exact bytes, admits a retry.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, Metadata};
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -17,7 +17,9 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use super::capture::store::{transcript_layout, transcript_name, DirId};
-use super::conversation_carry::{complete_lines, fork_store, read_proven_through_helper};
+use super::conversation_carry::{
+    complete_lines, fork_store, inspect_proven_through_helper, read_proven_through_helper,
+};
 use super::{AnchoredDir, Instance, Storage};
 
 pub const REFUSAL_MESSAGE: &str = "The saved fork copy could not be verified. AoE has not changed your source conversation. Restore the original source folder and press Retry, or create a new fork.";
@@ -104,6 +106,45 @@ impl ForkStagingCheck {
         verify().context(StagingRefused)
     }
 
+    pub(crate) fn verify_transcript_root(&self, root: &AnchoredDir) -> Result<()> {
+        let verify = || -> Result<()> {
+            let storage = Storage::open_unwatched(&self.profile)?;
+            let row = authoritative(&storage, &self.child_id)?;
+            self.fence(&row)?;
+            ensure!(
+                row.fork_staging_receipt.as_ref() == Some(&self.receipt),
+                "fork receipt changed"
+            );
+            let receipt = decode(&self.receipt)?;
+            verify_binding(&receipt, self)?;
+            ensure!(
+                receipt
+                    .destination
+                    .transcript_root
+                    .same_directory(&DirId::from_anchor(root)?),
+                "held transcript root differs from staged destination"
+            );
+            verify_source_now(&row, &self.source_store, &receipt)?;
+            let target = AnchoredDir::open(&self.target_store)?;
+            require_private_destination(
+                &row,
+                &self.source_store,
+                &target,
+                transcript_layout_from_receipt(&row)?,
+                &self.parent_id,
+            )?;
+            let current = authoritative(&storage, &self.child_id)?;
+            self.fence(&current)?;
+            ensure!(
+                current.fork_staging_receipt.as_ref() == Some(&self.receipt),
+                "fork receipt changed during root verification"
+            );
+            root.require_current()?;
+            Ok(())
+        };
+        verify().context(StagingRefused)
+    }
+
     fn verify_inner(&self) -> Result<()> {
         let storage = Storage::open_unwatched(&self.profile)?;
         let row = authoritative(&storage, &self.child_id)?;
@@ -115,6 +156,14 @@ impl ForkStagingCheck {
         let receipt = decode(&self.receipt)?;
         verify_binding(&receipt, self)?;
         verify_source_now(&row, &self.source_store, &receipt)?;
+        let target = AnchoredDir::open(&self.target_store)?;
+        require_private_destination(
+            &row,
+            &self.source_store,
+            &target,
+            transcript_layout_from_receipt(&row)?,
+            &self.parent_id,
+        )?;
         verify_destination(&row, &self.native_agent, &receipt, &self.cancellation)?;
         // A metadata change during hashing must not be hidden by the initial read.
         let current = authoritative(&storage, &self.child_id)?;
@@ -217,6 +266,9 @@ fn prepare_inner(
         origin: row.acp_origin.clone(),
         cancellation: cancellation.clone(),
     };
+    let layout = transcript_layout(native_agent).context("fork agent has no transcript layout")?;
+    let target = AnchoredDir::open(&target_path)?;
+    require_private_destination(&row, source_store, &target, layout, parent_id)?;
     let old = &row.fork_staging_receipt;
     // Unknown or malformed values are neither downgraded nor erased, even with a live source.
     if let Some(raw) = old {
@@ -231,13 +283,10 @@ fn prepare_inner(
         check_cancel(cancellation)?;
     }
 
-    let layout = transcript_layout(native_agent).context("fork agent has no transcript layout")?;
-    let target = AnchoredDir::open(&target_path)?;
     let mut staged = Staged::new(&target)?;
     let (source, (length, sha256)) = capture(
         &row,
         source_store,
-        &target_path,
         layout,
         parent_id,
         &mut staged.file,
@@ -281,6 +330,7 @@ fn prepare_inner(
     )?
     .context("fork publication already in progress")?;
     phase(Phase::BeforeInvalidation)?;
+    require_private_destination(&row, source_store, &target, layout, parent_id)?;
     storage.update_fork_staging_receipt(child_id, old.as_ref(), None, |row| check.fence(row))?;
     phase(Phase::Invalidated)?;
     check.fence(&authoritative(&storage, child_id)?)?;
@@ -518,6 +568,14 @@ fn verify_binding(receipt: &Receipt, check: &ForkStagingCheck) -> Result<()> {
             )?)),
         "receipt filename does not name parent"
     );
+    for source in [&receipt.source.store_root, &receipt.source.transcript_root] {
+        for destination in [
+            &receipt.destination.store_root,
+            &receipt.destination.transcript_root,
+        ] {
+            require_separate_directories(source, destination)?;
+        }
+    }
     Ok(())
 }
 
@@ -714,34 +772,26 @@ fn hash_reader(
 fn capture(
     row: &Instance,
     source_path: &Path,
-    target_path: &Path,
     layout: TranscriptLayout,
     parent: &str,
     output: &mut File,
     cancellation: &CancellationToken,
 ) -> Result<(Source, (u64, String))> {
-    let direct = capture_direct(row, source_path, layout, parent, output, cancellation);
-    match direct {
+    match capture_direct(row, source_path, layout, parent, output, cancellation) {
         Ok(source) => Ok(source),
         Err(error) if denied(&error) => {
             check_cancel(cancellation)?;
             output.set_len(0)?;
             std::io::Seek::rewind(output)?;
             let sandbox = row.sandbox_info.as_ref().context("fork sandbox missing")?;
-            let source = read_proven_through_helper(
-                source_path,
-                &sandbox.image,
-                target_path,
-                layout,
-                parent,
-            )?;
-            validate_origin(row, &source.store, &source.root, layout)?;
+            let source = read_proven_through_helper(source_path, &sandbox.image, layout, parent)?;
+            validate_origin(row, &source.isolation.store, &source.isolation.root, layout)?;
             let lines = complete_lines(source.file, source.length)?;
             let hashed = hash_reader(lines, Some(output), cancellation)?;
             Ok((
                 Source {
-                    store_root: source.store,
-                    transcript_root: source.root,
+                    store_root: source.isolation.store,
+                    transcript_root: source.isolation.root,
                     transcript_relative_path: source.relative,
                     snapshot_length: hashed.0,
                 },
@@ -799,6 +849,114 @@ fn capture_direct(
         },
         hashed,
     ))
+}
+
+fn require_separate_directories(left: &DirId, right: &DirId) -> Result<()> {
+    ensure!(
+        !left.same_directory(right)
+            && !left.path().starts_with(right.path())
+            && !right.path().starts_with(left.path()),
+        "fork destination overlaps source conversation"
+    );
+    Ok(())
+}
+
+fn require_private_destination(
+    row: &Instance,
+    source_path: &Path,
+    target: &AnchoredDir,
+    layout: TranscriptLayout,
+    parent: &str,
+) -> Result<()> {
+    let source = match open_source(source_path) {
+        Ok(source) => source,
+        Err(error) if missing(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let target_id = DirId::from_anchor(target)?;
+    let source_id = DirId::from_anchor(&source)?;
+    require_separate_directories(&source_id, &target_id)?;
+    let source_root = match source.child_reference(Path::new(layout.directory)) {
+        Ok(root) => Some(root),
+        Err(error) if missing(&error) => None,
+        Err(error) => return Err(error),
+    };
+    let target_root = match target.child_reference(Path::new(layout.directory)) {
+        Ok(root) => Some(root),
+        Err(error) if missing(&error) => None,
+        Err(error) => return Err(error),
+    };
+    if let Some(root) = &target_root {
+        let root_id = DirId::from_anchor(root)?;
+        require_separate_directories(&source_id, &root_id)?;
+        if let Some(source_root) = &source_root {
+            require_separate_directories(&DirId::from_anchor(source_root)?, &root_id)?;
+        }
+    }
+    let leaf = transcript_name(layout, parent)?;
+    let mut source_directories = BTreeSet::from([source.identity()?]);
+    let mut source_files = BTreeSet::new();
+    if let Some(root) = &source_root {
+        require_separate_directories(&DirId::from_anchor(root)?, &target_id)?;
+        source_directories.insert(root.identity()?);
+        match scan(root, &leaf) {
+            Ok(selected) => {
+                for (relative, _) in &selected.directories {
+                    let project = root.child(relative)?;
+                    source_directories.insert(project.identity()?);
+                    if let Some(file) = project.entry_stat(Path::new(&leaf))? {
+                        source_files.insert((file.st_dev, file.st_ino));
+                    }
+                }
+                stable_scan(root, &selected, &leaf)?;
+            }
+            Err(error) if denied(&error) => {
+                let sandbox = row.sandbox_info.as_ref().context("fork sandbox missing")?;
+                let proof =
+                    inspect_proven_through_helper(source_path, &sandbox.image, layout, parent)?;
+                validate_origin(row, &proof.store, &proof.root, layout)?;
+                for &(dev, ino) in &proof.directories {
+                    #[cfg(target_os = "macos")]
+                    let dev = dev as libc::dev_t;
+                    source_directories.insert((dev, ino));
+                }
+                for &(dev, ino) in &proof.files {
+                    #[cfg(target_os = "macos")]
+                    let dev = dev as libc::dev_t;
+                    source_files.insert((dev, ino));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    ensure!(
+        !source_directories.contains(&target.identity()?),
+        "fork destination shares a source directory"
+    );
+    if let Some(root) = target_root {
+        ensure!(
+            !source_directories.contains(&root.identity()?),
+            "fork transcript root shares a source directory"
+        );
+        let selected = scan(&root, &leaf)?;
+        for (relative, _) in &selected.directories {
+            let project = root.child(relative)?;
+            ensure!(
+                !source_directories.contains(&project.identity()?),
+                "fork project shares a source directory"
+            );
+            if let Some(file) = project.entry_stat(Path::new(&leaf))? {
+                ensure!(
+                    file.st_nlink == 1 && !source_files.contains(&(file.st_dev, file.st_ino)),
+                    "fork transcript is shared with another path"
+                );
+            }
+        }
+        stable_scan(&root, &selected, &leaf)?;
+    }
+    source.require_current()?;
+    target.require_current()?;
+    Ok(())
 }
 
 fn require_destination_roots(
@@ -947,6 +1105,9 @@ thread_local! {
     static HOOK: std::cell::RefCell<Option<PhaseHook>> = const { std::cell::RefCell::new(None) };
 }
 #[cfg(test)]
+pub(crate) use tests::staged_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1029,6 +1190,13 @@ mod tests {
         }
     }
 
+    pub(crate) fn staged_fixture() -> (impl Sized, ForkStagingCheck, PathBuf) {
+        let fixture = Fixture::new();
+        let check = fixture.prepare().unwrap();
+        let target = fixture.target.clone();
+        (fixture, check, target)
+    }
+
     fn put(store: &Path, project: &str, bytes: &[u8]) -> PathBuf {
         let folder = store.join("projects").join(project);
         std::fs::create_dir_all(&folder).unwrap();
@@ -1069,6 +1237,45 @@ mod tests {
         fixture.forget_source();
         check.verify().unwrap();
         fixture.prepare().unwrap().verify().unwrap();
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn receipt_reuses_valid_proof_after_source_compatibility_link_dangles() {
+        let fixture = Fixture::new();
+        let moved = fixture.source.with_extension("moved");
+        std::fs::rename(&fixture.source, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &fixture.source).unwrap();
+        let check = fixture.prepare().unwrap();
+        let receipt = fixture.row().fork_staging_receipt;
+        std::fs::remove_dir_all(&moved).unwrap();
+        assert!(fixture.source.is_symlink());
+        assert!(!fixture.source.exists());
+        check.verify().unwrap();
+        fixture.prepare().unwrap().verify().unwrap();
+        assert_eq!(fixture.row().fork_staging_receipt, receipt);
+        assert_eq!(std::fs::read(fixture.staged()).unwrap(), b"first\nsecond\n");
+        assert!(fixture.source.is_symlink());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[serial_test::serial]
+    fn receipt_reuses_proof_when_protected_source_transcript_is_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new();
+        let check = fixture.prepare().unwrap();
+        let receipt = fixture.row().fork_staging_receipt;
+        let protected = fixture.source.join("projects");
+        std::fs::remove_file(protected.join("original").join(format!("{PARENT}.jsonl"))).unwrap();
+        let _runtime = super::super::conversation_carry::install_proof_runtime(&protected);
+        let _restore = super::super::test_support::BlockedFolder(protected.clone());
+        std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o000)).unwrap();
+        fixture.prepare().unwrap().verify().unwrap();
+        check.verify().unwrap();
+        assert_eq!(fixture.row().fork_staging_receipt, receipt);
+        assert_eq!(std::fs::read(fixture.staged()).unwrap(), b"first\nsecond\n");
     }
 
     #[test]
@@ -1394,6 +1601,173 @@ mod tests {
         .verify()
         .unwrap();
         assert_eq!(fixture.row().fork_staging_receipt, receipt);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn receipt_refuses_shared_destination_before_creating_staging_files_or_directories() {
+        for alias in [
+            "same-store",
+            "linked-store",
+            "linked-destination-store",
+            "same-root",
+            "nested-root",
+            "nested-store",
+            "destination-inside-source",
+            "linked-project",
+            "hard-linked-file",
+        ] {
+            let mut fixture = Fixture::new();
+            match alias {
+                "same-store" | "linked-store" => {
+                    put(&fixture.target, "original", b"first\nsecond\npartial");
+                    fixture.source = if alias == "same-store" {
+                        fixture.target.clone()
+                    } else {
+                        let link = fixture._temp.path().join("source-alias");
+                        std::os::unix::fs::symlink(&fixture.target, &link).unwrap();
+                        link
+                    };
+                }
+                "linked-destination-store" => {
+                    std::fs::remove_dir(&fixture.target).unwrap();
+                    std::os::unix::fs::symlink(&fixture.source, &fixture.target).unwrap();
+                }
+                "same-root" | "nested-root" => {
+                    let source_root = fixture.source.join("projects");
+                    let source_root = if alias == "nested-root" {
+                        source_root.join("original")
+                    } else {
+                        source_root
+                    };
+                    std::os::unix::fs::symlink(source_root, fixture.target.join("projects"))
+                        .unwrap();
+                }
+                "nested-store" => {
+                    fixture.source = fixture.target.join("parent");
+                    put(&fixture.source, "original", b"first\nsecond\npartial");
+                }
+                "destination-inside-source" => {
+                    fixture.source = fixture.target.parent().unwrap().to_path_buf();
+                    put(&fixture.source, "original", b"first\nsecond\npartial");
+                }
+                "linked-project" => {
+                    std::fs::create_dir(fixture.target.join("projects")).unwrap();
+                    std::os::unix::fs::symlink(
+                        fixture.source.join("projects/original"),
+                        fixture.target.join("projects/linked"),
+                    )
+                    .unwrap();
+                }
+                "hard-linked-file" => {
+                    std::fs::create_dir_all(fixture.target.join("projects/original")).unwrap();
+                    std::fs::hard_link(
+                        fixture
+                            .source
+                            .join("projects/original")
+                            .join(format!("{PARENT}.jsonl")),
+                        fixture.staged(),
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            fixture
+                .storage
+                .update(|rows, _| {
+                    rows[0].fork_source_store = Some(fixture.source.clone());
+                    let origin = rows[0].acp_origin.as_mut().unwrap();
+                    origin.store = Some(fixture.source.clone());
+                    origin.transcript_root = DirId::leading_to(&fixture.source.join("projects"));
+                    Ok(())
+                })
+                .unwrap();
+            let source = fixture
+                .source
+                .join("projects/original")
+                .join(format!("{PARENT}.jsonl"));
+            let source_before = stamp(&std::fs::metadata(&source).unwrap());
+            let target_before = stamp(&std::fs::metadata(&fixture.target).unwrap());
+            assert!(
+                fixture.prepare().unwrap_err().is::<StagingRefused>(),
+                "{alias}"
+            );
+            assert_eq!(
+                stamp(&std::fs::metadata(&source).unwrap()),
+                source_before,
+                "{alias}"
+            );
+            assert_eq!(
+                std::fs::read(&source).unwrap(),
+                b"first\nsecond\npartial",
+                "{alias}"
+            );
+            assert_eq!(
+                stamp(&std::fs::metadata(&fixture.target).unwrap()),
+                target_before,
+                "{alias}"
+            );
+            assert!(fixture.row().fork_staging_receipt.is_none(), "{alias}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn receipt_refuses_source_alias_before_invalidating_an_existing_receipt() {
+        let fixture = Fixture::new();
+        let check = fixture.prepare().unwrap();
+        let receipt = fixture.row().fork_staging_receipt;
+        std::fs::remove_dir_all(fixture.target.join("projects")).unwrap();
+        std::os::unix::fs::symlink(
+            fixture.source.join("projects"),
+            fixture.target.join("projects"),
+        )
+        .unwrap();
+        let source = fixture
+            .source
+            .join("projects/original")
+            .join(format!("{PARENT}.jsonl"));
+        let source_before = stamp(&std::fs::metadata(&source).unwrap());
+        let target_before = stamp(&std::fs::metadata(&fixture.target).unwrap());
+        assert!(fixture.prepare().unwrap_err().is::<StagingRefused>());
+        assert!(check.verify().is_err());
+        assert_eq!(fixture.row().fork_staging_receipt, receipt);
+        assert_eq!(stamp(&std::fs::metadata(&source).unwrap()), source_before);
+        assert_eq!(std::fs::read(source).unwrap(), b"first\nsecond\npartial");
+        assert_eq!(
+            stamp(&std::fs::metadata(&fixture.target).unwrap()),
+            target_before
+        );
+        assert!(fixture.target.join("projects").is_symlink());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn receipt_refuses_legacy_shared_roots_after_source_disappears() {
+        for shared in ["store_root", "transcript_root"] {
+            let fixture = Fixture::new();
+            fixture.prepare().unwrap();
+            let old = fixture.row().fork_staging_receipt.unwrap();
+            let mut receipt = old.clone();
+            receipt["source"][shared] = receipt["destination"][shared].clone();
+            decode(&receipt).unwrap();
+            fixture
+                .storage
+                .update_fork_staging_receipt(CHILD, Some(&old), Some(receipt.clone()), |_| Ok(()))
+                .unwrap();
+            fixture.forget_source();
+            let target_before = stamp(&std::fs::metadata(&fixture.target).unwrap());
+            assert!(
+                fixture.prepare().unwrap_err().is::<StagingRefused>(),
+                "{shared}"
+            );
+            assert_eq!(fixture.row().fork_staging_receipt, Some(receipt));
+            assert_eq!(std::fs::read(fixture.staged()).unwrap(), b"first\nsecond\n");
+            assert_eq!(
+                stamp(&std::fs::metadata(&fixture.target).unwrap()),
+                target_before
+            );
+        }
     }
 
     #[test]

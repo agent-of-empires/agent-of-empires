@@ -188,10 +188,33 @@ async fn check_fork(
         );
         return Err(fork_refusal(message));
     }
-    let Some((staging, store)) = check.staging else {
-        return Ok(());
-    };
-    match tokio::task::spawn_blocking(move || staging.verify_store(store.as_deref())).await {
+    let sandboxed = check.sandboxed;
+    let binding = check.sandbox_binding;
+    let staging = check.staging;
+    match tokio::task::spawn_blocking(move || {
+        let actual_store = if sandboxed {
+            let staging = &staging
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("sandbox staging receipt is unavailable"))?
+                .0;
+            Some(
+                binding
+                    .ok_or_else(|| anyhow::anyhow!("sandbox store binding is unavailable"))?
+                    .verify(staging)?,
+            )
+        } else {
+            None
+        };
+        if let Some((staging, store)) = staging {
+            if sandboxed {
+                anyhow::ensure!(actual_store == store, "sandbox conversation store changed");
+            }
+            staging.verify_store(store.as_deref())?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    {
         Ok(Ok(())) => Ok(()),
         result => {
             warn!(target: "acp.protocol", session = %label, error = ?result,
@@ -999,6 +1022,44 @@ impl Session {
 mod tests {
     use super::*;
     use crate::acp::acp_client::ProxyFailurePolicy;
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn final_fork_gate_reinspects_selected_sandbox_before_fork() {
+        let fixture = crate::acp::acp_client::session_sandbox::StoreRuntimeFixture::new();
+        let launched = fixture.launch();
+        assert_eq!(
+            launched.conversation_store,
+            Some(std::fs::canonicalize(&fixture.actual).unwrap())
+        );
+        let check = || {
+            Some(Box::new(ForkCheck {
+                parent: None,
+                staging: Some((fixture.staging.clone(), launched.conversation_store.clone())),
+                store: None,
+                root: None,
+                sandboxed: true,
+                sandbox_binding: launched.store_binding.clone(),
+            }))
+        };
+        assert!(check_fork(check(), None, "test").await.is_ok());
+        let old_mount = fixture.root.path().join("renamed-live-mount");
+        std::fs::create_dir_all(old_mount.join("original")).unwrap();
+        let relative = "original/receipt-parent.jsonl";
+        let current = fixture.actual.join("projects").join(relative);
+        std::fs::copy(&current, old_mount.join(relative)).unwrap();
+        std::fs::write(
+            fixture.root.path().join("visible-directory"),
+            old_mount.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(current).unwrap(),
+            std::fs::read(old_mount.join(relative)).unwrap()
+        );
+        fixture.staging.verify_store(Some(&fixture.actual)).unwrap();
+        assert!(check_fork(check(), None, "test").await.is_err());
+    }
 
     #[test]
     fn a_proxied_adapter_is_held_to_its_declared_compat_not_its_command_policy() {

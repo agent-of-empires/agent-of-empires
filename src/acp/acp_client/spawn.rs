@@ -444,6 +444,7 @@ pub(super) struct LaunchedStore {
     pub(super) native: Option<crate::session::ExecutionBinding>,
     /// The store of the conversation, for a custom agent too.
     pub(super) conversation: Option<PathBuf>,
+    pub(super) sandbox_binding: Option<super::session_sandbox::SandboxStoreBinding>,
 }
 
 impl LaunchedStore {
@@ -454,6 +455,7 @@ impl LaunchedStore {
         sandbox: Option<&super::session_sandbox::SandboxArgv>,
     ) -> Self {
         Self {
+            sandbox_binding: sandbox.and_then(|argv| argv.store_binding.clone()),
             native: native_store_snapshot(config, &config.agent_key, command, overrides),
             conversation: if config.sandbox_info.is_some() {
                 sandbox.and_then(|argv| argv.conversation_store.clone())
