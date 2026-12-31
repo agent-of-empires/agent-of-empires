@@ -44,51 +44,58 @@ fn systemctl(manager: super::ServiceManager) -> Command {
     command
 }
 
-/// A `Type=notify` unit that exits before READY fails with `protocol`, which `Restart=on-failure`
-/// restarts. Only a stop through systemd prevents that.
-pub(super) fn stop_unready_service(service: &super::Service, pid: u32) -> bool {
+/// Queue a stop only while systemd still associates the unit with the captured daemon, or the
+/// unit has no main process and is already inactive. Success confirms acceptance, not completion.
+pub(super) fn request_stop(service: &super::Service, pid: u32) -> bool {
     let Some(unit) = service.name.as_deref() else {
         return false;
     };
     let mut query = systemctl(service.manager);
-    query.args(["show", "-p", "MainPID", "-p", "ActiveState"]);
+    query.args([
+        "show",
+        "-p",
+        "LoadState",
+        "-p",
+        "MainPID",
+        "-p",
+        "ActiveState",
+    ]);
     query.args(["-p", "SubState", "-p", "ExecMainPID", "--", unit]);
     let Ok(Some(output)) = super::run_with_timeout(&mut query, super::SERVICE_QUERY_TIMEOUT) else {
         return false;
     };
+    if !output.status.success() {
+        return false;
+    }
     let output = String::from_utf8_lossy(&output.stdout);
     let property = |name: &str| {
         let mut lines = output.lines();
         lines.find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
     };
-    let (Some(main_pid), Some(state)) = (property("MainPID"), property("ActiveState")) else {
+    if property("LoadState") != Some("loaded") {
+        return false;
+    }
+    let (Some(main_pid), Some(state)) = (
+        property("MainPID").and_then(|pid| pid.parse::<u32>().ok()),
+        property("ActiveState"),
+    ) else {
         return false;
     };
-    let pid = pid.to_string();
+    // Never stop a successor, even if systemd already calls it active or inactive.
+    if main_pid != pid && main_pid != 0 {
+        return false;
+    }
     let sub_state = property("SubState");
-    // A unit that is ready takes the exit for a success.
-    if matches!(state, "active" | "reloading") {
-        return true;
-    }
-    // Leave another process alone. One that still starts or stops can be this one's successor.
-    if main_pid != pid && main_pid != "0" {
-        return !matches!(state, "activating" | "deactivating");
-    }
-    // While systemd runs `ExecStop`, which can be this very command, a stop request would cancel
-    // the start that follows in a `systemctl restart`. Once the process is gone, a restart can
-    // follow all the same.
+    // ExecStop can be this command, invoked by `systemctl restart`. Don't cancel its start job.
     if sub_state == Some("stop") {
-        return main_pid == pid;
+        return false;
     }
-    // Without a main process, the unit can be about to start the one that just exited again.
-    if main_pid == "0" {
+    // Without a main process, the unit can be about to restart the daemon that just exited.
+    if main_pid == 0 {
         let settled = matches!(state, "inactive" | "failed")
             && sub_state.is_some_and(|sub_state| !sub_state.ends_with("-before-auto-restart"));
-        if settled {
-            return true;
-        }
-        // Stop the unit only if the process that it ran last is this one.
-        if property("ExecMainPID") != Some(pid.as_str()) {
+        let last_main_pid = property("ExecMainPID").and_then(|pid| pid.parse::<u32>().ok());
+        if !settled && last_main_pid != Some(pid) {
             return false;
         }
     }
@@ -3191,8 +3198,6 @@ pub(super) fn sample_memory() -> super::metrics::MemorySample {
 
     let psi_mem_some_avg10 =
         parse_psi_some_avg10(&fs::read_to_string("/proc/pressure/memory").unwrap_or_default());
-    let psi_io_some_avg10 =
-        parse_psi_some_avg10(&fs::read_to_string("/proc/pressure/io").unwrap_or_default());
 
     // Old kernels and WSL1 omit MemAvailable; report unknown rather than a false 100% used.
     let (total_bytes, available_bytes) = match (total, avail) {
@@ -3204,7 +3209,6 @@ pub(super) fn sample_memory() -> super::metrics::MemorySample {
         total_bytes,
         available_bytes,
         psi_mem_some_avg10,
-        psi_io_some_avg10,
         macos_pressure_level: None,
     }
 }
@@ -3818,22 +3822,20 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn prime_quiescence_never_declares_an_uninspectable_owned_process_absent() {
-        use std::io::{BufRead as _, Read as _, Write as _};
+        use std::io::{Read as _, Write as _};
         use std::os::unix::fs::PermissionsExt as _;
         if std::env::var_os("AOE_PRIME_CENSUS_CHILD").is_some() {
             assert_eq!(
                 unsafe { libc::prctl(libc::PR_SET_NAME, c"\xffowned".as_ptr(), 0, 0, 0) },
                 0
             );
-            let signal = |message: &[u8]| {
-                let mut stdout = std::io::stdout().lock();
-                stdout.write_all(message).unwrap();
-                stdout.flush().unwrap();
+            let signal = |message: &str| {
+                fs::write(std::env::var_os("AOE_PRIME_CENSUS_READY").unwrap(), message).unwrap();
             };
-            signal(b"warm-ready\n");
+            signal("warm-ready");
             std::io::stdin().read_exact(&mut [0]).unwrap();
             assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }, 0);
-            signal(b"census-ready\n");
+            signal("census-ready");
             std::io::stdin().read_exact(&mut [0]).unwrap();
             return;
         }
@@ -3883,31 +3885,38 @@ mod tests {
             "{}::prime_quiescence_never_declares_an_uninspectable_owned_process_absent",
             module_path!().split_once("::").unwrap().1
         );
+        let readiness = root.path().join("census-ready");
         let mut child = OwnedChild(
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", &name, "--nocapture"])
                 .env("AOE_PRIME_CENSUS_CHILD", "1")
+                .env("AOE_PRIME_CENSUS_READY", &readiness)
                 .env("TMPDIR", &runtime.0.directory)
                 .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
+                .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),
         );
-        let mut reader = std::io::BufReader::new(child.0.stdout.take().unwrap());
-        let mut ready = |expected: &str| {
-            let mut line = String::new();
+        // Libtest writes its test-name prefix to stdout without a newline.
+        // Keep the probe handshake separate and bound both readiness waits.
+        let ready = |child: &mut std::process::Child, expected: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
-                assert!(
-                    reader.read_line(&mut line).unwrap() != 0,
-                    "owned probe exited before readiness"
-                );
-                if line.trim() == expected {
+                if fs::read(&readiness).is_ok_and(|bytes| bytes == expected.as_bytes()) {
                     break;
                 }
-                line.clear();
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "owned probe exited before {expected}"
+                );
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "owned probe did not reach {expected}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
         };
-        ready("warm-ready");
+        ready(&mut child.0, "warm-ready");
         let stat = fs::read(format!("/proc/{}/stat", child.0.id())).unwrap();
         let offset = stat.windows(2).rposition(|pair| pair == b") ").unwrap();
         let start = std::str::from_utf8(&stat[offset + 2..])
@@ -3921,7 +3930,7 @@ mod tests {
         };
         assert!(runtime.0.cleanup().is_err());
         child.0.stdin.as_mut().unwrap().write_all(&[0]).unwrap();
-        ready("census-ready");
+        ready(&mut child.0, "census-ready");
         assert!(child.0.try_wait().unwrap().is_none());
         let marker = format!("TMPDIR={}", runtime.0.directory.display());
         let unbound = prime_processes(&marker, &runtime.0.socket(), &[]).unwrap();

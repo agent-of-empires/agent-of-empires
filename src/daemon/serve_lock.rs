@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 
-use super::status::{daemon_status, DaemonStatus};
+use super::status::daemon_status;
 
 /// Held by a foreground `aoe serve` for its lifetime and by `aoe migrate` for its run,
 /// so the two never overlap. The OS drops it with the process.
@@ -47,7 +47,7 @@ pub fn with_inactive_serve_state<T>(
         .context("A daemon still owns its lifetime; recovery refused")?;
     let _state = lock_serve_state_for_recovery()?;
     anyhow::ensure!(
-        daemon_status() == DaemonStatus::Absent,
+        daemon_status().is_absent_or_self(std::process::id()),
         "Existing daemon identity is live or ambiguous; recovery refused"
     );
     operation(serve)
@@ -64,6 +64,19 @@ pub fn lock_serve_state() -> Result<std::fs::File> {
     file.lock_exclusive()
         .with_context(|| format!("locking {}", path.display()))?;
     Ok(file)
+}
+
+/// Never waits for a publisher. Cleanup must not hold up the next lifecycle transition.
+pub fn try_lock_serve_state() -> Result<Option<std::fs::File>> {
+    use fs2::FileExt as _;
+    let root = crate::session::AnchoredDir::open(&crate::session::get_app_dir()?)?;
+    let (file, _) = root.open_lock("serve.state.lock".as_ref())?;
+    crate::process::validate_recovery_file(&file)?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn lock_serve_state_for_recovery() -> Result<std::fs::File> {

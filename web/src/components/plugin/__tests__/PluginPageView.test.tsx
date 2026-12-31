@@ -38,6 +38,7 @@ const h = vi.hoisted(() => ({
 vi.mock("../../../hooks/useIsWideViewport", () => ({ useIsWideViewport: () => h.wide }));
 vi.mock("../../../hooks/useMediaQuery", () => ({ useMediaQuery: () => h.roomForBeside }));
 vi.mock("../../../lib/sessionRoute", () => ({
+  NAVIGATE_EVENT: "aoe-navigate",
   requestOpenSession: (id: string, path?: string) => h.openSession(id, path),
   openSessionTab: (id: string) => h.openTab(id),
 }));
@@ -395,8 +396,12 @@ describe("PluginPageView", () => {
     expect(pushes(port, "context")[0].link).toBe("one");
 
     rerender(<Host link="two" />);
+    // Choosing the same search result again changes no URL.
+    const open = (path: string) =>
+      act(() => window.dispatchEvent(new CustomEvent("aoe-navigate", { detail: { path } })));
+    for (const path of ["board?link=two", "other?link=two", "board?link=three"]) open(`/plugins/acme.kit/${path}`);
     rerender(<Host link={null} />);
-    expect(pushes(port, "link")).toEqual([{ link: "two" }, { link: null }]);
+    expect(pushes(port, "link")).toEqual([{ link: "two" }, { link: "two" }, { link: null }]);
     expect(screen.getByTestId("plugin-page-frame")).toBe(frame);
   });
 

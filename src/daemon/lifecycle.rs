@@ -25,8 +25,8 @@ const PROGRESS_FILE: &str = "startup.progress";
 /// Names the start that a stop reached.
 const STOP_FILE: &str = "startup.stop";
 
-/// The start that this process reports.
-static ATTEMPT: Mutex<String> = Mutex::new(String::new());
+/// The start that this process reports, and the [`namespace`] it reports in.
+static ATTEMPT: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
 
 /// Whether [`startup_row`] reports. Off outside the startup repair, because the maintenance
 /// loop runs the same per-row work and would hide a stuck start.
@@ -51,10 +51,7 @@ impl StartupProgress {
     }
 
     fn report(attempt: String) -> Self {
-        ATTEMPT
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone_from(&attempt);
+        *ATTEMPT.lock().unwrap_or_else(PoisonError::into_inner) = (attempt.clone(), namespace());
         report_progress();
         Self { attempt }
     }
@@ -101,17 +98,32 @@ fn report_progress() {
     let step = STEP.fetch_add(1, Ordering::Relaxed);
     static REPORTER: LazyLock<String> = LazyLock::new(|| {
         let pid = std::process::id();
-        match crate::process::process_birth_identity(pid) {
-            Ok(Some(birth)) => format!("{pid} {} {}", birth.start_id, birth.boot_id),
-            _ => pid.to_string(),
-        }
+        reporter(
+            pid,
+            crate::process::process_birth_identity(pid).ok().flatten(),
+        )
     });
-    let attempt = ATTEMPT.lock().unwrap_or_else(PoisonError::into_inner);
-    let report = format!("{attempt} {} {step}", *REPORTER);
+    let start = ATTEMPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let report = format!("{} {} {} {step}", start.0, *REPORTER, start.1);
     let written = lock_path(PROGRESS_FILE).and_then(|path| Ok(std::fs::write(path, report)?));
     if let Err(error) = written {
         tracing::debug!(target: "serve.lifecycle", %error, "could not report startup progress");
     }
+}
+
+/// The process fields of a report. A missing birth identity matches no process.
+pub(super) fn reporter(pid: u32, birth: Option<ProcessBirthIdentity>) -> String {
+    match birth {
+        Some(birth) => format!("{pid} {} {}", birth.start_id, birth.boot_id),
+        None => format!("{pid} - -"),
+    }
+}
+
+/// Tells this app dir on this machine from a copy of it.
+fn namespace() -> String {
+    crate::session::get_app_dir()
+        .and_then(|app_dir| super::serve_files::namespace_scope(&app_dir))
+        .unwrap_or_else(|_| "-".into())
 }
 
 pub fn startup_progress() -> Option<String> {
@@ -123,25 +135,46 @@ pub struct Admission {
     _lock: Option<File>,
 }
 
-fn startup_guard() -> Admission {
+/// `None` while another process holds the report, which only `wait` waits out.
+fn startup_guard(wait: bool) -> Option<Admission> {
     let locked = open_lock("startup.lock").and_then(|file| {
-        file.lock_exclusive()?;
+        if wait {
+            file.lock_exclusive()?;
+        } else {
+            file.try_lock_exclusive()?;
+        }
         Ok(file)
     });
-    Admission {
-        _lock: locked
-            .inspect_err(|error| {
-                tracing::warn!(target: "serve.lifecycle", %error, "could not lock the startup report");
-            })
-            .ok(),
+    match locked {
+        Ok(file) => Some(Admission { _lock: Some(file) }),
+        Err(error)
+            if !wait
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) =>
+        {
+            None
+        }
+        Err(error) => {
+            tracing::warn!(target: "serve.lifecycle", %error, "could not lock the startup report");
+            Some(Admission { _lock: None })
+        }
     }
+}
+
+fn unless_stopped(guard: Admission, attempt: &str) -> Option<Admission> {
+    let stopped = lock_path(STOP_FILE).and_then(|path| Ok(std::fs::read_to_string(path)?));
+    (!stopped.is_ok_and(|stopped| stopped == attempt)).then_some(guard)
 }
 
 /// `None` once a stop reached the start `attempt`.
 pub fn admit(attempt: &str) -> Option<Admission> {
-    let guard = startup_guard();
-    let stopped = lock_path(STOP_FILE).and_then(|path| Ok(std::fs::read_to_string(path)?));
-    (!stopped.is_ok_and(|stopped| stopped == attempt)).then_some(guard)
+    unless_stopped(startup_guard(true)?, attempt)
+}
+
+/// [`admit`] without waiting: the outer `None` means that the report is held.
+pub fn try_admit(attempt: &str) -> Option<Option<Admission>> {
+    startup_guard(false).map(|guard| unless_stopped(guard, attempt))
 }
 
 /// Marks the reported start as stopped. A missing birth-matched handle leaves the stop unconfirmed
@@ -153,19 +186,27 @@ pub fn stop_starting_process() -> Option<(u32, Option<CapturedProcess>)> {
 pub(super) fn stop_starting_process_with(
     before_capture: impl FnOnce(),
 ) -> Option<(u32, Option<CapturedProcess>)> {
-    let _guard = startup_guard();
+    let _guard = startup_guard(false)?;
     let report = startup_progress()?;
     let mut fields = report.split_whitespace();
     let attempt = fields.next()?;
-    let marked = lock_path(STOP_FILE).and_then(|path| Ok(std::fs::write(path, attempt)?));
-    if let Err(error) = marked {
-        tracing::warn!(target: "serve.lifecycle", %error, "could not mark the start as stopped");
-    }
     let pid = fields.next()?.parse().ok()?;
     let birth = ProcessBirthIdentity {
         start_id: fields.next()?.to_owned(),
         boot_id: fields.next()?.to_owned(),
     };
+    // A report copied with its app dir names a process of the original.
+    if fields.next()? != namespace() {
+        return None;
+    }
+    // A reporter already gone before this probe is not the start holding the transaction.
+    if matches!(crate::process::process_birth_identity(pid), Ok(None)) {
+        return None;
+    }
+    let marked = lock_path(STOP_FILE).and_then(|path| Ok(std::fs::write(path, attempt)?));
+    if let Err(error) = marked {
+        tracing::warn!(target: "serve.lifecycle", %error, "could not mark the start as stopped");
+    }
     before_capture();
     Some((pid, CapturedProcess::capture(pid, &birth).ok().flatten()))
 }

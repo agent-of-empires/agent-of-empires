@@ -195,6 +195,8 @@ fn session_status_changed_params(
 
 /// The plugin worker host, owned by the daemon for its lifetime.
 pub struct PluginHost {
+    /// Tells this host's workers from those of another Daemon start.
+    id: uuid::Uuid,
     api: Arc<HostApiState>,
     sandbox: Arc<dyn SandboxBackend>,
     workers_dir: PathBuf,
@@ -228,6 +230,7 @@ impl PluginHost {
         )?;
         api.start_errors = session_rpc.as_ref().map(|rpc| rpc.start_errors());
         Ok(Arc::new(Self {
+            id: uuid::Uuid::new_v4(),
             api: Arc::new(api),
             sandbox: Arc::new(NoSandbox),
             workers_dir,
@@ -417,6 +420,19 @@ impl PluginHost {
     /// Plugins whose worker used up its restarts.
     pub async fn crashed_workers(&self) -> HashSet<String> {
         self.state.lock().await.crashed.clone()
+    }
+
+    /// The worker of each active plugin of `registry` that can be asked now, by plugin id. Every start
+    /// has another name. A worker launched from another manifest is asked nothing, so it has none.
+    pub async fn worker_names(&self, registry: &PluginRegistry) -> HashMap<String, String> {
+        let table = self.state.lock().await;
+        let name = |plugin: &super::registry::LoadedPlugin| {
+            let worker = table.running.get(plugin.id())?;
+            let generation = worker.ui_generation?;
+            (worker.manifest_hash == plugin.manifest_hash)
+                .then(|| (plugin.id().to_owned(), format!("{}.{generation}", self.id)))
+        };
+        registry.active().filter_map(name).collect()
     }
 
     /// The UI mutation counter for one `(plugin, session)` scope. The action
@@ -1607,6 +1623,7 @@ async fn serve_connection(
         let invocation_api = api.clone();
         let invocation_ctx = ctx.clone();
         let invocation_rpc = session_rpc.cloned();
+        let plugin_id = ctx.plugin_id.clone();
         let params = request.params;
         let method_log = method.clone();
         let request_id = request.id;
@@ -1631,65 +1648,65 @@ async fn serve_connection(
             &mut lane_queue
         };
         queue.push_back(Box::pin(async move {
-            let outcome = work
-                .run("plugin.rpc", async move {
-                    #[cfg(test)]
-                    if method == TEST_HOLD_METHOD {
-                        TEST_HOLD.acquire().await.unwrap().forget();
-                        return Ok(serde_json::json!({ "held": true }));
-                    }
-                    if confirm {
-                        invocation_ctx.require(aoe_plugin_api::MCP_CONFIRM_CAPABILITY)?;
-                        let rpc = invocation_rpc.as_ref().ok_or_else(|| {
-                            crate::plugin::host_api::DispatchError::with_kind(
+            // Bound the dispatch future before it crosses the supervised work wrappers.
+            let invocation = Box::pin(async move {
+                #[cfg(test)]
+                if method == TEST_HOLD_METHOD {
+                    TEST_HOLD.acquire().await.unwrap().forget();
+                    return Ok(serde_json::json!({ "held": true }));
+                }
+                if confirm {
+                    invocation_ctx.require(aoe_plugin_api::MCP_CONFIRM_CAPABILITY)?;
+                    let rpc = invocation_rpc.as_ref().ok_or_else(|| {
+                        crate::plugin::host_api::DispatchError::with_kind(
+                            codes::SERVICE_UNAVAILABLE,
+                            "service_unavailable",
+                            "the daemon has no user to ask",
+                        )
+                    })?;
+                    let (pending, generation) = held;
+                    let plugin = invocation_ctx.plugin_id.clone();
+                    let held = |id: &str| pending.held_by(id, &plugin, generation);
+                    return rpc.ask_user().confirm(&plugin, &held, &params).await;
+                }
+                if crate::plugin::suggestions_rpc::handles(&method) {
+                    match invocation_api.suggestions_rpc() {
+                        Some(rpc) => rpc.call(&invocation_ctx, &method, &params).await,
+                        None => {
+                            let unavailable = crate::plugin::host_api::DispatchError::with_kind(
                                 codes::SERVICE_UNAVAILABLE,
                                 "service_unavailable",
-                                "the daemon has no user to ask",
-                            )
-                        })?;
-                        let (pending, generation) = held;
-                        let plugin = invocation_ctx.plugin_id.clone();
-                        let held = |id: &str| pending.held_by(id, &plugin, generation);
-                        return rpc.ask_user().confirm(&plugin, &held, &params).await;
+                                "suggestions service is not available in this host",
+                            );
+                            match crate::plugin::suggestions_rpc::required_capability(&method) {
+                                Some(cap) => invocation_ctx.require(cap).and(Err(unavailable)),
+                                None => Err(unavailable),
+                            }
+                        }
                     }
-                    if crate::plugin::suggestions_rpc::handles(&method) {
-                        match invocation_api.suggestions_rpc() {
-                            Some(rpc) => rpc.call(&invocation_ctx, &method, &params).await,
-                            None => {
-                                let unavailable = crate::plugin::host_api::DispatchError::with_kind(
-                                    codes::SERVICE_UNAVAILABLE,
-                                    "service_unavailable",
-                                    "suggestions service is not available in this host",
-                                );
-                                match crate::plugin::suggestions_rpc::required_capability(&method) {
-                                    Some(cap) => invocation_ctx.require(cap).and(Err(unavailable)),
-                                    None => Err(unavailable),
-                                }
+                } else if session_rpc::handles(&method) {
+                    match invocation_rpc {
+                        Some(rpc) => rpc.call(&invocation_ctx, &method, &params).await,
+                        None => {
+                            let unavailable = crate::plugin::host_api::DispatchError::with_kind(
+                                codes::SERVICE_UNAVAILABLE,
+                                "service_unavailable",
+                                "session service is not available in this host",
+                            );
+                            match session_rpc::required_capability(&method) {
+                                Some(cap) => invocation_ctx.require(cap).and(Err(unavailable)),
+                                None => Err(unavailable),
                             }
                         }
-                    } else if session_rpc::handles(&method) {
-                        match invocation_rpc {
-                            Some(rpc) => rpc.call(&invocation_ctx, &method, &params).await,
-                            None => {
-                                let unavailable = crate::plugin::host_api::DispatchError::with_kind(
-                                    codes::SERVICE_UNAVAILABLE,
-                                    "service_unavailable",
-                                    "session service is not available in this host",
-                                );
-                                match session_rpc::required_capability(&method) {
-                                    Some(cap) => invocation_ctx.require(cap).and(Err(unavailable)),
-                                    None => Err(unavailable),
-                                }
-                            }
-                        }
-                    } else {
-                        #[cfg(test)]
-                        let _lane = {
-                            let probe = LaneProbe::enter();
-                            tokio::task::yield_now().await;
-                            probe
-                        };
-                        tokio::task::spawn_blocking(move || {
+                    }
+                } else {
+                    #[cfg(test)]
+                    let _lane = {
+                        let probe = LaneProbe::enter();
+                        tokio::task::yield_now().await;
+                        probe
+                    };
+                    tokio::task::spawn_blocking(move || {
                         dispatch(&invocation_api, &invocation_ctx, &method, &params)
                     })
                     .await
@@ -1699,9 +1716,9 @@ async fn serve_connection(
                             "host dispatch task failed",
                         ))
                     })
-                    }
-                })
-                .await;
+                }
+            });
+            let outcome = work.run("plugin.rpc", invocation).await;
             let outcome = match outcome {
                 Ok(outcome) => outcome,
                 Err(crate::runtime_work::RuntimeWorkError::ShuttingDown) => {
@@ -1717,11 +1734,11 @@ async fn serve_connection(
             };
             match &outcome {
                 Ok(_) => tracing::trace!(
-                    target: "plugin.host", plugin = %ctx.plugin_id, method = %method_log,
+                    target: "plugin.host", plugin = %plugin_id, method = %method_log,
                     "worker rpc ok"
                 ),
                 Err(error) => tracing::warn!(
-                    target: "plugin.host", plugin = %ctx.plugin_id, method = %method_log,
+                    target: "plugin.host", plugin = %plugin_id, method = %method_log,
                     code = error.code, "worker rpc rejected: {}", error.message
                 ),
             }

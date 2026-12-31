@@ -131,7 +131,12 @@ pub enum LiveServerMessage {
     InputUnconfirmed,
     /// An OSC 52 copy from the pane, for the viewer's own clipboard.
     #[serde(rename = "clipboard")]
-    Clipboard { text: String },
+    Clipboard {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(debug_assertions, ts(optional))]
+        agent_launch_at: Option<String>,
+    },
     /// `false` is the capture fallback, which cannot suppress a half-drawn repaint.
     #[serde(rename = "transport")]
     Transport {
@@ -139,6 +144,9 @@ pub enum LiveServerMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(debug_assertions, ts(optional))]
         reason: Option<LiveTransportReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(debug_assertions, ts(optional))]
+        agent_launch_at: Option<String>,
     },
 }
 
@@ -285,20 +293,23 @@ mod tests {
             (
                 LiveServerMessage::Clipboard {
                     text: "copied\n".into(),
+                    agent_launch_at: Some("2026-01-01T00:00:00Z".into()),
                 },
-                serde_json::json!({"type": "clipboard", "text": "copied\n"}),
+                serde_json::json!({"type": "clipboard", "text": "copied\n", "agent_launch_at": "2026-01-01T00:00:00Z"}),
             ),
             (
                 LiveServerMessage::Transport {
                     grid: true,
                     reason: None,
+                    agent_launch_at: Some("2026-01-01T00:00:00Z".into()),
                 },
-                serde_json::json!({"type": "transport", "grid": true}),
+                serde_json::json!({"type": "transport", "grid": true, "agent_launch_at": "2026-01-01T00:00:00Z"}),
             ),
             (
                 LiveServerMessage::Transport {
                     grid: false,
                     reason: Some(LiveTransportReason::PipeOwned),
+                    agent_launch_at: None,
                 },
                 serde_json::json!({"type": "transport", "grid": false, "reason": "pipe_owned"}),
             ),

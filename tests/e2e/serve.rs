@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use serial_test::parallel;
 
 use crate::harness::{
-    app_dir_in, bind_saved_port, pick_free_port, pid_alive, require_node, require_tmux,
-    wait_for_port, wait_until, TuiTestHarness,
+    app_dir_in, bind_saved_port, pick_free_port, pid_alive, require_node, require_python3,
+    require_tmux, wait_for_port, wait_until, TuiTestHarness,
 };
 
 #[cfg(unix)]
@@ -1023,11 +1023,8 @@ fn daemon_launch_path(h: &TuiTestHarness) -> PathBuf {
 }
 
 fn daemon_pid(h: &TuiTestHarness) -> Option<u32> {
-    std::fs::read_to_string(daemon_pid_path(h))
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+    let raw = std::fs::read_to_string(daemon_pid_path(h)).ok()?;
+    agent_of_empires::daemon::status::parse_positive_pid(&raw).map(|pid| pid as u32)
 }
 
 /// Primary URL published by the running daemon, token included.
@@ -1322,6 +1319,124 @@ fn tui_disconnect_hides_sessions_and_explicit_reconnect_restores_them() {
     let screen = h.capture_screen();
     assert!(!screen.contains(old_title), "{screen}");
     assert!(!screen.contains("Not responding"), "{screen}");
+}
+
+#[test]
+#[parallel]
+fn tui_revives_a_dead_agent_only_after_daemon_reconnect() {
+    use agent_of_empires::tmux::Session;
+
+    require_tmux!();
+    let mut h = TuiTestHarness::new_in_tmp("agent_revival");
+    h.stop_daemon_on_drop();
+    h.remove_env("AOE_CITYHALL_MODE");
+    h.set_env("AOE_TEST_PANE_SOURCE", "tui-marker");
+    h.append_config(
+        r#"environment = ["AOE_TEST_PANE_VALUE=global-marker"]
+[tmux]
+vt_live = false"#,
+    );
+    let profile = app_dir_in(h.home_path()).join("profiles/launch-env");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.toml"),
+        r#"environment = ["AOE_TEST_PANE_VALUE=$AOE_TEST_PANE_SOURCE"]"#,
+    )
+    .unwrap();
+
+    let launches = h.home_path().join("agent-launches");
+    let bin = h.install_path_command("fake-agent");
+    std::fs::write(
+        bin.join("fake-agent"),
+        format!(
+            r#"#!/bin/sh
+set -eu
+marker=${{AOE_TEST_PANE_VALUE-unset}}
+printf '%s\n' "$marker" >> {}
+printf 'Launch source: %s\n' "$marker"
+while IFS= read -r line && [ -n "$line" ]; do
+    printf 'Agent replied: %s\n' "$line"
+done
+"#,
+            shell_words::quote(launches.to_str().unwrap()),
+        ),
+    )
+    .unwrap();
+    h.tmux_new_detached("seed-tmux-environment", "exec cat");
+    let start_daemon = |h: &TuiTestHarness, marker: &str| {
+        let start = h
+            .cli_command(&["serve", "--core-only", "--daemon"])
+            .env("AOE_TEST_PANE_SOURCE", marker)
+            .output()
+            .unwrap();
+        assert!(start.status.success(), "{start:?}");
+        daemon_pid(h).expect("core daemon PID")
+    };
+    let original = start_daemon(&h, "initial-daemon");
+    let title = "Agent revival";
+    let project = h.project_path();
+    let id = parse_session_id(&h.run_cli_ok(&[
+        "-p",
+        "launch-env",
+        "add",
+        project.to_str().unwrap(),
+        "-t",
+        title,
+    ]));
+    h.run_cli_ok(&["-p", "launch-env", "session", "start", &id]);
+    h.spawn(&["--no-autostart", "-p", "launch-env"]);
+    h.wait_for_runtime_ready();
+    h.wait_for("Launch source: initial-daemon");
+
+    let target = format!("={}:^", Session::generate_name(&id, title));
+    let tmux = |args: &[&str]| {
+        let output = h.tmux().args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let pane = tmux(&["display-message", "-p", "-t", &target, "#{pane_id}"]);
+    let pane = pane.trim();
+    tmux(&["set-option", "-p", "-t", pane, "remain-on-exit", "on"]);
+    let stopped = h.run_cli_ok(&["serve", "--stop"]);
+    assert!(stopped.contains(&format!("Stopped aoe serve daemon (PID {original})")));
+    h.wait_for("[ r Reconnect ]");
+    h.send_session_keys(pane, "Enter");
+    let panes = || tmux(&["list-panes", "-a", "-F", "#{pane_id} #{pane_dead}"]);
+    let dead = format!("{pane} 1");
+    let offline = wait_until(Duration::from_secs(10), Duration::from_millis(25), || {
+        let current = panes();
+        if current.lines().any(|line| line == dead) {
+            Ok(current)
+        } else {
+            Err(current)
+        }
+    });
+    h.send_keys("Enter");
+    h.assert_screen_contains("[ r Reconnect ]");
+    assert_eq!(panes(), offline, "offline input changed the tmux panes");
+    assert_eq!(daemon_pid(&h), None, "offline input started a Daemon");
+
+    let read_launches = || std::fs::read_to_string(&launches).unwrap();
+    assert_eq!(read_launches(), "initial-daemon\n");
+    let replacement = start_daemon(&h, "revival-daemon");
+    h.send_keys("r");
+    h.wait_for_runtime_ready();
+    h.wait_for(title);
+    assert_eq!(panes(), offline, "reconnect changed the tmux panes");
+    assert_eq!(read_launches(), "initial-daemon\n");
+
+    h.send_keys("Enter");
+    h.wait_for("● LIVE");
+    h.wait_for("Launch source: revival-daemon");
+    h.type_text("revival-probe");
+    h.send_keys("Enter");
+    h.wait_for("Agent replied: revival-probe");
+    assert_eq!(
+        tmux(&["display-message", "-p", "-t", &target, "#{pane_dead}"]).trim(),
+        "0"
+    );
+    assert_eq!(read_launches(), "initial-daemon\nrevival-daemon\n");
+    assert_eq!(daemon_pid(&h), Some(replacement));
 }
 
 #[cfg(unix)]
@@ -2442,11 +2557,10 @@ fn cli_serve_daemon_starts_and_stops_cleanly() {
             std::fs::read_to_string(pid_path.with_file_name("debug.log")).unwrap_or_default(),
         );
 
-        let pid: i32 = std::fs::read_to_string(&pid_path)
-            .expect("serve.pid should exist after daemon starts")
-            .trim()
-            .parse()
-            .expect("serve.pid should contain a valid integer");
+        let raw =
+            std::fs::read_to_string(&pid_path).expect("serve.pid should exist after daemon starts");
+        let pid = agent_of_empires::daemon::status::parse_positive_pid(&raw)
+            .expect("serve.pid should contain a valid PID");
         assert!(
             pid_alive(pid),
             "child PID {} not alive after port bind",
@@ -2836,11 +2950,10 @@ fn cli_serve_replay_rejects_missing_or_unbound_passphrases() {
         String::from_utf8_lossy(&start.stderr)
     );
     let pid_path = daemon_pid_path(&h);
-    let pid: i32 = std::fs::read_to_string(&pid_path)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let pid = agent_of_empires::daemon::status::parse_positive_pid(
+        &std::fs::read_to_string(&pid_path).unwrap(),
+    )
+    .unwrap();
     let launch_path = daemon_launch_path(&h);
     let original = std::fs::read(&launch_path).unwrap();
     let mut unbound: serde_json::Value = serde_json::from_slice(&original).unwrap();
@@ -3334,7 +3447,10 @@ fn serve_tells_when_tmux_keeps_its_secrets() {
     let told = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{told}");
     assert!(
-        told.contains("could not remove AOE_SERVE_PASSPHRASE") && told.contains("(refused)"),
+        told.lines().any(|line| line.contains("could not remove")
+            && line.contains("AOE_SERVE_PASSPHRASE")
+            && line.contains("AOE_SERVE_TOKEN")
+            && line.contains("(refused)")),
         "{told}"
     );
     assert!(!told.contains("e2e-made-up-passphrase"));
@@ -3417,13 +3533,92 @@ fn cli_serve_passphrase_keeps_unix_owner_access_without_tcp_bypass() {
     }
 }
 
-/// Regression test for #3843. `--auth=passphrase --behind-proxy` is the
-/// documented "TLS terminated upstream, passphrase is the only human
-/// gate" deployment. The proxy runs on the same host, so its requests
-/// arrive from a loopback socket; the #1525 loopback carve-out then
-/// waved them all through, and an upstream that does not set
-/// `X-Forwarded-For` (a bare nginx `proxy_pass`) turned the whole API
-/// into an unauthenticated public surface.
+#[tokio::test]
+#[parallel]
+async fn cli_serve_host_bearer_authenticates_without_publishing_the_credential() {
+    use std::process::Stdio;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    let mut h = TuiTestHarness::new_in_tmp("host_bearer");
+    h.stop_daemon_on_drop();
+    let app = app_dir_in(h.home_path());
+    let previous = "b".repeat(64);
+    let token = "a".repeat(64);
+    let host_token_file = h.home_path().join("host.token");
+    std::fs::write(&host_token_file, format!("{token}\n")).unwrap();
+    std::fs::write(app.join("serve.token"), &previous).unwrap();
+    let port = pick_free_port();
+    let daemon = tokio::process::Command::from(h.cli_command(&[
+        "serve",
+        "--foreground",
+        "--no-open",
+        "--port",
+        &port.to_string(),
+        "--behind-proxy",
+        "--allowed-host",
+        "127.0.0.1",
+        "--token-file",
+        host_token_file.to_str().unwrap(),
+    ]))
+    .env_remove("AOE_SERVE_PASSPHRASE")
+    .env_remove("AOE_CITYHALL_MODE")
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true)
+    .spawn()
+    .unwrap();
+    assert!(wait_for_port(port, Duration::from_secs(10)));
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("http://127.0.0.1:{port}/api/about");
+    for (bearer, want) in [(None, 401), (Some(&previous), 401), (Some(&token), 200)] {
+        let request = client.get(&url);
+        let request = match bearer {
+            Some(bearer) => request.bearer_auth(bearer),
+            None => request,
+        };
+        assert_eq!(request.send().await.unwrap().status().as_u16(), want);
+    }
+    let mut ws = format!("ws://127.0.0.1:{port}/api/runtime/ws")
+        .into_client_request()
+        .unwrap();
+    ws.headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let (ws, _) =
+        tokio::time::timeout(Duration::from_secs(5), tokio_tungstenite::connect_async(ws))
+            .await
+            .unwrap()
+            .unwrap();
+    drop(ws);
+
+    assert_eq!(
+        std::fs::read_to_string(app.join("serve.token")).unwrap(),
+        previous
+    );
+    assert!(!std::fs::read_to_string(app.join("serve.url"))
+        .unwrap()
+        .contains(&token));
+    assert!(!h.run_cli(&["url", "--token-only"]).status.success());
+    h.run_cli_ok(&["serve", "--stop"]);
+    let output = tokio::time::timeout(Duration::from_secs(10), daemon.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    for stream in [
+        &output.stdout,
+        &output.stderr,
+        &std::fs::read(app.join("debug.log")).unwrap_or_default(),
+    ] {
+        assert!(!String::from_utf8_lossy(stream).contains(&token));
+    }
+}
+
+/// Regression test for #3843. Passphrase-only auth must not trust the
+/// loopback connection from an external reverse proxy.
 ///
 /// Flow: start a `--behind-proxy` passphrase daemon, then send exactly
 /// what such a proxy sends: loopback socket, the public `Host`, no
@@ -3977,6 +4172,27 @@ fn cli_serve_controls_skip_migrations_and_lock() {
 
 #[test]
 #[parallel]
+fn daemon_start_deletes_the_worker_log_of_a_dead_session() {
+    let mut h = TuiTestHarness::new("serve_reclaims_dead_worker_log");
+    h.remove_env("AOE_DAEMON_URL");
+    h.stop_daemon_on_drop();
+    let app = app_dir_in(h.home_path());
+    std::fs::write(app.join("profiles/default/sessions.json"), "[]").unwrap();
+    let workers = app.join("acp-workers");
+    std::fs::create_dir_all(&workers).unwrap();
+    let log = workers.join("deadbeefdeadbeef.log");
+    std::fs::write(&log, "left by a deleted session\n").unwrap();
+    h.start_daemon();
+
+    wait_until(Duration::from_secs(10), Duration::from_millis(50), || {
+        (!log.exists())
+            .then_some(())
+            .ok_or_else(|| format!("{} still exists", log.display()))
+    });
+}
+
+#[test]
+#[parallel]
 fn tui_new_passphrase_is_saved_only_for_the_running_successor() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -4253,6 +4469,15 @@ fn hold_lock_across_daemon_exit(lock: &str) -> HeldLock {
     }
 
     let app = app_dir_in(target.home_path());
+    // This fixture admits that exact process into the target namespace to isolate lock release.
+    let mut record: agent_of_empires::daemon::status::ServePid =
+        serde_json::from_slice(&std::fs::read(daemon_pid_path(&target)).unwrap()).unwrap();
+    record.namespace = agent_of_empires::daemon::serve_files::namespace_scope(&app).unwrap();
+    std::fs::write(
+        daemon_pid_path(&target),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
     std::fs::create_dir_all(app.join("daemon")).expect("create the target daemon directory");
     std::fs::set_permissions(app.join("daemon"), std::fs::Permissions::from_mode(0o700))
         .expect("restrict the target daemon directory");
@@ -4357,6 +4582,112 @@ fn restart_waits_for_locks_released_shortly_after_the_exit() {
     }
 }
 
+#[test]
+#[parallel]
+fn a_numeric_predecessor_requires_a_native_peer_before_retaining_rollback() {
+    let mut h = TuiTestHarness::new_in_tmp("legacy_upgrade_authority");
+    h.stop_daemon_on_drop();
+    h.run_cli_ok(&["serve", "--core-only"]);
+    let app = app_dir_in(h.home_path());
+    let predecessor = daemon_pid(&h).unwrap();
+    let pid_path = daemon_pid_path(&h);
+    let proof = std::fs::read(&pid_path).unwrap();
+    std::fs::write(&pid_path, predecessor.to_string()).unwrap();
+    // Reconciliation would write both files for a launch that predates the current schema.
+    let retained = br#"{"schema":1,"pid":1,"core_only":true}"#;
+    let pair = [
+        (app.join("serve.rollback.launch"), retained.as_slice()),
+        (
+            app.join("serve.rollback.passphrase"),
+            b"prior credential".as_slice(),
+        ),
+    ];
+    for (path, old) in &pair {
+        std::fs::write(path, old).unwrap();
+    }
+    let socket = app.join("daemon/api.sock");
+    let hidden = socket.with_extension("hidden");
+    std::fs::rename(&socket, &hidden).unwrap();
+    let refused = h.run_cli(&["serve", "--restart"]);
+    std::fs::rename(&hidden, &socket).unwrap();
+    // Restore the complete record before assertions so a failure can still clean up.
+    std::fs::write(&pid_path, &proof).unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        error.contains("Stop the old daemon through its service manager"),
+        "{error}"
+    );
+    assert!(pid_alive(predecessor as i32));
+    for (path, old) in &pair {
+        assert_eq!(&std::fs::read(path).unwrap(), old);
+    }
+
+    std::fs::write(&pid_path, predecessor.to_string()).unwrap();
+    h.run_cli_ok(&["serve", "--restart"]);
+    assert_ne!(daemon_pid(&h), Some(predecessor));
+    h.run_cli_ok(&["--no-autostart", "list", "--json"]);
+}
+
+/// A Daemon from before the upgrade speaks an older runtime protocol and recorded a bare PID.
+#[cfg(target_os = "linux")]
+#[test]
+#[parallel]
+fn a_daemon_with_an_older_runtime_protocol_can_be_stopped() {
+    use std::io::BufRead as _;
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::os::unix::process::CommandExt as _;
+    require_python3!();
+
+    let h = TuiTestHarness::new_in_tmp("older_protocol_stop");
+    let app = app_dir_in(h.home_path()).canonicalize().unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(app.join("daemon"))
+        .unwrap();
+    // Run as `aoe serve`: the interpreter reads the file `serve`. The reply has the fields of
+    // v1.30.0, which spoke protocol 7.
+    let script = r#"
+import json, socket, sys
+app = sys.argv[1]
+body = json.dumps(dict(protocol_version=7, epoch="old", namespace=app, tmux_socket=None,
+    local_owner=True, profiles=[], read_only=False, cityhall_mode=False,
+    health=dict(state="healthy"),
+    interaction_capabilities=dict(mutations=True, native_interaction=True))).encode()
+server = socket.socket(socket.AF_UNIX)
+server.bind(app + "/daemon/api.sock")
+server.listen()
+print("ready", flush=True)
+while True:
+    peer, _ = server.accept()
+    peer.recv(65536)
+    peer.sendall(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: %d\r\n\r\n" % len(body) + body)
+"#;
+    std::fs::write(h.home_path().join("serve"), script).unwrap();
+    let mut daemon = std::process::Command::new("python3")
+        .arg0("aoe")
+        .arg("serve")
+        .arg(&app)
+        .current_dir(h.home_path())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    std::io::BufReader::new(daemon.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    std::fs::write(daemon_pid_path(&h), daemon.id().to_string()).unwrap();
+
+    let stopped = h.run_cli(&["serve", "--stop"]);
+    let exited = daemon.try_wait().unwrap();
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    assert_eq!(ready, "ready\n");
+    assert!(stopped.status.success(), "{stopped:?}");
+    assert!(exited.is_some(), "the old Daemon is still running");
+    assert!(!daemon_pid_path(&h).exists());
+}
+
 /// Nothing may be signalled for a stop or restart that could not finish afterwards, and the
 /// launch that a rollback restores must stay the one retained before it.
 #[test]
@@ -4420,4 +4751,93 @@ fn an_invalid_lock_file_leaves_the_daemon_running() {
         }
     }
     h.run_cli_ok(&["serve", "--stop"]);
+}
+
+/// Stale `serve.pid` matching the starting `aoe daemon start` process's own PID
+/// (e.g. PID reuse after an unclean container restart) must succeed both for a
+/// schema-current detached handoff and for a pending pre-v044 migration with a
+/// malformed launch record.
+#[cfg(unix)]
+#[test]
+#[parallel]
+fn daemon_start_recovers_from_stale_self_pid_across_handoff_and_v044_recovery() {
+    for pending_v044 in [false, true] {
+        let mut h = TuiTestHarness::new(if pending_v044 {
+            "daemon_start_stale_self_v044"
+        } else {
+            "daemon_start_stale_self_handoff"
+        });
+        h.stop_daemon_on_drop();
+        let app = app_dir_in(h.home_path());
+        std::fs::create_dir_all(&app).expect("create app dir");
+        if pending_v044 {
+            std::fs::write(app.join(".schema_version"), "43").expect("write pre-v044 schema");
+            std::fs::write(app.join("serve.launch"), b"{").expect("write malformed launch");
+        } else {
+            std::fs::write(
+                app.join(".schema_version"),
+                agent_of_empires::migrations::current_schema_version().to_string(),
+            )
+            .expect("write current schema");
+        }
+
+        let port = pick_free_port();
+        let pid_path = daemon_pid_path(&h);
+        let launcher_pid_path = h.home_path().join("launcher.pid");
+        let base = h.cli_command(&[]);
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(r#"printf '%s' "$$" > "$1"; printf '%s' "$$" > "$2"; shift 2; exec "$@""#)
+            .arg("_")
+            .arg(&pid_path)
+            .arg(&launcher_pid_path)
+            .arg(base.get_program())
+            .args(["daemon", "start"]);
+        for (key, value) in base.get_envs() {
+            match value {
+                Some(value) => cmd.env(key, value),
+                None => cmd.env_remove(key),
+            };
+        }
+        cmd.env("AOE_SERVE_PORT", port.to_string());
+
+        let out = cmd.output().expect("run sh exec aoe daemon start");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "pending_v044={pending_v044}: aoe daemon start failed.\nstdout: {stdout}\nstderr: {stderr}"
+        );
+
+        let launcher_pid: u32 = std::fs::read_to_string(&launcher_pid_path)
+            .expect("read launcher pid")
+            .trim()
+            .parse()
+            .expect("parse launcher pid");
+        let child_pid = daemon_pid(&h).expect("detached child published serve.pid");
+        assert_ne!(child_pid, launcher_pid, "child must publish its own PID");
+        assert!(pid_alive(child_pid as i32), "detached child must be alive");
+
+        if pending_v044 {
+            assert_eq!(
+                std::fs::read_to_string(app.join(".schema_version"))
+                    .expect("read migrated schema")
+                    .trim(),
+                agent_of_empires::migrations::current_schema_version().to_string()
+            );
+            let quarantined = std::fs::read_dir(&app)
+                .expect("read app dir")
+                .filter_map(Result::ok)
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("serve.launch.quarantine-")
+                        && std::fs::read(entry.path()).ok().as_deref() == Some(b"{".as_slice())
+                });
+            assert!(quarantined, "malformed serve.launch must be quarantined");
+        }
+
+        h.run_cli_ok(&["serve", "--stop"]);
+    }
 }

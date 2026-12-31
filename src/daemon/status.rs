@@ -25,12 +25,11 @@ fn split_argv(command: &[u8]) -> Vec<&[u8]> {
         .collect()
 }
 
-/// Index of the `serve` subcommand once the top-level globals are skipped.
-fn serve_subcommand_index(args: &[&[u8]]) -> Option<usize> {
+/// Index of the first non-global argument at or after `index`.
+fn skip_top_level_globals(args: &[&[u8]], mut index: usize) -> Option<usize> {
     // The top-level globals declared on `Cli` in `src/cli/definition.rs`, so a
     // value like `--profile work` is not mistaken for the subcommand.
     // `parser_knows_every_top_level_global` fails if that list changes.
-    let mut index = 1;
     while let Some(arg) = args.get(index) {
         match *arg {
             b"-p" | b"--profile" | b"--daemon-url" => {
@@ -47,11 +46,23 @@ fn serve_subcommand_index(args: &[&[u8]]) -> Option<usize> {
             {
                 index += 1;
             }
-            b"serve" => return Some(index),
-            _ => return None,
+            _ => return Some(index),
         }
     }
     None
+}
+
+/// Index of the `serve` or `daemon start` subcommand once top-level globals are skipped.
+fn serve_subcommand_index(args: &[&[u8]]) -> Option<usize> {
+    let index = skip_top_level_globals(args, 1)?;
+    match *args.get(index)? {
+        b"serve" => Some(index),
+        b"daemon" => {
+            let verb = skip_top_level_globals(args, index + 1)?;
+            (args.get(verb) == Some(&&b"start"[..])).then_some(verb)
+        }
+        _ => None,
+    }
 }
 
 pub fn command_is_aoe_serve(command: &[u8]) -> bool {
@@ -69,8 +80,10 @@ pub fn command_is_aoe_serve(command: &[u8]) -> bool {
 /// Whether `args` is `<any executable> [globals] serve --daemon-child`, the argv
 /// `daemon_child_args` always emits.
 pub fn renamed_daemon_child_argv(args: &[&[u8]]) -> bool {
-    serve_subcommand_index(args)
-        .is_some_and(|index| args.get(index + 1) == Some(&&b"--daemon-child"[..]))
+    serve_subcommand_index(args).is_some_and(|index| {
+        args.get(index) == Some(&&b"serve"[..])
+            && args.get(index + 1) == Some(&&b"--daemon-child"[..])
+    })
 }
 
 /// A renamed release binary (`aoe-darwin-arm64`) has no trustworthy name, so it
@@ -174,8 +187,38 @@ pub fn command_mentions_aoe_executable(command: &[u8]) -> bool {
             .any(|window| window == b"agent-of-empires ")
 }
 
+/// Published atomically with the PID, independent of a later startup report.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ServePid {
+    pub pid: u32,
+    pub birth: crate::process::ProcessBirthIdentity,
+    pub namespace: String,
+}
+
+impl ServePid {
+    pub fn here(pid: u32, birth: crate::process::ProcessBirthIdentity) -> anyhow::Result<Self> {
+        Ok(Self {
+            pid,
+            birth,
+            namespace: super::serve_files::namespace_scope(&crate::session::get_app_dir()?)?,
+        })
+    }
+
+    pub fn belongs_here(&self) -> anyhow::Result<bool> {
+        Ok(self.namespace == super::serve_files::namespace_scope(&crate::session::get_app_dir()?)?)
+    }
+}
+
 pub fn parse_positive_pid(raw: &str) -> Option<i32> {
-    raw.trim().parse().ok().filter(|pid| *pid > 0)
+    raw.trim()
+        .parse()
+        .ok()
+        .or_else(|| {
+            serde_json::from_str::<ServePid>(raw)
+                .ok()
+                .and_then(|record| record.pid.try_into().ok())
+        })
+        .filter(|pid| *pid > 0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,6 +245,15 @@ pub enum DaemonStatus {
     Unverified,
 }
 
+impl DaemonStatus {
+    /// True when no other daemon is live: either absent, or a stale `serve.pid`
+    /// matching `self_pid` after PID reuse (e.g. PID 1 in a restarted container)
+    /// while the caller already holds startup locks.
+    pub fn is_absent_or_self(self, self_pid: u32) -> bool {
+        matches!(self, Self::Absent) || matches!(self, Self::Verified(pid) if pid == self_pid)
+    }
+}
+
 pub fn daemon_status() -> DaemonStatus {
     daemon_status_with(
         |pid| {
@@ -212,6 +264,17 @@ pub fn daemon_status() -> DaemonStatus {
         },
         inspect_daemon_process,
     )
+}
+
+/// Whether the recorded incarnation is certainly gone. An unreadable birth proves nothing: macOS
+/// hides another user's, and the probe and inspection still tell that process apart.
+fn recorded_process_gone(
+    recorded: &crate::process::ProcessBirthIdentity,
+    boot_id: Option<&str>,
+    live: anyhow::Result<Option<crate::process::ProcessBirthIdentity>>,
+) -> bool {
+    boot_id.is_some_and(|boot_id| boot_id != recorded.boot_id)
+        || live.is_ok_and(|live| live.as_ref() != Some(recorded))
 }
 
 pub fn daemon_status_with(
@@ -226,6 +289,20 @@ pub fn daemon_status_with(
     let Some(pid) = parse_positive_pid(&pid_str) else {
         return DaemonStatus::Unverified;
     };
+    if let Ok(record) = serde_json::from_str::<ServePid>(&pid_str) {
+        match record.belongs_here() {
+            Ok(false) => return DaemonStatus::Absent,
+            Err(_) => return DaemonStatus::Unverified,
+            Ok(true) => {}
+        }
+        if recorded_process_gone(
+            &record.birth,
+            crate::process::boot_id().as_deref(),
+            crate::process::process_birth_identity(record.pid),
+        ) {
+            return DaemonStatus::Absent;
+        }
+    }
 
     match probe(pid) {
         DaemonProbeDisposition::VerifyIdentity => match inspect(pid) {
@@ -250,5 +327,32 @@ pub fn daemon_pid() -> Option<u32> {
     match daemon_status() {
         DaemonStatus::Verified(pid) => Some(pid),
         DaemonStatus::Absent | DaemonStatus::Unverified => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::ProcessBirthIdentity;
+
+    /// macOS refuses the birth of another user's process, which can hold a stale recorded PID.
+    #[test]
+    fn an_unreadable_birth_is_left_to_the_probe_unless_the_machine_restarted() {
+        let birth = |start: &str| ProcessBirthIdentity {
+            boot_id: "boot".into(),
+            start_id: start.into(),
+        };
+        let recorded = birth("1");
+        let unreadable = || Err(anyhow::anyhow!("no audit token"));
+        for (boot, live, gone) in [
+            (Some("boot"), unreadable(), false),
+            (None, unreadable(), false),
+            (Some("later boot"), unreadable(), true),
+            (Some("boot"), Ok(None), true),
+            (Some("boot"), Ok(Some(birth("2"))), true),
+            (Some("boot"), Ok(Some(birth("1"))), false),
+        ] {
+            assert_eq!(recorded_process_gone(&recorded, boot, live), gone);
+        }
     }
 }

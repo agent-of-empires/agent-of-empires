@@ -20,7 +20,7 @@ pub enum ManagerError {
     NoDaemonRunning(#[from] DiscoveryError),
     #[error("could not start a local aoe daemon: {0}{advice}", advice = autostart_advice())]
     AutostartFailed(String),
-    /// The text already says how to start the service.
+    /// The text already says how to recover without starting an unmanaged Daemon.
     #[error("{0}")]
     ServiceDown(String),
 }

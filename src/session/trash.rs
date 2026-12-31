@@ -226,7 +226,10 @@ pub fn can_stay_in_place(inst: &Instance) -> bool {
 /// blocking. Idempotent: a session that already carries
 /// `pre_trash_project_path` is [`RelocateOutcome::Skipped`].
 pub fn relocate_worktree_to_trash(inst: &mut Instance) -> RelocateOutcome {
-    if !inst.is_trashed() || !is_managed_single_worktree(inst) {
+    if !inst.is_trashed()
+        || !is_managed_single_worktree(inst)
+        || inst.has_unresolved_acp_establishment()
+    {
         return RelocateOutcome::Skipped;
     }
     if inst.pre_trash_project_path.is_some() {
@@ -1504,6 +1507,7 @@ fn plan_trashed_reconcile_cached(
     if !inst.is_trashed()
         || !is_managed_single_worktree(inst)
         || inst.failed_purge_forced().is_some()
+        || inst.has_unresolved_acp_establishment()
     {
         return ReconcilePlan::Nothing;
     }
@@ -1669,6 +1673,7 @@ pub fn reconcile_trashed_profile(profile: &str) -> anyhow::Result<Vec<Instance>>
 fn plan_inputs_unchanged(snapshot: &Instance, durable: &Instance) -> bool {
     durable.is_trashed()
         && durable.failed_purge_forced().is_none()
+        && !durable.has_unresolved_acp_establishment()
         && durable.project_path == snapshot.project_path
         && durable.pre_trash_project_path == snapshot.pre_trash_project_path
         && durable.worktree_info == snapshot.worktree_info
@@ -1841,6 +1846,10 @@ pub fn reconcile_trashed_transition(
             )
             .into());
         }
+        anyhow::ensure!(
+            !stored.has_unresolved_acp_establishment(),
+            crate::session::LifecycleReservationError::Superseded
+        );
         let generation = stored.try_acquire_lifecycle_reservation(
             crate::session::LifecycleOperation::Trash,
             Instance::LIFECYCLE_RESERVATION_TTL,

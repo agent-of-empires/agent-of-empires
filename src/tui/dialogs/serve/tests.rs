@@ -363,7 +363,7 @@ fn held_work_leaves_keys_clicks_ticks_and_render_usable() {
                 Held::Open => view.request(Job::Open, PendingJob::Open),
                 Held::Picker => {
                     view.begin_stop();
-                    view.finish_stop(Ok(()));
+                    view.finish_stop(Ok(None));
                 }
                 Held::Active => {
                     view.tick();
@@ -792,7 +792,21 @@ impl TestDaemon {
 
     fn publish(&mut self) -> TuiControlTarget {
         let app = crate::session::get_app_dir().unwrap();
-        std::fs::write(app.join("serve.pid"), self.child.id().to_string()).unwrap();
+        let pid = self.child.id();
+        std::fs::write(
+            app.join("serve.pid"),
+            serde_json::to_vec(
+                &crate::daemon::status::ServePid::here(
+                    pid,
+                    crate::process::process_birth_identity(pid)
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
         crate::cli::serve::wait_for_test_daemon(&mut self.child)
     }
 
@@ -987,6 +1001,12 @@ fn funnel_reset_rediscovers_repaired_identity_without_replaying_the_mutation() {
 async fn stop_retains_the_original_retry_completion() {
     let _home = crate::session::test_support::isolate_app_dir();
     let _tools = FunnelFixture::new();
+    // A systemd service without a unit name cannot be asked, so every stop warns.
+    crate::daemon::serve_files::record_service(Some(crate::process::Service {
+        manager: crate::process::ServiceManager::SystemdUser,
+        name: None,
+    }))
+    .unwrap();
     for outcome in ["stopped", "refused", "worker-closed"] {
         let mut original = TestDaemon::new();
         let target = original.publish();
@@ -1044,6 +1064,24 @@ async fn stop_retains_the_original_retry_completion() {
             assert!(successor.child.try_wait().unwrap().is_none());
         }
         assert!(reopened.pending_launch.is_none());
+        // Only Linux has a systemd to ask.
+        if outcome == "stopped" && cfg!(target_os = "linux") {
+            let note = stopped.unwrap();
+            assert!(note
+                .as_deref()
+                .is_some_and(|note| note.contains("did not confirm")));
+            reopened.begin_stop();
+            reopened.finish_stop(Ok(note));
+            wait_for(&mut reopened, |view| {
+                matches!(view.state, ServeViewState::ModePicker { .. })
+            });
+            let buffer = crate::tui::dialogs::test_render::draw(110, 40, |frame, theme| {
+                reopened.render(frame, frame.area(), theme)
+            });
+            let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+            assert!(text.contains("did not confirm"));
+            assert!(text.contains("stop its service there."));
+        }
         remove_app_file("serve.pid");
     }
 }
@@ -1738,4 +1776,62 @@ fn a_funnel_reset_confirms_only_with_enter() {
         );
         assert!(view.pending.is_none(), "refused={refused}");
     }
+}
+
+#[test]
+fn c_or_a_click_copies_the_link_only_while_its_row_shows() {
+    use crate::tui::dialogs::test_render::{draw, find, text};
+    let link = "https://host.tailnet.ts.net/login#code=BCDF-GHJK";
+    let mut jobs = ServeJobs::default();
+    let (to_clipboard, clipboard) = mpsc::channel();
+    let submitter = jobs.with_handler(move |job, _, _| match job {
+        Job::Copy(label, value) => {
+            let _ = to_clipboard.send(value);
+            JobResult::Copied(label)
+        }
+        _ => JobResult::Failed("only a copy was expected".to_owned()),
+    });
+    let mut view = ServeView::with_state(active_state(ServeMode::Tunnel), submitter);
+    let screen = |view: &ServeView, width, height| {
+        draw(width, height, |frame, theme| {
+            view.render(frame, frame.area(), theme)
+        })
+    };
+    view.device = DeviceStep::Code {
+        code: "BCDF-GHJK".to_owned(),
+        link: link.to_owned(),
+        address: "https://host.tailnet.ts.net".to_owned(),
+    };
+    for width in [110, 40] {
+        let (col, row) = find(&screen(&view, width, 40), "Link: press C to copy");
+        for pressed in [Some('c'), Some('C'), None] {
+            match pressed {
+                Some(c) => assert!(matches!(view.handle_key(key(c)), ServeAction::Continue)),
+                None => assert!(view.handle_click(col + 8, row).is_none()),
+            }
+            wait_for_at(&mut view, Instant::now(), |view| view.copied.is_some());
+            assert_eq!(view.copied.take().map(|(label, _)| label), Some("Link"));
+            assert_eq!(clipboard.try_recv().as_deref(), Ok(link), "{pressed:?}");
+        }
+    }
+
+    view.show_help = true;
+    for (width, height) in [(80, 24), (62, 28), (61, 24)] {
+        let help = text(&screen(&view, width, height));
+        for line in ["Copy the link, while a code", "Press any key to close"] {
+            assert!(help.contains(line), "{help}");
+        }
+    }
+    view.handle_key(key('c'));
+    assert!(!view.show_help && view.pending.is_none());
+
+    view.device = DeviceStep::Asking {
+        id: "one".to_owned(),
+        number: 47,
+        device: "Safari · iOS".to_owned(),
+        ip: "203.0.113.7".to_owned(),
+    };
+    assert!(!text(&screen(&view, 110, 40)).contains("Link: "));
+    view.handle_key(key('c'));
+    assert!(view.pending.is_none());
 }

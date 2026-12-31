@@ -1,5 +1,7 @@
 //! `aoe serve` command -- start a web dashboard for remote session access
 
+mod host_token;
+
 pub use crate::daemon::serve_files::{read_serve_urls, stdio_redirect_path, ServeUrl};
 use crate::daemon::serve_launch::{
     instance_is_live, launch_authorizes, launch_contradicts, launch_file,
@@ -29,7 +31,7 @@ use crate::server::exposure_auth::{
     host_is_localhost, validate_auth_combination, validate_remote_passphrase,
 };
 use crate::session::config::ServeConfig;
-use crate::tmux::env::SECRET_ENV;
+use crate::tmux::env::{SECRET_ENV, SERVE_TOKEN_ENV};
 use anyhow::{bail, Context, Result};
 use clap::builder::{EnumValueParser, TypedValueParser};
 use clap::{Args, ValueEnum};
@@ -73,7 +75,7 @@ pub struct ServeArgs {
     #[arg(long)]
     pub host: Option<String>,
 
-    /// Authentication mode: `token` (default, random URL token),
+    /// Authentication mode: `token` (default),
     /// `passphrase` (no token URL, passphrase login wall only),
     /// or `none` (no auth at all, requires --behind-proxy or --tailnet).
     /// Mutually exclusive with --no-auth (which aliases --auth=none).
@@ -83,6 +85,12 @@ pub struct ServeArgs {
         conflicts_with = "no_auth",
     )]
     pub auth: Option<AuthMode>,
+
+    /// Read a host-supplied bearer from a file instead of generating one.
+    /// Requires token auth and a foreground or supervised launch. Use either
+    /// this flag or the AOE_SERVE_TOKEN environment variable, not both.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["core_only", "stop", "status", "restart", "rollback", "daemon_child"])]
+    token_file: Option<PathBuf>,
 
     /// Disable authentication (requires --behind-proxy or --tailnet).
     /// Alias for --auth=none.
@@ -201,7 +209,7 @@ pub struct ServeArgs {
     ///
     /// `--status` is read-only and incompatible with every flag that
     /// would change daemon state (`--stop`, `--daemon`, `--foreground`, `--remote`, `--tailnet`) or
-    /// the bind config of a fresh daemon (`--no-auth`, `--auth`,
+    /// the bind config of a fresh daemon (`--no-auth`, `--auth`, `--token-file`,
     /// `--behind-proxy`, `--read-only`, `--passphrase`, `--passphrase-stdin`, `--port`,
     /// `--tunnel-name`, `--no-tailscale`, `--tunnel-url`, `--funnel-port`, `--no-open`,
     /// `--allowed-host`, `--allowed-origin`).
@@ -283,6 +291,9 @@ pub struct ServeArgs {
     /// [`BUNDLE_TOKEN_ENV`], held by [`ServeArgs::take_env_secrets`].
     #[arg(skip)]
     bundle_token: Option<String>,
+
+    #[arg(skip)]
+    host_token: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -292,27 +303,57 @@ enum LaunchMode {
 }
 
 impl ServeArgs {
-    /// In the process that will host the Daemon, unset `SECRET_ENV` so agents
-    /// do not inherit it, keeping the two values the Daemon itself uses. A
-    /// launching parent keeps its environment for the child to inherit.
+    /// Take startup credentials before they reach helpers or agent processes.
     ///
     /// # Safety
     /// Call before any other thread reads the environment.
-    pub unsafe fn take_env_secrets(&mut self) {
-        if !self.hosts_daemon(crate::process::supervisor()) {
-            return;
-        }
-        self.env_passphrase = std::env::var(PASSPHRASE_ENV).ok();
-        self.bundle_token = std::env::var(BUNDLE_TOKEN_ENV).ok();
-        for name in SECRET_ENV {
+    pub unsafe fn take_env_secrets(&mut self) -> Result<()> {
+        let supervisor = crate::process::supervisor();
+        let host_env = std::env::var_os(SERVE_TOKEN_ENV);
+        if self.hosts_daemon(supervisor) {
+            self.env_passphrase = std::env::var(PASSPHRASE_ENV).ok();
+            self.bundle_token = std::env::var(BUNDLE_TOKEN_ENV).ok();
+            for name in SECRET_ENV {
+                // SAFETY: forwarded to the caller.
+                unsafe { std::env::remove_var(name) };
+            }
+        } else {
             // SAFETY: forwarded to the caller.
-            unsafe { std::env::remove_var(name) };
+            unsafe { std::env::remove_var(SERVE_TOKEN_ENV) };
         }
+        self.host_token = self.read_host_token(host_env, supervisor)?;
+        Ok(())
+    }
+
+    fn is_control(&self) -> bool {
+        self.stop || self.status || self.restart || self.rollback
     }
 
     fn hosts_daemon(&self, supervisor: Option<&'static str>) -> bool {
-        let control = self.stop || self.status || self.restart || self.rollback;
-        !control && detaches(self, supervisor) != Ok(true)
+        !self.is_control() && detaches(self, supervisor) != Ok(true)
+    }
+
+    fn read_host_token(
+        &self,
+        env: Option<std::ffi::OsString>,
+        supervisor: Option<&'static str>,
+    ) -> Result<Option<String>> {
+        if self.is_control() || self.daemon_child || (env.is_none() && self.token_file.is_none()) {
+            return Ok(None);
+        }
+        if self.core_only || !matches!(resolve_auth_mode(self.auth, self.no_auth), AuthMode::Token)
+        {
+            anyhow::ensure!(
+                self.token_file.is_none(),
+                "--token-file requires token authentication."
+            );
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            detaches(self, supervisor) != Ok(true),
+            "A host-supplied token needs a foreground or supervised Daemon. Run `aoe serve --foreground`."
+        );
+        Ok(host_token::read(env, self.token_file.as_deref())?)
     }
 
     /// Consume CLI-only secret inputs before any daemon lock is taken.
@@ -804,9 +845,13 @@ pub async fn lock_for_startup(
     args.resolve_launch(Some(requested))?;
     match status {
         DaemonStatus::Verified(pid) if pid != std::process::id() => {
+            if args.core_only || args.daemon_child {
+                return Err(daemon_running_error(pid));
+            }
+            let target = capture_predecessor(&transaction, pid).await?;
             transaction = migrate_managed_launch(transaction, false).await?;
             let launch = tokio::task::spawn_blocking(move || managed_launch(pid)).await??;
-            if !launch.core_only || args.core_only || args.daemon_child {
+            if !launch.core_only {
                 return Err(daemon_running_error(pid));
             }
             validate_launch_args(profile, args).await?;
@@ -815,7 +860,7 @@ pub async fn lock_for_startup(
                 Ok::<_, anyhow::Error>((launch, passphrase))
             })
             .await??;
-            retain_rollback_launch(&transaction, &launch, passphrase.as_deref())?;
+            retain_rollback_launch(&transaction, &target, &launch, passphrase.as_deref())?;
             tracing::info!(
                 target: "serve.lifecycle",
                 old_pid = pid,
@@ -824,7 +869,7 @@ pub async fn lock_for_startup(
             if announce {
                 println!("Replacing the background aoe daemon (PID {pid}) with the web dashboard");
             }
-            stop_daemon_locked(&transaction, AfterStop::Replacement, false).await?;
+            stop_captured_daemon(&transaction, target, AfterStop::Replacement, false).await?;
         }
         DaemonStatus::Unverified => {
             bail!("Cannot verify the existing daemon; refusing replacement")
@@ -898,6 +943,7 @@ fn to_serve_args(launch: &ServeLaunch, passphrase: Option<String>) -> ServeArgs 
         port: (!launch.core_only).then_some(launch.port),
         host: Some(launch.host.clone()),
         auth: (!launch.core_only).then_some(launch.auth_mode),
+        token_file: None,
         no_auth: false,
         behind_proxy: launch.behind_proxy,
         dangerously_allow_plaintext_remote: launch.allow_plaintext_remote,
@@ -925,6 +971,7 @@ fn to_serve_args(launch: &ServeLaunch, passphrase: Option<String>) -> ServeArgs 
         start_attempt: None,
         env_passphrase: None,
         bundle_token: None,
+        host_token: None,
     }
 }
 
@@ -980,11 +1027,28 @@ fn check_serve_lock(pid: u32) -> Result<()> {
     Ok(())
 }
 
+/// Prove custody before reconciliation, which can itself rewrite a rollback credential.
+async fn capture_predecessor(
+    transaction: &crate::daemon::lifecycle::Transaction,
+    pid: u32,
+) -> Result<StopTarget> {
+    let raw = launch_file("serve.pid")?
+        .read()?
+        .context("The running daemon no longer has a PID file")?;
+    anyhow::ensure!(
+        parse_positive_pid(&raw) == Some(pid as i32),
+        "The running daemon changed before restart. Nothing was stopped."
+    );
+    capture_stop_target(transaction, pid as i32, &raw).await
+}
+
 fn retain_rollback_launch(
     transaction: &crate::daemon::lifecycle::Transaction,
+    target: &StopTarget,
     launch: &ServeLaunch,
     passphrase: Option<&str>,
 ) -> Result<()> {
+    target.verify_launch(launch)?;
     anyhow::ensure!(
         launch.has_passphrase == passphrase.is_some(),
         "Incomplete rollback credentials"
@@ -1056,18 +1120,19 @@ fn retained_launch() -> Result<(ServeLaunch, Option<String>)> {
 
 async fn rollback_daemon() -> Result<()> {
     let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
+    let target = match daemon_status() {
+        DaemonStatus::Verified(pid) => Some(capture_predecessor(&transaction, pid).await?),
+        DaemonStatus::Unverified => bail!("Cannot verify the existing daemon; refusing rollback"),
+        DaemonStatus::Absent => None,
+    };
     let transaction = migrate_managed_launch(transaction, false).await?;
     let (launch, passphrase) = retained_launch()?;
     let args = rollback_args(&launch, passphrase)?;
     validate_launch_args(&launch.profile, &args).await?;
-    match daemon_status() {
-        DaemonStatus::Verified(pid) => {
-            managed_launch(pid)?;
-            check_serve_lock(pid)?;
-            stop_daemon_locked(&transaction, AfterStop::Replacement, true).await?;
-        }
-        DaemonStatus::Unverified => bail!("Cannot verify the existing daemon; refusing rollback"),
-        DaemonStatus::Absent => {}
+    if let Some(target) = target {
+        target.verify_launch(&managed_launch(target.pid)?)?;
+        check_serve_lock(target.pid)?;
+        stop_captured_daemon(&transaction, target, AfterStop::Replacement, true).await?;
     }
     let transaction = migrate_managed_launch(transaction, true).await?;
     tracing::info!(target: "serve.lifecycle", "rolling back to retained launch");
@@ -1284,18 +1349,20 @@ const SERVE_STATE_FILES: [&str; 5] = [
 
 /// Records this process as the Daemon. A killed predecessor leaves its address behind, which a
 /// Client would otherwise read as this Daemon's until it publishes its own.
-fn publish_serve_pid(path: &std::path::Path) -> Result<()> {
-    let _lock = lock_serve_state()?;
+fn publish_serve_pid(path: &std::path::Path, _state_lock: &std::fs::File) -> Result<()> {
+    let pid = std::process::id();
+    let birth = crate::process::process_birth_identity(pid)?
+        .context("Could not verify the daemon's process before publishing it")?;
+    let record = crate::daemon::status::ServePid::here(pid, birth)?;
     let _ = std::fs::remove_file(path.with_file_name("serve.url"));
-    let _ = std::fs::write(path, std::process::id().to_string());
-    Ok(())
+    launch_file("serve.pid")?.replace(&serde_json::to_vec(&record)?)
 }
 
 /// Deletes the serve state only while `serve.pid` still names `expected_pid`.
 /// Returns whether it did.
 fn clear_serve_state(expected_pid: i32) -> bool {
-    let (Ok(_lock), Ok(pid_path), Ok(dir)) = (
-        lock_serve_state(),
+    let (Ok(Some(_lock)), Ok(pid_path), Ok(dir)) = (
+        crate::daemon::serve_lock::try_lock_serve_state(),
         pid_file_path(),
         crate::session::get_app_dir(),
     ) else {
@@ -1316,6 +1383,24 @@ fn clear_serve_state(expected_pid: i32) -> bool {
     true
 }
 
+fn clear_stopped_serve_state(pid: u32) -> Result<()> {
+    // Nothing was published when the start was stopped before the state lock.
+    if launch_file("serve.pid")?
+        .read()?
+        .as_deref()
+        .and_then(parse_positive_pid)
+        != Some(pid as i32)
+    {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        clear_serve_state(pid as i32),
+        "The daemon stopped, but its saved runtime state is busy. Your Sessions are saved. \
+         Retry `aoe serve --stop` to finish cleanup."
+    );
+    Ok(())
+}
+
 /// The verified daemon's recorded launch, which a TUI restart replays.
 pub(crate) fn recorded_launch() -> Option<ServeLaunch> {
     managed_launch(daemon_pid()?).ok()
@@ -1333,6 +1418,7 @@ fn daemon_helper_command(exe: &std::path::Path) -> std::process::Command {
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(exe);
     cmd.env_remove(SERVE_INSTANCE_ENV)
+        .env_remove(SERVE_TOKEN_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1560,13 +1646,16 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
 
     let _lifetime = transaction.lifetime()?;
     let (termination, exit_without_state) = signals.context("serve signal handlers missing")?;
+    // Another process can hold the state lock, so a signal still ends this one meanwhile.
+    let state_lock = tokio::task::spawn_blocking(lock_serve_state).await??;
     // From here an exit must clear the serve state. A signal in between stays in the token.
     exit_without_state.abort();
     let _ = exit_without_state.await;
     if let Ok(path) = pid_file_path() {
-        publish_serve_pid(&path)?;
+        publish_serve_pid(&path, &state_lock)?;
         tracing::debug!(target: "serve.lifecycle", path = %path.display(), pid = std::process::id(), "wrote pid file");
     }
+    drop(state_lock);
     progress.step();
     // The bundle and tmux can block, and nothing needs cleanup yet. Success keeps launchd from
     // starting the Daemon again.
@@ -1622,6 +1711,7 @@ pub async fn run(profile: &str, mut args: ServeArgs, startup: Option<ServeStartu
             host: &host,
             port: args.resolved_port(),
             auth_mode,
+            host_token: args.host_token.take(),
             read_only: args.read_only,
             remote: args.remote,
             tunnel_name: args.tunnel_name.as_deref(),
@@ -1861,7 +1951,9 @@ const SUPERVISED_RESTART_WAIT: std::time::Duration = std::time::Duration::from_s
 async fn acquire_for_autostart(
     announce_wait: bool,
 ) -> Result<(crate::daemon::lifecycle::Transaction, DaemonStatus)> {
-    use crate::daemon::serve_files::{not_restarted, recorded_service, still_busy};
+    use crate::daemon::serve_files::{
+        not_restarted, recorded_service, service_record, still_busy, unreadable_record,
+    };
     let mut announced = false;
     let deadline = tokio::time::Instant::now() + SUPERVISED_RESTART_WAIT;
     loop {
@@ -1880,8 +1972,12 @@ async fn acquire_for_autostart(
             }
         };
         let status = daemon_status();
-        let Some(service) = recorded_service() else {
-            return Ok((transaction, status));
+        let service = match service_record() {
+            Ok(Some(service)) => service,
+            Err(path) if status == DaemonStatus::Absent => {
+                return Err(ServiceDown(unreadable_record(&path)).into());
+            }
+            Ok(None) | Err(_) => return Ok((transaction, status)),
         };
         // A Daemon that exits between two of these checks looks foreign or outdated, so any
         // other answer counts only once the wait is over.
@@ -2222,6 +2318,37 @@ fn rollback_args(launch: &ServeLaunch, passphrase: Option<String>) -> Result<Ser
     Ok(args)
 }
 
+/// Verifies no other or ambiguous daemon owns `serve.pid`, and retires a stale
+/// self-PID record under the caller's held lifecycle and serve-state locks so
+/// the detached child does not mistake its still-live parent for another daemon.
+fn prepare_detached_handoff_pid(
+    transaction: &crate::daemon::lifecycle::Transaction,
+    status: DaemonStatus,
+    self_pid: u32,
+) -> Result<()> {
+    match status {
+        DaemonStatus::Verified(existing) if existing != self_pid => {
+            bail!("aoe serve daemon already running (PID {existing}); not starting another");
+        }
+        DaemonStatus::Unverified => {
+            bail!("Cannot verify the existing daemon; refusing to start another");
+        }
+        DaemonStatus::Verified(_) => {
+            let _lifetime = transaction
+                .try_lifetime()?
+                .context("A daemon still owns its lifetime; refusing to clear stale serve.pid")?;
+            let pid_file = launch_file("serve.pid")?;
+            if pid_file.read()?.as_deref().and_then(parse_positive_pid)
+                == i32::try_from(self_pid).ok()
+            {
+                pid_file.remove()?;
+            }
+            Ok(())
+        }
+        DaemonStatus::Absent => Ok(()),
+    }
+}
+
 async fn start_daemon(
     profile: &str,
     args: &ServeArgs,
@@ -2236,9 +2363,8 @@ async fn start_daemon(
     let profile = resolved_profile.as_deref().unwrap_or(profile);
 
     let _state_lock = lock_serve_state()?;
-    if let Some(existing) = tokio::task::spawn_blocking(daemon_pid).await? {
-        bail!("aoe serve daemon already running (PID {existing}); not starting another");
-    }
+    let status = tokio::task::spawn_blocking(daemon_status).await?;
+    prepare_detached_handoff_pid(transaction, status, std::process::id())?;
     let socket_path = crate::daemon::host_transport::local_socket_path()?;
     crate::daemon::host_transport::ensure_socket_path_fits(&socket_path)?;
     let endpoint = crate::acp::client::discovery::local_unix_endpoint(socket_path);
@@ -2248,7 +2374,8 @@ async fn start_daemon(
     let mut cmd = Command::new(exe);
     cmd.env(SERVE_INSTANCE_ENV, &instance_id);
     cmd.env_remove("AOE_CITYHALL_MODE")
-        .env_remove("AOE_SERVE_PASSPHRASE");
+        .env_remove("AOE_SERVE_PASSPHRASE")
+        .env_remove(SERVE_TOKEN_ENV);
     cmd.args(daemon_child_args(args, profile));
     if let Some(ref passphrase) = args.passphrase {
         // Pass via env var to avoid exposing the passphrase in the process list
@@ -2640,6 +2767,7 @@ async fn replay_managed_launch(
             tokio::task::spawn_blocking(crate::daemon::serve_files::dashboard_start_advice).await?;
         bail!("No running aoe serve daemon to restart.\n{advice}");
     };
+    let target = capture_predecessor(&transaction, pid).await?;
     let transaction = migrate_managed_launch(transaction, false).await?;
 
     let (launch, predecessor_passphrase) = tokio::task::spawn_blocking(move || {
@@ -2659,6 +2787,7 @@ async fn replay_managed_launch(
     )?;
     replace_managed_launch(
         transaction,
+        target,
         (launch, predecessor_passphrase),
         args,
         announce,
@@ -2678,6 +2807,7 @@ fn check_serve_settings_credentials(passphrase: Option<&str>) -> Result<()> {
 
 async fn replace_managed_launch(
     transaction: crate::daemon::lifecycle::Transaction,
+    target: StopTarget,
     (launch, predecessor_passphrase): (ServeLaunch, Option<String>),
     args: ServeArgs,
     announce: bool,
@@ -2726,7 +2856,12 @@ async fn replace_managed_launch(
             .flatten();
         crate::server::tunnel::preflight_tailnet_port(running).await?;
     }
-    retain_rollback_launch(&transaction, &launch, predecessor_passphrase.as_deref())?;
+    retain_rollback_launch(
+        &transaction,
+        &target,
+        &launch,
+        predecessor_passphrase.as_deref(),
+    )?;
 
     if announce {
         println!("Restarting aoe serve daemon (PID {pid})…");
@@ -2734,7 +2869,7 @@ async fn replace_managed_launch(
     tracing::info!(target: "serve.lifecycle", old_pid = pid, "restarting daemon");
     let replaced: Result<_> = async {
         stage("Stopping the old Daemon");
-        stop_daemon_locked(&transaction, AfterStop::Replacement, announce).await?;
+        stop_captured_daemon(&transaction, target, AfterStop::Replacement, announce).await?;
         stage("Applying data migrations");
         let reporter = progress
             .clone()
@@ -3212,6 +3347,7 @@ pub async fn finish_serve_settings() -> Result<()> {
             daemon_pid() == Some(request.predecessor),
             "The Daemon changed before the Web serving update"
         );
+        let target = capture_predecessor(&transaction, request.predecessor).await?;
         let transaction = migrate_managed_launch(transaction, false).await?;
         let launch = managed_launch(request.predecessor)?;
         let passphrase = recall_serve_passphrase(&launch)?;
@@ -3222,6 +3358,7 @@ pub async fn finish_serve_settings() -> Result<()> {
         let warnings = serve_launch_warnings(&args);
         let successor = replace_managed_launch(
             transaction,
+            target,
             (launch, passphrase),
             args,
             false,
@@ -3611,8 +3748,7 @@ pub(crate) async fn stop_daemon() -> Result<()> {
     };
     match stopped {
         Some(pid) if daemon_status() == DaemonStatus::Absent => {
-            let _lifetime = lifetime_after_exit(&transaction, AfterStop::Nothing).await?;
-            clear_serve_state(pid as i32);
+            finish_stopped_daemon(&transaction, AfterStop::Nothing, pid).await?;
             println!("Stopped aoe serve daemon (PID {pid})");
             Ok(())
         }
@@ -3629,39 +3765,52 @@ async fn stop_starting_daemon() -> Result<(Option<u32>, Option<String>)> {
         return Ok((None, None));
     };
     let Some(process) = process else {
-        return Ok((
-            None,
-            Some(
-                "Note: The starting daemon could not be verified, so its stop is unconfirmed. \
-                 If aoe starts again, stop it through its service manager."
-                    .into(),
-            ),
-        ));
+        let mut note =
+            "Note: The starting daemon could not be verified, so its stop is unconfirmed."
+                .to_owned();
+        if crate::daemon::serve_files::recorded_service().is_some() {
+            note.push_str(" If aoe starts again, stop it through its service manager.");
+        } else {
+            note.push_str(" Run `aoe serve --status` to check whether it is running.");
+        }
+        return Ok((None, Some(note)));
     };
     // Twice, because the last startup steps finish before the normal shutdown runs.
     let note = terminate(&process, pid, 2 * UNREADY_DAEMON_GRACE).await?;
     Ok((Some(pid), note))
 }
 
-/// SIGTERM, then SIGKILL after `grace`, with a captured handle only. A service manager that does
-/// not see the Daemon as ready is asked first. The lifecycle lock does not tell: a Daemon releases
-/// it even if READY could not be sent. Returns a note for the user if the manager may start aoe again.
+/// SIGTERM, then SIGKILL after `grace`, with a captured handle only. Ask the recorded service
+/// manager to stop first, without assuming that a normal exit prevents a restart. Returns the
+/// manager's acceptance or an unconfirmed-stop note, even when SIGKILL is needed.
 async fn terminate(
     process: &crate::process::CapturedProcess,
     pid: u32,
     grace: std::time::Duration,
 ) -> Result<Option<String>> {
-    let mut note = None;
-    if let Some(service) = crate::daemon::serve_files::recorded_service() {
-        let manager = service.manager.name();
-        if !tokio::task::spawn_blocking(move || service.stop_unready(pid)).await? {
-            tracing::warn!(target: "serve.shutdown", pid, manager, "service stop not confirmed");
-            note = Some(format!(
-                "Note: {manager} did not confirm that aoe stays stopped. If aoe starts again, stop \
-                 its service there."
-            ));
+    let note = match crate::daemon::serve_files::service_record() {
+        Ok(Some(service)) => {
+            let manager = service.manager.name();
+            if tokio::task::spawn_blocking(move || service.request_stop(pid)).await? {
+                Some("AoE's service manager accepted the stop request. Start it through its service manager before reconnecting.".into())
+            } else {
+                tracing::warn!(target: "serve.shutdown", pid, manager, "service stop not confirmed");
+                Some(format!(
+                    "Note: {manager} did not confirm that aoe stays stopped. If aoe starts again, stop \
+                     its service there."
+                ))
+            }
         }
-    }
+        Ok(None) => None,
+        Err(path) => {
+            tracing::warn!(target: "serve.shutdown", pid, path = %path.display(), "could not read service record during stop");
+            Some(format!(
+                "Note: AoE could not confirm that its service stays stopped because it cannot read {}. \
+                 Stop aoe through its service manager if it starts again.",
+                path.display()
+            ))
+        }
+    };
     if process.exited()? {
         return Ok(note);
     }
@@ -3707,7 +3856,7 @@ async fn lifetime_after_exit(
     transaction: &crate::daemon::lifecycle::Transaction,
     next: AfterStop,
 ) -> Result<Option<crate::daemon::lifecycle::Lifetime>> {
-    let deadline = std::time::Instant::now() + LOCK_RELEASE_GRACE;
+    let deadline = tokio::time::Instant::now() + LOCK_RELEASE_GRACE;
     let mut lifetime = None;
     let mut reported = None;
     loop {
@@ -3721,7 +3870,7 @@ async fn lifetime_after_exit(
         } else {
             return Ok(lifetime);
         };
-        if std::time::Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= deadline {
             anyhow::ensure!(
                 lifetime.is_none() || next == AfterStop::Nothing,
                 "Daemon exited, but another process holds serve.lock; preserving serve state"
@@ -3777,20 +3926,36 @@ async fn stop_daemon_locked(
         }
         return Ok(None);
     }
-    // A pid we cannot signal has no capturable handle below, so settle a foreign
-    // owner here without signalling.
-    if probe == DaemonProbeDisposition::Indeterminate
-        && inspect_daemon_process(pid) == DaemonProcessIdentity::Foreign
-    {
-        bail_foreign_pid(pid)?;
-    }
+    let target = capture_stop_target(transaction, pid, &pid_str).await?;
+    stop_captured_daemon(transaction, target, next, announce).await
+}
 
-    // Capture before inspecting custody, so process exit or PID reuse during
-    // inspection can never redirect a later signal to another incarnation.
-    let birth = crate::process::process_birth_identity(pid as u32)?
-        .context("Daemon exited before its physical identity could be captured; retry stop")?;
-    let process = crate::process::CapturedProcess::capture(pid as u32, &birth)?
-        .context("Daemon incarnation changed before shutdown; preserving serve state")?;
+struct StopTarget {
+    pid: u32,
+    birth: crate::process::ProcessBirthIdentity,
+    process: crate::process::CapturedProcess,
+}
+
+impl StopTarget {
+    fn verify_launch(&self, launch: &ServeLaunch) -> Result<()> {
+        anyhow::ensure!(
+            self.pid == launch.pid
+                && launch
+                    .birth
+                    .as_ref()
+                    .is_none_or(|birth| birth == &self.birth)
+                && !self.process.exited()?,
+            "The running daemon changed before restart. Nothing was stopped."
+        );
+        Ok(())
+    }
+}
+
+async fn capture_stop_target(
+    transaction: &crate::daemon::lifecycle::Transaction,
+    pid: i32,
+    raw: &str,
+) -> Result<StopTarget> {
     let (identity, contradicts) = tokio::task::spawn_blocking(move || {
         let identity = inspect_daemon_process(pid);
         let contradicts = matches!(identity, DaemonProcessIdentity::Verified)
@@ -3799,36 +3964,91 @@ async fn stop_daemon_locked(
     })
     .await?;
     match identity {
-        DaemonProcessIdentity::Verified => {
-            if contradicts {
-                bail!(
-                    "PID {} is an aoe serve process, but not the daemon recorded in \
-                     serve.launch (recycled PID); preserving serve state.",
-                    pid
-                );
-            }
-        }
         DaemonProcessIdentity::Foreign => bail_foreign_pid(pid)?,
-        DaemonProcessIdentity::Indeterminate => {
-            bail!(
-                "Could not verify whether PID {} is an aoe serve daemon; \
-                 preserving serve state. Retry once process inspection works.",
-                pid
+        DaemonProcessIdentity::Indeterminate => bail!(
+            "Could not verify whether PID {} is an aoe serve daemon; \
+             preserving serve state. Retry once process inspection works.",
+            pid
+        ),
+        DaemonProcessIdentity::Verified => {}
+    }
+    anyhow::ensure!(
+        !contradicts,
+        "PID {} is an aoe serve process, but not the daemon recorded in \
+         serve.launch (recycled PID); preserving serve state.",
+        pid
+    );
+    let pid = pid as u32;
+    let record = serde_json::from_str::<crate::daemon::status::ServePid>(raw).ok();
+    let capture = async {
+        let birth = if let Some(record) = &record {
+            anyhow::ensure!(
+                record.belongs_here()?,
+                "The saved daemon belongs to another app directory. Nothing was stopped."
+            );
+            record.birth.clone()
+        } else {
+            crate::process::process_birth_identity(pid)?.context("The daemon exited")?
+        };
+        let process = crate::process::CapturedProcess::capture(pid, &birth)?
+            .context("Daemon incarnation changed before shutdown; preserving serve state")?;
+        if record.is_none() {
+            // Prove the PID holder serves this app directory while the captured birth is live.
+            let socket = crate::daemon::host_transport::local_socket_path()?;
+            let client = crate::daemon::local_unix_client(socket)?;
+            anyhow::ensure!(
+                crate::daemon::local_daemon_identity(&client, pid).await?,
+                "The local daemon handshake did not verify this app directory"
             );
         }
-    }
-    check_lifetime_lock(transaction, pid as u32)?;
-    anyhow::ensure!(
-        crate::process::process_birth_identity(pid as u32)?.as_ref() == Some(&birth)
-            && !process.exited()?,
-        "Daemon incarnation changed during authorization; preserving serve state"
-    );
-    let note = terminate(&process, pid as u32, std::time::Duration::from_secs(7)).await?;
-    // Held so the state is deleted only while nothing else owns the namespace.
+        anyhow::ensure!(
+            crate::process::process_birth_identity(pid)?.as_ref() == Some(&birth)
+                && !process.exited()?,
+            "Daemon incarnation changed during authorization; preserving serve state"
+        );
+        Ok::<_, anyhow::Error>(StopTarget {
+            pid,
+            birth,
+            process,
+        })
+    };
+    let target = if record.is_none() {
+        capture.await.context(
+            "AoE cannot verify the saved daemon over its local socket. Nothing was stopped; \
+             retained rollback settings were not changed. Stop the old daemon through its service \
+             manager or from the terminal that started it, then start AoE again.",
+        )?
+    } else {
+        capture.await?
+    };
+    check_lifetime_lock(transaction, pid)?;
+    Ok(target)
+}
+
+async fn finish_stopped_daemon(
+    transaction: &crate::daemon::lifecycle::Transaction,
+    next: AfterStop,
+    pid: u32,
+) -> Result<()> {
+    // Keep the lease until cleanup finishes so nobody else owns the namespace.
     let _lifetime = lifetime_after_exit(transaction, next).await?.context(
         "Daemon exited, but another process holds the serve lifetime lease; preserving serve state",
     )?;
-    clear_serve_state(pid);
+    clear_stopped_serve_state(pid)
+}
+
+async fn stop_captured_daemon(
+    transaction: &crate::daemon::lifecycle::Transaction,
+    StopTarget { pid, process, .. }: StopTarget,
+    next: AfterStop,
+    announce: bool,
+) -> Result<Option<String>> {
+    anyhow::ensure!(
+        !process.exited()?,
+        "The daemon exited before shutdown; preserving serve state"
+    );
+    let note = terminate(&process, pid, std::time::Duration::from_secs(7)).await?;
+    finish_stopped_daemon(transaction, next, pid).await?;
     if announce {
         println!("Stopped aoe serve daemon (PID {})", pid);
         if let Some(note) = &note {
@@ -3926,7 +4146,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn only_a_hosting_process_takes_the_secrets_out_of_the_environment() {
-        use super::{BUNDLE_TOKEN_ENV, PASSPHRASE_ENV, SECRET_ENV};
+        use super::{BUNDLE_TOKEN_ENV, PASSPHRASE_ENV, SECRET_ENV, SERVE_TOKEN_ENV};
         use clap::Parser;
         let parse = |argv: &[&str]| match crate::cli::Cli::try_parse_from(
             ["aoe", "serve"].iter().chain(argv),
@@ -3958,14 +4178,20 @@ mod tests {
             (&["--foreground", "--passphrase", "argv"], Some("argv")),
             (&["--foreground", "--core-only"], None),
         ] {
+            let token = "a".repeat(64);
             let _env =
                 crate::session::test_support::EnvGuard::set(&SECRET_ENV.map(|n| (n, "unused")))
                     .and_set(PASSPHRASE_ENV, "from-env")
-                    .and_set(BUNDLE_TOKEN_ENV, "bundle");
+                    .and_set(BUNDLE_TOKEN_ENV, "bundle")
+                    .and_set(SERVE_TOKEN_ENV, &token);
             let mut args = parse(argv);
             let from_argv = args.passphrase.is_some();
             // SAFETY: serial, and nextest runs each test in its own process.
-            unsafe { args.take_env_secrets() };
+            unsafe { args.take_env_secrets() }.unwrap();
+            assert_eq!(
+                args.host_token.as_deref(),
+                (!args.daemon_child && !args.core_only).then_some(token.as_str())
+            );
             for name in SECRET_ENV {
                 assert!(std::env::var_os(name).is_none(), "{argv:?} kept {name}");
             }
@@ -3982,6 +4208,62 @@ mod tests {
             };
             args.resolve_launch(Some(mode)).unwrap();
             assert_eq!(args.passphrase.as_deref(), passphrase, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn host_token_is_only_admitted_for_token_auth_in_the_host_process() {
+        use clap::Parser;
+
+        let parse = |argv: &[&str]| -> Result<_, clap::Error> {
+            match crate::cli::Cli::try_parse_from(["aoe", "serve"].iter().chain(argv))?.command {
+                Some(crate::cli::Commands::Serve(args)) => Ok(args),
+                _ => unreachable!(),
+            }
+        };
+        let token = "a".repeat(64);
+        let detached = parse(&[]).unwrap();
+        assert!(detached
+            .read_host_token(Some(token.clone().into()), None)
+            .is_err());
+        assert_eq!(
+            detached
+                .read_host_token(Some(token.clone().into()), Some("systemd"))
+                .unwrap()
+                .as_deref(),
+            Some(token.as_str())
+        );
+        for argv in [
+            &["--auth", "passphrase", "--foreground"][..],
+            &["--no-auth", "--foreground"],
+            &["--status"],
+            &["--daemon-child"],
+            &["--core-only", "--foreground"],
+        ] {
+            assert_eq!(
+                parse(argv)
+                    .unwrap()
+                    .read_host_token(Some(token.clone().into()), None)
+                    .unwrap(),
+                None
+            );
+        }
+        let file = "--token-file";
+        assert!(parse(&["--foreground", "--auth", "none", file, "unused"])
+            .unwrap()
+            .read_host_token(None, None)
+            .unwrap_err()
+            .to_string()
+            .contains("requires token"));
+        for flag in [
+            "--stop",
+            "--status",
+            "--restart",
+            "--rollback",
+            "--core-only",
+            "--daemon-child",
+        ] {
+            assert!(parse(&[flag, file, "unused"]).is_err());
         }
     }
 
@@ -4271,7 +4553,7 @@ mod tests {
         let invoked = fixture.path().join("systemctl.invoked");
         std::fs::write(
             &systemctl,
-            "#!/bin/sh\n: > \"$0.invoked\"\nprintf 'MainPID=0\\nActiveState=active\\n'\n",
+            "#!/bin/sh\n: > \"$0.invoked\"\nprintf 'LoadState=loaded\\nMainPID=0\\nActiveState=active\\n'\n",
         )
         .unwrap();
         std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -4305,9 +4587,16 @@ mod tests {
         let socket = crate::daemon::host_transport::local_socket_path().unwrap();
         let report = socket.with_file_name("startup.progress");
         let stopped = socket.with_file_name("startup.stop");
+        let ours =
+            crate::daemon::serve_files::namespace_scope(&crate::session::get_app_dir().unwrap())
+                .unwrap();
         std::fs::write(
             &report,
-            format!("{} {pid} earlier {} 1", progress.attempt(), birth.boot_id),
+            format!(
+                "{} {pid} earlier {} {ours} 1",
+                progress.attempt(),
+                birth.boot_id
+            ),
         )
         .unwrap();
 
@@ -4332,26 +4621,245 @@ mod tests {
                 .is_none()
         );
 
-        let mut reporter = spawn();
-        let pid = reporter.0.id();
+        for damaged in [false, true] {
+            let _ = std::fs::remove_file(&invoked);
+            if damaged {
+                let record = std::fs::read_dir(crate::session::get_app_dir().unwrap())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|path| path.to_string_lossy().contains("serve.supervisor"))
+                    .unwrap();
+                std::fs::write(record, "{").unwrap();
+            }
+            let mut reporter = spawn();
+            let pid = reporter.0.id();
+            let birth = crate::process::process_birth_identity(pid)
+                .unwrap()
+                .unwrap();
+            std::fs::write(
+                &report,
+                format!(
+                    "next-attempt {pid} {} {} {ours} 1",
+                    birth.start_id, birth.boot_id
+                ),
+            )
+            .unwrap();
+            let (stopped_pid, note) = stop_starting_daemon().await.unwrap();
+            assert_eq!(stopped_pid, Some(pid));
+            let note = note.expect("a service stop includes recovery guidance");
+            if damaged {
+                assert!(note.contains("could not confirm"), "{note}");
+                assert!(note.contains("cannot read"), "{note}");
+                assert!(!invoked.exists(), "an unknown service cannot be controlled");
+            } else {
+                assert!(note.contains("systemd did not confirm"), "{note}");
+                assert!(
+                    invoked.exists(),
+                    "the captured path still checks its service"
+                );
+            }
+            assert!(!reporter.0.wait().unwrap().success());
+            assert!(unrelated.0.try_wait().unwrap().is_none());
+            assert_eq!(std::fs::read_to_string(&stopped).unwrap(), "next-attempt");
+        }
+    }
+
+    /// Replacing a failed start's progress cannot replace the PID's signal authority.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_failed_start_cannot_erase_the_pid_birth_proof() {
+        use clap::Parser;
+        use std::os::unix::process::CommandExt;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let fixture = tempfile::tempdir().unwrap();
+        let fifo = fixture.path().join("serve");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        // Blocks on the FIFO under the command line `aoe serve`.
+        struct Child(std::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut other = Child(
+            std::process::Command::new("cat")
+                .arg0("aoe")
+                .arg("serve")
+                .current_dir(fixture.path())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = other.0.id();
+        // Opening the writer proves cat has exec'd and opened its FIFO, without a timing guess.
+        let _writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
         let birth = crate::process::process_birth_identity(pid)
             .unwrap()
             .unwrap();
-        std::fs::write(
-            &report,
-            format!("next-attempt {pid} {} {} 1", birth.start_id, birth.boot_id),
+        let ours =
+            crate::daemon::serve_files::namespace_scope(&crate::session::get_app_dir().unwrap())
+                .unwrap();
+        let socket = crate::daemon::host_transport::local_socket_path().unwrap();
+        // Creates the private runtime directory.
+        drop(crate::daemon::lifecycle::try_admit(""));
+        let mut record = crate::daemon::status::ServePid::here(pid, birth.clone()).unwrap();
+        for copied in [false, true] {
+            record.birth.start_id = if copied {
+                birth.start_id.clone()
+            } else {
+                "earlier".into()
+            };
+            record.namespace = if copied {
+                "elsewhere".into()
+            } else {
+                ours.clone()
+            };
+            let proof = serde_json::to_string(&record).unwrap();
+            std::fs::write(pid_file_path().unwrap(), &proof).unwrap();
+            std::fs::write(socket.with_file_name("startup.progress"), "old report").unwrap();
+            // Fail after the new start replaces progress but before it publishes its own PID.
+            let held = try_lock_serve().unwrap().unwrap();
+            let cli =
+                crate::cli::Cli::try_parse_from(["aoe", "serve", "--foreground", "--core-only"])
+                    .unwrap();
+            let Some(crate::cli::Commands::Serve(mut args)) = cli.command else {
+                unreachable!()
+            };
+            assert!(lock_for_startup("", &mut args, true).await.is_err());
+            drop(held);
+            assert!(!socket.with_file_name("startup.progress").exists());
+            assert_eq!(
+                std::fs::read_to_string(pid_file_path().unwrap()).unwrap(),
+                proof
+            );
+            assert!(stop_daemon().await.is_err());
+        }
+        // A pre-upgrade numeric record must also fail closed after its report is lost.
+        std::fs::write(pid_file_path().unwrap(), pid.to_string()).unwrap();
+        assert!(!socket.with_file_name("startup.progress").exists());
+        let error = stop_daemon().await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot verify the saved daemon over its local socket"),
+            "{error}"
+        );
+        let running = other.0.try_wait().unwrap().is_none();
+        assert!(running, "an unrelated process was signalled");
+    }
+
+    /// A reused PID is not ownership: this is also the container PID-1 restart ordering.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_stale_self_pid_or_foreign_process_does_not_block_startup() {
+        use clap::Parser;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let pid = std::process::id();
+        let mut record = crate::daemon::status::ServePid::here(
+            pid,
+            crate::process::process_birth_identity(pid)
+                .unwrap()
+                .unwrap(),
         )
         .unwrap();
-        let (stopped_pid, note) = stop_starting_daemon().await.unwrap();
-        assert_eq!(stopped_pid, Some(pid));
-        assert_eq!(note, None);
+        record.birth.start_id = "earlier".into();
+        for raw in [serde_json::to_string(&record).unwrap(), pid.to_string()] {
+            std::fs::write(pid_file_path().unwrap(), &raw).unwrap();
+            let progress = crate::daemon::lifecycle::StartupProgress::begin();
+            let socket = crate::daemon::host_transport::local_socket_path().unwrap();
+            let old_report = crate::daemon::lifecycle::startup_progress()
+                .unwrap()
+                .replace(&record.birth.boot_id, "earlier");
+            std::fs::write(socket.with_file_name("startup.progress"), old_report).unwrap();
+            let cli =
+                crate::cli::Cli::try_parse_from(["aoe", "serve", "--foreground", "--core-only"])
+                    .unwrap();
+            let Some(crate::cli::Commands::Serve(mut args)) = cli.command else {
+                unreachable!()
+            };
+            let startup = lock_for_startup("", &mut args, true)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(pid_file_path().unwrap()).unwrap(),
+                raw
+            );
+            drop(startup);
+            drop(progress);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial]
+    async fn stopped_start_cleanup_preserves_state_without_the_lifetime_lease() {
+        use crate::daemon::lifecycle::Transaction;
+        let _home = crate::session::test_support::isolate_app_dir();
+        let transaction = Transaction::try_acquire().unwrap();
+        let lifetime = transaction.try_lifetime().unwrap().unwrap();
+        std::fs::write(pid_file_path().unwrap(), "42").unwrap();
+        let error = finish_stopped_daemon(&transaction, AfterStop::Nothing, 42)
+            .await
+            .unwrap_err();
         assert!(
-            invoked.exists(),
-            "the captured path still checks its service"
+            error.to_string().contains("holds the serve lifetime lease"),
+            "{error}"
         );
-        assert!(!reporter.0.wait().unwrap().success());
-        assert!(unrelated.0.try_wait().unwrap().is_none());
-        assert_eq!(std::fs::read_to_string(&stopped).unwrap(), "next-attempt");
+        assert_eq!(
+            std::fs::read_to_string(pid_file_path().unwrap()).unwrap(),
+            "42"
+        );
+        drop(lifetime);
+        finish_stopped_daemon(&transaction, AfterStop::Nothing, 42)
+            .await
+            .unwrap();
+        assert!(!pid_file_path().unwrap().exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn stopped_start_cleanup_does_not_wait_for_a_state_publisher() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let held = lock_serve_state().unwrap();
+        clear_stopped_serve_state(42).unwrap();
+        std::fs::write(pid_file_path().unwrap(), "42").unwrap();
+        let error = clear_stopped_serve_state(42).unwrap_err();
+        assert!(error.to_string().contains("busy"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(pid_file_path().unwrap()).unwrap(),
+            "42"
+        );
+        drop(held);
+        clear_stopped_serve_state(42).unwrap();
+        assert!(!pid_file_path().unwrap().exists());
+    }
+
+    /// Auto-start cannot tell whether a second Daemon would displace a service.
+    #[tokio::test(start_paused = true)]
+    async fn a_damaged_service_record_refuses_auto_start() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        record_test_service();
+        let record = std::fs::read_dir(crate::session::get_app_dir().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.to_string_lossy().contains("serve.supervisor"))
+            .unwrap();
+        std::fs::write(&record, "{").unwrap();
+
+        let error = acquire_for_autostart(false).await.err().expect("refused");
+
+        assert!(error.is::<ServiceDown>(), "{error:#}");
+        let name = record.file_name().unwrap().to_string_lossy();
+        assert!(error.to_string().contains(&*name), "{error:#}");
+        for advice in [
+            crate::daemon::serve_files::start_advice(),
+            crate::daemon::serve_files::dashboard_start_advice(),
+        ] {
+            assert!(advice.contains(&*name), "{advice}");
+            assert!(!advice.contains("Start one with"), "{advice}");
+            assert!(!advice.contains("start one with"), "{advice}");
+        }
     }
 
     /// #8078: a replacement can hold the lifecycle lock for longer than a Client may wait, also one
@@ -4599,6 +5107,17 @@ mod tests {
             (b"aoe --profile work serve --daemon", true),
             (b"aoe --profile=work serve --daemon", true),
             (b"aoe --no-autostart serve --daemon", true),
+            (b"/usr/local/bin/aoe\0daemon\0start\0", true),
+            (b"agent-of-empires daemon start", true),
+            (b"aoe --profile work daemon start", true),
+            (b"aoe daemon --profile work start", true),
+            (b"aoe daemon stop", false),
+            (b"aoe daemon status", false),
+            (b"aoe daemon restart", false),
+            (b"aoe daemon", false),
+            (b"aoe daemon --profile start stop", false),
+            (b"aoe --profile daemon start", false),
+            (b"/tmp/aoe-helper daemon start", false),
             (b"aoe update", false),
             (b"aoe --profile serve update", false),
             (b"aoe --some-option serve update", false),
@@ -4635,6 +5154,15 @@ mod tests {
             ),
             (&[b"/x/aoe-darwin-arm64", b"serve", b"--daemon"], false),
             (&[b"/x/aoe-darwin-arm64", b"serve"], false),
+            (
+                &[
+                    b"/x/aoe-darwin-arm64",
+                    b"daemon",
+                    b"start",
+                    b"--daemon-child",
+                ],
+                false,
+            ),
             (
                 &[
                     b"/x/aoe-darwin-arm64",
@@ -5104,7 +5632,16 @@ mod tests {
             write_serve_launch(&launch).unwrap();
             std::fs::write(
                 crate::session::get_app_dir().unwrap().join("serve.pid"),
-                child.0.id().to_string(),
+                serde_json::to_vec(
+                    &crate::daemon::status::ServePid::here(
+                        child.0.id(),
+                        crate::process::process_birth_identity(child.0.id())
+                            .unwrap()
+                            .unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap();
             let target = wait_for_test_daemon(&mut child.0);
@@ -5228,7 +5765,16 @@ mod tests {
             write_serve_launch(&launch).unwrap();
             std::fs::write(
                 crate::session::get_app_dir().unwrap().join("serve.pid"),
-                child.0.id().to_string(),
+                serde_json::to_vec(
+                    &crate::daemon::status::ServePid::here(
+                        child.0.id(),
+                        crate::process::process_birth_identity(child.0.id())
+                            .unwrap()
+                            .unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
             )
             .unwrap();
             let target = wait_for_test_daemon(&mut child.0);
@@ -5292,7 +5838,16 @@ mod tests {
         write_serve_launch(&launch).unwrap();
         std::fs::write(
             crate::session::get_app_dir().unwrap().join("serve.pid"),
-            child.0.id().to_string(),
+            serde_json::to_vec(
+                &crate::daemon::status::ServePid::here(
+                    child.0.id(),
+                    crate::process::process_birth_identity(child.0.id())
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
         )
         .unwrap();
         let target = wait_for_test_daemon(&mut child.0);
@@ -5726,6 +6281,49 @@ mod tests {
 
         #[test]
         #[serial]
+        fn detached_handoff_retires_only_proven_stale_self_pid() {
+            let _guard = crate::session::test_support::isolate_app_dir();
+            let pid_path = pid_file_path().unwrap();
+            let transaction = crate::daemon::lifecycle::Transaction::try_acquire().unwrap();
+            let _state_lock = lock_serve_state().unwrap();
+            let self_pid = std::process::id();
+            let other_pid = self_pid.saturating_add(1);
+
+            std::fs::write(&pid_path, other_pid.to_string()).unwrap();
+            assert!(prepare_detached_handoff_pid(
+                &transaction,
+                DaemonStatus::Verified(other_pid),
+                self_pid
+            )
+            .is_err());
+            assert!(pid_path.exists());
+
+            std::fs::write(&pid_path, "not-a-pid").unwrap();
+            assert!(
+                prepare_detached_handoff_pid(&transaction, DaemonStatus::Unverified, self_pid)
+                    .is_err()
+            );
+            assert!(pid_path.exists());
+
+            std::fs::write(&pid_path, self_pid.to_string()).unwrap();
+            let lifetime = transaction.lifetime().unwrap();
+            assert!(prepare_detached_handoff_pid(
+                &transaction,
+                DaemonStatus::Verified(self_pid),
+                self_pid
+            )
+            .is_err());
+            assert!(pid_path.exists());
+            drop(lifetime);
+
+            prepare_detached_handoff_pid(&transaction, DaemonStatus::Verified(self_pid), self_pid)
+                .unwrap();
+            assert!(!pid_path.exists());
+            prepare_detached_handoff_pid(&transaction, DaemonStatus::Absent, self_pid).unwrap();
+        }
+
+        #[test]
+        #[serial]
         fn state_publication_and_cleanup_run_under_the_server_lifetime_lock() {
             let _guard = crate::session::test_support::isolate_app_dir();
             let dir = crate::session::get_app_dir().unwrap();
@@ -5755,11 +6353,12 @@ mod tests {
             let dir = crate::session::get_app_dir().unwrap();
             publish(&dir, 4242);
 
-            publish_serve_pid(&pid_file_path().unwrap()).unwrap();
+            let state_lock = lock_serve_state().unwrap();
+            publish_serve_pid(&pid_file_path().unwrap(), &state_lock).unwrap();
 
             assert_eq!(
-                std::fs::read_to_string(dir.join("serve.pid")).unwrap(),
-                std::process::id().to_string()
+                parse_positive_pid(&std::fs::read_to_string(dir.join("serve.pid")).unwrap()),
+                Some(std::process::id() as i32)
             );
             assert!(read_serve_urls().is_empty());
             for (file, why) in [
@@ -6287,7 +6886,19 @@ mod tests {
                 None
             };
             if let Some(child) = &predecessor {
-                std::fs::write(&pid_path, child.0.id().to_string())?;
+                std::fs::write(
+                    &pid_path,
+                    serde_json::to_vec(
+                        &crate::daemon::status::ServePid::here(
+                            child.0.id(),
+                            crate::process::process_birth_identity(child.0.id())
+                                .unwrap()
+                                .unwrap(),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                )?;
             }
             let target = tui_control_target()?;
             let transaction = crate::daemon::lifecycle::Transaction::acquire().await?;
@@ -6303,17 +6914,24 @@ mod tests {
                 child.0.wait()?;
             }
             let mut successor = spawn()?;
-            std::fs::write(&pid_path, successor.0.id().to_string())?;
+            let successor_proof = serde_json::to_vec(
+                &crate::daemon::status::ServePid::here(
+                    successor.0.id(),
+                    crate::process::process_birth_identity(successor.0.id())
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            std::fs::write(&pid_path, &successor_proof)?;
             drop(transaction);
             assert!(waiting.await.is_err());
             assert!(
                 successor.0.try_wait()?.is_none(),
                 "stale admission affected the successor"
             );
-            assert_eq!(
-                std::fs::read_to_string(&pid_path)?,
-                successor.0.id().to_string(),
-            );
+            assert_eq!(std::fs::read(&pid_path)?, successor_proof,);
             let lease = TuiControlLease::prepare(tui_control_target()?, &cancel).await?;
             lease.stop().await?;
             successor.0.wait()?;
@@ -6466,7 +7084,19 @@ mod tests {
         let target = TuiControlTarget {
             process: Some((child.0.id(), birth, None)),
         };
-        std::fs::write(pid_file_path()?, child.0.id().to_string())?;
+        std::fs::write(
+            pid_file_path()?,
+            serde_json::to_vec(
+                &crate::daemon::status::ServePid::here(
+                    child.0.id(),
+                    crate::process::process_birth_identity(child.0.id())
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        )?;
         #[cfg(target_os = "linux")]
         let _mask = {
             let proc = std::path::PathBuf::from(format!("/proc/{}", child.0.id()));

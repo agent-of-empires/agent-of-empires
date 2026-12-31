@@ -4,6 +4,7 @@
 use std::fs;
 use std::time::Duration;
 
+use agent_of_empires::daemon::status::parse_positive_pid;
 use agent_of_empires::session::Instance;
 use serial_test::parallel;
 
@@ -35,9 +36,10 @@ fn racing_clients_start_exactly_one_daemon() {
     );
 
     let pid_path = app_dir_in(h.home_path()).join("serve.pid");
-    let pid = std::fs::read_to_string(pid_path).expect("serve.pid after autostart");
+    let raw = std::fs::read_to_string(pid_path).expect("serve.pid after autostart");
+    let pid = parse_positive_pid(&raw).expect("valid serve.pid");
     assert!(
-        started[0].contains(&format!("{STARTED}{})", pid.trim())),
+        started[0].contains(&format!("{STARTED}{pid})")),
         "announced pid matches serve.pid {pid}: {}",
         started[0]
     );
@@ -229,8 +231,8 @@ mod cold_profiles {
                 "{profile} leaked another profile:\n{screen}"
             );
         }
-        let pid = fs::read_to_string(app.join("serve.pid")).expect("read shared Daemon PID");
-        let pid = pid.trim();
+        let raw = fs::read_to_string(app.join("serve.pid")).expect("read shared Daemon PID");
+        let pid = parse_positive_pid(&raw).expect("valid serve.pid");
         let stopped = h.run_cli_ok(&["serve", "--stop"]);
         assert!(
             stopped.contains(&format!("Stopped aoe serve daemon (PID {pid})")),
@@ -376,8 +378,12 @@ impl Supervised {
         fs::write(&loaded, "").unwrap();
         let script = format!(
             "#!/bin/sh\ncase \"$*\" in\n*MainPID*) [ ! -e \"$HOME/exits-during-query\" ] ||\n\
-             kill -KILL \"$(cat \"$HOME/exits-during-query\")\"; cat \"$HOME/unit-state\"; exit ;;\n\
+             kill -KILL \"$(cat \"$HOME/exits-during-query\")\"; \
+             if [ -e \"$HOME/unit-loaded\" ]; then printf 'LoadState=loaded\\n'; \
+             else printf 'LoadState=not-found\\n'; fi\n\
+             cat \"$HOME/unit-state\"; exit ;;\n\
              *' stop '*) printf '%s\\n' \"$*\" > \"$HOME/unit-stopped\"\n\
+             [ ! -e \"$HOME/stop-denied\" ] || exit 1\n\
              [ ! -e \"$HOME/stop-hangs\" ] || exec sleep 60; exit ;;\nesac\n\
              [ -e '{}' ] && echo loaded || echo not-found\n",
             loaded.display()
@@ -476,10 +482,11 @@ async fn a_client_waits_for_the_supervised_daemon_to_come_back() {
     let service = Supervised::new("autostart_supervised");
     let app = app_dir_in(service.h.home_path());
     let first = service.start_ready().await;
+    let first_pid = first.id().unwrap();
 
     // A stopping Daemon refuses connections before its process is gone.
     fs::remove_file(app.join("daemon/api.sock")).unwrap();
-    let client = service.h.spawn_cli(&["acp", "status", "no-such-session"]);
+    let client = service.h.spawn_cli(&["list", "--json"]);
     service.wait_for_log("waiting for the service manager");
     stop(first).await;
     service.name_unit();
@@ -519,11 +526,20 @@ async fn a_client_waits_for_the_supervised_daemon_to_come_back() {
         .unwrap()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{output:?}");
+    let sessions: Vec<serde_json::Value> =
+        serde_json::from_slice(&output.stdout).expect("replacement returns the session list JSON");
+    assert!(
+        sessions.is_empty(),
+        "isolated home has no Sessions: {sessions:?}"
+    );
     assert!(stderr.contains("Waiting up to 30s for systemd"), "{stderr}");
     assert!(!stderr.contains(STARTED), "{stderr}");
     assert!(!stderr.contains("could not start"), "{stderr}");
-    let pid = fs::read_to_string(app.join("serve.pid")).expect("replacement pid");
-    assert_eq!(pid.trim(), second.id().unwrap().to_string(), "{stderr}");
+    let raw = fs::read_to_string(app.join("serve.pid")).expect("replacement pid");
+    let pid = parse_positive_pid(&raw).expect("valid serve.pid");
+    assert_ne!(pid as u32, first_pid, "replacement must be a new process");
+    assert_eq!(pid as u32, second.id().unwrap(), "{stderr}");
 }
 
 /// Holds a start that comes after the signal handlers, until dropped.
@@ -628,32 +644,55 @@ async fn a_stop_while_the_tunnel_starts_is_no_failure_to_restart() {
     assert!(status.success(), "systemd would start it again: {status}");
 }
 
-/// A Daemon whose READY got lost serves Clients, but systemd still takes its exit for a failure.
+/// An owned service needs an accepted stop request even when systemd sees the Daemon as ready.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[parallel]
-async fn a_stop_asks_systemd_while_it_does_not_see_the_daemon_as_ready() {
+async fn a_service_stop_requires_systemd_to_accept_the_request() {
     let service = Supervised::new("autostart_lost_ready");
     let home = service.h.home_path();
     let app = app_dir_in(home);
     fs::remove_file(&service.notify_path).unwrap();
-    // The state that systemd reports, whether it answers the stop, and what is expected of aoe.
-    for (state, hangs, asked, noted) in [
-        ("activating", false, true, false),
-        ("activating", true, true, true),
-        ("active", false, false, false),
+    // State, manager response, ownership, loading, and expected request/confirmation.
+    for (state, response, owned, loaded, asked, noted) in [
+        ("activating", "accept", true, true, true, false),
+        ("activating", "hang", true, true, true, true),
+        ("active", "accept", true, true, true, false),
+        ("active", "deny", true, true, true, true),
+        ("active", "accept", false, true, false, true),
+        ("active", "accept", true, false, false, true),
         // A start timeout, after which systemd starts it again.
-        ("deactivating\nSubState=stop-sigterm", false, true, false),
-        // `ExecStop`, also in a restart, which a stop request would cancel.
-        ("deactivating\nSubState=stop", false, false, false),
+        (
+            "deactivating\nSubState=stop-sigterm",
+            "accept",
+            true,
+            true,
+            true,
+            false,
+        ),
+        // Don't cancel the next start if `ExecStop` was invoked by `systemctl restart`.
+        (
+            "deactivating\nSubState=stop",
+            "accept",
+            true,
+            true,
+            false,
+            true,
+        ),
     ] {
         let _ = fs::remove_file(app.join("client.log"));
         let mut daemon = service.start();
         service.wait_for_log("sd_notify READY failed");
         service.name_unit();
-        service.set_unit_state(daemon.id().unwrap(), state);
-        if hangs {
-            fs::write(home.join("stop-hangs"), "").unwrap();
+        let main_pid = if owned { daemon.id().unwrap() } else { 1 };
+        service.set_unit_state(main_pid, state);
+        if !loaded {
+            fs::remove_file(home.join("unit-loaded")).unwrap();
+        }
+        match response {
+            "hang" => fs::write(home.join("stop-hangs"), "").unwrap(),
+            "deny" => fs::write(home.join("stop-denied"), "").unwrap(),
+            _ => {}
         }
         let stop = service.h.spawn_cli(&["serve", "--stop"]);
         let output = stop.wait_with_output().unwrap();
@@ -661,9 +700,23 @@ async fn a_stop_asks_systemd_while_it_does_not_see_the_daemon_as_ready() {
         assert!(output.status.success(), "{state}: {stderr}");
         let note = stderr.contains("systemd did not confirm");
         assert_eq!(note, noted, "{state}: {stderr}");
-        let stopped = fs::remove_file(home.join("unit-stopped")).is_ok();
-        assert_eq!(stopped, asked, "{state}");
+        assert_eq!(
+            stderr.contains("service manager accepted the stop request"),
+            !noted,
+            "{state} {response}: {stderr}"
+        );
+        let stopped = fs::read_to_string(home.join("unit-stopped")).ok();
+        assert_eq!(stopped.is_some(), asked, "{state} {response}");
+        if let Some(stopped) = stopped {
+            assert_eq!(
+                stopped.trim(),
+                format!("--user --no-ask-password --no-block stop -- {UNIT}")
+            );
+            fs::remove_file(home.join("unit-stopped")).unwrap();
+        }
         let _ = fs::remove_file(home.join("stop-hangs"));
+        let _ = fs::remove_file(home.join("stop-denied"));
+        fs::write(home.join("unit-loaded"), "").unwrap();
         assert!(daemon.wait().await.unwrap().success(), "{state}");
     }
 }
@@ -697,7 +750,7 @@ async fn a_stop_cancels_the_restart_of_a_daemon_that_exits_during_the_query() {
         ),
         (0, "activating\nSubState=auto-restart", false, false, true),
         (0, "deactivating\nSubState=stop", true, false, true),
-        (0, "failed\nSubState=failed", true, false, false),
+        (0, "failed\nSubState=failed", true, true, false),
         // A successor, which is not this stop's to end.
         (1, "activating\nSubState=start", false, false, true),
     ] {
@@ -744,8 +797,9 @@ fn a_stop_that_ends_the_launcher_also_ends_its_detached_start() {
     let birth = agent_of_empires::process::process_birth_identity(launcher.id())
         .unwrap()
         .unwrap();
+    let ours = agent_of_empires::daemon::serve_files::namespace_scope(&app).unwrap();
     let report = format!(
-        "handoff {} {} {} 1",
+        "handoff {} {} {} {ours} 1",
         launcher.id(),
         birth.start_id,
         birth.boot_id
@@ -773,6 +827,53 @@ fn a_stop_that_ends_the_launcher_also_ends_its_detached_start() {
     let launcher = format!("(PID {})", launcher.id());
     assert!(stopped.contains(&launcher), "{stopped}");
     h.run_cli_ok(&["serve", "--core-only"]);
+}
+
+/// The state lock belongs to whoever reads or writes the serve state.
+#[cfg(target_os = "linux")]
+#[test]
+#[parallel]
+fn a_signal_or_stop_ends_a_start_that_waits_for_the_serve_state() {
+    for through_cli in [false, true] {
+        let mut h = TuiTestHarness::new_in_tmp("autostart_state_lock");
+        h.stop_daemon_on_drop();
+        h.run_cli_ok(&["serve", "--core-only"]);
+        h.run_cli_ok(&["serve", "--stop"]);
+        let app = app_dir_in(h.home_path());
+        let lock = fs::File::options()
+            .write(true)
+            .open(app.join("serve.state.lock"))
+            .unwrap();
+        fs2::FileExt::lock_exclusive(&lock).unwrap();
+        let args = ["serve", "--foreground", "--core-only"];
+        let mut child = h.cli_command(&args).spawn().unwrap();
+        let waiter = format!(" {} ", child.id());
+        wait_until(Duration::from_secs(60), Duration::from_millis(20), || {
+            let locks = fs::read_to_string("/proc/locks").unwrap();
+            let blocked = |line: &str| line.contains("->") && line.contains(&waiter);
+            locks.lines().any(blocked).then_some(()).ok_or(locks)
+        });
+
+        if through_cli {
+            stop_blocked_start(&h);
+        } else {
+            let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+            nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            match child.try_wait().unwrap() {
+                Some(status) => break status,
+                None if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("the start still runs after SIGTERM");
+                }
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        assert!(status.success(), "{status}");
+    }
 }
 
 /// The start clears secrets from tmux before the server can watch for a signal.
@@ -806,15 +907,46 @@ async fn a_stop_does_not_wait_for_an_unresponsive_tmux() {
 #[tokio::test]
 #[parallel]
 async fn a_stop_ends_a_start_that_still_migrates() {
+    struct MigrationGate {
+        path: std::path::PathBuf,
+        _writer: fs::File,
+    }
+
+    impl Drop for MigrationGate {
+        fn drop(&mut self) {
+            // A late Docker invocation must fail to open, not wait for a new writer.
+            let _ = fs::remove_file(&self.path);
+            // Closing the writer after unlinking releases every already-open reader.
+        }
+    }
+
     let mut service = Supervised::new("autostart_migration_stop");
     let home = service.h.home_path().to_path_buf();
     let app = app_dir_in(&home);
     let bin = service.h.install_path_command("docker");
     stop(service.start_ready().await).await;
-    let script = "#!/bin/sh\n: > \"$HOME/docker-waiting\"\nexec sleep 60\n";
+    // Block in the shell itself, with no sleep child left behind when aoe exits.
+    let script = "#!/bin/sh\nexec 3< \"$HOME/docker-release\" || exit 1\n\
+                  : > \"$HOME/docker-waiting\"\nread -r release <&3\n";
     fs::write(bin.join("docker"), script).unwrap();
 
     for foreground in [true, false] {
+        let path = home.join("docker-release");
+        nix::unistd::mkfifo(
+            &path,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .unwrap();
+        // O_RDWR opens without waiting for Docker; CLOEXEC keeps the writer in this test.
+        let writer = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let _gate = MigrationGate {
+            path,
+            _writer: writer,
+        };
         // Makes the start retry the import of agent logins from Docker volumes.
         let attempts = app.join(".v002_volume_import_pending");
         fs::write(&attempts, "1").unwrap();

@@ -1,20 +1,27 @@
-import { useCallback, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 
 import type { ActivityRow } from "../lib/acpTypes";
-import { canLoadEarlierFrom, growHistoryWindow, historyWindow, initialHistoryWindow } from "../lib/acpHistoryWindow";
+import {
+  canLoadEarlierFrom,
+  clearHistoryProjection,
+  growHistoryWindow,
+  historyWindow,
+  initialHistoryWindow,
+} from "../lib/acpHistoryWindow";
 import { useWebSettings } from "./useWebSettings";
 
 export interface HistoryWindowState {
-  windowedActivity: ActivityRow[];
+  windowedActivity: readonly ActivityRow[];
   canLoadEarlier: boolean;
   loadEarlier: () => void;
 }
 
 export function useHistoryWindow(
   sessionId: string,
-  activity: ActivityRow[],
+  activity: readonly ActivityRow[],
   showClearedTurns: boolean,
 ): HistoryWindowState {
+  const rows = clearHistoryProjection(activity);
   const liveBaseWindow = useWebSettings().settings.structuredHistoryWindow;
   // Captured at open and session switch only, so changing the setting never resizes an open session.
   const [baseWindow, setBaseWindow] = useState(liveBaseWindow);
@@ -26,36 +33,34 @@ export function useHistoryWindow(
   if (windowSessionId !== sessionId) {
     setWindowSessionId(sessionId);
     setBaseWindow(liveBaseWindow);
-    setVisibleRows(initialHistoryWindow(activity, liveBaseWindow));
-    setAnchorLen(activity.length > 0 ? activity.length : null);
+    setVisibleRows(initialHistoryWindow(rows, liveBaseWindow));
+    setAnchorLen(rows.length > 0 ? rows.length : null);
     setAnchorRowId(null);
   } else if (anchorLen === null) {
-    if (activity.length > 0) {
-      setAnchorLen(activity.length);
-      setVisibleRows(initialHistoryWindow(activity, baseWindow));
+    if (rows.length > 0) {
+      setAnchorLen(rows.length);
+      setVisibleRows(initialHistoryWindow(rows, baseWindow));
     }
-  } else if (activity.length !== anchorLen) {
-    if (activity.length > anchorLen) {
-      setVisibleRows((v) => v + (activity.length - anchorLen));
+  } else if (rows.length !== anchorLen) {
+    if (rows.length > anchorLen) {
+      setVisibleRows((v) => v + (rows.length - anchorLen));
     }
-    setAnchorLen(activity.length);
+    setAnchorLen(rows.length);
   }
   const computed = useMemo(
-    () => historyWindow(activity, visibleRows, showClearedTurns),
-    [activity, visibleRows, showClearedTurns],
+    () => historyWindow(rows, visibleRows, showClearedTurns),
+    [rows, visibleRows, showClearedTurns],
   );
   // The start may only move earlier; moving it later shrinks a rendered message (#3707).
-  const start = pinnedWindowStart(activity, computed.start, anchorRowId);
-  const startRowId = start < activity.length ? (activity[start]?.id ?? null) : null;
+  const start = pinnedWindowStart(rows, computed.start, anchorRowId);
+  const startRowId = rows[start]?.id ?? null;
   if (startRowId !== anchorRowId && windowSessionId === sessionId) {
     setAnchorRowId(startRowId);
   }
-  const canLoadEarlier = canLoadEarlierFrom(activity, start, showClearedTurns);
-  const windowedActivity = useMemo(() => (start === 0 ? activity : activity.slice(start)), [activity, start]);
-  const loadEarlier = useCallback(
-    () => setVisibleRows((v) => growHistoryWindow(activity, v, start)),
-    [activity, start],
-  );
+  const canLoadEarlier =
+    start === computed.start ? computed.canLoadEarlier : canLoadEarlierFrom(rows, start, showClearedTurns);
+  const windowedActivity = useMemo(() => (start === 0 ? rows : rows.slice(start)), [rows, start]);
+  const loadEarlier = () => setVisibleRows((v) => growHistoryWindow(rows, v, start));
   return { windowedActivity, canLoadEarlier, loadEarlier };
 }
 
