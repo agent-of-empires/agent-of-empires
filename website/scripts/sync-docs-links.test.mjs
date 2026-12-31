@@ -24,6 +24,9 @@ test("rewrites existing docs while preserving anchors and non-repository URLs", 
   const rewrite = fixture(t);
   const cases = [
     ["[Published](../published.md#section)", "[Published](/docs/published/#section)"],
+    ['[Published](../published.md#section "A title")', '[Published](/docs/published/#section "A title")'],
+    ["[Published](<../published.md> 'A title')", "[Published](</docs/published/> 'A title')"],
+    ["[Published](../published.md (A title))", "[Published](/docs/published/ (A title))"],
     ['<a href="../published.md#section">', '<a href="/docs/published/#section">'],
     ['<a href="../published.html#section">', '<a href="/docs/published/#section">'],
     [
@@ -48,9 +51,58 @@ test("rewrites existing docs while preserving anchors and non-repository URLs", 
 test("rejects missing docs and directories before using published URLs or GitHub", (t) => {
   const rewrite = fixture(t);
   for (const link of ["../missing.md#section", "../missing-published.md", "../directory.md"]) {
-    for (const input of [`[Link](${link})`, `<a href="${link}">`]) {
+    for (const input of [
+      `[Link](${link})`, `[Link](${link} "A title")`,
+      `[Link](<${link}> 'A title')`, `[Link](${link} (A title))`,
+      `[Link][id]\n\n[id]: ${link} "A title"`, `<a href="${link}">`,
+    ]) {
       assert.throws(() => rewrite(input), /Broken documentation link .* in docs\/guides\/source\.md: docs\/.* is not a file/);
     }
   }
   assert.throws(() => rewrite('<a href="../missing-published.html">'), /is not a file/);
+});
+
+test("rewrites only reference destinations, preserving identifiers, titles and layout", (t) => {
+  const rewrite = fixture(t);
+  const input = [
+    "[Published][Mixed Case] and [Other][] and ![Asset][picture]",
+    "",
+    '  [Mixed Case]: <../published.md#section>  "Published title"',
+    "[Other]: ../unpublished.md\n  'Other title'",
+    "[picture]: ../assets/image.png 'Image title'",
+  ].join("\n");
+  const expected = [
+    "[Published][Mixed Case] and [Other][] and ![Asset][picture]",
+    "",
+    '  [Mixed Case]: </docs/published/#section>  "Published title"',
+    "[Other]: https://github.com/agent-of-empires/agent-of-empires/blob/main/docs/unpublished.md\n  'Other title'",
+    "[picture]: /assets/image.png 'Image title'",
+  ].join("\n");
+  assert.equal(rewrite(input), expected);
+});
+
+test("ignores Markdown and HTML examples inside inline, fenced and indented code", (t) => {
+  const rewrite = fixture(t);
+  const examples = [
+    '[Missing](../missing.md "A title")',
+    '[Published](../published.md)',
+    '[Example][id]\n\n[id]: ../missing.md "A title"',
+    '<a href="../missing.md">Example</a>',
+    '<a href="../published.html">Published</a>',
+    '![Asset](../assets/image.png)',
+  ];
+  for (const example of examples) {
+    for (const input of [
+      `\`\`${example.replaceAll("\n", " ")}\`\``,
+      `\`\`\`markdown\n${example}\n\`\`\``,
+      `~~~markdown\n${example}\n~~~`,
+      example.split("\n").map((line) => `    ${line}`).join("\n"),
+    ]) {
+      assert.equal(rewrite(input), input);
+    }
+  }
+  assert.equal(
+    rewrite('`[Example](../missing.md)` and [Published](../published.md "Title")'),
+    '`[Example](../missing.md)` and [Published](/docs/published/ "Title")',
+  );
 });
