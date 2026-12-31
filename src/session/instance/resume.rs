@@ -1486,7 +1486,10 @@ impl Instance {
         }
     }
 
-    fn apply_resume_policy(&mut self, resume_policy: ResumeAttemptPolicy) -> Option<String> {
+    pub(super) fn apply_resume_policy(
+        &mut self,
+        resume_policy: ResumeAttemptPolicy,
+    ) -> Option<String> {
         if self.resume_intent != ResumeIntent::Default {
             return None;
         }
@@ -1522,6 +1525,9 @@ impl Instance {
                 return None;
             }
             let sid = sid.to_owned();
+            if resume_allowed_by_policy && self.unwritten_fork_parent().is_some() {
+                return None;
+            }
             self.force_fresh_next_launch = true;
             return Some(sid);
         }

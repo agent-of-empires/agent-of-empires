@@ -1994,7 +1994,7 @@ preassign = true
         assert_eq!(load().active_execution.unwrap().launch_id, second);
         reserve(false);
 
-        // A restart before any report resumes the child, so no absence can be reported for it.
+        // A restart before any report resumes the child, and its absence can still be reported.
         let (command, resumed) = launch();
         assert!(
             command.contains("--from minted") && !command.contains("--branch"),
@@ -2002,12 +2002,9 @@ preassign = true
         );
         let stale = serde_json::json!({ "applied": false, "reason": "stale" });
         assert_eq!(report(&state, &id, &second, false).unwrap(), stale);
-        assert_eq!(report(&state, &id, &resumed, false).unwrap(), stale);
+        assert_eq!(report(&state, &id, &resumed, false).unwrap(), applied);
         let (command, latest) = launch();
-        assert!(
-            command.contains("--from minted") && !command.contains("--branch"),
-            "{command}"
-        );
+        assert!(command.contains(fork), "{command}");
 
         assert_eq!(set_capture(&state, &id, &latest).unwrap(), applied);
         assert!(load().agent_session_binding.unwrap().is_known());
@@ -2924,15 +2921,16 @@ preassign = true
         assert_forks_parent(retried.command.as_deref().unwrap());
     }
 
-    #[test]
-    #[serial_test::serial]
-    fn an_unwritten_fork_reported_by_a_claude_takeover_forks_again() {
-        let directory = tempfile::tempdir().unwrap();
-        let _reload = crate::plugin::ReloadRegistryOnDrop;
-        let (mut row, _env) = claude_row_in(directory.path());
+    fn seed_claude_takeover_fork(directory: &std::path::Path) -> (Instance, impl Sized) {
+        let (mut row, env) = claude_row_in(directory);
         crate::plugin::host_api::tests::install_capture_plugin_at("aoe.capture", "claude", 75);
-        let parent = row.clone().prepare_launch_command(row.conversation_state());
-        let execution = parent.unwrap().execution.unwrap().binding;
+        let execution = row
+            .clone()
+            .prepare_launch_command(row.conversation_state())
+            .unwrap()
+            .execution
+            .unwrap()
+            .binding;
         row.agent_session_binding = Some(ConversationBinding {
             session_id: FORK_PARENT.into(),
             execution: Some(execution),
@@ -2940,6 +2938,15 @@ preassign = true
             transcript_path: None,
         });
         seed_pending_fork(&mut row);
+        (row, env)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_unwritten_fork_reported_by_a_claude_takeover_forks_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (mut row, _env) = seed_claude_takeover_fork(directory.path());
         let (first, mut stopped) = launch_and_reload(&mut row);
         assert_forks_parent(&first);
         assert!(stopped.resume_binding.is_some());
@@ -2966,6 +2973,37 @@ preassign = true
 
         let (second, _) = launch_and_reload(&mut stopped);
         assert_forks_parent(&second);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn restarted_unwritten_fork_forks_again_after_failed_resume_and_absence_report() {
+        let directory = tempfile::tempdir().unwrap();
+        let _reload = crate::plugin::ReloadRegistryOnDrop;
+        let (mut row, _env) = seed_claude_takeover_fork(directory.path());
+        let (first, mut after_first) = launch_and_reload(&mut row);
+        assert_forks_parent(&first);
+        let (second, mut after_restart) = launch_and_reload(&mut after_first);
+        assert!(!second.contains("--fork-session"), "{second}");
+
+        let launch_id = after_restart
+            .active_execution
+            .as_ref()
+            .unwrap()
+            .launch_id
+            .clone();
+        after_restart.resume_probe_failed_sid = Some(FORK_CHILD.into());
+        after_restart.unwritten_pin = Some(super::super::UnwrittenPin {
+            session_id: FORK_CHILD.into(),
+            launch_id,
+        });
+        assert_eq!(
+            after_restart.apply_resume_policy(super::resume::ResumeAttemptPolicy::Allow),
+            None
+        );
+        assert!(!after_restart.force_fresh_next_launch);
+        let (third, _) = launch_and_reload(&mut after_restart);
+        assert_forks_parent(&third);
     }
 
     fn swap_forked_account(

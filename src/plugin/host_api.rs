@@ -821,9 +821,11 @@ const CAPTURE_EXISTS_API_VERSION: u32 = 75;
 /// Presence promotes the row's reserved binding so the conversation can be forked and
 /// resumed as known. Absence, for an id no report has confirmed that the launch the row last
 /// ran minted, once that launch has ended, makes the next launch start that id fresh instead
-/// of resuming it. Both need the row to hold that id under a binding of an execution and the
-/// `launch_id` it last ran. A report that could interfere with a start or unresolved
-/// Structured establishment is refused with `applied = false` and a reason.
+/// of resuming it. It also holds for the unconfirmed child of a retained fork parent after a
+/// restart, and a fork child forks from its parent again. Both need the row to hold that id
+/// under a binding of an execution and the `launch_id` it last ran. A report that could
+/// interfere with a start or unresolved Structured establishment is refused with
+/// `applied = false` and a reason.
 fn session_capture_exists(
     state: &HostApiState,
     ctx: &PluginRpcContext,
@@ -946,9 +948,23 @@ fn session_capture_exists(
             if live_pane || !matches!(row.status, Status::Stopped | Status::Error) {
                 return Ok(Some("active"));
             }
-            // Only an unconfirmed id the reporting launch minted can be absent.
+            let plugin_captured = row
+                .active_execution
+                .as_ref()
+                .and_then(|execution| execution.capture_plugin.as_deref())
+                == Some(ctx.plugin_id.as_str());
+            let retained_fork_child = retains_fork_parent(row)
+                && row.acp_session_id.is_none()
+                && row
+                    .conversation_state()
+                    .pending_fork_parent(plugin_captured)
+                    .is_some();
+            // Only an unconfirmed id the reporting launch minted, or a restarted child of a
+            // retained fork parent, can be absent.
             if !row.minted_launch.as_ref().is_some_and(|minted| {
-                minted.session_id == sid && minted.launch_id == launch_id && !minted.confirmed
+                minted.session_id == sid
+                    && !minted.confirmed
+                    && (minted.launch_id == launch_id || retained_fork_child)
             }) {
                 return Ok(Some("stale"));
             }
@@ -3186,6 +3202,19 @@ sandbox = "pane_scoped"
             crate::session::Status::Stopped,
         );
         storage_clear_minted(&resumed);
+        let restarted = seed_reserved(
+            tmp.path(),
+            "capture-helper",
+            crate::session::Status::Stopped,
+        );
+        crate::session::Storage::new_unwatched("default")
+            .unwrap()
+            .update(|rows, _| {
+                let row = rows.iter_mut().find(|row| row.id == restarted).unwrap();
+                row.active_execution.as_mut().unwrap().launch_id = "launch-2".into();
+                Ok(())
+            })
+            .unwrap();
         let errored = seed_reserved(tmp.path(), "capture-helper", crate::session::Status::Error);
         let asserted = seed_reserved(
             tmp.path(),
@@ -3201,6 +3230,8 @@ sandbox = "pane_scoped"
             (&plain, "launch-1", true, "unbound"),
             (&plain, "launch-1", false, "unbound"),
             (&resumed, "launch-1", false, "stale"),
+            // Restarted, but not the child of a retained fork parent.
+            (&restarted, "launch-2", false, "stale"),
         ] {
             assert_eq!(
                 report(&state, id, launch, exists).unwrap(),
