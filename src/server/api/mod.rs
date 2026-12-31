@@ -305,9 +305,10 @@ pub(crate) fn sandbox_policy_response(error: &anyhow::Error) -> Response {
 pub(crate) fn sandbox_required_response(
     required: &crate::session::config::SandboxRequired,
 ) -> Response {
+    tracing::debug!(target: "http.api", %required, "sandbox policy refused a launch");
     api_error_with_code_header(
         crate::daemon::ApiErrorCode::SandboxRequired,
-        required.to_string(),
+        "This server only runs agents in a sandbox. Create a session with the sandbox enabled.",
     )
 }
 

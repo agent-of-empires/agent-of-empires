@@ -68,8 +68,7 @@ test("a limited Session switches account in the background and reports a refusal
 
 test("a wide window keeps 12px between a notice and the message box, and none for a dialog", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
-  const reducedState: Record<string, unknown> = {};
-  const mock = await mockAcpSession(page, { agent: "claude", title: "story-notice-gap", reducedState });
+  const mock = await mockAcpSession(page, { agent: "claude", title: "story-notice-gap" });
   await page.route("**/api/agents", (r) => r.fulfill({ json: [agent("claude")] }));
   await page.route("**/api/sessions/*/account-targets", (r) => r.fulfill({ json: { targets: ["claude-b"] } }));
   await openStructuredSession(page, mock);
@@ -91,9 +90,7 @@ test("a wide window keeps 12px between a notice and the message box, and none fo
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await expect(dialog).toBeHidden();
 
-  // Kept in the state itself: the phone layout connects again.
-  reducedState.rate_limit = { status: "limited", resets_at: null, kind: "usage" };
-  mock.sendReducedState({});
+  mock.setRateLimit({ status: "limited", resets_at: null, kind: "usage" });
   const notice = page.getByTestId("usage-limit-banner");
   await expect(notice).toBeVisible();
   await expect.poll(() => gapBelow(notice)).toBe(12);

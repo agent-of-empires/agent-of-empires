@@ -684,13 +684,8 @@ pub struct AcpConfig {
         summary = "If the Agent goes quiet mid-reply with nothing running, AoE cancels the turn so you can carry on. Claude gets at least 480 seconds, Codex and omp 300."
     )]
     pub silent_orphan_grace_secs: u32,
-    /// Auto-stop idle acp workers: seconds of inactivity (no acp events, no
-    /// in-flight turn, and no wakeup, Monitor or background work that may
-    /// still wake the agent) after which the daemon shuts a worker down and
-    /// marks its session dormant so the reconciler does not respawn it. The
-    /// next user prompt wakes the session and the reconciler spawns a fresh
-    /// worker. Default 3600 (1 hour); `0` disables the feature entirely, so
-    /// no worker is ever stopped for inactivity.
+    /// Seconds before automatically stopping an idle ACP worker with a verified saved conversation.
+    /// The next prompt loads the same conversation. Default 3600 (1 hour); `0` disables it.
     #[serde(default = "default_acp_auto_stop_idle_secs")]
     #[setting(
         label = "Stop Idle Structured view Sessions after",
@@ -699,7 +694,7 @@ pub struct AcpConfig {
         zero = "off",
         min = 0,
         web_tab = "idle-and-sleep",
-        summary = "Stopping frees the Agent's memory, and it starts again when you send a message."
+        summary = "Stops an idle Agent only when AoE can verify its saved conversation. The next message wakes it."
     )]
     pub auto_stop_idle_secs: u32,
     /// Opt-in auto-resume after a provider usage/rate-limit reset. When a
