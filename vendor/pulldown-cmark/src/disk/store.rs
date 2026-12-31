@@ -12,7 +12,7 @@ pub trait Record: Sized {
     fn decode(bytes: &[u8]) -> io::Result<Self>;
 }
 
-const RECORD_BYTES: usize = 128;
+const RECORD_BYTES: usize = 256;
 
 pub struct Store {
     connection: Connection,

@@ -338,10 +338,16 @@ fn retained_copy_quit_reaps_hung_helper_before_its_thirty_second_timeout() {
         Default::default(),
     )
     .unwrap();
-    store.record(&id, 1, &Event::AgentMessageChunk {
-        text: "RETAINED-CLIPBOARD-SHUTDOWN".into(),
-        message_id: None,
-    }, &crate::acp::event_sender::EventMetadata::history())
+    store
+        .record(
+            &id,
+            1,
+            &Event::AgentMessageChunk {
+                text: "RETAINED-CLIPBOARD-SHUTDOWN".into(),
+                message_id: None,
+            },
+            &agent_of_empires::acp::event_sender::EventMetadata::history(),
+        )
         .unwrap();
     drop(store);
     h.start_daemon();

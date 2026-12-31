@@ -130,10 +130,8 @@ struct Head {
     kind: Byte,
     flags: Byte,
     unprompted_turn: Option<u64>,
-    seq: u64,
-    clear_after_seq: Option<u64>,
 }
-record!(Head { id: TextRef, group: TextRef, text: TextRef, tool_id: Option<TextRef>, at: Stamp, kind: Byte, flags: Byte, unprompted_turn: Option<u64>, seq: u64, clear_after_seq: Option<u64> });
+record!(Head { id: TextRef, group: TextRef, text: TextRef, tool_id: Option<TextRef>, at: Stamp, kind: Byte, flags: Byte, unprompted_turn: Option<u64> });
 
 struct PromptRecord {
     seq: u64,
@@ -146,8 +144,10 @@ struct Detail {
     origin: Option<TextRef>,
     answers: List,
     prompt_ids: List,
+    seq: u64,
+    clear_after_seq: Option<u64>,
 }
-record!(Detail { output: List, attachments: List, origin: Option<TextRef>, answers: List, prompt_ids: List });
+record!(Detail { output: List, attachments: List, origin: Option<TextRef>, answers: List, prompt_ids: List, seq: u64, clear_after_seq: Option<u64> });
 struct ToolHead {
     id: TextRef,
     name: TextRef,
@@ -281,8 +281,8 @@ impl RowArena {
         };
         Ok(crate::acp::transcript::TranscriptRow {
             id: head.id,
-            seq: head.seq,
-            clear_after_seq: head.clear_after_seq,
+            seq: detail.seq,
+            clear_after_seq: detail.clear_after_seq,
             group_id: head.group,
             kind: decode_kind(head.kind.0)?,
             at: head.at.0,
@@ -327,8 +327,6 @@ impl RowArena {
                 kind: Byte(encode_kind(row.kind)),
                 flags: Byte(flags),
                 unprompted_turn: row.unprompted_turn,
-                seq: row.seq,
-                clear_after_seq: row.clear_after_seq,
             },
         )?;
         store.write(
@@ -340,6 +338,8 @@ impl RowArena {
                 origin: row.origin_plugin,
                 answers: row.elicitation_answers,
                 prompt_ids: row.merged_prompt_ids,
+                seq: row.seq,
+                clear_after_seq: row.clear_after_seq,
             },
         )?;
         if let Some(tool) = &row.tool {

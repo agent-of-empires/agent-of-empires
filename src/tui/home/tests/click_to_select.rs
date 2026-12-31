@@ -729,7 +729,7 @@ fn sidebar_click_survives_structured_preview_focus_handoff() {
             row.runtime = crate::session::View::Structured
         });
         env.view.set_view_mode(ViewMode::Structured);
-        let mut preview = EmbeddedView::for_test(&selected, None);
+        let mut preview = EmbeddedView::offline_for_test(&selected, None);
         preview.activate();
         env.view.structured_preview = Some(preview);
         env.view.narrow_layout = NarrowLayout::OnePane;

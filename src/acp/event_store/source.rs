@@ -9,6 +9,10 @@ use crate::acp::{
     transcript::event::{has_retained_payload, matches_header},
 };
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the read result carries one metadata struct per block"
+)]
 pub enum RetainedSourceRead {
     Changed,
     InvalidCursor,
