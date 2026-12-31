@@ -364,7 +364,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         let _manager = crate::process::systemd::legacy_runtime_fixture::install(runtime.path());
         let mut row = crate::session::Instance::new("legacy", "/tmp/repo");
-        row.view = crate::session::View::Terminal;
+        row.runtime = crate::session::View::Terminal;
         row.terminal_scopes = None;
         // macOS has no Linux scope backend, so teardown resolves the row on its own there.
         assert_eq!(row.release_scope().is_err(), cfg!(target_os = "linux"));
@@ -467,7 +467,7 @@ mod tests {
             let good = crate::session::Storage::new_unwatched("a-good")?;
             let bad = crate::session::Storage::new_unwatched("z-bad")?;
             let mut row = crate::session::Instance::new("old", "/tmp/repo");
-            row.view = crate::session::View::Terminal;
+            row.runtime = crate::session::View::Terminal;
             row.terminal_scopes = None;
             good.update(|rows, _| {
                 rows.push(row.clone());

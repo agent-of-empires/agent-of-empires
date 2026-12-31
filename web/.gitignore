@@ -6,3 +6,4 @@ playwright-live-report/
 playwright-showcase-report/
 playwright-platform-report/
 test-report.junit.xml
+.vitest/

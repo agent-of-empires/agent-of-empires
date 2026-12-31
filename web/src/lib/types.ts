@@ -4,6 +4,7 @@ import type { SchemaSettings } from "./generated/settingsKeys";
 
 /** No other failover pool account is free. `next_free` is absent when no reset is known. */
 export interface PoolExhausted {
+  no_other_account?: true;
   next_free?: { account: string; free_at: string };
 }
 
