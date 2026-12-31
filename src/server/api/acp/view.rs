@@ -2385,17 +2385,18 @@ fn drive_terminal_handoff(
                             if let Err(error) =
                                 check_continuing_handoff(&latest, &intent.context, policy)
                             {
-                                if error.is::<ManagedResumeRefused>() {
+                                if let Some(refusal) = error.downcast_ref::<ManagedResumeRefused>()
+                                {
                                     let state = state.clone();
                                     let id = id.clone();
-                                    let reason = error.to_string();
+                                    let refusal = HandoffPolicyRefusal::ManagedResume(refusal.0);
                                     tokio::task::spawn_blocking(move || {
                                         discard_superseded_handoff_in(
                                             &state,
                                             latest_store,
                                             &id,
                                             intent_id,
-                                            Some(&reason),
+                                            Some(refusal),
                                         )
                                     })
                                     .await??;
@@ -2706,14 +2707,40 @@ enum SupersededHandoff {
     Pending,
 }
 
-/// Whether a failed drive means the stored handoff may never finish: its generation was
-/// superseded, an archived or trashed row refuses its launch, or `sandbox.required` does.
-fn handoff_may_have_ended(error: &anyhow::Error) -> bool {
+#[derive(Clone, Copy)]
+enum HandoffPolicyRefusal {
+    Sandbox(crate::session::config::SandboxRequired),
+    ManagedResume(ManagedResumeCause),
+}
+
+impl HandoffPolicyRefusal {
+    fn from_error(error: &anyhow::Error) -> Option<Self> {
+        if let Some(refusal) = error.downcast_ref::<crate::session::config::SandboxRequired>() {
+            Some(Self::Sandbox(*refusal))
+        } else {
+            error
+                .downcast_ref::<ManagedResumeRefused>()
+                .map(|refusal| Self::ManagedResume(refusal.0))
+        }
+    }
+
+    fn reason(self) -> String {
+        match self {
+            Self::Sandbox(refusal) => refusal.to_string(),
+            Self::ManagedResume(cause) => cause.message().to_owned(),
+        }
+    }
+}
+
+fn handoff_may_have_ended(
+    error: &anyhow::Error,
+    policy_refusal: Option<HandoffPolicyRefusal>,
+) -> bool {
     matches!(
         error.downcast_ref::<crate::session::LifecycleReservationError>(),
         Some(crate::session::LifecycleReservationError::Superseded)
     ) || error.is::<crate::session::StartBlocked>()
-        || error.is::<crate::session::config::SandboxRequired>()
+        || policy_refusal.is_some()
 }
 
 /// End only the matching refused or superseded handoff. Preserve a newer owner's status.
@@ -2722,7 +2749,7 @@ fn discard_superseded_handoff_in(
     mut native: NativeHandoffStore,
     session_id: &str,
     intent_id: uuid::Uuid,
-    policy_refusal: Option<&str>,
+    policy_refusal: Option<HandoffPolicyRefusal>,
 ) -> anyhow::Result<SupersededHandoff> {
     use crate::session::{LifecycleOperation, LifecycleReservationError};
 
@@ -2746,13 +2773,31 @@ fn discard_superseded_handoff_in(
         && intent.stage == HandoffStage::RetirementPending
         && intent.unborn_fence.is_none()
         && state.acp_supervisor.has_unstopped_worker(session_id);
-    let refused_launch = policy_owns_intent
+    let refused_launch = if policy_owns_intent
         && intent.stage == HandoffStage::TerminalLaunchOwed
         && current.runtime == View::Terminal
-        && intent
-            .launch
-            .as_ref()
-            .is_none_or(|launch| launch.receipt.is_some());
+    {
+        match policy_refusal {
+            Some(HandoffPolicyRefusal::Sandbox(_)) => intent
+                .launch
+                .as_ref()
+                .is_none_or(|launch| launch.receipt.is_some()),
+            Some(HandoffPolicyRefusal::ManagedResume(_)) => {
+                !intent.launch_started
+                    && intent.launch.is_none()
+                    && matches!(
+                        current.capture_revival_target()?.map(|target| target.state),
+                        None | Some(
+                            crate::tmux::utils::PaneProbe::Dead
+                                | crate::tmux::utils::PaneProbe::Missing
+                        )
+                    )
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
     let reason = if intent.generation != current.lifecycle_generation {
         "a newer change to the Session replaced the switch".to_owned()
     } else if let Some(blocked) = (intent.stage == HandoffStage::TerminalLaunchOwed)
@@ -2761,7 +2806,7 @@ fn discard_superseded_handoff_in(
     {
         blocked.to_string()
     } else if let Some(refused) = policy_refusal.filter(|_| keep_worker || refused_launch) {
-        refused.to_owned()
+        refused.reason()
     } else {
         return Ok(SupersededHandoff::Pending);
     };
@@ -2940,19 +2985,20 @@ pub(crate) async fn recover_pending_terminal_handoffs(
                 .await
             })
             .await;
+        let policy_refusal = match &result {
+            Ok(Err(error)) => HandoffPolicyRefusal::from_error(error),
+            _ => None,
+        };
         match result {
             Ok(Ok(())) => {}
             Ok(Err(error)) if error.is::<CommandSelectorEnded>() => {
                 tracing::warn!(target: "acp.switch", session = %log_id, %error,
                     "persisted terminal handoff ended without a launch")
             }
-            Ok(Err(error)) if handoff_may_have_ended(&error) => {
+            Ok(Err(error)) if handoff_may_have_ended(&error, policy_refusal) => {
                 let discard_state = state.clone();
                 let discard_id = log_id.clone();
                 let discard_driver = log_driver.clone();
-                let sandbox_refusal = error
-                    .downcast_ref::<crate::session::config::SandboxRequired>()
-                    .map(ToString::to_string);
                 let discard = tokio::task::spawn_blocking(move || {
                     let _driver = discard_driver;
                     let _exclusion = tokio::runtime::Handle::current()
@@ -2964,7 +3010,7 @@ pub(crate) async fn recover_pending_terminal_handoffs(
                         native,
                         &discard_id,
                         intent_id,
-                        sandbox_refusal.as_deref(),
+                        policy_refusal,
                     )
                 })
                 .await;
@@ -6539,6 +6585,68 @@ mod tests {
             })
         })
         .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn refused_owed_handoff_leaves_terminal_available_for_explicit_recovery(
+    ) -> anyhow::Result<()> {
+        if !crate::tmux::test_helpers::tmux_available() {
+            crate::test_require::skip_or_fail("tmux not available");
+            return Ok(());
+        }
+        for mode in [HandoffRecovery::Startup, HandoffRecovery::Maintenance] {
+            let home = crate::session::test_support::isolate_app_dir();
+            crate::session::update_config(|config| config.session.auto_resume_on_restart = false)?;
+            crate::server::test_support::seed_instances_on_disk_for_test("default", Vec::new());
+            let storage = crate::session::Storage::open_unwatched("default")?;
+            let identity = storage.bound_profile_identity()?;
+            let mut rows = Vec::new();
+            for marked in [false, true] {
+                let cwd = home.path().to_str().unwrap();
+                let mut row = structured_claude_row("earlier Terminal conversation", cwd, None);
+                let sid = uuid::Uuid::new_v4().to_string();
+                row.agent_session_binding = Some(asserted_claude_binding(&sid, cwd));
+                row.agent_session_id = Some(sid.clone());
+                row.runtime = View::Terminal;
+                row.status = Status::Stopped;
+                row.resume_probe_failed_sid = marked.then_some(sid);
+                let mut intent = crate::session::test_support::launch_owed_handoff(&row);
+                intent.profile_identity = identity;
+                intent.final_event_seq = Some(0);
+                intent.outcome = crate::session::TerminalHandoffOutcome::Continue;
+                intent.terminal = Some(row.conversation_state());
+                intent.runner = crate::session::purge_owners::RunnerCapture::CancelledBeforeBirth {
+                    producer_epoch: 1,
+                    producer_id: uuid::Uuid::new_v4(),
+                    scopes: Vec::new(),
+                };
+                row.terminal_handoff = Some(Box::new(intent));
+                rows.push(row);
+            }
+            let state = handoff_test_app_state(rows.clone());
+            crate::server::test_support::seed_instances_on_disk_for_test("default", rows.clone());
+            crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
+
+            recover_pending_terminal_handoffs(&state, mode).await;
+
+            let persisted = storage.load()?;
+            for before in rows {
+                let after = persisted.iter().find(|row| row.id == before.id).unwrap();
+                assert_eq!(after.runtime, View::Terminal);
+                assert!(after.terminal_handoff.is_none());
+                assert!(after.lifecycle_reservation.is_none());
+                assert_eq!(after.conversation_state(), before.conversation_state());
+                assert_eq!(
+                    after.resume_probe_failed_sid,
+                    before.resume_probe_failed_sid
+                );
+                assert!(!after.tmux_session()?.exists_live());
+                after.ensure_startable()?;
+            }
+        }
+        Ok(())
     }
 
     /// `sandbox.required` turned on under a reserved switch, new or retried: a running or starting
