@@ -1135,6 +1135,36 @@ mod tests {
         );
     }
 
+    /// Spawns a live `"sleep 600"` tool fixture and waits for `sleep` to finish
+    /// exec'ing before capturing its process tree. On macOS, `CapturedProcessTree`
+    /// binds to the Mach audit token, whose version increments on `execve`, so
+    /// capturing before the pane shell execs `sleep` makes `all_exited()` report
+    /// true (or census fail) while the pane is still alive.
+    fn spawn_probe_tool_fixture(
+        prefix: &str,
+    ) -> (
+        ToolSession,
+        TmuxTestSession,
+        crate::session::LegacyToolIdentity,
+        crate::process::CapturedProcessTree,
+    ) {
+        let unique = TmuxTestSession::new(prefix);
+        let name = ToolSession::generate_name(ID, unique.name(), "probe");
+        let guard = TmuxTestSession::from_name(&name);
+        let tool = ToolSession { name };
+        tool.create_with_size("/tmp", "sleep 600", None, "default", ID, "probe")
+            .unwrap();
+        let panes = crate::tmux::batch_pane_metadata().unwrap();
+        let identity =
+            ToolSession::legacy_identity(panes.get(tool.session_name()).unwrap()).unwrap();
+        crate::tmux::test_helpers::wait_for_pane_command(&identity.pane_id, "sleep");
+        let proof = crate::process::CapturedProcessTree::capture(
+            identity.pane_pid.expect("live tool fixture"),
+        )
+        .unwrap();
+        (tool, guard, identity, proof)
+    }
+
     #[test]
     #[serial_test::serial]
     fn prepared_retirement_refuses_owner_change_and_stale_adoption_without_signals() {
@@ -1144,19 +1174,7 @@ mod tests {
         }
         let _home = crate::session::test_support::isolate_app_dir();
         super::super::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        let unique = TmuxTestSession::new("prepared_retirement");
-        let name = ToolSession::generate_name(ID, unique.name(), "probe");
-        let _guard = TmuxTestSession::from_name(&name);
-        let tool = ToolSession { name };
-        tool.create_with_size("/tmp", "sleep 600", None, "default", ID, "probe")
-            .unwrap();
-        let panes = crate::tmux::batch_pane_metadata().unwrap();
-        let identity =
-            ToolSession::legacy_identity(panes.get(tool.session_name()).unwrap()).unwrap();
-        let proof = crate::process::CapturedProcessTree::capture(
-            identity.pane_pid.expect("live tool fixture"),
-        )
-        .unwrap();
+        let (tool, _guard, identity, proof) = spawn_probe_tool_fixture("prepared_retirement");
         let _interruption = ToolSession::interrupt_retirement_after_prepare_for_test(ID);
         assert!(tool
             .kill_verified(ID, "probe", &identity, None)
@@ -1219,19 +1237,7 @@ mod tests {
         }
         let _home = crate::session::test_support::isolate_app_dir();
         super::super::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        let unique = TmuxTestSession::new("server_fence");
-        let name = ToolSession::generate_name(ID, unique.name(), "probe");
-        let _guard = TmuxTestSession::from_name(&name);
-        let tool = ToolSession { name };
-        tool.create_with_size("/tmp", "sleep 600", None, "default", ID, "probe")
-            .unwrap();
-        let panes = crate::tmux::batch_pane_metadata().unwrap();
-        let identity =
-            ToolSession::legacy_identity(panes.get(tool.session_name()).unwrap()).unwrap();
-        let proof = crate::process::CapturedProcessTree::capture(
-            identity.pane_pid.expect("live tool fixture"),
-        )
-        .unwrap();
+        let (tool, _guard, identity, proof) = spawn_probe_tool_fixture("server_fence");
         let _interruption = ToolSession::interrupt_retirement_after_prepare_for_test(ID);
         assert!(tool.kill_verified(ID, "probe", &identity, None).is_err());
         let journal = super::super::tool_retirement::LockedJournal::open().unwrap();
@@ -1289,19 +1295,7 @@ mod tests {
         }
         let _home = crate::session::test_support::isolate_app_dir();
         super::super::tool_retirement::initialize(&crate::session::get_app_dir().unwrap()).unwrap();
-        let unique = TmuxTestSession::new("old_receipt");
-        let name = ToolSession::generate_name(ID, unique.name(), "probe");
-        let _guard = TmuxTestSession::from_name(&name);
-        let tool = ToolSession { name };
-        tool.create_with_size("/tmp", "sleep 600", None, "default", ID, "probe")
-            .unwrap();
-        let panes = crate::tmux::batch_pane_metadata().unwrap();
-        let identity =
-            ToolSession::legacy_identity(panes.get(tool.session_name()).unwrap()).unwrap();
-        let proof = crate::process::CapturedProcessTree::capture(
-            identity.pane_pid.expect("live tool fixture"),
-        )
-        .unwrap();
+        let (tool, _guard, identity, proof) = spawn_probe_tool_fixture("old_receipt");
         let receipt = serde_json::to_string(&ToolStopReceipt {
             name: tool.name.clone(),
             identity: identity.clone(),
@@ -1383,6 +1377,7 @@ mod tests {
                 lifecycle_generation: 0,
             };
             let pane = adoption.identity.pane_id.as_str();
+            wait_for_pane_command(pane, "sleep");
             match race {
                 "owner" => {
                     let other = serde_json::to_string(&("other-full-id", "other")).unwrap();
