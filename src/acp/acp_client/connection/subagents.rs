@@ -2,13 +2,14 @@
 //! parent's connection and arrive addressed to their own session id.
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
     ContentBlock, SessionId, SessionMessage, SessionUpdate, StateUpdate, SubagentUpdate,
 };
 
-use super::notifications::{now_ms, Shared};
+use super::notifications::Shared;
 use crate::acp::acp_client::config_options::map_acp_config_option;
 use crate::acp::acp_client::lifecycle::ASYNC_AGENT_LAUNCHED;
 use crate::acp::acp_client::session_identity::ChildRoute;
@@ -241,15 +242,12 @@ impl Shared {
             .await;
     }
 
-    /// Until the first prompt a subagent update only adds a child the log
-    /// lacks: no watchdog, turn or background report. While the load replays,
-    /// each child's updates merge silently, and a frame without a state only
-    /// adds its title and description to a child already seen. After the load
-    /// replies the adapter's own state is published, except an idle, unknown or
-    /// missing state for a logged child, which would overwrite the restored one.
-    pub(super) async fn handle_suppressed_subagent_update(
+    /// While a load replays, a subagent update only adds a child the log
+    /// lacks: no watchdog, turn or background report. Each child's updates merge
+    /// silently, and a frame without a state only adds its title and description
+    /// to a child already seen.
+    pub(super) fn merge_replayed_subagent(
         &self,
-        sender: &EventSender,
         route: &(SessionId, ChildRoute),
         parent: SessionId,
         mut update: SubagentUpdate,
@@ -258,32 +256,12 @@ impl Shared {
         if route.0 != child || route.1.parent != parent {
             return;
         }
-        let working = matches!(
-            update.state,
-            MaybeUndefined::Value(StateUpdate::Running(_) | StateUpdate::RequiresAction(_))
-        );
-        if (self.aoe.is_loading_history() || !working)
-            && self
-                .logged_subagents
-                .lock()
-                .expect("logged subagents mutex poisoned")
-                .contains(child.0.as_ref())
+        if self
+            .logged_subagents
+            .lock()
+            .expect("logged subagents mutex poisoned")
+            .contains(child.0.as_ref())
         {
-            return;
-        }
-        if !self.aoe.is_loading_history() {
-            if self.control.is_none() {
-                self.subagent_seen
-                    .lock()
-                    .expect("subagent seen mutex poisoned")
-                    .entry(child.0.to_string())
-                    .or_default()
-                    .last = now_ms();
-            }
-            self.publish_subagent(sender, route, &parent, &child, |record| {
-                merge_update(record, &parent, update);
-            })
-            .await;
             return;
         }
         if !matches!(
@@ -314,6 +292,52 @@ impl Shared {
         }
     }
 
+    /// What the agent sends from here on is live, not history.
+    pub(super) fn end_history_replay(&self) {
+        if !self.suppress_history_replay.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let mut restored = std::mem::take(
+            &mut *self
+                .logged_subagents
+                .lock()
+                .expect("logged subagents mutex poisoned"),
+        );
+        restored.extend(
+            self.replayed_children
+                .lock()
+                .expect("replayed children mutex poisoned")
+                .iter()
+                .cloned(),
+        );
+        *self
+            .restored_subagents
+            .lock()
+            .expect("restored subagents mutex poisoned") = restored;
+    }
+
+    /// The adapter sends a restored child's old state again after the load.
+    /// Only a child that works again may replace its restored row.
+    fn keeps_restored_row(&self, child: &SessionId, state: &MaybeUndefined<StateUpdate>) -> bool {
+        let mut restored = self
+            .restored_subagents
+            .lock()
+            .expect("restored subagents mutex poisoned");
+        if !matches!(
+            state,
+            MaybeUndefined::Value(StateUpdate::Running(_) | StateUpdate::RequiresAction(_))
+        ) {
+            return restored.contains(child.0.as_ref());
+        }
+        if restored.remove(child.0.as_ref()) {
+            self.replayed_children
+                .lock()
+                .expect("replayed children mutex poisoned")
+                .retain(|id| id != child.0.as_ref());
+        }
+        false
+    }
+
     /// A failed load leaves no conversation for its replayed children.
     pub(super) fn discard_replayed_subagents(&self) {
         let replayed = std::mem::take(
@@ -338,10 +362,6 @@ impl Shared {
                 .lock()
                 .expect("replayed children mutex poisoned"),
         );
-        self.logged_subagents
-            .lock()
-            .expect("logged subagents mutex poisoned")
-            .extend(replayed.iter().cloned());
         for id in replayed {
             let subagent = {
                 let mut subagents = self.subagents.lock().expect("subagents mutex poisoned");
@@ -386,6 +406,9 @@ impl Shared {
         // Ingress registers only announcements that name a valid child of the
         // session they arrived on; anything else is dropped here.
         if route.0 != child || route.1.parent != parent {
+            return;
+        }
+        if self.keeps_restored_row(&child, &update.state) {
             return;
         }
         self.publish_subagent(sender, route, &parent, &child, |record| {
@@ -739,7 +762,7 @@ mod tests {
     use crate::acp::acp_client::SessionState;
     use crate::acp::agent_profiles::CLAUDE;
     use agent_client_protocol::v1::schema::SessionNotification;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     use tokio::sync::mpsc;
 
@@ -886,6 +909,7 @@ mod tests {
         ] {
             feed(&ingress, &shared, frame).await;
         }
+        shared.end_history_replay();
         shared.publish_replayed_subagents().await;
         shared.aoe.set_loading_history(false);
         feed(&ingress, &shared, subagent_state("child", "idle")).await;
@@ -929,6 +953,7 @@ mod tests {
         ] {
             feed(&ingress, &shared, frame).await;
         }
+        shared.end_history_replay();
         shared.publish_replayed_subagents().await;
         shared.aoe.set_loading_history(false);
         feed(&ingress, &shared, subagent_state("c2", "idle")).await;
@@ -961,34 +986,42 @@ mod tests {
         );
     }
 
-    /// A restored child that asks for input after the load is published as
-    /// `requires_action`.
+    /// The adapter sends a restored child's old idle state again after the load:
+    /// its row stays until the child works again (#8560).
     #[tokio::test]
-    async fn a_restored_child_publishes_a_post_load_requires_action() {
-        let (ingress, shared, events) = harness();
-        shared
-            .suppress_history_replay
-            .store(true, Ordering::Relaxed);
-        shared.aoe.set_loading_history(true);
-        feed(&ingress, &shared, subagent_state("child", "idle")).await;
-        shared.publish_replayed_subagents().await;
-        shared.aoe.set_loading_history(false);
-        feed(
-            &ingress,
-            &shared,
-            subagent_state("child", "requires_action"),
-        )
-        .await;
-        let last =
-            drain_all(shared, events)
+    async fn a_restored_child_shows_only_once_it_works_again() {
+        for logged in [true, false] {
+            let (ingress, shared, events) = harness();
+            if logged {
+                let mut children = shared.logged_subagents.lock().unwrap();
+                children.insert("child".into());
+            }
+            shared
+                .suppress_history_replay
+                .store(true, Ordering::Relaxed);
+            shared.aoe.set_loading_history(true);
+            feed(&ingress, &shared, subagent_state("child", "idle")).await;
+            shared.end_history_replay();
+            for state in ["idle", "requires_action"] {
+                feed(&ingress, &shared, subagent_state("child", state)).await;
+            }
+            shared.publish_replayed_subagents().await;
+            shared.aoe.set_loading_history(false);
+            feed(&ingress, &shared, subagent_state("child", "idle")).await;
+            let states: Vec<_> = drain_all(shared, events)
                 .await
                 .into_iter()
-                .rev()
-                .find_map(|event| match event {
+                .filter_map(|event| match event {
                     Event::SubagentUpdated { subagent, .. } => Some(subagent.state),
                     _ => None,
-                });
-        assert_eq!(last, Some(SubagentState::RequiresAction));
+                })
+                .collect();
+            assert_eq!(
+                states,
+                [SubagentState::RequiresAction, SubagentState::Idle],
+                "logged: {logged}"
+            );
+        }
     }
 
     /// A failed load drops the children it replayed: none can block a reset or

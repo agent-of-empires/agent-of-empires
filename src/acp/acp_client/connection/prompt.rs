@@ -402,16 +402,6 @@ impl Session {
                 }
                 shared.reset_message_dedup();
                 shared.seed_user_replay.store(false, Ordering::Relaxed);
-                if shared
-                    .suppress_history_replay
-                    .swap(false, Ordering::Relaxed)
-                {
-                    info!(
-                        target: "acp.protocol",
-                        session = %shared.session_label,
-                        "first user prompt after session/load; resuming notification pump"
-                    );
-                }
                 shared
                     .prompt_sent_since_attach
                     .store(true, Ordering::Relaxed);
