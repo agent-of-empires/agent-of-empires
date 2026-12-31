@@ -1,4 +1,4 @@
-//! Migration v092: a stored turn records who it is delivered as in `owner`, replacing the
+//! Migration v094: a stored turn records who it is delivered as in `owner`, replacing the
 //! `origin_plugin` and `origin_session` senders the daemon used to infer that from.
 
 use anyhow::Result;
@@ -35,7 +35,7 @@ fn record_owners(path: &Path) -> Result<()> {
     crate::session::backup_before_migration(path)?;
     let healed = sessions_file::heal_rows(path, &content, record_row)?;
     if healed > 0 {
-        info!(target: "migrations.v092", path = %path.display(), healed, "recorded who stored turns belong to");
+        info!(target: "migrations.v094", path = %path.display(), healed, "recorded who stored turns belong to");
     }
     Ok(())
 }
