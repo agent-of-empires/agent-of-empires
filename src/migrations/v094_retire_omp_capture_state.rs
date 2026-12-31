@@ -15,6 +15,10 @@ type Object = Map<String, Value>;
 pub fn run() -> Result<()> {
     use super::v045_runner_scope_ownership::{migrate_journal, JournalOutcome};
     let app = crate::session::get_app_dir()?;
+    super::v092_reconcile_acp::event_scope::migrate_with_snapshot(
+        &app.join("acp_events.db"),
+        migrate_seals,
+    )?;
     let sessions = MigratedSessions::run(&app, migrate_file)?;
     let root = AnchoredDir::open(&app)?;
     let _identity = crate::session::acquire_session_identity_lock()?;
@@ -30,6 +34,43 @@ pub fn run() -> Result<()> {
         }
     }
     sessions.verify_current()
+}
+
+/// An Applied row keeps only the attempt id. Attach checks the original attempt in SQLite.
+pub(super) fn migrate_seals(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let present: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='acp_establishment_commit')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !present {
+        return Ok(());
+    }
+    let mut read = tx.prepare("SELECT session_id, seal_json FROM acp_establishment_commit")?;
+    let mut rows = read.query([])?;
+    let mut updates = Vec::new();
+    while let Some(row) = rows.next()? {
+        let rusqlite::types::ValueRef::Text(raw) = row.get_ref(1)? else {
+            continue;
+        };
+        // Do not turn malformed or ambiguous evidence into an attachable receipt.
+        let Ok(mut seal) = crate::session::serde_helpers::parse_unique(raw) else {
+            continue;
+        };
+        if seal
+            .pointer_mut("/receipt/attempt")
+            .is_some_and(strip_attempt)
+        {
+            updates.push((row.get::<_, String>(0)?, serde_json::to_string(&seal)?));
+        }
+    }
+    for (session, seal) in updates {
+        tx.execute(
+            "UPDATE acp_establishment_commit SET seal_json = ?1 WHERE session_id = ?2",
+            (&seal, &session),
+        )?;
+    }
+    Ok(())
 }
 
 /// A pending purge can hold the only copy of its session's row.
@@ -106,11 +147,28 @@ pub(super) fn decode_row(row: &Value) -> serde_json::Result<crate::session::Inst
 fn strip_row(row: &mut Object) -> bool {
     let mut changed = row.remove("omp_capture_generation").is_some();
     changed |= strip_execution(row, "active_execution");
+    if let Some(authority) = row.get_mut("acp_establishment") {
+        changed |= strip_establishment(authority);
+    }
     if let Some(handoff) = object(row, "terminal_handoff") {
         changed |= strip_handoff(handoff);
     }
     if let Some(checkpoint) = object(row, "native_birth_checkpoint") {
         changed |= strip_launch(checkpoint);
+    }
+    changed
+}
+
+pub(super) fn strip_establishment(authority: &mut Value) -> bool {
+    authority.get_mut("attempt").is_some_and(strip_attempt)
+}
+
+fn strip_attempt(attempt: &mut Value) -> bool {
+    let mut changed = false;
+    for path in ["/preimage", "/destination", "/switch_source/binding"] {
+        if let Some(binding) = attempt.pointer_mut(path).and_then(Value::as_object_mut) {
+            changed |= strip_conversation(binding, "choice");
+        }
     }
     changed
 }
@@ -178,6 +236,125 @@ mod tests {
             },
             "capture": capture, "container": null, "container_cwd": null,
         })
+    }
+
+    fn handoff(storage: &crate::session::Storage) -> Result<Instance> {
+        let mut row = Instance::new("handoff", "/tmp");
+        row.runtime = crate::session::View::Structured;
+        row.agent_session_id = Some("terminal".into());
+        row.active_execution = Some(serde_json::from_value(execution(Value::Null))?);
+        row.arm_acp_establishment_for_view_switch(storage)?;
+        Ok(row)
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn pending_and_blocked_handoffs_keep_the_original_attempt() -> Result<()> {
+        use crate::acp::establishment::EstablishmentBlockReason;
+        let home = tempfile::tempdir()?;
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let app = crate::session::get_app_dir()?;
+        let store = crate::session::Storage::new_unwatched("default")?;
+        for blocked in [false, true] {
+            let mut row = handoff(&store)?;
+            if blocked {
+                let attempt = row
+                    .acp_establishment
+                    .as_ref()
+                    .unwrap()
+                    .attempt()
+                    .unwrap()
+                    .clone();
+                row.block_acp_establishment(&store, &attempt, EstablishmentBlockReason::Rejected)?;
+            }
+            let mut old = serde_json::to_value(&row)?;
+            old["acp_establishment"]["attempt"]["preimage"]["choice"]["active"]["capture"] =
+                json!({"Omp": metadata()});
+            std::fs::write(store.sessions_path(), json!([old]).to_string())?;
+            std::fs::write(app.join(".schema_version"), "93")?;
+            crate::migrations::run_migrations()?;
+            let loaded = store.load()?;
+            assert_eq!(loaded[0].acp_establishment, row.acp_establishment);
+            assert!(loaded[0].has_unresolved_acp_establishment());
+        }
+        Ok(())
+    }
+
+    fn completed_receipt(
+        row: &mut Instance,
+        storage: &crate::session::Storage,
+    ) -> Result<crate::acp::establishment::NativeEstablishmentReceipt> {
+        use crate::acp::establishment::{
+            NativeEstablishmentOutcome, NativeEstablishmentReceipt, NativeReplayClosure,
+        };
+        let attempt = row
+            .acp_establishment
+            .as_ref()
+            .unwrap()
+            .attempt()
+            .unwrap()
+            .clone();
+        let attempt = row.bind_acp_producer(storage, &attempt, uuid::Uuid::new_v4())?;
+        Ok(NativeEstablishmentReceipt {
+            attempt: attempt.into(),
+            owner: crate::acp::runner_lifecycle::RunnerIdentity {
+                pid: 123,
+                generation: 1,
+                birth_fingerprint: Some(serde_json::from_value(json!({
+                    "boot": vec![1u8; 32], "process": vec![2u8; 32]
+                }))?),
+            },
+            store: None,
+            transcript_shared_with_cli: Some(false),
+            outcome: NativeEstablishmentOutcome::Succeeded {
+                session_id: "native".into(),
+            },
+            replay: NativeReplayClosure {
+                notifications: 0,
+                closed: true,
+                lost: false,
+            },
+        })
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn completed_handoff_keeps_its_certified_attach_seal() -> Result<()> {
+        use crate::acp::event_store::EventStore;
+        let home = tempfile::tempdir()?;
+        let _home = crate::session::test_support::isolate_app_dir_at(home.path());
+        let app = crate::session::get_app_dir()?;
+        let store = crate::session::Storage::new_unwatched("default")?;
+        let mut row = handoff(&store)?;
+        let receipt = completed_receipt(&mut row, &store)?;
+        let db = app.join("acp_events.db");
+        let events = EventStore::open(&db, 0, Default::default())?;
+        let mut seal = json!({"version":2,"receipt":receipt,"first":0,"through":0});
+        let conn = rusqlite::Connection::open(&db)?;
+        let save = |seal: &Value| {
+            conn.execute(
+            "INSERT OR REPLACE INTO acp_establishment_commit(session_id,seal_json) VALUES (?1,?2)",
+            (&receipt.attempt.session_id, seal.to_string()),
+        )
+        };
+        save(&seal)?;
+        let proof = events.establishment_seal(&receipt)?;
+        row.commit_acp_establishment(&store, &receipt, &proof, receipt.attempt.context)?;
+        std::fs::write(store.sessions_path(), json!([row]).to_string())?;
+        seal["receipt"]["attempt"]["preimage"]["choice"]["active"]["capture"] =
+            json!({"Omp": metadata()});
+        save(&seal)?;
+        assert!(events.establishment_seal(&receipt).is_err());
+        drop(events);
+        drop(conn);
+        std::fs::write(app.join(".schema_version"), "93")?;
+        crate::migrations::run_migrations()?;
+        let events = EventStore::open(&db, 0, Default::default())?;
+        let loaded = store.load()?;
+        events.establishment_seal(&receipt)?;
+        events.certified_attach_store(&loaded[0], &store, &receipt.owner)?;
+        assert_eq!(crate::session::migration_backups(&db)?.len(), 1);
+        Ok(())
     }
 
     #[test]

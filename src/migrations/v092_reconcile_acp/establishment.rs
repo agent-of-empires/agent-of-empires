@@ -54,10 +54,11 @@ fn validate_file(path: &Path) -> Result<()> {
             continue;
         };
         (|| -> Result<()> {
-            let _: crate::acp::establishment::AcpEstablishment =
-                serde_json::from_value(authority.clone())
-                    .context("existing ACP establishment authority is malformed")?;
-            let instance: crate::session::Instance = serde_json::from_value(row.clone())
+            let mut authority = authority.clone();
+            super::super::v094_retire_omp_capture_state::strip_establishment(&mut authority);
+            let _: crate::acp::establishment::AcpEstablishment = serde_json::from_value(authority)
+                .context("existing ACP establishment authority is malformed")?;
+            let instance = super::super::v094_retire_omp_capture_state::decode_row(row)
                 .context("row retaining ACP establishment authority cannot be decoded")?;
             anyhow::ensure!(
                 parent.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("profiles")),

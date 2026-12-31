@@ -29,14 +29,21 @@ fn rename_instance_view_to_runtime(path: &Path, pinned: &PinnedSessions) -> Resu
         return Ok(());
     };
     let mut changed = 0;
-    for row in rows
-        .iter_mut()
-        .filter_map(Row::value_mut)
-        .filter_map(Value::as_object_mut)
-    {
-        if let Some(value) = row.remove("view") {
-            row.insert("runtime".into(), value);
-            changed += 1;
+    for row in &mut rows {
+        match row {
+            Row::Parsed(Value::Object(row)) => {
+                if let Some(value) = row.remove("view") {
+                    row.insert("runtime".into(), value);
+                    changed += 1;
+                }
+            }
+            Row::Ambiguous(raw) => {
+                if let Ok(Some(renamed)) = rename_unambiguous_raw_view(raw.get()) {
+                    *raw = renamed;
+                    changed += 1;
+                }
+            }
+            _ => {}
         }
     }
     if changed > 0 {
@@ -48,6 +55,62 @@ fn rename_instance_view_to_runtime(path: &Path, pinned: &PinnedSessions) -> Resu
         info!(target: "migrations.v093", changed, path = %path.display(), "renamed instance view to runtime");
     }
     Ok(())
+}
+
+// Duplicate unrelated fields must not strand the runtime under its retired name.
+// Read raw keys and values so even escaped keys are counted without collapsing
+// duplicates, and replace only the single key token, leaving repair evidence intact.
+fn rename_unambiguous_raw_view(
+    raw: &str,
+) -> serde_json::Result<Option<Box<serde_json::value::RawValue>>> {
+    use serde::de::{MapAccess, Visitor};
+    use serde::Deserializer;
+    use serde_json::value::RawValue;
+
+    struct ViewKey;
+    impl<'de> Visitor<'de> for ViewKey {
+        type Value = Option<&'de RawValue>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a session object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut view = None;
+            let mut views = 0;
+            let mut runtimes = 0;
+            while let Some(key) = map.next_key::<&RawValue>()? {
+                match serde_json::from_str::<String>(key.get())
+                    .map_err(serde::de::Error::custom)?
+                    .as_str()
+                {
+                    "view" => {
+                        views += 1;
+                        view = Some(key);
+                    }
+                    "runtime" => runtimes += 1,
+                    _ => {}
+                }
+                map.next_value::<&RawValue>()?;
+            }
+            Ok(if views == 1 && runtimes == 0 {
+                view
+            } else {
+                None
+            })
+        }
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let Some(key) = deserializer.deserialize_map(ViewKey)? else {
+        return Ok(None);
+    };
+    let start = key.get().as_ptr() as usize - raw.as_ptr() as usize;
+    let mut renamed = String::with_capacity(raw.len() + 3);
+    renamed.push_str(&raw[..start]);
+    renamed.push_str("\"runtime\"");
+    renamed.push_str(&raw[start + key.get().len()..]);
+    RawValue::from_string(renamed).map(Some)
 }
 
 fn rename_purge_journal_view_to_runtime(app: &Path) -> Result<()> {
@@ -140,6 +203,76 @@ mod tests {
                 (None, None),
             ],
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn unrelated_duplicate_preserves_structured_runtime_through_storage_save() -> Result<()> {
+        let _home = crate::session::test_support::isolate_app_dir();
+        let storage = crate::session::Storage::new_unwatched("default")?;
+        let instance = crate::session::Instance::new("structured", "/tmp");
+        let mut row = serde_json::to_value(instance)?;
+        row.as_object_mut().unwrap().remove("runtime");
+        row["view"] = Value::String("structured".into());
+        let row = serde_json::to_string(&row)?;
+        let original = format!("[{{\"unknown\":1,\"unknown\":2,{}]", &row[1..]);
+        let path = storage.sessions_path();
+        fs::write(path, &original)?;
+
+        fs::write(crate::session::get_app_dir()?.join(".schema_version"), "92")?;
+        crate::migrations::run_migrations()?;
+
+        storage.update(|instances, _| {
+            assert_eq!(instances[0].runtime, crate::session::View::Structured);
+            instances[0].title = "saved".into();
+            Ok(())
+        })?;
+        let saved: Value = serde_json::from_slice(&fs::read(path)?)?;
+        assert_eq!(saved[0]["title"], "saved");
+        assert_eq!(saved[0]["runtime"], "structured");
+        assert!(saved[0].get("view").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_rows_only_rename_the_unique_view_key() -> Result<()> {
+        use serde_json::value::RawValue;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sessions.json");
+        let rows = [
+            r#"{ "v\u0069ew" : "structured", "other":1, "oth\u0065r":2 }"#,
+            r#"{"view":"structured","v\u0069ew":"terminal","other":1,"other":2}"#,
+            r#"{"view":"structured","runt\u0069me":"terminal","other":1,"other":2}"#,
+            r#"{"view":"structured","nested":{"a":1,"\u0061":2}}"#,
+        ];
+        let original = format!("[{}]", rows.join(","));
+        fs::write(&path, &original)?;
+
+        PinnedSessions::migrate(&path, |pinned| {
+            rename_instance_view_to_runtime(&path, pinned)
+        })?;
+
+        let after = fs::read(&path)?;
+        let migrated: Vec<&RawValue> = serde_json::from_slice(&after)?;
+        assert_eq!(
+            migrated[0].get(),
+            rows[0].replacen(r#""v\u0069ew""#, r#""runtime""#, 1)
+        );
+        assert_eq!(migrated[1].get(), rows[1]);
+        assert_eq!(migrated[2].get(), rows[2]);
+        assert_eq!(
+            migrated[3].get(),
+            rows[3].replacen("\"view\"", "\"runtime\"", 1)
+        );
+        let backups = crate::session::migration_backups(&path)?;
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(&backups[0].1)?, original.as_bytes());
+        PinnedSessions::migrate(&path, |pinned| {
+            rename_instance_view_to_runtime(&path, pinned)
+        })?;
+        assert_eq!(fs::read(&path)?, after);
+        Ok(())
     }
 
     #[test]
