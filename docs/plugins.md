@@ -43,7 +43,7 @@ The host keeps the five newest logs per plugin and removes older ones when a wor
 
 ## Featured plugins
 
-Featured plugins are first-party plugins whose release hashes are pinned in `plugins/featured.toml`, so `aoe plugin list` shows them as `featured`. Install any of them with `aoe plugin install gh:agent-of-empires/<repo>`. Set `suggestions = true` on a featured entry by hand when its pinned manifest declares `[suggestions]`; discover results then carry that flag. `provides_agents` lists the agent ids an entry provides; an id may appear under one entry only. Until the TUI e2e harness dismisses the "New: suggested sessions" tips modal it now triggers, flagging any entry fails `wait_for_runtime_ready`, which is why no entry sets it yet.
+Featured plugins are first-party plugins whose release hashes are pinned in `plugins/featured.toml`, so `aoe plugin list` shows them as `featured`. Install any of them with `aoe plugin install gh:agent-of-empires/<repo>`. Set `suggestions = true` on a featured entry by hand when its pinned manifest declares `[suggestions]`; discover results then carry that flag. `provides_agents` lists the agent ids an entry provides; an id may appear under one entry only. Until the TUI e2e harness dismisses the "New: suggested sessions" tips modal it now triggers, flagging any entry fails `wait_for_runtime_ready`, which is why no entry sets `suggestions` yet.
 
 - **Board** (`agent-of-empires.kanban`): a kanban board of your sessions in the web dashboard. Install with `aoe plugin install gh:agent-of-empires/plugin-kanban`; it needs Node 22 or newer on the daemon's `PATH`.
 - **Desks** (`agent-of-empires.desks`): desks for GitHub work, each with an orchestrator session that asks you for decisions on its own page. Install with `aoe plugin install gh:agent-of-empires/plugin-desks`; it needs Python 3.11 or newer, and `git` and a signed-in [`gh`](https://cli.github.com) on the daemon's `PATH`. If you installed it as `dev.njbrake.desks`, run `aoe plugin uninstall dev.njbrake.desks` first.
@@ -289,6 +289,10 @@ remains disabled and does not need repair.
 `aoe plugin list` and `aoe plugin info <id>` show each plugin's validation (`builtin`, `featured`, `community`, `local`, or `dev`) and whether it is granted.
 
 `aoe plugin outdated` and the dashboard's update check only report a release this
-build can install. A newer upstream release is not an update when the featured
-index does not pin its version and source-tree hash, so a reserved-namespace
-plugin is never advertised an update that `aoe plugin update` then refuses.
+build can install. When a reserved-namespace featured plugin tracks releases
+with no explicit `@ref` and the latest upstream release is not pinned in this
+build, both the update check and `aoe plugin update` fall back to the newest
+published pinned release above the installed version, still verifying its
+version and source-tree hash before installing. When the installed version is
+already at or above the newest published pinned release, the unpinned newer
+release is not advertised as an update.

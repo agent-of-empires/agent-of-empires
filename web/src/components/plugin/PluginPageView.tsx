@@ -23,13 +23,16 @@ import { PageDictation } from "./PageDictation";
 import { usePageSpeech } from "./usePageSpeech";
 import { pageBackRef } from "../../lib/pageBackFocus";
 import { isDeepLinkValue } from "../../lib/pluginHref";
-import { usePluginPages } from "../../lib/pluginUiContext";
+import { usePluginPages, usePluginUiRead } from "../../lib/pluginUiContext";
 import type { SessionMenuRequest } from "./PluginSessionMenu";
-import { openSessionTab, requestOpenSession } from "../../lib/sessionRoute";
+import { NAVIGATE_EVENT, openSessionTab, requestOpenSession } from "../../lib/sessionRoute";
+import { pluginPagePath } from "../../lib/pluginPages";
+import { reorderTabs } from "../../lib/reorderTabs";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { getResolvedTheme, subscribeTheme, type ResolvedTheme } from "../../lib/theme";
 import { feedDrawerSwipe, subscribeDrawerEngage } from "../../hooks/useDrawerSwipe";
 import { useIsWideViewport } from "../../hooks/useIsWideViewport";
+import { useLatestRef } from "../../hooks/useLatestRef";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { useMobileKeyboard } from "../../hooks/useMobileKeyboard";
 import { setPluginPageTextFocused } from "../../lib/editingFocus";
@@ -223,6 +226,7 @@ export function PluginPageView({
   banner,
 }: Props) {
   const pages = usePluginPages();
+  const readUiState = usePluginUiRead();
   const page = pages?.find((p) => p.plugin_id === pluginId && p.id === pageId);
   const opensLinks = page?.capabilities.includes("browser_open") ?? false;
   const link = page?.deep_link && isDeepLinkValue(rawLink) ? rawLink : null;
@@ -257,7 +261,7 @@ export function PluginPageView({
   const port = useRef<MessagePort | null>(null);
   // The modes the page last heard in `context`, so a re-render with the same ones sends nothing.
   const pushedModes = useRef<string | null>(null);
-  // Rides the frame URL's fragment, which never reaches the server; `ready` must echo it, so a document the page navigates to cannot take its identity.
+  // Rides the frame URL's fragment, which never reaches the server; `ready` must echo it, so a document the page navigates to cannot take its identity unless the page hands it the nonce.
   const nonce = useRef<string | null>(null);
   // Sent over the open port alone, so a speech call through the window with it comes from the document that has the port, or from one that document gave it to.
   const tapNonce = useRef<string | null>(null);
@@ -363,13 +367,37 @@ export function PluginPageView({
     linkRef.current = link;
     port.current?.postMessage(bridgePush("link", { link }));
   }, [link]);
+  // Opening the same link again changes no URL, but the user may have moved on in the page.
+  useEffect(() => {
+    const openedAgain = (event: Event) => {
+      const { path } = (event as CustomEvent<{ path: string }>).detail;
+      const target = new URL(path, window.location.origin);
+      const here = target.pathname === pluginPagePath({ plugin_id: pluginId, id: pageId });
+      if (link && here && target.searchParams.get("link") === link) {
+        port.current?.postMessage(bridgePush("link", { link }));
+      }
+    };
+    window.addEventListener(NAVIGATE_EVENT, openedAgain);
+    return () => window.removeEventListener(NAVIGATE_EVENT, openedAgain);
+  }, [link, pluginId, pageId]);
 
   // The tabs the open channel asked for; closing it drops them.
   const [tabs, setTabs] = useState<PageTabList | null>(null);
+  const latestTabs = useLatestRef(tabs);
   const pickTab = (id: string) => {
     setMaximized(false);
     setTabs((list) => list && { ...list, selected: id });
     port.current?.postMessage(bridgePush("tab", { id }));
+  };
+  const moveTab = (id: string, to: string) => {
+    // The page can take a tab away while it is dragged, even the whole bar.
+    const moved = (list: PageTabList | null) => {
+      const at = (tab: string) => list?.tabs.findIndex((t) => t.id === tab && t.movable) ?? -1;
+      return list && at(id) >= 0 && at(to) >= 0 ? { ...list, tabs: reorderTabs(list.tabs, at(id), at(to)) } : list;
+    };
+    if (moved(latestTabs.current) === latestTabs.current) return;
+    setTabs(moved);
+    port.current?.postMessage(bridgePush("tabMoved", { id, to }));
   };
 
   // The last request stays mounted after its menu closes, so a picker it opened can finish.
@@ -491,6 +519,7 @@ export function PluginPageView({
       // A call that outlives its frame must not open a menu over the next one.
       const live: PageHost = {
         workerRequests: host.workerRequests,
+        readUiState,
         openSession: host.openSession,
         openMenu: (r) =>
           port.current === channel ? host.openMenu({ ...r, source: page.title }) : Promise.resolve(null),
@@ -558,7 +587,21 @@ export function PluginPageView({
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [page, pluginId, pageId, readOnly, cityhall, pageUpdated, theme, host, webLinks, webImages, speech, speechCalls]);
+  }, [
+    page,
+    pluginId,
+    pageId,
+    readOnly,
+    cityhall,
+    pageUpdated,
+    theme,
+    host,
+    webLinks,
+    webImages,
+    speech,
+    speechCalls,
+    readUiState,
+  ]);
 
   useEffect(
     () =>
@@ -686,6 +729,7 @@ export function PluginPageView({
         wide={wide}
         tabs={tabs?.tabs.length ? tabs : null}
         onPickTab={pickTab}
+        onMoveTab={moveTab}
       />
       {/* The setup form only: the row over the frame shows what went wrong. */}
       <DictationNotices dictation={{ ...dictation, problem: null }} />
@@ -706,6 +750,7 @@ function PageHeader({
   wide,
   tabs,
   onPickTab,
+  onMoveTab,
 }: {
   title: string;
   onBack: () => void;
@@ -713,12 +758,20 @@ function PageHeader({
   wide: boolean;
   tabs: PageTabList | null;
   onPickTab: (id: string) => void;
+  onMoveTab: (id: string, to: string) => void;
 }) {
   const slot = useHeaderPageSlot();
   const focusedTabRef = useRef<string | null>(null);
   if (placement === null) return null;
   const bar = tabs && (
-    <PageTabs pageTitle={title} list={tabs} onPick={onPickTab} compact={!wide} focusedRef={focusedTabRef} />
+    <PageTabs
+      pageTitle={title}
+      list={tabs}
+      onPick={onPickTab}
+      onMove={onMoveTab}
+      compact={!wide}
+      focusedRef={focusedTabRef}
+    />
   );
   if (slot) {
     return createPortal(
@@ -743,7 +796,7 @@ function PageHeader({
         type="button"
         onClick={onBack}
         aria-label="Back"
-        className="w-10 h-10 shrink-0 flex items-center justify-center rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
+        className="relative tap-44 w-10 h-10 shrink-0 flex items-center justify-center rounded-full float-control text-text-secondary cursor-pointer active:scale-95 transition-transform"
       >
         <ChevronLeft className="size-5" strokeWidth={1.75} aria-hidden />
       </button>

@@ -2,7 +2,12 @@ import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, Clock, Info, Paperclip, RotateCcw, SendHorizontal, X } from "lucide-react";
 
 import { useIsCoarsePointer } from "../../hooks/useIsCoarsePointer";
-import type { QueuedPrompt, RejectedPrompt, SessionNotice } from "../../lib/acpTypes";
+import {
+  QUEUED_ATTACHMENTS_EXPIRED,
+  type QueuedPrompt,
+  type RejectedPrompt,
+  type SessionNotice,
+} from "../../lib/acpTypes";
 import { useAcpPrefs } from "../../lib/acpPrefs";
 import { isClearAlias } from "../../lib/agentProfile";
 import { isQueuedPromptLong, queuedStripLayout } from "./queuedPromptsLayout";
@@ -12,10 +17,14 @@ import { useIsMobileInput } from "./useComposerHooks";
 import { Tooltip } from "../Tooltip";
 import { isImeComposing } from "../../lib/ime";
 
-const AMBER_STRIP = "border-amber-900/40 bg-amber-950/20";
-const AMBER_ROW = "flex items-start gap-2 rounded-lg border border-amber-700/30 bg-amber-950/15 px-2.5 py-1.5";
-const AMBER_DISMISS =
-  "inline-flex shrink-0 items-center justify-center rounded-md border border-amber-700/40 bg-amber-900/20 p-1 text-amber-200 hover:bg-amber-900/60";
+// The amber tones only read on dark themes; light ones take the theme's warning colors.
+const AMBER_STRIP =
+  "border-amber-900/40 bg-amber-950/20 light-theme:border-status-warning/30 light-theme:bg-status-warning/10 light-theme:**:text-status-warning-text";
+const AMBER_ROW =
+  "flex items-start gap-2 rounded-lg border border-amber-700/30 bg-amber-950/15 px-2.5 py-1.5 light-theme:border-status-warning/30 light-theme:bg-transparent";
+const AMBER_BUTTON_LIGHT =
+  "light-theme:border-status-warning/40 light-theme:bg-surface-900 light-theme:hover:bg-surface-850";
+const AMBER_DISMISS = `inline-flex shrink-0 items-center justify-center rounded-md border border-amber-700/40 bg-amber-900/20 p-1 text-amber-200 hover:bg-amber-900/60 ${AMBER_BUTTON_LIGHT}`;
 
 /** Full-width strip above the composer, content aligned with the transcript column. */
 function Strip({
@@ -79,7 +88,7 @@ export function RejectedPromptsStrip({
       <ul className="flex flex-col gap-1.5">
         {rejected.map((r) => (
           <li key={r.id} className={`group ${AMBER_ROW}`}>
-            <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-amber-500/20 text-[10px] md:text-meta font-semibold text-amber-300">
+            <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-amber-500/20 light-theme:bg-status-warning/10 text-[10px] md:text-meta font-semibold text-amber-300">
               !
             </span>
             <div className="min-w-0 flex-1">
@@ -97,19 +106,23 @@ export function RejectedPromptsStrip({
                   ? "The agent rejected the prompt."
                   : r.reason === "mode_not_applied"
                     ? "The agent did not accept the session's mode; prompt was not sent."
-                    : "Agent was busy; prompt was not sent."}
+                    : r.reason === QUEUED_ATTACHMENTS_EXPIRED
+                      ? "Attachments expired. Attach the files again to resend this prompt."
+                      : "Agent was busy; prompt was not sent."}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => void retry(r)}
-              disabled={disabled || retrying.has(r.id)}
-              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-700/60 bg-amber-900/30 px-2 py-1 text-[10px] md:text-meta font-mono uppercase tracking-wide text-amber-100 hover:bg-amber-900/60 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-amber-900/30"
-              aria-label="Retry rejected prompt"
-            >
-              <RotateCcw className="h-3 w-3" />
-              Retry
-            </button>
+            {r.reason !== QUEUED_ATTACHMENTS_EXPIRED ? (
+              <button
+                type="button"
+                onClick={() => void retry(r)}
+                disabled={disabled || retrying.has(r.id)}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-700/60 bg-amber-900/30 px-2 py-1 text-[10px] md:text-meta font-mono uppercase tracking-wide text-amber-100 hover:bg-amber-900/60 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-amber-900/30 ${AMBER_BUTTON_LIGHT} light-theme:disabled:hover:bg-surface-900`}
+                aria-label="Retry rejected prompt"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Retry
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={() => onDismiss(r.id)}
@@ -506,7 +519,7 @@ export function QueuedPromptsStrip({
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
-          className="mt-1.5 w-full rounded-md border border-dashed border-status-unread/40 px-2 py-1 text-[11px] md:text-meta font-medium uppercase tracking-wider text-text-subtle hover:bg-surface-800/60 hover:text-text-primary"
+          className="mt-1.5 w-full rounded-md border border-dashed border-surface-600 px-2 py-1 text-[11px] md:text-meta font-medium uppercase tracking-wider text-text-subtle hover:bg-surface-800/60 hover:text-text-primary"
         >
           {layout.toggleLabel}
         </button>
@@ -560,8 +573,8 @@ function QueuedPromptRow({
   const isLong = isQueuedPromptLong(prompt.text);
 
   return (
-    <li className="group flex items-start gap-2 rounded-lg border border-dashed border-status-unread/60 bg-transparent px-2.5 py-1.5">
-      <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-status-unread/15 text-[10px] md:text-meta font-semibold text-status-unread">
+    <li className="group flex items-start gap-2 rounded-lg border border-dashed border-surface-600 bg-transparent px-2.5 py-1.5">
+      <span className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-surface-700 text-[10px] md:text-meta font-semibold text-text-secondary">
         ⏱
       </span>
       {editing ? (
@@ -593,7 +606,7 @@ function QueuedPromptRow({
               {prompt.text}
             </button>
           </div>
-          {prompt.held && <p className="mt-0.5 text-[11px] text-status-warning">Delivery unconfirmed</p>}
+          {prompt.held && <p className="mt-0.5 text-[11px] text-status-warning-text">Delivery unconfirmed</p>}
           {isLong && (
             <button
               type="button"
@@ -601,7 +614,7 @@ function QueuedPromptRow({
                 e.stopPropagation();
                 setRowExpanded((v) => !v);
               }}
-              className={`${ROW_CONTROL} text-[11px] md:text-meta font-medium text-status-unread hover:text-text-primary`}
+              className={`${ROW_CONTROL} text-[11px] md:text-meta font-medium text-text-secondary hover:text-text-primary`}
               aria-label={rowExpanded ? "Collapse queued message" : "Show full queued message"}
             >
               {rowExpanded ? "Show less" : "…"}
@@ -615,7 +628,7 @@ function QueuedPromptRow({
               {prompt.attachments.map((att, i) => (
                 <span
                   key={`${att.name ?? att.kind}-${i}`}
-                  className="flex items-center gap-1 rounded border border-status-unread/40 py-0.5 pl-0.5 pr-1.5 text-[10px] md:text-meta text-text-secondary"
+                  className="flex items-center gap-1 rounded border border-surface-600 py-0.5 pl-0.5 pr-1.5 text-[10px] md:text-meta text-text-secondary"
                   title={att.name ?? att.kind}
                 >
                   {att.kind === "image" && att.dataB64 ? (
@@ -716,7 +729,7 @@ function QueuedRowAction({
       title="Send this message now"
       aria-label="Send this queued message now"
       data-testid="queued-send-now"
-      className={`${ROW_CONTROL} text-status-unread hover:bg-surface-800 hover:text-text-primary`}
+      className={`${ROW_CONTROL} text-text-secondary hover:bg-surface-800 hover:text-text-primary`}
     >
       <SendHorizontal className="h-3.5 w-3.5" />
     </button>

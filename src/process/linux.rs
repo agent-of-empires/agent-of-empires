@@ -2372,6 +2372,9 @@ pub fn unix_peer_pid(stream: &tokio::net::UnixStream) -> Option<u32> {
 }
 
 pub(super) fn collect_pid_tree(pid: u32) -> Vec<u32> {
+    if super::positive_pid(pid).is_none() {
+        return Vec::new();
+    }
     let children_map = build_children_map();
     let mut pids = vec![pid];
     super::collect_descendants_from_map(pid, &children_map, &mut pids);
@@ -2398,6 +2401,9 @@ fn read_children_map(deadline: std::time::Instant) -> Option<(HashMap<u32, Vec<u
         let Ok(child_pid) = name_str.parse::<u32>() else {
             continue;
         };
+        if child_pid == 0 {
+            continue;
+        }
 
         let stat_path = entry.path().join("stat");
         // `comm` may hold arbitrary bytes, so read lossily; only a vanished entry is skipped.
@@ -2415,8 +2421,9 @@ fn read_children_map(deadline: std::time::Instant) -> Option<(HashMap<u32, Vec<u
             }
         };
 
-        if let Some(ppid) = parse_stat_field(&content, 3) {
-            children_map.entry(ppid as u32).or_default().push(child_pid);
+        if let Some(ppid) = parse_stat_field(&content, 3).and_then(|ppid| u32::try_from(ppid).ok())
+        {
+            children_map.entry(ppid).or_default().push(child_pid);
         }
     }
 
@@ -2454,6 +2461,7 @@ pub(super) fn collect_descendant_pids(
     pid: u32,
     deadline: std::time::Instant,
 ) -> Option<(Vec<u32>, bool)> {
+    super::positive_pid(pid)?;
     let (children_map, read_complete) = read_children_map(deadline)?;
     let mut pids = vec![pid];
     let walked = super::collect_descendants_until(pid, &children_map, Some(deadline), &mut pids);
@@ -3076,8 +3084,6 @@ pub(super) fn sample_memory() -> super::metrics::MemorySample {
 
     let psi_mem_some_avg10 =
         parse_psi_some_avg10(&fs::read_to_string("/proc/pressure/memory").unwrap_or_default());
-    let psi_io_some_avg10 =
-        parse_psi_some_avg10(&fs::read_to_string("/proc/pressure/io").unwrap_or_default());
 
     // Old kernels and WSL1 omit MemAvailable; report unknown rather than a false 100% used.
     let (total_bytes, available_bytes) = match (total, avail) {
@@ -3089,7 +3095,6 @@ pub(super) fn sample_memory() -> super::metrics::MemorySample {
         total_bytes,
         available_bytes,
         psi_mem_some_avg10,
-        psi_io_some_avg10,
         macos_pressure_level: None,
     }
 }
@@ -3703,22 +3708,20 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn prime_quiescence_never_declares_an_uninspectable_owned_process_absent() {
-        use std::io::{BufRead as _, Read as _, Write as _};
+        use std::io::{Read as _, Write as _};
         use std::os::unix::fs::PermissionsExt as _;
         if std::env::var_os("AOE_PRIME_CENSUS_CHILD").is_some() {
             assert_eq!(
                 unsafe { libc::prctl(libc::PR_SET_NAME, c"\xffowned".as_ptr(), 0, 0, 0) },
                 0
             );
-            let signal = |message: &[u8]| {
-                let mut stdout = std::io::stdout().lock();
-                stdout.write_all(message).unwrap();
-                stdout.flush().unwrap();
+            let signal = |message: &str| {
+                fs::write(std::env::var_os("AOE_PRIME_CENSUS_READY").unwrap(), message).unwrap();
             };
-            signal(b"warm-ready\n");
+            signal("warm-ready");
             std::io::stdin().read_exact(&mut [0]).unwrap();
             assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }, 0);
-            signal(b"census-ready\n");
+            signal("census-ready");
             std::io::stdin().read_exact(&mut [0]).unwrap();
             return;
         }
@@ -3768,31 +3771,38 @@ mod tests {
             "{}::prime_quiescence_never_declares_an_uninspectable_owned_process_absent",
             module_path!().split_once("::").unwrap().1
         );
+        let readiness = root.path().join("census-ready");
         let mut child = OwnedChild(
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", &name, "--nocapture"])
                 .env("AOE_PRIME_CENSUS_CHILD", "1")
+                .env("AOE_PRIME_CENSUS_READY", &readiness)
                 .env("TMPDIR", &runtime.0.directory)
                 .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
+                .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),
         );
-        let mut reader = std::io::BufReader::new(child.0.stdout.take().unwrap());
-        let mut ready = |expected: &str| {
-            let mut line = String::new();
+        // Libtest writes its test-name prefix to stdout without a newline.
+        // Keep the probe handshake separate and bound both readiness waits.
+        let ready = |child: &mut std::process::Child, expected: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
-                assert!(
-                    reader.read_line(&mut line).unwrap() != 0,
-                    "owned probe exited before readiness"
-                );
-                if line.trim() == expected {
+                if fs::read(&readiness).is_ok_and(|bytes| bytes == expected.as_bytes()) {
                     break;
                 }
-                line.clear();
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "owned probe exited before {expected}"
+                );
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "owned probe did not reach {expected}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
         };
-        ready("warm-ready");
+        ready(&mut child.0, "warm-ready");
         let stat = fs::read(format!("/proc/{}/stat", child.0.id())).unwrap();
         let offset = stat.windows(2).rposition(|pair| pair == b") ").unwrap();
         let start = std::str::from_utf8(&stat[offset + 2..])
@@ -3806,7 +3816,7 @@ mod tests {
         };
         assert!(runtime.0.cleanup().is_err());
         child.0.stdin.as_mut().unwrap().write_all(&[0]).unwrap();
-        ready("census-ready");
+        ready(&mut child.0, "census-ready");
         assert!(child.0.try_wait().unwrap().is_none());
         let marker = format!("TMPDIR={}", runtime.0.directory.display());
         let unbound = prime_processes(&marker, &runtime.0.socket(), &[]).unwrap();

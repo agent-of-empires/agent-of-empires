@@ -45,7 +45,7 @@ export function StatusGlyph({
   createdAt: string | null;
   idleEnteredAt?: string | null;
   dormant?: boolean;
-  /** Draws the just-finished Idle variant whatever the decay window says, for the legend's sample. */
+  /** Draws the just-finished Idle variant whatever the decay window says, for Help's sample. */
   fresh?: boolean;
   /** Off: an animated glyph holds one frame, as it always does under reduced motion. */
   animate?: boolean;

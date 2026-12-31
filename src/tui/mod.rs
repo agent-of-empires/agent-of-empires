@@ -25,6 +25,7 @@ pub(crate) mod remote_home;
 pub(crate) mod responsive;
 mod sandbox_login_poller;
 mod session_feed;
+pub(crate) mod session_state;
 pub mod settings;
 pub(crate) mod structured_view;
 mod suggestions;
@@ -249,6 +250,10 @@ fn retries_failed_startup(error: &anyhow::Error) -> bool {
         .is_some()
 }
 
+fn detect_startup_tools(profile: &str) -> crate::tmux::AvailableTools {
+    crate::tmux::AvailableTools::detect_on_path(&crate::session::config::effective_profile(profile))
+}
+
 pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
     // `AOE_DAEMON_URL` makes this a pure client of a remote daemon.
     if let Some(endpoint) = crate::acp::client::discovery::discover_env() {
@@ -278,7 +283,7 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
         std::process::exit(1);
     }
 
-    let available_tools = crate::tmux::AvailableTools::detect_on_path(profile);
+    let available_tools = detect_startup_tools(profile);
 
     // Without a tty the event loop would busy-loop after the parent terminal dies.
     if !io::stdin().is_terminal() {
@@ -363,7 +368,49 @@ pub async fn run(profile: &str, startup_warning: Option<String>) -> Result<()> {
 
 #[cfg(test)]
 mod startup_tests {
-    use super::retries_failed_startup;
+    use super::{detect_startup_tools, retries_failed_startup};
+
+    #[test]
+    #[serial_test::serial]
+    fn all_profiles_startup_diagnoses_the_default_profile() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        std::fs::write(
+            crate::session::config::config_path().unwrap(),
+            r#"
+default_profile = "work"
+[session.custom_agents]
+global-wrap = "global-wrapper"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            crate::session::get_profile_dir("work")
+                .unwrap()
+                .join("config.toml"),
+            r#"
+[session.custom_agents]
+profile-wrap = "profile-wrapper"
+[session.agent_acp_cmd]
+profile-wrap = "profile-wrapper"
+[session.agent_execution_as]
+profile-wrap = "claude"
+"#,
+        )
+        .unwrap();
+        let logs = crate::session::test_support::LogCapture::start();
+        let tools = detect_startup_tools("");
+        assert!(logs
+            .contents()
+            .contains("agent_clear_alias: 'profile-wrap' runs Claude Code"));
+        assert!(tools
+            .available_list()
+            .iter()
+            .any(|tool| tool == "global-wrap"));
+        assert!(!tools
+            .available_list()
+            .iter()
+            .any(|tool| tool == "profile-wrap"));
+    }
 
     #[test]
     fn startup_retries_protocol_skew_but_not_disabled_autostart() {

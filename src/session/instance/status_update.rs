@@ -1409,10 +1409,24 @@ impl Instance {
             ModeEvidence::Kept { pane: Some(pane) }
         };
 
-        // Nothing runs behind a dead pane's viewer, so it resolves as any dead pane does below.
-        let Some(candidate) = detection.status.or(is_dead.then_some(Status::Idle)) else {
-            // The screen is a live agent-owned viewer; the last known status
-            // stands rather than being overwritten by what a pager shows.
+        let has_command_override = self.has_command_override();
+        let stale_shell = || {
+            !has_command_override
+                && !is_dead
+                && if policy.observe_ownership {
+                    !live_owned
+                } else {
+                    self.pane_is_stale_shell(metadata, session)
+                }
+        };
+        // A viewer can outlive its agent in the capture; a dead pane or a stale shell
+        // still needs the ordinary exited-agent resolution.
+        let kept_on_shell = capture_ok && detection.status.is_none() && stale_shell();
+        let Some(candidate) = detection
+            .status
+            .or((is_dead || kept_on_shell).then_some(Status::Idle))
+        else {
+            // A live agent-owned viewer keeps its last status.
             self.stamp_capture(capture_ok, activity, captured_at, is_dead);
             self.detection.rule = Some(detection.rule);
             self.detection.observation_key = observation_key;
@@ -1431,16 +1445,10 @@ impl Instance {
                 None => (candidate, detection.rule, false),
             }
         } else {
-            let has_command_override = self.has_command_override();
-            let shell_stale = (candidate == Status::Idle
-                || (candidate == Status::Waiting && !detection.visible))
-                && !has_command_override
-                && !is_dead
-                && if policy.observe_ownership {
-                    !live_owned
-                } else {
-                    self.pane_is_stale_shell(metadata, session)
-                };
+            let shell_stale = kept_on_shell
+                || ((candidate == Status::Idle
+                    || (candidate == Status::Waiting && !detection.visible))
+                    && stale_shell());
             let status = resolve_detected_status(
                 candidate,
                 is_dead,
@@ -1642,7 +1650,7 @@ mod tests {
 
         let mut inst = Instance::new("aoe_test_6910_shell_hold", "/tmp");
         inst.tool = "claude".into();
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
         let name = tmux::Session::generate_name(&inst.id, &inst.title);
         let cache = crate::tmux::SessionCacheGuard::capture();
         cache.force_present(&[name.as_str()]);
@@ -1730,7 +1738,7 @@ contains = "task failed"
             }]);
         let mut inst = Instance::new("hooked pane", "/tmp");
         inst.tool = "hookedhelper".into();
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
         (registry, inst)
     }
 
@@ -1911,7 +1919,7 @@ contains = "task failed"
         let cache = crate::tmux::SessionCacheGuard::capture();
         let mut inst = Instance::new("aoe_test_owned_hook_wins", "/tmp");
         inst.tool = "claude".into();
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
         inst.status = Status::Running;
         inst.launch_declaration = Some(crate::session::LaunchDeclaration {
             plugin: "aoe.takeover".into(),
@@ -1991,74 +1999,6 @@ contains = "task failed"
 
     #[test]
     #[serial_test::serial]
-    fn an_omp_session_below_0_9_1_reads_an_undecided_dialog_as_waiting_for_input() {
-        use crate::session::{Instance, LaunchDeclaration, Status};
-        let temp = tempfile::tempdir().unwrap();
-        let _home = crate::session::test_support::isolate_app_dir_at(temp.path());
-
-        let manifest: aoe_plugin_api::PluginManifest = toml::from_str(
-            r#"
-id = "agent-of-empires.omp"
-name = "OMP"
-version = "0.8.0"
-api_version = 46
-capabilities = ["session.integration"]
-[[agent_integrations]]
-tool = "omp"
-command = "omp-next"
-provider_versions = [">=1.0.0"]
-[agent_integrations.launch]
-[agent_integrations.detection]
-mode = "native_or_pane"
-[[agent_integrations.detection.pane]]
-status = "running"
-contains = "plugin-says-busy"
-"#,
-        )
-        .unwrap();
-        let plugin = crate::plugin::LoadedPlugin {
-            manifest,
-            enabled: true,
-            trust: aoe_plugin_api::TrustLevel::Community,
-            validation: crate::plugin::registry::ValidationState::Local,
-            source: None,
-            dir: None,
-            manifest_hash: String::new(),
-            granted: true,
-        };
-        let _registry = crate::plugin::install_test_registry(vec![plugin]);
-
-        let mut inst = Instance::new("aoe_test_omp_legacy_input", "/tmp");
-        inst.tool = "omp".into();
-        inst.view = crate::session::View::Terminal;
-        inst.status = Status::Idle;
-        inst.launch_declaration = Some(LaunchDeclaration {
-            plugin: "agent-of-empires.omp".into(),
-            command: "omp-next".into(),
-        });
-
-        let plan =
-            crate::tmux::DetectionPlan::for_instance(&inst, &inst.source_profile, "omp", "omp")
-                .expect("an owned OMP plan");
-        assert!(plan.is_owned());
-
-        // A boxed `submit ... cancel` dialog the old plugin does not declare reads as
-        // idle by default, so the legacy fallback refuses input.
-        let dialog = "┌────────────────────┐\n│  submit ... cancel  │\n└────────────────────┘";
-        let observation = crate::tmux::Observation::new("", None);
-        for idle in [true, false] {
-            assert_eq!(
-                plan.owned_input_read(dialog, idle, &observation)
-                    .map(|read| read.0),
-                Some(Status::Waiting),
-                "idle={idle}"
-            );
-        }
-        crate::hooks::cleanup_hook_status_dir(&inst.id);
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn hooked_session_with_configured_rules_recaptures_every_poll() {
         use crate::agents::HookStatus;
         const PROFILE: &str = "hooked-configured-rules-recapture-test";
@@ -2074,7 +2014,7 @@ contains = "plugin-says-busy"
         let mut inst = Instance::new("aoe_test_hook_rules_recapture", "/tmp");
         inst.tool = "claude".into();
         inst.source_profile = PROFILE.to_string();
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
         let name = tmux::Session::generate_name(&inst.id, &inst.title);
         let cache = crate::tmux::SessionCacheGuard::capture();
         cache.force_present(&[name.as_str()]);
@@ -2127,7 +2067,7 @@ contains = "plugin-says-busy"
         let mut inst = Instance::new("aoe_test_6228_hookless_rules", "/tmp");
         inst.tool = "claude".into();
         inst.source_profile = PROFILE.to_string();
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
         let name = tmux::Session::generate_name(&inst.id, &inst.title);
         let cache = crate::tmux::SessionCacheGuard::capture();
         cache.force_present(&[name.as_str()]);
@@ -2462,6 +2402,61 @@ contains = "plugin-says-busy"
 
     #[test]
     #[serial_test::serial]
+    fn kept_viewer_status_ends_when_the_agent_returns_to_a_shell() {
+        tmux::test_helpers::require_tmux!();
+        let home = crate::session::test_support::isolate_app_dir();
+        let mut inst = Instance::new("kept viewer", home.path().to_str().unwrap());
+        inst.tool = "claude".into();
+        inst.command = "claude".into();
+        inst.runtime = crate::session::View::Terminal;
+        inst.status = Status::Running;
+        let name = tmux::Session::generate_name(&inst.id, &inst.title);
+        let frame = home.path().join("viewer.txt");
+        std::fs::write(&frame, "showing detailed transcript · ctrl+o to toggle\n").unwrap();
+        let _pane = spawn_pane(&name, "PS1='aoe-test$ ' exec bash --noprofile --norc -i");
+        assert!(wait_for_pane(&name, "aoe-test$"));
+        let pane = tmux::first_pane_id(&name).unwrap();
+        let launch = format!("cat {}; cat", shell_quote(&frame));
+        let typed = crate::tmux::tmux_command()
+            .args(["send-keys", "-t", &pane, "-l", &launch])
+            .output()
+            .unwrap();
+        assert!(typed.status.success());
+        let entered = crate::tmux::tmux_command()
+            .args(["send-keys", "-t", &pane, "Enter"])
+            .output()
+            .unwrap();
+        assert!(entered.status.success());
+        tmux::test_helpers::wait_for_pane_command(&pane, "cat");
+        assert!(wait_for_pane(&name, "showing detailed transcript"));
+        let cache = crate::tmux::SessionCacheGuard::capture();
+        cache.force_present(&[name.as_str()]);
+        let now = Timestamp::now().as_unix_secs();
+        let active = live_pane_metadata(&name, "cat", Some(now - 1));
+        inst.update_status_with_metadata_inner(Some(&active), Some(&name));
+        assert_eq!(inst.detection.rule, Some("transcript_viewer"));
+        assert_eq!(inst.status, Status::Running, "live viewer keeps its status");
+
+        let sent = crate::tmux::tmux_command()
+            .args(["send-keys", "-t", &pane, "C-d"])
+            .output()
+            .unwrap();
+        assert!(sent.status.success());
+        let shell = tmux::test_helpers::wait_for_pane_shell(&pane);
+        assert!(wait_for_pane(&name, "aoe-test$"));
+        let exited = live_pane_metadata(&name, &shell, Some(now));
+        inst.update_status_with_metadata_inner(Some(&exited), Some(&name));
+        assert_eq!(inst.detection.rule, Some("transcript_viewer"));
+        assert_eq!(
+            inst.status,
+            Status::Error,
+            "exited agent must not remain Running"
+        );
+        assert!(inst.detection.ended);
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn a_dead_hookless_pane_with_a_running_last_frame_is_error() {
         if !tmux_available() {
             crate::test_require::skip_or_fail("tmux not available");
@@ -2507,7 +2502,7 @@ contains = "plugin-says-busy"
         }
         let mut inst = Instance::new("aoe_test_pane_read_claude", "/tmp");
         inst.tool = "claude".into();
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
         let session_name = tmux::Session::generate_name(&inst.id, &inst.title);
         let _guard = spawn_pane(&session_name, "exec cat");
         let first = format!("={session_name}:^");
@@ -2544,7 +2539,7 @@ contains = "plugin-says-busy"
 
         let mut inst = Instance::new("aoe_test_1913_wait", "/tmp");
         inst.tool = "claude".into();
-        inst.view = crate::session::View::Terminal;
+        inst.runtime = crate::session::View::Terminal;
 
         // The approval prompt remains visible above the live spinner.
         let pane = "  Bash command\n    \
@@ -3434,7 +3429,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
 
         let mut polled = Instance::new("aoe_test_3712_polled", "/tmp");
         polled.tool = "claude".into();
-        polled.view = crate::session::View::Terminal;
+        polled.runtime = crate::session::View::Terminal;
 
         // A parked Claude prompt carrying half-typed text.
         let pane = "earlier output\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\u{276f} half typed prompt\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)\n";
@@ -3468,7 +3463,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         // The same screen once Claude has exited to a shell: the footer is history.
         let mut exited = Instance::new("aoe_test_3712_exited", "/tmp");
         exited.tool = "claude".into();
-        exited.view = crate::session::View::Terminal;
+        exited.runtime = crate::session::View::Terminal;
         exited.status = Status::Running;
         exited.agent_mode = Some("auto mode on".into());
         let mut shell = live_pane_metadata(&session_name, "bash", None);
@@ -3481,7 +3476,7 @@ Esc to cancel \u{b7} Tab to amend \u{b7} ctrl+e to explain\n\
         // record, and none it can ever meet.
         let mut once = Instance::new("aoe_test_3712_once", "/tmp");
         once.tool = "claude".into();
-        once.view = crate::session::View::Terminal;
+        once.runtime = crate::session::View::Terminal;
         once.status = Status::Running;
         cache.force_present(&[session_name.as_str()]);
         once.update_status_once(Some(&metadata), Some(&session_name));

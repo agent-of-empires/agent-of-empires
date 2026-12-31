@@ -1,8 +1,8 @@
-import type { SessionStatus } from "./types";
+import type { SessionResponse, SessionStatus } from "./types";
 import { STATUS_TEXT_CLASS } from "./session";
 import { meaningText } from "./sidebarMarks";
 
-/** One meaning of a status glyph, shared by the sidebar legend and the glyph's tooltip. */
+/** One meaning of a status glyph, shared by Help and the glyph's tooltip. */
 export interface StatusMeaning {
   label: string;
   description: string;
@@ -31,6 +31,19 @@ export function statusMeaning(status: SessionStatus, { fresh = false, dormant = 
   if (dormant) return DORMANT_MEANING;
   if (fresh && status === "Idle") return FRESH_IDLE_MEANING;
   return STATUS_MEANING[status];
+}
+
+/** A Session's state in a word, for a list row's end. `at` is since when, where that is known. */
+export function sessionStateText(session: SessionResponse): { text: string; className?: string; at?: string | null } {
+  if (session.trashed_at) return { text: "In Trash", at: session.trashed_at };
+  if (session.archived_at) return { text: "Archived", at: session.archived_at };
+  if (session.snoozed_until) return { text: "Snoozed" };
+  const { status, dormant } = session;
+  if (dormant) return { text: DORMANT_MEANING.label };
+  if (status === "Waiting") return { text: "Waiting", className: "text-status-waiting-text" };
+  if (status === "Error") return { text: "Error", className: "text-status-error-text" };
+  if (status === "Deleting") return { text: "Deleting…" };
+  return { text: STATUS_MEANING[status]?.label ?? status, at: status === "Idle" ? session.idle_entered_at : null };
 }
 
 /** The first non-blank line of AoE's recorded error, or null when there is none. */
@@ -64,7 +77,7 @@ export function glyphTooltip(
   return { text: meaningText(statusMeaning(status, { fresh, dormant })), detail: null };
 }
 
-/** One legend row: the statuses it stands for, how to draw its glyph, and what it means. */
+/** One status row in Help: the statuses it stands for, how to draw its glyph, and what it means. */
 export interface StatusLegendRow extends StatusMeaning {
   statuses: SessionStatus[];
   variant: "status" | "fresh" | "dormant";
@@ -72,8 +85,8 @@ export interface StatusLegendRow extends StatusMeaning {
 }
 
 /**
- * The sidebar legend's status rows, generated from the tables above in the order the legend
- * shows them. Every status lands in exactly one row; Deleting shares Error's.
+ * Help's status rows, generated from the tables above in the order Help shows them.
+ * Every status lands in exactly one row; Deleting shares Error's.
  */
 export function statusLegend(): StatusLegendRow[] {
   const row = (status: SessionStatus, extra: SessionStatus[] = []): StatusLegendRow => ({

@@ -51,6 +51,11 @@ pub(super) async fn settle_namespace(
             NamespaceMutation::Reorder(body) => {
                 ("POST", "/api/reorder", serde_json::to_value(body).unwrap())
             }
+            NamespaceMutation::ArchiveUnused(body) => (
+                "POST",
+                "/api/sessions/archive-unused",
+                serde_json::to_value(body).unwrap(),
+            ),
             _ => panic!("group/reorder fixture received an unsupported namespace command"),
         }
     }
@@ -82,6 +87,9 @@ pub(super) async fn settle_namespace(
         }
         NamespaceMutation::Reorder(_) => {
             NamespaceOutcome::Reordered(serde_json::from_value(value).unwrap())
+        }
+        NamespaceMutation::ArchiveUnused(_) => {
+            NamespaceOutcome::ArchivedUnused(serde_json::from_value(value).unwrap())
         }
         _ => NamespaceOutcome::Committed,
     };
@@ -355,6 +363,7 @@ pub(super) async fn settle_rename_group(
             profile: new_profile,
             path: new_path,
         },
+        expected_session_ids: None,
     });
     settle_namespace(state, view, mutation, |view| {
         view.rename_selected_group(name, profile)
@@ -582,6 +591,19 @@ fn test_uppercase_p_picker_switch_profile() {
 #[serial]
 fn switching_profile_warns_for_its_effective_claude_wrapper() {
     let mut env = create_test_env_empty();
+    std::fs::write(
+        crate::session::config::config_path().unwrap(),
+        r#"
+default_profile = "missing"
+[session.custom_agents]
+wrapper = "wrapper"
+[session.agent_acp_cmd]
+wrapper = "wrapper"
+[session.agent_execution_as]
+wrapper = "claude"
+"#,
+    )
+    .unwrap();
     for (profile, alias) in [("missing", ""), ("configured", "/clear")] {
         std::fs::write(
             crate::session::get_profile_dir(profile)
@@ -589,12 +611,6 @@ fn switching_profile_warns_for_its_effective_claude_wrapper() {
                 .join("config.toml"),
             format!(
                 r#"
-[session.custom_agents]
-wrapper = "wrapper"
-[session.agent_acp_cmd]
-wrapper = "wrapper"
-[session.agent_execution_as]
-wrapper = "claude"
 [session.agent_clear_alias]
 wrapper = "{alias}"
 "#,
@@ -609,6 +625,30 @@ wrapper = "{alias}"
             captured.contains("agent_clear_alias: 'wrapper' runs Claude Code"),
             profile == "missing",
             "{profile}: {captured}"
+        );
+    }
+    let logs = crate::session::test_support::LogCapture::start();
+    env.view.switch_profile(None).unwrap();
+    assert!(logs
+        .contents()
+        .contains("agent_clear_alias: 'wrapper' runs Claude Code"));
+    drop(logs);
+
+    for (profile, selected) in [("configured", Some("configured".into())), ("missing", None)] {
+        std::fs::write(
+            crate::session::get_profile_dir(profile)
+                .unwrap()
+                .join("config.toml"),
+            "[session\n",
+        )
+        .unwrap();
+        let logs = crate::session::test_support::LogCapture::start();
+        env.view.switch_profile(selected).unwrap();
+        assert!(
+            !logs
+                .contents()
+                .contains("agent_clear_alias: 'wrapper' runs Claude Code"),
+            "{profile}"
         );
     }
 }

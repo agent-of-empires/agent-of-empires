@@ -411,6 +411,7 @@ function buildRowActions(
         view: "structured",
         profile: s.profile || undefined,
         fork_from: s.acp_session_id!,
+        sandbox: s.is_sandboxed || undefined,
       });
       if (result.ok && result.session) requestOpenSession(result.session.id);
       else reportError(result.error ?? "Could not fork this session. Please try again.");

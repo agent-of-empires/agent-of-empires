@@ -237,6 +237,11 @@ pub fn export() -> Result<CityHallBundle> {
     // Host-specific paths (node binaries, socket paths) are meaningless in a
     // container, which is exactly what `local_only` marks.
     strip_local_only(&mut settings);
+    // A bundle goes to other people, and these name the user's own servers.
+    if let Some(web) = settings.get_mut("web").and_then(Value::as_object_mut) {
+        web.remove("server_name");
+        web.remove("servers");
+    }
     strip_nulls(&mut settings);
 
     let mut projects_out = Vec::new();
@@ -1225,6 +1230,23 @@ headers = { Authorization = "Bearer secret-token" }
         assert!(report.mcp_servers.is_empty());
         let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(root["mcpServers"], json!({"mine": {"command": "m"}}));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn an_export_leaves_out_the_users_own_servers() {
+        let _home = crate::session::test_support::isolate_app_dir();
+        update_config(|config| {
+            config.web.server_name = "Studio".into();
+            config.web.servers = vec!["Mac mini=https://mini.example.com".into()];
+            config.web.auto_open_diff_pane = true;
+        })
+        .unwrap();
+
+        assert_eq!(
+            export().unwrap().settings["web"],
+            json!({"auto_open_diff_pane": true})
+        );
     }
 
     #[test]

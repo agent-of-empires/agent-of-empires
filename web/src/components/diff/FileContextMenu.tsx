@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { closeOtherContextMenus, menuBus } from "../../lib/menuBus";
 import { useClampedMenuPosition } from "../../lib/menuPosition";
 import { writeClipboard } from "../../lib/clipboard";
 import { openInNewTab } from "../../lib/openInNewTab";
@@ -44,20 +45,19 @@ export function FileContextMenu({ menu, onClose }: Props) {
       if (menuRef.current?.contains(e.target as Node)) return;
       close();
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") close();
-    };
+    // One menu at a time, as in useContextMenu: a sidebar menu opened from the keyboard fires no contextmenu event.
+    closeOtherContextMenus();
+    menuBus.addEventListener("close", close);
     // Deferred so the opening right-click does not immediately close the menu.
     const raf = requestAnimationFrame(() => {
       document.addEventListener("click", onDocClick);
       document.addEventListener("contextmenu", close);
-      document.addEventListener("keydown", onKey);
     });
     return () => {
       cancelAnimationFrame(raf);
+      menuBus.removeEventListener("close", close);
       document.removeEventListener("click", onDocClick);
       document.removeEventListener("contextmenu", close);
-      document.removeEventListener("keydown", onKey);
     };
   }, [menu, onClose]);
 
@@ -79,7 +79,7 @@ export function FileContextMenu({ menu, onClose }: Props) {
   };
 
   return (
-    <ContextMenu menu={pos} menuRef={menuRef} role="menu" minWidth="min-w-[180px]">
+    <ContextMenu menu={pos} menuRef={menuRef} role="menu" minWidth="min-w-[180px]" onClose={onClose}>
       {open && (
         <MenuItem role="menuitem" disabled={open.disabled} onClick={() => openFile(open.url)}>
           Open file

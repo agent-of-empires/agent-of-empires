@@ -14,6 +14,7 @@ import { moveMenuFocus } from "../menuFocus";
 import { Tooltip } from "../Tooltip";
 import { useOutsideDismiss } from "../useOutsideDismiss";
 import { TOOLBAR_BUTTON, TOOLBAR_TINT } from "./styles";
+import { useFitInList } from "./useFitInList";
 
 type PluginSortRef = { pluginId: string; entryId: string };
 
@@ -69,6 +70,7 @@ export function SidebarViewMenu({
   onNewGroup,
   newGroupDisabled = false,
   newGroupLocked = false,
+  onAddProject,
   filterOpen,
   onToggleFilter,
 }: {
@@ -87,6 +89,8 @@ export function SidebarViewMenu({
   newGroupDisabled?: boolean;
   /** Refused by a read-only Daemon: reachable and described by the lock reason, like the choices. */
   newGroupLocked?: boolean;
+  /** Omitted while this dashboard can't register a Project. */
+  onAddProject?: () => void;
   filterOpen: boolean;
   onToggleFilter: () => void;
 }) {
@@ -94,6 +98,7 @@ export function SidebarViewMenu({
   const reasonId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  useFitInList(menuRef, open);
   useOutsideDismiss(open, [triggerRef, menuRef], (e) => {
     setOpen(false);
     if (e.type === "keydown") triggerRef.current?.focus();
@@ -125,7 +130,7 @@ export function SidebarViewMenu({
           data-sort={activePlugin ? "plugin" : sort}
           // Neutral when open: amber stays for Needs you and the selection. A phone shows it as a round button
           // beside the title, as Claude's app does.
-          className={`${TOOLBAR_BUTTON} ${TOOLBAR_TINT(open, OPEN_TINT)} max-md:w-10 max-md:h-10 max-md:rounded-full max-md:float-control`}
+          className={`${TOOLBAR_BUTTON} ${TOOLBAR_TINT(open, OPEN_TINT)} max-md:relative max-md:w-10 max-md:h-10 max-md:rounded-full max-md:float-control max-md:tap-44`}
         >
           <SlidersHorizontal className="size-3.5" aria-hidden />
         </button>
@@ -147,7 +152,7 @@ export function SidebarViewMenu({
             }
             moveMenuFocus(e);
           }}
-          className="absolute right-0 top-full mt-1 z-50 w-60 max-h-[calc(100vh-8rem)]"
+          className="absolute right-0 top-full mt-1 z-50 w-60"
         >
           {lockReason && (
             <div
@@ -185,6 +190,12 @@ export function SidebarViewMenu({
           >
             + New group…
           </MenuItem>
+          {onAddProject && (
+            // The trigger takes focus from a pointer too: this item is gone when the form closes.
+            <MenuItem role="menuitem" tabIndex={-1} onClick={() => choose(true, onAddProject)}>
+              + Add project…
+            </MenuItem>
+          )}
           <MenuSeparator />
           <MenuHeading decorative>Sort by</MenuHeading>
           <div role="group" aria-label="Sort by">

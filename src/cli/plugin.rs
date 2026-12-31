@@ -106,6 +106,8 @@ pub enum PluginCommands {
         #[arg(long, default_value = "{}", value_parser = parse_params)]
         params: serde_json::Value,
     },
+    #[command(flatten)]
+    Cli(super::graft::CliCommands),
 }
 
 fn parse_params(raw: &str) -> Result<serde_json::Value, String> {
@@ -150,6 +152,19 @@ pub async fn run(command: PluginCommands) -> Result<()> {
                 .await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
             Ok(())
+        }
+        PluginCommands::Cli(command) => {
+            let code = super::graft::run_explicit(
+                command,
+                None,
+                super::daemon_start::autostart_disabled(),
+            )
+            .await;
+            if code == 0 {
+                Ok(())
+            } else {
+                Err(super::Exit(code).into())
+            }
         }
     }
 }
@@ -273,14 +288,21 @@ async fn run_set_enabled(id: &str, enabled: bool) -> Result<()> {
     Ok(())
 }
 
-fn confirm(question: &str) -> Result<bool> {
+const PLUGIN_NO_TERMINAL: &str =
+    "stdin is not a terminal; re-run with --yes to approve this plugin";
+
+pub(super) fn confirm(question: &str, no_terminal: &'static str) -> Result<bool> {
     if !io::stdin().is_terminal() {
-        bail!("stdin is not a terminal; re-run with --yes to approve this plugin");
+        bail!(no_terminal);
     }
     print!("{question} [y/N] ");
     io::stdout().flush()?;
+    Ok(read_yes(&mut io::stdin().lock())?)
+}
+
+fn read_yes(input: &mut impl io::BufRead) -> io::Result<bool> {
     let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
+    input.read_line(&mut line)?;
     let answer = line.trim();
     Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
 }
@@ -359,7 +381,7 @@ async fn run_install(source: &str, yes: bool, dev: bool) -> Result<()> {
     eprintln!("{}", consent.notice);
     if consent.unverified {
         println!("This is unverified, un-audited code from an explicit ref or the default branch.");
-        if !yes && !confirm("Continue?")? {
+        if !yes && !confirm("Continue?", PLUGIN_NO_TERMINAL)? {
             bail!("install cancelled; the unverified source was not approved");
         }
     }
@@ -374,7 +396,7 @@ async fn run_install(source: &str, yes: bool, dev: bool) -> Result<()> {
         || !consent.ui.is_empty()
         || !consent.build_steps.is_empty()
         || !consent.agent_integrations.is_empty();
-    if needs_consent && !yes && !confirm("Grant them and install?")? {
+    if needs_consent && !yes && !confirm("Grant them and install?", PLUGIN_NO_TERMINAL)? {
         bail!("install cancelled; no capabilities were granted");
     }
     let accepted = submission(
@@ -441,7 +463,7 @@ async fn run_update(id: &str, yes: bool) -> Result<()> {
                 &consent.build_steps,
                 &consent.agent_integrations,
             );
-            if !yes && !confirm("Approve this update?")? {
+            if !yes && !confirm("Approve this update?", PLUGIN_NO_TERMINAL)? {
                 bail!("update cancelled; the installed version is unchanged");
             }
             consent.fingerprint
@@ -583,6 +605,24 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
+
+    #[test]
+    fn only_a_yes_confirms() {
+        for (input, expected) in [
+            ("y\n", true),
+            (" YES \n", true),
+            ("", false),
+            ("\n", false),
+            ("n\n", false),
+            ("yes please\n", false),
+        ] {
+            assert_eq!(
+                read_yes(&mut input.as_bytes()).unwrap(),
+                expected,
+                "{input:?}"
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]

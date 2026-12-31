@@ -1,10 +1,13 @@
+import { useEffect, useReducer, useRef } from "react";
+import { shownModals, useFocusTrap } from "../hooks/useFocusTrap";
 import { IS_MAC, SHORTCUTS, SHORTCUTS_BY_ID, formatHelpShortcut } from "../lib/shortcuts";
 import { CAPTION } from "../lib/surfaces";
 import { CloseButton, Dialog } from "./Dialog";
+import { HelpSymbols } from "./HelpSymbols";
 
 interface Props {
   onClose: () => void;
-  /** Passed by the lazy loader; the overlay takes no focus, so the opener keeps it. */
+  /** Element to restore focus to on close, captured before this view was lazy-loaded. */
   opener?: HTMLElement | null;
 }
 
@@ -28,7 +31,40 @@ const MOBILE_GESTURES = [
   { key: "Hold session", desc: "Long-press a session to rename it" },
 ];
 
-export function HelpOverlay({ onClose }: Props) {
+export function HelpOverlay({ onClose, opener }: Props) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const wasTop = useRef(false);
+  const takenFrom = useRef<Element | null>(null);
+  const [, renderAgain] = useReducer((n: number) => n + 1, 0);
+  // A dialog over Help can close without App rendering, so watch the page for a change of the top dialog.
+  useEffect(() => {
+    const observer = new MutationObserver(() => {
+      if ((shownModals().at(-1) === dialogRef.current) !== wasTop.current) renderAgain();
+    });
+    observer.observe(document.body, { childList: true, subtree: true, attributeFilter: ["hidden", "inert"] });
+    return () => observer.disconnect();
+  }, []);
+  // After every render: Help takes the focus once it is the top dialog.
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    const isTop = shownModals().at(-1) === dialog;
+    if (isTop && !wasTop.current && !dialog?.contains(document.activeElement)) {
+      takenFrom.current = document.activeElement;
+      contentRef.current?.focus({ preventScroll: true });
+    }
+    wasTop.current = isTop;
+  });
+  // The dialog that was over Help is gone by then, so the focus goes where that dialog had left it.
+  useEffect(
+    () => () => {
+      const from = takenFrom.current;
+      if (document.activeElement === document.body && from instanceof HTMLElement) from.focus();
+    },
+    [],
+  );
+  useFocusTrap(() => dialogRef.current, { restoreFocus: true, opener });
+
   const shortcuts = SHORTCUTS.map((s) => ({
     key: formatHelpShortcut(s.chord, IS_MAC),
     desc: s.description,
@@ -37,10 +73,10 @@ export function HelpOverlay({ onClose }: Props) {
   return (
     <Dialog
       id="help-overlay"
+      rootRef={dialogRef}
       title={<span className="text-text-bright">Help</span>}
       describedBy={false}
-      panelClassName="md:w-[480px] md:max-h-[90vh]"
-      bodyClassName="space-y-5"
+      panelClassName="md:w-[860px] md:max-h-[90vh]"
       onDismiss={onClose}
       headerEnd={<CloseButton onClick={onClose} />}
       footer={
@@ -50,10 +86,30 @@ export function HelpOverlay({ onClose }: Props) {
         </p>
       }
     >
-      <ShortcutGroup title="Dashboard" rows={shortcuts} keyClassName="text-brand-500 min-w-[32px]" />
-      <ShortcutGroup title="Session list" rows={SESSION_LIST_SHORTCUTS} keyClassName="text-brand-500 min-w-[32px]" />
-      <ShortcutGroup title="Terminal" rows={TERMINAL_SHORTCUTS} keyClassName="text-accent-600 min-w-[32px]" />
-      <ShortcutGroup title="Mobile gestures" rows={MOBILE_GESTURES} keyClassName="text-accent-600 whitespace-nowrap" />
+      {/* Focusable, so the arrow keys scroll it. */}
+      <div
+        ref={contentRef}
+        tabIndex={0}
+        role="group"
+        aria-labelledby="help-overlay-title"
+        className="-mx-2 grid grid-cols-1 gap-x-8 gap-y-5 rounded-md px-2 outline-none focus-visible:ring-2 focus-visible:ring-brand-500 md:grid-cols-2"
+      >
+        {/* First on a phone, where the keys below are of little use. */}
+        <section className="min-w-0 md:order-last" data-testid="help-symbols">
+          <h3 className={CAPTION}>Symbols</h3>
+          <HelpSymbols />
+        </section>
+        <div className="min-w-0 space-y-5">
+          <ShortcutGroup title="Dashboard" rows={shortcuts} keyClassName="text-brand-500 min-w-[32px]" />
+          <ShortcutGroup
+            title="Session list"
+            rows={SESSION_LIST_SHORTCUTS}
+            keyClassName="text-brand-500 min-w-[32px]"
+          />
+          <ShortcutGroup title="Terminal" rows={TERMINAL_SHORTCUTS} keyClassName="text-accent-600 min-w-[32px]" />
+          <ShortcutGroup title="Mobile gestures" rows={MOBILE_GESTURES} keyClassName="text-accent-600" />
+        </div>
+      </div>
     </Dialog>
   );
 }
@@ -74,7 +130,7 @@ function ShortcutGroup({
         {rows.map((s) => (
           <div key={s.key} className="flex items-center gap-3">
             <kbd
-              className={`font-mono text-[13px] md:text-xs bg-surface-900 border border-surface-700 rounded-md px-1.5 py-0.5 text-center ${keyClassName}`}
+              className={`font-mono text-[13px] md:text-xs bg-surface-900 border border-surface-700 rounded-md px-1.5 shrink-0 py-0.5 text-center ${keyClassName}`}
             >
               {s.key}
             </kbd>

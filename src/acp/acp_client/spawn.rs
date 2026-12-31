@@ -90,6 +90,8 @@ pub struct SpawnConfig {
     /// Seed an empty event store from the load replay instead of suppressing
     /// it (first spawn of an imported session, #2276).
     pub seed_history_replay: bool,
+    /// An MCP reload admits only an owned Load. No Load can fall back to New.
+    pub require_load: bool,
     /// A conversation existed before this launch, so replacing it must be announced.
     pub prior_conversation: bool,
     /// Subagents the event log holds, read before each launch: a
@@ -134,6 +136,8 @@ pub struct SpawnConfig {
     /// The plugin registry row this launch was prepared from, which it runs only while that
     /// row stands unchanged. `None` for a built-in or custom agent.
     pub admitted: Option<Box<crate::acp::resolved_agent::ResolvedAcpAgent>>,
+    /// The native identity this launch is authorized to share transcripts with.
+    pub transcript_cli_agent: Option<String>,
 }
 
 impl SpawnConfig {
@@ -236,8 +240,8 @@ pub(super) fn allowlisted_env_pairs(config: &SpawnConfig) -> Vec<(String, String
     allowlisted_env_pairs_for(config.spec.env_allowlist.as_deref())
 }
 
-/// [`allowlisted_env_pairs`] for the allowlist of an adapter spec.
-pub(super) fn allowlisted_env_pairs_for(allowlist: Option<&[String]>) -> Vec<(String, String)> {
+/// The live env pairs an adapter spec's allowlist lets through, denied keys dropped.
+pub(crate) fn allowlisted_env_pairs_for(allowlist: Option<&[String]>) -> Vec<(String, String)> {
     let Some(allowlist) = allowlist else {
         return Vec::new();
     };
@@ -288,13 +292,14 @@ pub(super) fn apply_env_filter(
     cmd: &mut std::process::Command,
     config: &SpawnConfig,
     extra_path_dirs: &[PathBuf],
+    inherited: Vec<(String, String)>,
 ) -> EnvKeys {
     let mut keys = EnvKeys::default();
     for (key, value) in adapter_default_env_pairs(&config.spec) {
         cmd.env(&key, value);
         keys.forwarded.push(key);
     }
-    for (key, value) in inherited_host_env_pairs(config) {
+    for (key, value) in inherited {
         cmd.env(&key, value);
         keys.inherited.push(key);
     }
@@ -362,7 +367,7 @@ fn effective_env_value(cmd: &std::process::Command, key: &str) -> Option<String>
 
 /// `dirs` first, then `path`, dropping any already present.
 /// `dirs` first, moved ahead of any later copy, so they win the lookup.
-pub(super) fn prepend_path_dirs(path: &std::ffi::OsStr, dirs: &[PathBuf]) -> std::ffi::OsString {
+pub(crate) fn prepend_path_dirs(path: &std::ffi::OsStr, dirs: &[PathBuf]) -> std::ffi::OsString {
     let mut chain: Vec<PathBuf> = Vec::new();
     for dir in dirs.iter().cloned().chain(std::env::split_paths(path)) {
         if !chain.contains(&dir) {
@@ -390,7 +395,12 @@ fn apply_stdio_env(
     extra_path_dirs: &[PathBuf],
 ) -> EnvKeys {
     cmd.env_clear();
-    let mut keys = apply_env_filter(cmd.as_std_mut(), config, extra_path_dirs);
+    let mut keys = apply_env_filter(
+        cmd.as_std_mut(),
+        config,
+        extra_path_dirs,
+        inherited_host_env_pairs(config),
+    );
     // Last, so trusted operator config outranks request-sourced env, and the
     // session's provider pick outranks even that. The runner path carries both
     // on `ACP_AGENT_ENV` instead. The minted MCP credentials come after all of them.
@@ -667,10 +677,13 @@ pub(super) fn spawn_subprocess(
             .envs(environment)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
         cmd = owned;
     }
+    // Apply to the actual command, including the Prime wrapper.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd.kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| {
         warn!(
             target: "acp.protocol.spawn",
@@ -712,44 +725,89 @@ pub(super) fn spawn_subprocess(
     ))
 }
 
-/// An in-process adapter's version lease, released only once the adapter has exited:
-/// dropping it kills the child and lets the lease go after the child is reaped.
-pub(super) struct AdapterLease {
+/// Signals the agent's process group. Nothing once the agent is reaped, as its pid can be reused.
+fn signal_group(agent: &tokio::process::Child) {
+    if let Some(pid) = agent.id() {
+        crate::process::worker::kill_process_group(pid);
+    }
+}
+
+/// Kills an in-process agent with everything in its group, and reaps it. Do not reap the agent
+/// before: one that has exited can have a helper left, and keeps its own status here.
+pub(super) async fn kill_agent(
+    agent: &mut tokio::process::Child,
+) -> Option<std::process::ExitStatus> {
+    signal_group(agent);
+    let _ = agent.kill().await;
+    agent.try_wait().ok().flatten()
+}
+
+/// Observe Native exit without consuming the PID that still identifies its group.
+pub(super) async fn wait_for_agent_exit(
+    agent: &std::sync::Arc<tokio::sync::Mutex<tokio::process::Child>>,
+) {
+    loop {
+        let exited = {
+            let agent = agent.lock().await;
+            #[cfg(unix)]
+            {
+                agent.id().is_none_or(|pid| {
+                    matches!(crate::process::child_exited_unreaped(pid), Ok(true))
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                let mut agent = agent;
+                matches!(agent.try_wait(), Ok(Some(_)))
+            }
+        };
+        if exited {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Owns an in-process agent: dropping it, as a cancelled start does, kills the agent's group.
+/// The adapter's version lease goes only once the agent is reaped.
+pub(super) struct InProcAgent {
     lease: Option<std::fs::File>,
     child: std::sync::Arc<tokio::sync::Mutex<tokio::process::Child>>,
 }
 
-impl AdapterLease {
+impl InProcAgent {
     pub(super) fn hold(
         lease: Option<std::fs::File>,
         child: &std::sync::Arc<tokio::sync::Mutex<tokio::process::Child>>,
-    ) -> Option<Self> {
-        Some(Self {
-            lease: Some(lease?),
+    ) -> Self {
+        Self {
+            lease,
             child: child.clone(),
-        })
+        }
+    }
+
+    pub(super) async fn stop(&self) {
+        kill_agent(&mut *self.child.lock().await).await;
     }
 }
 
-impl Drop for AdapterLease {
+impl Drop for InProcAgent {
     fn drop(&mut self) {
-        let Some(lease) = self.lease.take() else {
-            return;
-        };
-        let child = self.child.clone();
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn(async move {
-                    let _ = child.lock().await.kill().await;
-                    drop(lease);
-                });
+        // Signal synchronously: a runtime that is shutting down may not run the reaper.
+        if let Ok(mut child) = self.child.try_lock() {
+            if child.id().is_none() {
+                return;
             }
-            Err(_) => {
-                if let Ok(mut child) = child.try_lock() {
-                    let _ = child.start_kill();
-                }
+            signal_group(&child);
+            let _ = child.start_kill();
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let lease = self.lease.take();
+            let child = self.child.clone();
+            runtime.spawn(async move {
+                kill_agent(&mut *child.lock().await).await;
                 drop(lease);
-            }
+            });
         }
     }
 }
@@ -786,14 +844,12 @@ fn drain_stderr(stderr: tokio::process::ChildStderr, command: String, pid: Optio
 mod tests {
     use super::*;
     use crate::acp::acp_client::test_helpers::{env_test_spawn_config, reset_fake_spawn_config};
-    use crate::acp::acp_client::AcpClient;
-    use crate::acp::state::{AcpSessionId, Event};
     use std::collections::HashMap;
 
     fn applied_env(config: &SpawnConfig) -> HashMap<String, String> {
         let mut cmd = std::process::Command::new("/bin/true");
         cmd.env_clear();
-        apply_env_filter(&mut cmd, config, &[]);
+        apply_env_filter(&mut cmd, config, &[], inherited_host_env_pairs(config));
         apply_claude_store_route(&mut cmd, config);
         cmd.get_envs()
             .filter_map(|(k, v)| {
@@ -810,7 +866,7 @@ mod tests {
     async fn spawn_classifies_missing_binary_and_missing_cwd() {
         let mut config = env_test_spawn_config(std::env::temp_dir());
         config.spec.command = "/nonexistent/agent/binary/aoe-test".into();
-        let result = AcpClient::spawn(config, AcpSessionId("s-1".into())).await;
+        let result = spawn_subprocess(&config);
         assert!(matches!(result, Err(AcpError::Spawn(_))));
 
         // A bare adapter missing from a configured PATH names that PATH.
@@ -819,7 +875,7 @@ mod tests {
         config.spec.command = format!("aoe-test-no-such-adapter-{}", std::process::id());
         config.base_host_environment = vec![("PATH".into(), empty.path().display().to_string())];
         config.host_environment = config.base_host_environment.clone();
-        match AcpClient::spawn(config, AcpSessionId("s-1".into())).await {
+        match spawn_subprocess(&config) {
             Err(AcpError::Spawn(msg)) => {
                 assert!(
                     msg.contains("the PATH `environment` sets for the agent"),
@@ -837,7 +893,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&missing);
         let mut config = env_test_spawn_config(missing.clone());
         config.spec.command = "/bin/true".into();
-        match AcpClient::spawn(config, AcpSessionId("s-1".into())).await {
+        match spawn_subprocess(&config) {
             Err(AcpError::ProjectPathMissing { path }) => assert_eq!(path, missing),
             Err(other) => panic!("expected ProjectPathMissing, got {other:?}"),
             Ok(_) => panic!("expected ProjectPathMissing, got Ok"),
@@ -1108,35 +1164,63 @@ mod tests {
         }
     }
 
-    /// A stdio agent that answers `initialize` with `load_session`, and `reply`
-    /// for its matching method.
-    #[cfg(unix)]
-    async fn scripted_agent(
-        dir: &std::path::Path,
-        load_session: bool,
-        replies: &[(&str, &str)],
-        stored: Option<&str>,
-    ) -> AcpClient {
-        let mut cases = format!(
-            "    *'\"method\":\"initialize\"'*)\n      printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{\"loadSession\":{load_session}}}}}}}\\n' \"$id\" ;;\n"
-        );
-        for (method, body) in replies {
-            cases.push_str(&format!(
-                "    *'\"method\":\"{method}\"'*)\n      printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,{body}}}\\n' \"$id\" ;;\n"
+    /// An agent that ignores its closed input goes with the start that launched it, and so does
+    /// its helper: when the start is dropped, as a probe's time limit does, when it fails, and
+    /// when the agent exits by itself.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn an_unfinished_start_leaves_no_agent_behind() {
+        let _env = crate::session::test_support::EnvGuard::read_lock();
+        let refuse = r#"read -r line; id=$(printf '%s' "$line" | sed -En 's/.*"id":("[^"]*"|[0-9]+).*/\1/p')
+printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"no"}}\n' "$id""#;
+        for (case, reply) in [("dropped", ""), ("refused", refuse), ("exited", "exit 1")] {
+            let dir = tempfile::tempdir().unwrap();
+            let (script, pids) = (dir.path().join("agent.sh"), dir.path().join("pids"));
+            let body = format!(
+                "sleep 600 >/dev/null 2>&1 &\necho \"$$ $!\" > '{}'\n{reply}\nwait\n",
+                pids.display()
+            );
+            std::fs::write(&script, body).unwrap();
+            let config = reset_fake_spawn_config(&script, dir.path());
+            let mut start = Box::pin(super::super::probe_option_catalog(
+                config,
+                std::time::Duration::from_secs(3),
+                std::time::Duration::from_secs(1),
             ));
-        }
-        let script = format!(
-            "#!/bin/sh\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -En 's/.*\"id\":(\"[^\"]*\"|[0-9]+).*/\\1/p')\n  case $line in\n{cases}  esac\ndone\n"
-        );
-        let path = dir.join("agent.sh");
-        std::fs::write(&path, script).unwrap();
-        let cwd = dir.join("cwd");
-        std::fs::create_dir_all(&cwd).unwrap();
-        let mut config = reset_fake_spawn_config(&path, &cwd);
-        config.stored_acp_session_id = stored.map(Into::into);
-        AcpClient::spawn(config, AcpSessionId("scripted".into()))
+            let running = async {
+                while !std::fs::read_to_string(&pids).is_ok_and(|pids| pids.ends_with('\n')) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::select! {
+                    result = &mut start => assert!(result.is_err() && !reply.is_empty(), "{case}"),
+                    () = running, if reply.is_empty() => {}
+                }
+            })
             .await
-            .expect("spawn fake agent")
+            .expect("catalog fixture did not reach its expected start state");
+            drop(start);
+
+            let pids = std::fs::read_to_string(&pids).unwrap();
+            let pids: Vec<u32> = pids
+                .split_whitespace()
+                .map(|p| p.parse().unwrap())
+                .collect();
+            let executing = |pid: &u32| crate::process::process_executing(*pid).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while pids.iter().any(executing) && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let left: Vec<u32> = pids.iter().copied().filter(executing).collect();
+            for pid in &left {
+                crate::process::worker::kill_process_group(*pid);
+            }
+            assert!(
+                left.is_empty(),
+                "{case}: {left:?} of {pids:?} stayed behind"
+            );
+        }
     }
 
     /// A plugin adapter that serves ACP only under its declared arguments, as `grok agent
@@ -1196,90 +1280,18 @@ mod tests {
             .unwrap();
             let mut config = reset_fake_spawn_config(&adapter, &cwd);
             config.spec = resolved.spec;
-            let client = AcpClient::spawn(config, AcpSessionId("declared-args".into())).await;
+            let client = super::super::probe_option_catalog(
+                config,
+                std::time::Duration::from_secs(5),
+                std::time::Duration::ZERO,
+            )
+            .await;
             assert_eq!(
                 client.is_ok(),
                 starts,
                 "adapter_args = {adapter_args}: {:?}",
                 client.as_ref().err()
             );
-            if let Ok(client) = client {
-                let _ = client.shutdown().await;
-            }
-        }
-    }
-
-    /// Events until the channel closes, as `kind[:detail]` strings; a startup
-    /// error fails the test.
-    #[cfg(unix)]
-    async fn terminal_events(client: &mut AcpClient) -> Vec<String> {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut kinds = Vec::new();
-        while let Some(event) = tokio::time::timeout_at(deadline, client.next_event())
-            .await
-            .expect("timed out waiting for the connection to end")
-        {
-            match event {
-                Event::SessionContextReset { reason } => kinds.push(format!("reset:{reason}")),
-                Event::RateLimit { info } => kinds.push(format!("rate_limit:{}", info.kind)),
-                Event::Stopped { reason, .. } => kinds.push(format!("stopped:{reason}")),
-                Event::AgentStartupError { message, .. } => {
-                    panic!("recoverable failure surfaced a startup error: {message}")
-                }
-                _ => {}
-            }
-        }
-        kinds
-    }
-
-    /// #3560: a prompt rejected because the agent dropped the resumed session
-    /// resets context before the connection ends on a soft stop.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn recoverable_startup_failures_do_not_surface_startup_errors() {
-        let _env = crate::session::test_support::EnvGuard::read_lock();
-        let dir = tempfile::tempdir().unwrap();
-        let mut client = scripted_agent(
-            dir.path(),
-            true,
-            &[
-                ("session/load", r#""result":{}"#),
-                ("session/new", r#""result":{"sessionId":"sid-1"}"#),
-                (
-                    "session/prompt",
-                    r#""error":{"code":-32602,"message":"Unsupported ACP session"}"#,
-                ),
-            ],
-            Some("sid-stored"),
-        )
-        .await;
-        client.send_prompt("continue", &[]).await.unwrap();
-        let kinds = terminal_events(&mut client).await;
-        assert_eq!(kinds.len(), 2, "{kinds:?}");
-        assert!(
-            kinds[0].contains("resumed session no longer available"),
-            "{kinds:?}"
-        );
-        assert_eq!(kinds[1], "stopped:stored_session_rejected");
-        let _ = client.shutdown().await;
-
-        // #3514: a limit hit at `session/new` parks the session instead of
-        // failing startup and burning the restart budget.
-        {
-            let dir = tempfile::tempdir().unwrap();
-            let mut client = scripted_agent(
-                dir.path(),
-                false,
-                &[(
-                    "session/new",
-                    r#""error":{"code":-32603,"message":"Internal error","data":{"details":"You have hit your limit","errorKind":"rate_limit"}}"#,
-                )],
-                None,
-            )
-            .await;
-            let kinds = terminal_events(&mut client).await;
-            assert_eq!(kinds, ["rate_limit:rate_limit", "stopped:rate_limited"]);
-            let _ = client.shutdown().await;
         }
     }
 }

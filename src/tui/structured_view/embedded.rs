@@ -5,12 +5,11 @@
 //! stays visible, the way live-send drives a terminal agent.
 //!
 //! [`EmbeddedView::next_event`] is the cancel-safe await the App's `select!`
-//! races: it only awaits channel receives, so dropping the future loses nothing.
+//! races: dropping the future loses nothing.
 //! [`EmbeddedView::apply_event`] runs in the winning arm's body and may do HTTP
-//! work (replay rehydration, queue drains, reconnect). Terminal input routes
-//! through [`EmbeddedView::handle_event`], sharing the parent module's intent
-//! dispatcher so keybindings cannot drift.
-//!   cannot drift from the full-screen view.
+//! work (replay rehydration, queue drains). Terminal input routes through
+//! [`EmbeddedView::handle_event`], sharing the parent module's intent dispatcher
+//! so keybindings cannot drift from the full-screen view.
 
 use anyhow::Result;
 use crossterm::event::Event as CrosstermEvent;
@@ -20,20 +19,17 @@ use tokio::time::Instant;
 
 use super::state::{StructuredViewState, ToastKind};
 use super::{
-    apply_ws_burst, drain_plugin_toast, handle_terminal_event, render, set_toast, setup_view,
-    PluginPoll, PromptDraft, ViewSetup,
+    apply_reconnect, apply_ws_burst, drain_plugin_toast, handle_terminal_event, next_socket_event,
+    render, set_toast, setup_view, PluginPoll, PromptDraft, SocketEvent, ViewSetup,
 };
-use crate::acp::client::WsMessage;
 use crate::daemon::DaemonEndpoint;
-use crate::daemon::WsError;
 use crate::tui::styles::Theme;
 
 /// One event surfaced by [`EmbeddedView::next_event`], applied by
 /// [`EmbeddedView::apply_event`]. The two-phase shape exists for
 /// cancellation safety; see the module docs.
 pub enum EmbeddedEvent {
-    /// A WebSocket message, or `None` when the ws channel closed.
-    Ws(Option<Result<WsMessage, WsError>>),
+    Socket(SocketEvent),
     Plugin(PluginPoll),
     SessionInfo(super::ViewSideInfo),
 }
@@ -447,11 +443,22 @@ impl EmbeddedView {
         Ok(view)
     }
 
+    pub(crate) fn can_submit_prompt_intent(&self) -> bool {
+        self.state.can_submit_prompt_intent()
+    }
+
     /// Test constructor: a mounted, non-activated view over a state that
     /// never talks to a daemon. Lets App-level tests drive the paste-drain
     /// handoff without a live connection.
     #[cfg(test)]
     pub(crate) fn for_test(session_id: &str) -> Self {
+        let mut view = Self::offline_for_test(session_id);
+        view.state.mark_native_ready_for_test();
+        view
+    }
+
+    #[cfg(test)]
+    pub(crate) fn offline_for_test(session_id: &str) -> Self {
         let endpoint = crate::daemon::DaemonEndpoint::new(
             // Port 1 is never served, so a submit refuses offline instead of hitting a real daemon.
             "http://127.0.0.1:1".into(),
@@ -460,18 +467,28 @@ impl EmbeddedView {
         );
         let http =
             crate::acp::client::HttpClient::new(endpoint.clone()).expect("fake endpoint client");
+        Self::over(StructuredViewState::new(
+            session_id.into(),
+            endpoint,
+            http,
+            None,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn over(state: StructuredViewState) -> Self {
         Self {
-            state: crate::tui::structured_view::StructuredViewState::new(
-                session_id.into(),
-                endpoint,
-                http,
-                None,
-            ),
+            state,
             toast_deadline: None,
             plugin_rx: tokio::sync::mpsc::channel(1).1,
             session_info_rx: tokio::sync::mpsc::channel(1).1,
             active: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn state(&self) -> &StructuredViewState {
+        &self.state
     }
 
     /// Toast the view is showing, for the paste handoff's submit assertion.
@@ -598,6 +615,7 @@ impl EmbeddedView {
     /// shows. A pending approval re-grabs focus on the next reconcile.
     pub fn activate(&mut self) {
         self.active = true;
+        self.state.set_opened(true);
         if matches!(self.state.focus, super::input::Focus::Transcript) {
             self.state.focus = super::input::Focus::Composer;
         }
@@ -610,45 +628,42 @@ impl EmbeddedView {
     /// leaving it up would paint an unclosable panel over the home preview.
     pub fn deactivate(&mut self) {
         self.active = false;
+        self.state.set_opened(false);
         self.state.close_plugin_pane();
     }
 
-    /// Await the next daemon-side event. Cancel-safe: only channel receives are
-    /// awaited. With no live WebSocket that arm pends forever and only the side
-    /// channels wake us, mirroring the full-screen loop.
+    /// Await the next daemon-side event. Cancel-safe.
     pub async fn next_event(&mut self) -> EmbeddedEvent {
-        let ws = self.state.ws.as_mut();
         tokio::select! {
-            msg = async {
-                match ws {
-                    Some(handle) => handle.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => EmbeddedEvent::Ws(msg),
+            event = next_socket_event(&mut self.state) => EmbeddedEvent::Socket(event),
             Some(poll) = self.plugin_rx.recv() => EmbeddedEvent::Plugin(poll),
             Some(side) = self.session_info_rx.recv() => EmbeddedEvent::SessionInfo(side),
         }
     }
 
     /// Apply an event from [`Self::next_event`]. May perform HTTP work
-    /// (replay, drain, reconnect); do not race this against other futures.
+    /// (replay, queue refresh); do not race this against other futures.
     pub async fn apply_event(&mut self, event: EmbeddedEvent) {
         match event {
-            EmbeddedEvent::Ws(Some(msg)) => {
+            EmbeddedEvent::Socket(SocketEvent::Message(Some(msg))) => {
                 apply_ws_burst(&mut self.state, &mut self.toast_deadline, msg).await;
             }
-            EmbeddedEvent::Ws(None) => {
+            EmbeddedEvent::Socket(SocketEvent::Message(None)) => {
                 // Channel closed without an error frame: treat as a disconnect so
                 // `next_event` stops polling the dead handle.
-                self.state.ws = None;
-                self.state.snapshot_fresh = false;
-                self.state.in_flight = false;
+                self.state.disconnect_management();
                 set_toast(
                     &mut self.state,
                     &mut self.toast_deadline,
                     "ws closed".into(),
                     ToastKind::Error,
                 );
+            }
+            EmbeddedEvent::Socket(SocketEvent::Reconnected(result)) => {
+                apply_reconnect(&mut self.state, &mut self.toast_deadline, result);
+            }
+            EmbeddedEvent::Socket(SocketEvent::Queue(entries)) => {
+                self.state.set_queue_snapshot(entries);
             }
             EmbeddedEvent::Plugin(poll) => {
                 if let Some(commands) = poll.commands {
@@ -805,6 +820,7 @@ mod retained_tests {
                         }],
                     },
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         state
@@ -819,7 +835,9 @@ mod retained_tests {
                     output: Vec::new(),
                     completed_at: at,
                     async_subagent: false,
+                    output_redacted: false,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         inst.trash();
@@ -918,12 +936,13 @@ mod retained_tests {
             let http = crate::acp::client::HttpClient::new(endpoint.clone()).unwrap();
             let mut state = StructuredViewState::new(inst.id.clone(), endpoint, http, None);
             let mut model = crate::acp::transcript::TranscriptModel::new();
-            model.apply_event(
+            model.apply_scoped_event(
                 1,
                 &Event::AgentMessageChunk {
                     text: format!("{prefix} **tail**"),
                     message_id: None,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             );
             state.transcript.set_rows(model.into_rows());
             let mut view = RetainedView::new(None, &inst);
@@ -981,7 +1000,7 @@ mod retained_tests {
         let mut state = StructuredViewState::new(inst.id.clone(), endpoint, http, None);
         let mut model = crate::acp::transcript::TranscriptModel::new();
         let at = crate::time::Timestamp::from_unix_secs(100).unwrap();
-        model.apply_event(
+        model.apply_scoped_event(
             1,
             &Event::ToolCallStarted {
                 tool_call: ToolCall {
@@ -1002,8 +1021,9 @@ mod retained_tests {
                     }],
                 },
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         );
-        model.apply_event(
+        model.apply_scoped_event(
             2,
             &Event::ToolCallCompleted {
                 tool_call_id: "projection".into(),
@@ -1012,7 +1032,9 @@ mod retained_tests {
                 output: Vec::new(),
                 completed_at: at,
                 async_subagent: false,
+                output_redacted: false,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         );
         state.transcript.set_rows(model.into_rows());
         let mut view = RetainedView::new(None, &inst);
@@ -1072,7 +1094,7 @@ mod retained_tests {
         let http = crate::acp::client::HttpClient::new(endpoint.clone()).unwrap();
         let mut state = StructuredViewState::new(inst.id.clone(), endpoint, http, None);
         let mut model = crate::acp::transcript::TranscriptModel::new();
-        model.apply_event(
+        model.apply_scoped_event(
             1,
             &crate::acp::state::Event::AgentMessageChunk {
                 text: format!(
@@ -1081,6 +1103,7 @@ mod retained_tests {
                 ),
                 message_id: None,
             },
+            &crate::acp::event_sender::EventMetadata::history(),
         );
         state.transcript.merge_server_rows(model.rows().to_vec());
         let mut view = RetainedView::new(None, &inst);
@@ -1114,7 +1137,7 @@ mod retained_tests {
                 let mut state = StructuredViewState::new(inst.id.clone(), endpoint, http, None);
                 let mut model = crate::acp::transcript::TranscriptModel::new();
                 let at = crate::time::Timestamp::from_unix_secs(100).unwrap();
-                model.apply_event(
+                model.apply_scoped_event(
                     1,
                     &Event::ToolCallStarted {
                         tool_call: ToolCall {
@@ -1139,6 +1162,7 @@ mod retained_tests {
                             },
                         },
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 );
                 let output = (0..40)
                     .map(|i| format!("output-{i:02}\n"))
@@ -1158,7 +1182,7 @@ mod retained_tests {
                 } else {
                     Vec::new()
                 };
-                model.apply_event(
+                model.apply_scoped_event(
                     2,
                     &Event::ToolCallCompleted {
                         tool_call_id: "tool".into(),
@@ -1171,7 +1195,9 @@ mod retained_tests {
                         output: blocks,
                         completed_at: at,
                         async_subagent: false,
+                        output_redacted: false,
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 );
                 state.transcript.set_rows(model.into_rows());
                 let mut view = RetainedView::new(None, &inst);
@@ -1294,14 +1320,15 @@ mod retained_tests {
                 let http = crate::acp::client::HttpClient::new(endpoint.clone()).unwrap();
                 let mut state = StructuredViewState::new(inst.id.clone(), endpoint, http, None);
                 let mut model = crate::acp::transcript::TranscriptModel::new();
-                model.apply_event(
+                model.apply_scoped_event(
                     1,
                     &Event::ToolCallContent {
                         tool_call_id: "media".into(),
                         content: "BUFFER-TEXT".into(),
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 );
-                model.apply_event(
+                model.apply_scoped_event(
                     2,
                     &Event::ToolCallCompleted {
                         tool_call_id: "media".into(),
@@ -1310,7 +1337,9 @@ mod retained_tests {
                         output: blocks.clone(),
                         completed_at: crate::time::Timestamp::now(),
                         async_subagent: false,
+                        output_redacted: false,
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 );
                 state.transcript.set_rows(model.into_rows());
                 let mut view = RetainedView::new(None, &inst);
@@ -1361,12 +1390,13 @@ mod retained_tests {
                 let inst = crate::session::Instance::new("retained state", "/tmp");
                 let mut model = crate::acp::transcript::TranscriptModel::new();
                 if !empty {
-                    model.apply_event(
+                    model.apply_scoped_event(
                         1,
                         &crate::acp::state::Event::AgentMessageChunk {
                             text: "retained message".into(),
                             message_id: None,
                         },
+                        &crate::acp::event_sender::EventMetadata::history(),
                     );
                 }
                 let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1448,6 +1478,7 @@ mod retained_tests {
                                 diffs: Vec::new(),
                             },
                         },
+                        &crate::acp::event_sender::EventMetadata::history(),
                     )
                     .unwrap();
             }
@@ -1464,6 +1495,7 @@ mod retained_tests {
                             tool_call_id: "unfinished".into(),
                             content: text.into(),
                         },
+                        &crate::acp::event_sender::EventMetadata::history(),
                     )
                     .unwrap();
             }
@@ -1542,6 +1574,7 @@ mod retained_tests {
                             diffs: Vec::new(),
                         },
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 )
                 .unwrap();
             state
@@ -1553,6 +1586,7 @@ mod retained_tests {
                         tool_call_id: "pending".into(),
                         content: "BEFORE-TEARDOWN".into(),
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 )
                 .unwrap();
             if summary_races {
@@ -1565,6 +1599,7 @@ mod retained_tests {
                             text: "CONCURRENT-SUMMARY".into(),
                             summarized_until_seq: 2,
                         },
+                        &crate::acp::event_sender::EventMetadata::history(),
                     )
                     .unwrap();
             }
@@ -1600,18 +1635,20 @@ mod retained_tests {
                             tool_call_id: "pending".into(),
                             content: "AFTER-TEARDOWN".into(),
                         },
+                        &crate::acp::event_sender::EventMetadata::history(),
                     )
                     .unwrap();
             }
             state
                 .acp_event_store
-                .record(
+                .record_at(
                     &id,
                     if summary_races { 3 } else { 4 },
                     &Event::Stopped {
                         reason: "teardown complete".into(),
                         initiator: None,
                     },
+                    crate::time::Timestamp::now().as_millis(),
                 )
                 .unwrap();
             let mut ticker = tokio::time::interval(Duration::from_millis(10));
@@ -1683,6 +1720,7 @@ mod retained_tests {
                         text: "ORIGINAL-RETAINED\n\n".into(),
                         message_id: None,
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 )
                 .unwrap();
         }
@@ -1756,6 +1794,7 @@ mod retained_tests {
                         text: "KEEP-ON-ERROR\n\n".into(),
                         message_id: None,
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 )
                 .unwrap();
         }
@@ -1799,6 +1838,7 @@ mod retained_tests {
                         text: "REPLACEMENT-CONTENT\n\n".into(),
                         message_id: None,
                     },
+                    &crate::acp::event_sender::EventMetadata::history(),
                 )
                 .unwrap();
         }
@@ -1826,6 +1866,7 @@ mod retained_tests {
                     text: "RESET-RETAINED".into(),
                     message_id: None,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         assert!(refresh(&mut view).await);
@@ -1841,6 +1882,7 @@ mod retained_tests {
                     text: "AFTER-GAP".into(),
                     message_id: Some("after-gap".into()),
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         assert!(refresh(&mut view).await);
@@ -1857,6 +1899,7 @@ mod retained_tests {
                             reason: "done".into(),
                             initiator: None,
                         },
+                        &crate::acp::event_sender::EventMetadata::history(),
                     )
                     .unwrap();
             }
@@ -1872,13 +1915,14 @@ mod retained_tests {
         }
         state
             .acp_event_store
-            .record(
+            .record_at(
                 &id,
                 2,
                 &Event::AgentMessageChunk {
                     text: "BACKFILLED".into(),
                     message_id: Some("backfill".into()),
                 },
+                crate::time::Timestamp::now().as_millis(),
             )
             .unwrap();
         assert!(refresh(&mut view).await);

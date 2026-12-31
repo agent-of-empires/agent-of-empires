@@ -107,23 +107,37 @@ pub fn is_process_group_alive(_pid: u32) -> bool {
 /// See #2102, #2621.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn peer_pid_from_socket(path: &Path) -> Option<u32> {
-    use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
-    let stream = connect_with_timeout(path)?;
-    let creds = getsockopt(&stream, PeerCredentials).ok()?;
-    let pid = creds.pid();
-    (pid > 0).then_some(pid as u32)
+    connected_peer_pid(&connect_with_timeout(path)?)
 }
 
 #[cfg(target_os = "macos")]
 pub fn peer_pid_from_socket(path: &Path) -> Option<u32> {
-    use nix::sys::socket::{getsockopt, sockopt::LocalPeerPid};
-    let stream = connect_with_timeout(path)?;
-    let pid = getsockopt(&stream, LocalPeerPid).ok()?;
-    (pid > 0).then_some(pid as u32)
+    connected_peer_pid(&connect_with_timeout(path)?)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
 pub fn peer_pid_from_socket(_path: &Path) -> Option<u32> {
+    None
+}
+
+/// Inspect the actual connection carrying control traffic, not a second
+/// pathname connection which might belong to a replacement.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn connected_peer_pid(stream: &impl std::os::fd::AsFd) -> Option<u32> {
+    use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+    let pid = getsockopt(stream, PeerCredentials).ok()?.pid();
+    (pid > 0).then_some(pid as u32)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn connected_peer_pid(stream: &impl std::os::fd::AsFd) -> Option<u32> {
+    use nix::sys::socket::{getsockopt, sockopt::LocalPeerPid};
+    let pid = getsockopt(stream, LocalPeerPid).ok()?;
+    (pid > 0).then_some(pid as u32)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+pub(crate) fn connected_peer_pid(_stream: &impl std::os::fd::AsFd) -> Option<u32> {
     None
 }
 
@@ -134,6 +148,38 @@ pub fn peer_pid_from_socket(_path: &Path) -> Option<u32> {
 /// [`peer_pid_from_socket`]. See #2621.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 pub(crate) fn connect_with_timeout(path: &Path) -> Option<std::os::unix::net::UnixStream> {
+    connect_with_timeout_result(path).ok()
+}
+
+/// Distinguish a missing listener from an inconclusive socket observation.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+pub(crate) fn observe_socket_peer(path: &Path) -> std::io::Result<Option<u32>> {
+    match connect_with_timeout_result(path) {
+        Ok(stream) => connected_peer_pid(&stream)
+            .map(Some)
+            .ok_or_else(|| std::io::Error::other("socket peer identity is unavailable")),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+pub(crate) fn observe_socket_peer(_path: &Path) -> std::io::Result<Option<u32>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "socket peer observation is unsupported",
+    ))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn connect_with_timeout_result(path: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
     use std::os::fd::{AsFd, AsRawFd};
     use std::os::unix::net::UnixStream;
 
@@ -145,17 +191,16 @@ pub(crate) fn connect_with_timeout(path: &Path) -> Option<std::os::unix::net::Un
         UnixAddr,
     };
 
-    let addr = UnixAddr::new(path).ok()?;
+    let addr = UnixAddr::new(path)?;
     let fd = socket(
         AddressFamily::Unix,
         SockType::Stream,
         SockFlag::empty(),
         None,
-    )
-    .ok()?;
+    )?;
     // `SOCK_NONBLOCK`/`SOCK_CLOEXEC` are Linux/BSD-only in nix, so set them via fcntl.
-    fcntl(fd.as_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).ok()?;
-    fcntl(fd.as_fd(), FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).ok()?;
+    fcntl(fd.as_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+    fcntl(fd.as_fd(), FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
 
     match connect(fd.as_raw_fd(), &addr) {
         Ok(()) => {}
@@ -166,18 +211,22 @@ pub(crate) fn connect_with_timeout(path: &Path) -> Option<std::os::unix::net::Un
             // against a healthy listener; this cap tolerates light
             // scheduler contention while bounding the pathological case
             // (hung accept loop, kernel memory pressure).
-            if poll(&mut pfds, 100u16).ok()? == 0 {
-                return None;
+            if poll(&mut pfds, 100u16)? == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "socket connection observation timed out",
+                ));
             }
             // POLLOUT also fires on connect failure; check `SO_ERROR`.
-            if getsockopt(&fd, SocketError).ok()? != 0 {
-                return None;
+            let error = getsockopt(&fd, SocketError)?;
+            if error != 0 {
+                return Err(std::io::Error::from_raw_os_error(error));
             }
         }
-        Err(_) => return None,
+        Err(error) => return Err(error.into()),
     }
 
-    Some(UnixStream::from(fd))
+    Ok(UnixStream::from(fd))
 }
 
 /// Signal the group and its leader, including workers whose group setup failed.
@@ -230,15 +279,21 @@ pub fn kill_own_process_group_if_leader(_own_pid: u32) -> bool {
     false
 }
 
-/// Reap a worker process group with SIGKILL escalation: SIGTERM the group,
-/// wait `grace` for it to exit, then SIGKILL the group. A bare SIGTERM can
-/// leave a grandchild that ignores it alive under PID 1, so the escalation
-/// is what actually guarantees the tree dies. `killpg` ignores ESRCH, so
-/// the SIGKILL on an already-empty group is a no-op. See #1921.
+/// SIGTERM the worker's group, then SIGKILL it once it looks empty or `grace` ends.
+/// An empty scan can miss a member forked while it ran, so the SIGKILL is always sent.
+/// See #1921.
 #[cfg(unix)]
 pub async fn reap_group_escalating(pid: u32, grace: std::time::Duration) {
     terminate_process_group(pid);
-    tokio::time::sleep(grace).await;
+    let exited = async {
+        while tokio::task::spawn_blocking(move || is_process_group_alive(pid))
+            .await
+            .unwrap_or(true)
+        {
+            tokio::time::sleep(crate::process::WAIT_POLL_INTERVAL).await;
+        }
+    };
+    let _ = tokio::time::timeout(grace, exited).await;
     kill_process_group(pid);
 }
 
@@ -396,6 +451,39 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    #[cfg(unix)]
+    struct Group(std::process::Child);
+
+    #[cfg(unix)]
+    impl Drop for Group {
+        fn drop(&mut self) {
+            kill_process_group(self.0.id());
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    fn spawn_group(script: &str) -> Group {
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+        let mut group = Group(
+            std::process::Command::new("bash")
+                .args(["-c", script])
+                .process_group(0)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = group.0.stdout.take().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(stdout)
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "ready\n");
+        group
+    }
+
     #[test]
     fn validate_id_rejects_path_traversal_and_separators() {
         for bad in [
@@ -525,42 +613,19 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_zombie_group_leader_is_not_alive_unless_a_member_runs() {
-        use std::io::BufRead as _;
-        use std::os::unix::process::CommandExt as _;
         use std::time::{Duration, Instant};
-        struct Group(Option<std::process::Child>);
-        impl Drop for Group {
-            fn drop(&mut self) {
-                if let Some(mut leader) = self.0.take() {
-                    kill_process_group(leader.id());
-                    let _ = leader.wait();
-                }
-            }
-        }
         for member in [false, true] {
             let script = if member {
                 "sleep 600 & printf 'ready\n'; read -r ignored"
             } else {
                 "printf 'ready\n'; read -r ignored"
             };
-            let mut group = Group(Some(
-                std::process::Command::new("bash")
-                    .args(["-c", script])
-                    .process_group(0)
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .spawn()
-                    .unwrap(),
-            ));
-            let leader = group.0.as_mut().unwrap();
+            let mut group = spawn_group(script);
+            let leader = &mut group.0;
             let pid = leader.id();
-            let mut line = String::new();
-            std::io::BufReader::new(leader.stdout.take().unwrap())
-                .read_line(&mut line)
-                .unwrap();
-            assert_eq!(line, "ready\n");
             assert!(is_process_group_alive(pid), "member {member}: running");
 
             drop(leader.stdin.take());
@@ -584,6 +649,42 @@ mod tests {
             while is_process_group_alive(pid) {
                 assert!(Instant::now() < deadline, "member {member}: not reaped");
                 std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reap_group_escalating_waits_the_grace_only_for_survivors() {
+        use std::time::{Duration, Instant};
+        for (case, script, grace, survives_term) in [
+            (
+                "every process exits",
+                "sleep 600 & printf 'ready\n'; read -r ignored",
+                Duration::from_secs(30),
+                false,
+            ),
+            (
+                "a member ignores SIGTERM",
+                "(trap '' TERM; printf 'ready\n'; exec sleep 600) & read -r ignored",
+                Duration::from_millis(500),
+                true,
+            ),
+        ] {
+            let group = spawn_group(script);
+            let pid = group.0.id();
+            let started = Instant::now();
+            let reap = reap_group_escalating(pid, grace);
+            let returned = tokio::time::timeout(Duration::from_secs(5), reap).await;
+            assert!(returned.is_ok(), "{case}: still waiting on {grace:?} grace");
+            if survives_term {
+                assert!(started.elapsed() >= grace, "{case}: cut the grace short");
+            }
+            assert!(is_pid_alive(pid), "{case}: leader is unreaped");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while is_process_group_alive(pid) {
+                assert!(Instant::now() < deadline, "{case}: group survived");
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
         }
     }
