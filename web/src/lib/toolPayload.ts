@@ -114,7 +114,8 @@ const rawSource = (value: unknown): string | null =>
 
 // Git can abbreviate a stat or prepend commit metadata. Never look past a Markdown fence.
 function hasGitPreamble(text: string): boolean {
-  if (!/^(?:commit [\da-f]{4,64}\b|Author: |\d+ files? changed\b|[^\n]+ \| +(?:\d+|Bin ))/.test(text)) return false;
+  const commit = /^(?:commit [\da-f]{4,64}\b|[\da-f]{4,64} \S|Author: )/;
+  if (!commit.test(text) && !/^(?:\d+ files? changed\b|[^\n]+ \| +(?:\d+|Bin ))/.test(text)) return false;
   return /^(?:[ \t]*```|[ \t]*~~~|diff --(?:git|cc|combined) )/m.exec(text)?.[0].startsWith("diff ") ?? false;
 }
 const DIFF_OPENING =

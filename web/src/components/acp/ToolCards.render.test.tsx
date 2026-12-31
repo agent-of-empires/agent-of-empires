@@ -547,10 +547,11 @@ index 45cf141..c376d89 100644
     ["abbreviated stat", stat],
     ["limited stat", `${stat}\n ...\n 2 files changed, 2 insertions(+), 2 deletions(-)`],
     ["commit metadata", commit],
+    ["oneline commit", "b972787 Edit message"],
   ];
 
   it.each(preambles)("keeps a Skill patch in the diff view after %s", (_, prefix) => {
-    const output = `${prefix}\n\n${patch}`;
+    const output = `${prefix}\n${patch}`;
     const { getByTestId } = open(fixtures.skill, output);
     expect(getByTestId("tool-output").querySelector("pre")?.textContent).toContain("-left\n+right");
     expect(highlightSnippet).toHaveBeenCalledWith(output, expect.objectContaining({ langHint: "diff" }));
