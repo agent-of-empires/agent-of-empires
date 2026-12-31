@@ -3391,13 +3391,38 @@ impl Drop for PassphraseTerminal {
 }
 
 #[cfg(unix)]
-fn start_passphrase_terminal(h: &TuiTestHarness, port: u16) -> PassphraseTerminal {
-    start_passphrase_terminal_with_job_control(h, port, false)
+struct PassphraseShells {
+    /// Unlike Bash, dash does not restore terminal modes when a foreground job stops.
+    dash: std::path::PathBuf,
+    bash: std::path::PathBuf,
+}
+
+/// `None` skips the calling test.
+#[cfg(unix)]
+fn passphrase_shells() -> Option<PassphraseShells> {
+    let shells = which::which("dash")
+        .ok()
+        .zip(which::which("bash").ok())
+        .map(|(dash, bash)| PassphraseShells { dash, bash });
+    if shells.is_none() {
+        agent_of_empires::test_require::skip_or_fail("dash or bash not available");
+    }
+    shells
+}
+
+#[cfg(unix)]
+fn start_passphrase_terminal(
+    h: &TuiTestHarness,
+    shells: &PassphraseShells,
+    port: u16,
+) -> PassphraseTerminal {
+    start_passphrase_terminal_with_job_control(h, shells, port, false)
 }
 
 #[cfg(unix)]
 fn start_passphrase_terminal_with_job_control(
     h: &TuiTestHarness,
+    shells: &PassphraseShells,
     port: u16,
     job_control: bool,
 ) -> PassphraseTerminal {
@@ -3436,12 +3461,13 @@ fn start_passphrase_terminal_with_job_control(
         shell_words::quote(cli.get_program().to_str().unwrap()),
         shell_words::join(cli.get_args().map(|arg| arg.to_str().unwrap())),
     );
+    let bash = shell_words::quote(shells.bash.to_str().unwrap());
     let run = if job_control {
         // Interactive Bash can catch inherited ignores; exec then restores defaults.
         format!(
-            "set -m; /bin/bash --noprofile --norc -ic {}; status=$?; prompt=$(cat {}); \
+            "set -m; {bash} --noprofile --norc -ic {}; status=$?; prompt=$(cat {}); \
              if kill -0 \"$prompt\" 2>/dev/null; then stty -g > {}; \
-             /bin/bash -c 'read -r -t 10 resume' <> {}; fg %1; status=$?; fi",
+             {bash} -c 'read -r -t 10 resume' <> {}; fg %1; status=$?; fi",
             shell_words::quote(&format!("trap ':' TSTP TTIN TTOU; {inner}")),
             shell_words::quote(pid_path.to_str().unwrap()),
             shell_words::quote(h.home_path().join("prompt-stty-stopped").to_str().unwrap()),
@@ -3453,7 +3479,7 @@ fn start_passphrase_terminal_with_job_control(
     write!(
         launch,
         "ulimit -c 0; trap ':' INT TERM HUP QUIT; stty -g > {}; {}; stty -g > {}; \
-         printf '%s' \"$status\" > {}; printf ready > {}; /bin/bash -c {}; exec sleep 600",
+         printf '%s' \"$status\" > {}; printf ready > {}; {bash} -c {}; exec sleep 600",
         shell_words::quote(h.home_path().join("prompt-stty-before").to_str().unwrap()),
         run,
         shell_words::quote(h.home_path().join("prompt-stty-after").to_str().unwrap()),
@@ -3462,8 +3488,11 @@ fn start_passphrase_terminal_with_job_control(
         shell_words::quote("read -r -t 10 leftover; printf 'readback:%s\\n' \"$leftover\""),
     )
     .unwrap();
-    // Unlike Bash, dash does not restore terminal modes when a foreground job stops.
-    let launch = format!("/bin/dash -c {}", shell_words::quote(&launch));
+    let launch = format!(
+        "{} -c {}",
+        shell_words::quote(shells.dash.to_str().unwrap()),
+        shell_words::quote(&launch)
+    );
     h.tmux_new_detached("passphrase", &launch);
     let tty = passphrase_terminal_output(
         h,
@@ -3488,6 +3517,9 @@ fn start_passphrase_terminal_with_job_control(
 #[parallel]
 fn cli_serve_passphrase_stdin_prompts_without_terminal_echo() {
     require_tmux!();
+    let Some(shells) = passphrase_shells() else {
+        return;
+    };
     let passphrase = format!(
         "  terminal $'\"\\;&|<>% !\t雪🦦{}  ",
         "long-secret".repeat(500)
@@ -3496,7 +3528,7 @@ fn cli_serve_passphrase_stdin_prompts_without_terminal_echo() {
     h.stop_daemon_on_drop();
     h.run_cli_ok(&["hooks", "approve"]);
     let port = pick_free_port();
-    let terminal = start_passphrase_terminal(&h, port);
+    let terminal = start_passphrase_terminal(&h, &shells, port);
     let capture = || {
         passphrase_terminal_output(
             &h,
@@ -3548,6 +3580,9 @@ fn cli_serve_passphrase_stdin_prompts_without_terminal_echo() {
 #[parallel]
 fn cli_serve_passphrase_terminal_errors_restore_settings() {
     require_tmux!();
+    let Some(shells) = passphrase_shells() else {
+        return;
+    };
     let cases = [
         ("empty", Some("Enter"), None, 1),
         ("eof", Some("C-d"), None, 1),
@@ -3562,7 +3597,7 @@ fn cli_serve_passphrase_terminal_errors_restore_settings() {
         h.stop_daemon_on_drop();
         h.run_cli_ok(&["hooks", "approve"]);
         let port = pick_free_port();
-        let terminal = start_passphrase_terminal(&h, port);
+        let terminal = start_passphrase_terminal(&h, &shells, port);
         let capture = || {
             passphrase_terminal_output(
                 &h,
@@ -3638,6 +3673,9 @@ fn cli_serve_passphrase_completion_boundary() {
     use std::os::unix::net::UnixListener;
 
     require_tmux!();
+    let Some(shells) = passphrase_shells() else {
+        return;
+    };
     const LINE: &str = "boundary-secret-雪";
     const QUEUED: &str = "queued-secret";
     let stop = |signal| (Some(LINE), None, Some(signal), 1, "");
@@ -3675,7 +3713,7 @@ fn cli_serve_passphrase_completion_boundary() {
         // SAFETY: the isolated path is NUL-terminated and remains alive for the call.
         assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
         let port = pick_free_port();
-        let terminal = start_passphrase_terminal_with_job_control(&h, port, true);
+        let terminal = start_passphrase_terminal_with_job_control(&h, &shells, port, true);
         let capture = || {
             passphrase_terminal_output(
                 &h,
