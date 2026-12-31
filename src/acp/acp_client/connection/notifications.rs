@@ -112,8 +112,8 @@ pub(super) struct Shared {
     pub(super) ingress: Arc<SessionIngress>,
     pub(super) session_label: String,
     pub(super) profile: &'static AgentProfile,
-    /// Set between a successful `session/load` and the first prompt, while
-    /// the adapter replays history the event store already holds.
+    /// Set while a `session/load` replays history the event store already holds;
+    /// until the first prompt for a profile that `replays_after_load`.
     pub(super) suppress_history_replay: AtomicBool,
     /// Set from an import's `session/load` until the first prompt, when
     /// replayed user messages are the only record of them (#2276). Any other
@@ -171,7 +171,8 @@ pub(super) struct Shared {
     /// Children the load replayed, in order, merged into `subagents` and
     /// published once when the load replies.
     pub(super) replayed_children: std::sync::Mutex<Vec<String>>,
-    /// Children the log holds; a replay or post-load state leaves them as logged.
+    /// Children of the adapter a load replaced; each keeps its logged row until
+    /// it works again. Empty on a reattach, whose children are still live.
     pub(super) logged_subagents: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Background children whose card waits for their final answer; see
     /// `subagents.rs`.
@@ -852,6 +853,10 @@ impl Shared {
             }
             PendingIngress::NativeLost => self.publish_connection_unavailable().await,
             PendingIngress::Replayed(marker) => {
+                self.aoe.set_loading_history(false);
+                if !self.profile.replays_after_load {
+                    self.end_history_replay();
+                }
                 if let Some(control) = &self.control {
                     control.mark_session_replayed(marker);
                 }
@@ -1043,13 +1048,7 @@ impl Shared {
                     self.ingress
                         .mark_delivered(&update.notification.session_id, &child);
                     if update.suppress_replay {
-                        self.handle_suppressed_subagent_update(
-                            &sender,
-                            route,
-                            update.notification.session_id,
-                            child,
-                        )
-                        .await;
+                        self.merge_replayed_subagent(route, update.notification.session_id, child);
                         return None;
                     }
                     self.handle_subagent_update(
@@ -1916,13 +1915,11 @@ impl Shared {
         {
             if let SessionUpdate::SubagentUpdate(update) = notification.update {
                 if let Some(route) = self.ingress.child_route(&update.session_id) {
-                    self.handle_suppressed_subagent_update(
-                        &self.event_tx,
+                    self.merge_replayed_subagent(
                         &(update.session_id.clone(), route),
                         notification.session_id,
                         update,
-                    )
-                    .await;
+                    );
                 }
             }
             return;
