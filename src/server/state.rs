@@ -266,6 +266,9 @@ pub struct AppState {
     /// provider is about to read. It persists to `pane_approvals.json` so an accepted
     /// decision survives a restart; the reply file is the primary record.
     pub(crate) pane_approvals: super::api::PaneApprovals,
+    /// Client attachments to each Session's surfaces, with the terminal surface's one
+    /// `live_send` writer. Persists to `surface_attachments.json`.
+    pub(crate) surface_attachments: crate::server::surface_attachments::SurfaceAttachments,
     /// Disk config resolutions performed by `list_sessions`, one per unique
     /// `(profile, project_path)` per request, accumulated monotonically.
     /// Every cache a request opens reports here, so the shared-cache

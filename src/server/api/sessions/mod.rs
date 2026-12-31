@@ -37,6 +37,7 @@ use super::{api_error, bare_not_found, session_not_found, validate_display_label
 
 mod archive_unused;
 mod artifacts;
+mod attachments;
 mod cli_create;
 mod create;
 mod delete;
@@ -61,6 +62,7 @@ mod worktree_cleanup;
 pub(crate) use archive_unused::archive_unused;
 pub use archive_unused::archive_unused_sessions;
 pub use artifacts::*;
+pub use attachments::{attach_surface, detach_surface, list_surface_attachments};
 pub(crate) use cli_create::{
     custom_agent_named_retired, default_sandbox, resolve_cli_parent, resolve_offer_tool,
     unknown_agent_message,

@@ -396,6 +396,7 @@ pub(crate) fn build_test_app_state_with_event_capacity(
         plugin_prompts: Default::default(),
         create_progress: Default::default(),
         pane_approvals: Default::default(),
+        surface_attachments: Default::default(),
         list_sessions_resolver_misses: std::sync::atomic::AtomicUsize::new(0),
         session_cfg_store: Default::default(),
         smart_rename_inflight: std::sync::Mutex::new(std::collections::HashSet::new()),

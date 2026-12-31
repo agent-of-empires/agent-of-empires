@@ -508,6 +508,9 @@ pub(super) const CITYHALL_MUTATION_DENY: &[(&str, &str)] = &[
     ("POST", "/api/sessions/{id}/recreate-container"),
     ("POST", "/api/sessions/{id}/tools/ensure"),
     ("POST", "/api/sessions/{id}/auxiliary/stop"),
+    // Surface attachment record (ephemeral client connection state).
+    ("POST", "/api/sessions/{id}/surfaces/{surface}/attach"),
+    ("POST", "/api/sessions/{id}/surfaces/{surface}/detach"),
     // Terminal surface.
     ("POST", "/api/sessions/{id}/ensure"),
     ("POST", "/api/sessions/{id}/send"),

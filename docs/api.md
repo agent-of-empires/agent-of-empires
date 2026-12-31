@@ -1833,8 +1833,9 @@ session's configuration, and the read touches no instance directory.
 | `structured` | `{transcript, prompt, plan, approvals, keys}`. |
 
 `terminal.keys` is true because raw keys reach the agent's own program.
-`live_send` and `attachment` are `single` and `many` today: they are constants
-until the attachment record exists, which is a later change.
+`live_send` is `single` and `attachment` is `many`: one attached Client holds
+the terminal's raw-key writer, while every attachment reads the one stream the
+pane forwards.
 
 `structured.transcript` is `worker` on a `worker` runtime, `plugin` on a `pane`
 runtime whose agent integration declares `session.transcript.provide`, and
@@ -1886,6 +1887,75 @@ curl -sS \
   -H "Authorization: Bearer $AOE_TOKEN" \
   "http://localhost:8080/api/sessions/abc123/surfaces"
 ```
+
+## POST /api/sessions/{id}/surfaces/{surface}/attach
+
+Record a Client connection on a Session surface. `{surface}` is `terminal` or
+`structured`. The record is kept in memory and in the app directory
+(`surface_attachments.json`), so a Daemon restart keeps each attachment and the
+terminal writer.
+
+**Request fields**
+
+| Field | Notes |
+| --- | --- |
+| `client` | `web`, `tui`, or `cli`. |
+| `connection` | Opaque id this Client gives for its connection: 1 to 128 characters, no control characters. |
+| `takeover` | Optional, default `false`. On `terminal`, take the `live_send` writer from its current holder. Ignored on `structured`. |
+
+A surface takes many attachments. Attaching the same `client` and `connection`
+again returns its existing attachment instead of adding another.
+
+On `terminal` the first attachment holds the `live_send` raw-key writer; later
+attachments are read-only (`live_send: false`). With `takeover: true` the caller
+becomes the writer and the previous holder drops to read-only (`live_send: false`
+in the record and in `GET .../attachments`). Detaching the writer makes the
+earliest remaining attachment the writer, so a non-empty terminal surface
+always has exactly one. On `structured` every attachment is a reader:
+`live_send` is always `false` and `writer` is `null`.
+
+**Response**
+
+| Status | Body | When |
+| --- | --- | --- |
+| `200` | `{"attachment": {"id", "client", "connection", "live_send"}, "session", "surface", "writer", "attachments"}` | Attached (or updated by takeover) |
+| `400` | `{"error": "surface_unavailable", "message": "..."}` with `AoE-Error-Code: surface_unavailable` | Unknown surface, invalid `connection`, or `terminal` on a `worker` runtime |
+| `403` | read-only or CityHall refusal | `--read-only`, or CityHall mode |
+| `404` | `{"error": "not_found", "message": "Session not found"}` with `AoE-Error-Code: session_not_found` | No Session has that id |
+
+**Example**
+
+```bash
+curl -sS -X POST \
+  -H "Authorization: Bearer $AOE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"client": "web", "connection": "tab-7f3a"}' \
+  "http://localhost:8080/api/sessions/abc123/surfaces/terminal/attach"
+```
+
+## POST /api/sessions/{id}/surfaces/{surface}/detach
+
+Remove one attachment from a surface. The body is
+`{"attachment_id": "..."}`. The response is the surface's remaining record:
+`{"session", "surface", "writer", "attachments"}`.
+
+| Status | Body | When |
+| --- | --- | --- |
+| `200` | the remaining attachment record | Detached |
+| `400` | `surface_unavailable` | Unknown surface, or `terminal` on a `worker` runtime |
+| `403` | read-only or CityHall refusal | `--read-only`, or CityHall mode |
+| `404` | `session_not_found` | No Session has that id |
+| `404` | `surface_attachment_not_found` | No attachment with that id is on this Session's surface |
+
+## GET /api/sessions/{id}/surfaces/{surface}/attachments
+
+Read a surface's attachment record:
+`{"session", "surface", "writer", "attachments"}`, where `writer` is the
+terminal attachment's id that holds `live_send`, and `attachments` lists each
+`{id, client, connection, live_send}`. It touches no instance directory and does
+not require write access, so it works under `--read-only`. Unknown surface and
+`terminal` on a `worker` runtime answer `400 surface_unavailable`; an unknown
+Session answers `404 session_not_found`.
 
 ## GET /api/sessions/{id}/acp/replay?view=retained
 

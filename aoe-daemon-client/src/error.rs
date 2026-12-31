@@ -202,6 +202,8 @@ pub enum ApiErrorCode {
     AmbiguousSession,
     /// The runtime serves no such surface (for example, a keys write to a worker's terminal).
     SurfaceUnavailable,
+    /// The attachment id is not attached to that Session surface.
+    SurfaceAttachmentNotFound,
     ProjectNotFound,
     ProfileNotFound,
     InvalidMcpToggleKey,
@@ -382,6 +384,7 @@ impl ApiErrorCode {
             Self::SessionNotFound => "session_not_found",
             Self::AmbiguousSession => "ambiguous_session",
             Self::SurfaceUnavailable => "surface_unavailable",
+            Self::SurfaceAttachmentNotFound => "surface_attachment_not_found",
             Self::ProjectNotFound => "project_not_found",
             Self::ProfileNotFound => "profile_not_found",
             Self::InvalidMcpToggleKey => "invalid_mcp_toggle_key",
@@ -541,6 +544,7 @@ impl ApiErrorCode {
             | Self::AmbiguousSession
             | Self::SurfaceUnavailable => StatusCode::BAD_REQUEST,
             Self::SessionNotFound
+            | Self::SurfaceAttachmentNotFound
             | Self::ProjectNotFound
             | Self::ProfileNotFound
             | Self::McpServerNotFound
@@ -757,6 +761,7 @@ impl ApiErrorCode {
             b"session_not_found" => Self::SessionNotFound,
             b"ambiguous_session" => Self::AmbiguousSession,
             b"surface_unavailable" => Self::SurfaceUnavailable,
+            b"surface_attachment_not_found" => Self::SurfaceAttachmentNotFound,
             b"project_not_found" => Self::ProjectNotFound,
             b"profile_not_found" => Self::ProfileNotFound,
             b"invalid_mcp_toggle_key" => Self::InvalidMcpToggleKey,
@@ -1331,6 +1336,7 @@ mod tests {
             SessionNotFound,
             AmbiguousSession,
             SurfaceUnavailable,
+            SurfaceAttachmentNotFound,
             ProjectNotFound,
             ProfileNotFound,
             InvalidMcpToggleKey,

@@ -181,6 +181,18 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/sessions/{id}/surfaces", get(api::session_surfaces))
         .route(
+            "/api/sessions/{id}/surfaces/{surface}/attach",
+            post(api::attach_surface).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/surfaces/{surface}/detach",
+            post(api::detach_surface).layer(read_only.clone()),
+        )
+        .route(
+            "/api/sessions/{id}/surfaces/{surface}/attachments",
+            get(api::list_surface_attachments),
+        )
+        .route(
             "/api/sessions/{id}/mcp-access",
             patch(api::update_session_mcp_access).layer(read_only.clone()),
         )
