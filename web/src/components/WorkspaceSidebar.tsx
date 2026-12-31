@@ -466,11 +466,7 @@ export function WorkspaceSidebar(props: Props) {
             and filters, stays at the top. */}
         <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden">
           <SidebarNav compact={compact} offline={offline} onNew={() => props.onNew()} onSearch={props.onOpenPalette} />
-          {/* The canvas gradient, fixed to the viewport, so the pinned row matches what it scrolls over. */}
-          <div
-            ref={padScrollerForPinnedRow}
-            className="sticky top-0 z-10 max-md:bg-surface-950 md:chrome-canvas md:bg-fixed md:border-b md:border-surface-700/40"
-          >
+          <div ref={padScrollerForPinnedRow} className="sticky top-0 z-10 bg-surface-950">
             <SidebarToolbar
               compact={compact}
               groupBy={groupBy}
@@ -622,8 +618,8 @@ export function WorkspaceSidebar(props: Props) {
                   // A header for the arrow keys like a Group's, so Left on one of its rows comes back here.
                   aria-controls={SUNK_ROWS}
                   {...{ [NAV_ITEM]: "" }}
-                  className={`w-full flex items-center gap-2 py-1.5 rounded-md md:text-meta font-medium text-text-dim hover:text-text-secondary hover:bg-surface-800/60 cursor-pointer transition-colors border-t border-surface-800/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 max-md:mt-4 max-md:border-t-0 max-md:text-[12px] max-md:uppercase max-md:tracking-[0.06em] max-md:font-semibold ${
-                    compact ? "px-2" : "px-3 md:tracking-widest"
+                  className={`w-full flex items-center gap-2 py-1.5 rounded-md md:text-meta font-medium text-text-dim hover:text-text-secondary hover:bg-surface-800/60 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500 max-md:mt-4 max-md:text-[12px] max-md:uppercase max-md:tracking-[0.06em] max-md:font-semibold ${
+                    compact ? "px-2" : "px-3"
                   }`}
                 >
                   <FoldChevron

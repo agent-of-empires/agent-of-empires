@@ -306,12 +306,11 @@ export function summarizeAnswers(elicitation: Elicitation, answers: Record<strin
   for (const question of elicitation.questions) {
     if (question.other_for != null) continue;
     const value = answers[question.field_key];
-    const parts = [
-      value === undefined ? undefined : renderAnswerValue(question, value),
-      otherText(question, elicitation.questions, (key) => answers[key]),
-    ].filter((part) => part !== undefined);
-    if (parts.length === 0) continue;
-    out.push({ question: question.title || question.field_key, answer: parts.join(", ") });
+    const picked = value === undefined ? undefined : renderAnswerValue(question, value);
+    const other = otherText(question, elicitation.questions, (key) => answers[key]);
+    const answer = other === undefined ? picked : picked ? `${picked}; Other: ${other}` : other;
+    if (answer === undefined) continue;
+    out.push({ question: question.title || question.field_key, answer });
   }
   return out;
 }

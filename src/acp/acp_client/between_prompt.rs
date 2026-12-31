@@ -66,7 +66,10 @@ impl BetweenPromptWorkState {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The predicate takes timing and work inputs independently of tracker state"
+)]
 pub(super) fn between_prompt_should_fire(
     active: bool,
     now_ms: i64,

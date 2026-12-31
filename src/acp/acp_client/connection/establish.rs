@@ -568,7 +568,10 @@ impl Session {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Fork and replay decisions use separate caller-supplied capabilities and history"
+    )]
     async fn fresh(
         &mut self,
         stored: Option<String>,

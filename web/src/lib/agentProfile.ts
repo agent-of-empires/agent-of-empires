@@ -61,7 +61,6 @@ export interface AgentProfile {
   mobile_monitor_only: boolean;
   /** Enter on one of these choices opens a phone's keyboard. */
   free_text_options: FreeTextOptions | null;
-  fullscreen: boolean;
   /** Quote the agent's own rate-limit wording when no reset time is known. Absent from an older daemon: true. */
   use_agent_wording?: boolean;
   /** Null when aoe doesn't know the agent's sign-in. Absent from an older daemon. */
@@ -72,7 +71,7 @@ export interface AgentProfile {
 
 /** Kind-only dispatch, for a missing profile (an older daemon) or outside a session. */
 export const DEFAULT_AGENT_PROFILE: AgentProfile = {
-  v: 2,
+  v: 3,
   key: "default",
   parent_meta_namespaces: [],
   clear_aliases: [],
@@ -94,12 +93,11 @@ export const DEFAULT_AGENT_PROFILE: AgentProfile = {
   memory_path_regex: null,
   mobile_monitor_only: false,
   free_text_options: null,
-  fullscreen: false,
 };
 
 /** The profile when its `v` is known, else the default. */
 export function usableAgentProfile(profile: AgentProfile | null | undefined): AgentProfile {
-  return profile?.v === 2 ? profile : DEFAULT_AGENT_PROFILE;
+  return profile?.v === DEFAULT_AGENT_PROFILE.v ? profile : DEFAULT_AGENT_PROFILE;
 }
 
 /** Mirror of `AgentProfile::is_clear_command` in src/acp/agent_profiles.rs. */
