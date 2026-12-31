@@ -180,6 +180,7 @@ async fn target_outcome(response: axum::response::Response) -> RestartAllTargetO
             ApiErrorCode::StaleTarget
                 | ApiErrorCode::SessionArchived
                 | ApiErrorCode::SessionTrashed
+                | ApiErrorCode::SurfaceUnavailable
         )
     ) || status == StatusCode::NOT_FOUND
     {
@@ -252,7 +253,7 @@ mod tests {
         archived.archive();
         let mut trashed = row.clone();
         trashed.trash();
-        row.view = crate::daemon::View::Structured;
+        row.runtime = crate::daemon::View::Structured;
         assert!(!eligible(&archived));
         assert!(!eligible(&trashed));
         assert!(!eligible(&row));
@@ -323,5 +324,14 @@ mod tests {
         assert_eq!(saved[0].lifecycle_generation, generation + 1);
         assert_eq!(saved[1].lifecycle_generation, busy_generation);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn surface_refusal_is_skipped_in_batch_outcome() {
+        let response = api_error_with_code_header(ApiErrorCode::SurfaceUnavailable, "no terminal");
+        assert!(matches!(
+            target_outcome(response).await,
+            RestartAllTargetOutcome::Skipped
+        ));
     }
 }

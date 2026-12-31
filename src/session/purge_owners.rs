@@ -1671,7 +1671,7 @@ mod tests {
         std::fs::write(checkout.join("sentinel"), b"retained")?;
         let mut row = Instance::new("original", checkout.to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Terminal;
+        row.runtime = crate::session::View::Terminal;
         row.terminal_scopes = Some(Vec::new());
         store.update(|rows, _| {
             rows.push(row.clone());
@@ -1781,7 +1781,7 @@ mod tests {
         let store = Storage::new_unwatched("default")?;
         let mut row = Instance::new("legacy", home.path().to_str().unwrap());
         row.source_profile = "default".into();
-        row.view = crate::session::View::Terminal;
+        row.runtime = crate::session::View::Terminal;
         row.terminal_scopes = Some(Vec::new());
         let owner = PurgeOwner::record(&store, &row, PurgeCapture::new(&row)?)?;
         let token = owner.token().to_owned();
