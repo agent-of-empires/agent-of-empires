@@ -3167,7 +3167,8 @@ fn report_if_stopped(error: anyhow::Error, core_only: bool) -> anyhow::Error {
 }
 
 fn stale_cleanup_notice(pid: i32, announce: bool) -> Result<Option<&'static str>> {
-    let cleared = clear_serve_state(pid)?;
+    let cleared = clear_serve_state(pid)
+        .map_err(|error| serve_cleanup_error("No daemon is running", error))?;
     Ok(announce.then_some(if cleared {
         "Daemon was not running (stale PID file cleaned up)"
     } else {
@@ -3625,13 +3626,17 @@ async fn stop_daemon_locked(
 }
 
 fn clear_stopped_daemon_state(pid: i32) -> Result<()> {
-    clear_serve_state(pid).map(|_| ()).map_err(|error| {
-        anyhow::anyhow!(
-            "The daemon stopped, but some state files remain. \
-             Fix the problem below, then run `aoe serve --stop` again.\n\
-             Cleanup details: {error:#}"
-        )
-    })
+    clear_serve_state(pid)
+        .map(|_| ())
+        .map_err(|error| serve_cleanup_error("The daemon stopped", error))
+}
+
+fn serve_cleanup_error(outcome: &str, error: anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{outcome}, but some state files remain. \
+         Fix the problem below, then run `aoe serve --stop` again.\n\
+         Cleanup details: {error:#}"
+    )
 }
 
 /// Print the running daemon's PID, mode, URLs, and log path. Exits
@@ -5528,13 +5533,24 @@ mod tests {
             std::fs::remove_file(&blocked).unwrap();
             std::fs::create_dir(&blocked).unwrap();
 
-            let error = clear_stopped_daemon_state(4242).unwrap_err().to_string();
-            let (guidance, detail) = error.split_once("\nCleanup details: ").unwrap();
-            assert!(guidance.starts_with("The daemon stopped"));
-            assert!(guidance.contains("`aoe serve --stop`"));
             let path = blocked.display().to_string();
-            assert!(!guidance.contains(&path));
-            assert!(detail.contains(&path));
+            for (error, outcome) in [
+                (
+                    clear_stopped_daemon_state(4242).unwrap_err(),
+                    "The daemon stopped",
+                ),
+                (
+                    stale_cleanup_notice(4242, true).unwrap_err(),
+                    "No daemon is running",
+                ),
+            ] {
+                let message = error.to_string();
+                let (guidance, detail) = message.split_once("\nCleanup details: ").unwrap();
+                assert!(guidance.starts_with(outcome));
+                assert!(guidance.contains("`aoe serve --stop`"));
+                assert!(!guidance.contains(&path));
+                assert!(detail.contains(&path));
+            }
             assert_eq!(
                 std::fs::read_to_string(dir.join("serve.pid")).unwrap(),
                 "4242"
