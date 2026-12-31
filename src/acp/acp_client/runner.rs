@@ -358,11 +358,21 @@ async fn poll_runner_spawn(
     // resolution is skipped: the container's own PATH resolves the binary.
     let sandbox_argv = match (&config.sandbox_info, session_sandbox) {
         (Some(sandbox), Some(handle)) => {
-            let argv = build_sandbox_docker_argv(
-                config,
-                sandbox,
-                handle.container_workdir.to_string_lossy().as_ref(),
-            )?;
+            let owned_config = config.clone();
+            let workdir = handle.container_workdir.clone();
+            // Await proof cleanup even when the lease is cancelled; birth rechecks it below.
+            let argv = tokio::task::spawn_blocking(move || {
+                build_sandbox_docker_argv(
+                    &owned_config,
+                    owned_config
+                        .sandbox_info
+                        .as_ref()
+                        .expect("sandbox selected"),
+                    workdir.to_string_lossy().as_ref(),
+                )
+            })
+            .await
+            .map_err(|error| AcpError::Spawn(format!("prepare sandbox runner: {error}")))??;
             info!(
                 target: "acp.protocol.spawn",
                 session = %session_id,
@@ -907,6 +917,162 @@ mod tests {
             error.to_string().contains("not approved as it is on disk"),
             "{error}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn sandbox_proof_yields_and_cancelled_launch_waits_for_cleanup_without_birth() {
+        use crate::acp::runner_lifecycle::{LifecycleTable, ResumeKind};
+        use crate::session::environment::shell_escape;
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        use std::time::Duration;
+
+        let fixture = super::super::session_sandbox::StoreRuntimeFixture::new();
+        let root = fixture.root.path();
+        let program = &fixture.binding.runtime.program;
+        let _path = crate::session::test_support::path_prepended(program.parent().unwrap());
+        let _env = EnvGuard::set(&[("DOCKER_HOST", "unix:///var/run/docker.sock")])
+            .and_unset(&["DOCKER_CONTEXT", "CLAUDE_CONFIG_DIR"]);
+        let original = program.with_extension("ungated");
+        std::fs::rename(program, &original).unwrap();
+        std::fs::write(
+            program,
+            format!(
+                "#!/bin/sh\nroot={}\ncase \"$1\" in\nexec)\n  if [ ! -e \"$root/proof-finished\" ]; then\n    printf x > \"$root/entered\"\n    read _ < \"$root/release\"\n  fi;;\nesac\n{} \"$@\"\nstatus=$?\n[ \"$1\" != exec ] || printf '%s' \"$status\" > \"$root/proof-finished\"\nexit \"$status\"\n",
+                shell_escape(&root.to_string_lossy()),
+                shell_escape(&original.to_string_lossy()),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pipes = ["entered", "release"].map(|name| {
+            let path = root.join(name);
+            nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .unwrap()
+        });
+        // SAFETY: the owned File keeps this nonblocking fd open and unchanged until deregistration.
+        let entered =
+            unsafe { tokio::io::unix::AsyncFd::register(pipes[0].try_clone().unwrap()).unwrap() };
+        let mut release = pipes[1].try_clone().unwrap();
+        let runner = root.join("runner");
+        std::fs::write(
+            &runner,
+            format!(
+                "#!/bin/sh\nprintf born > {}\n",
+                shell_escape(&root.join("child-launched").to_string_lossy())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sandbox = crate::session::SandboxInfo {
+            enabled: true,
+            provider: None,
+            image: "fixture".into(),
+            container_name: "reused-name".into(),
+            container_id: Some("selected-id".into()),
+            container_workdir: Some("/workspace".into()),
+            extra_env: None,
+            custom_instruction: None,
+            before_start_env: Vec::new(),
+            before_start_hook_env: Vec::new(),
+            workspace_root_identity: None,
+        };
+        let handle = SessionSandbox {
+            container_name: sandbox.container_name.clone(),
+            container_workdir: "/workspace".into(),
+            sandbox_info: sandbox.clone(),
+            source_profile: None,
+            config_path: root.into(),
+        };
+        let mut config = super::super::test_helpers::env_test_spawn_config(root.into());
+        config.sandbox_info = Some(sandbox);
+        config.fork_from = Some("receipt-parent".into());
+        config.fork_staging = Some(fixture.staging.clone());
+        config.sandbox_store = Some(fixture.actual.clone());
+        let lease = LifecycleTable::new(1)
+            .admit("proof-cancel", ResumeKind::Spawn)
+            .unwrap();
+        config.launch_lease = Some(lease.clone());
+        let socket = root.join("runner.sock");
+        let mut spawning = Box::pin(TEST_RUNNER.scope(
+            TestRunner::Executable(runner.clone()),
+            spawn_runner_detached(&config, &socket, "proof-cancel".into(), Some(&handle)),
+        ));
+        let unrelated = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let mut ready = entered.readable().await.unwrap();
+                    if let Ok(result) = ready.try_io(|inner| {
+                        let mut file = inner.get_ref();
+                        file.read_exact(&mut [0])
+                    }) {
+                        result.unwrap();
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            lease.cancellation().cancel();
+        });
+        tokio::select! {
+            _ = &mut spawning => panic!("launch completed while the proof was gated"),
+            result = unrelated => result.unwrap(),
+        }
+        assert!(futures_util::poll!(&mut spawning).is_pending());
+        assert!(!root.join("proof-finished").exists());
+        release.write_all(b"go\n").unwrap();
+        let error = spawning
+            .await
+            .err()
+            .expect("cancellation must prevent birth");
+        assert!(
+            matches!(&error, AcpError::Spawn(message) if message.ends_with("launch cancelled before physical spawn")),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(root.join("proof-finished")).unwrap(), b"0");
+        assert!(!root.join("child-launched").exists());
+        assert!(std::fs::read_dir(fixture.actual.join("projects"))
+            .unwrap()
+            .all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".aoe-store-proof-")));
+
+        // The identical preparation must also permit a fresh leased birth.
+        let control_lease = LifecycleTable::new(1)
+            .admit("proof-control", ResumeKind::Spawn)
+            .unwrap();
+        config.launch_lease = Some(control_lease.clone());
+        let (identity, _, mut exited) = TEST_RUNNER
+            .scope(
+                TestRunner::Executable(runner),
+                spawn_runner_detached(&config, &socket, "proof-control".into(), Some(&handle)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(control_lease.spawned_runner(), Some(identity));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), control_lease.attest_runner())
+                .await
+                .unwrap()
+        );
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            exited.wait_for(|status| status.is_some()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(exited.borrow().as_deref(), Some("exit status: 0"));
+        assert_eq!(std::fs::read(root.join("child-launched")).unwrap(), b"born");
     }
 
     fn env_bin() -> String {

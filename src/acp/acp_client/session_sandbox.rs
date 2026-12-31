@@ -271,7 +271,7 @@ fn build_sandbox_docker_argv_with_runtime(
             &config.cwd,
         )
         .ok()?;
-        if !execution.local_mounts {
+        if !store_proof_candidate(&execution) {
             return None;
         }
         let (inspected, environment) = runtime
@@ -366,12 +366,34 @@ pub(super) struct SandboxStoreBinding {
     expected_store: PathBuf,
 }
 
+// Eligibility only permits inspection; the mount mapping and live nonce establish visibility.
+fn store_proof_candidate(runtime: &crate::containers::RuntimeExecutionSnapshot) -> bool {
+    use crate::session::ContainerRuntimeName;
+    match runtime.kind {
+        ContainerRuntimeName::Docker | ContainerRuntimeName::Podman => {
+            runtime
+                .endpoint
+                .strip_prefix("unix://")
+                .is_some_and(|socket| Path::new(socket).is_absolute())
+                || (runtime.kind == ContainerRuntimeName::Podman
+                    && runtime.local_mounts
+                    && runtime.endpoint == "local://podman")
+        }
+        ContainerRuntimeName::AppleContainer => {
+            runtime.local_mounts && runtime.endpoint == "local://apple-container"
+        }
+    }
+}
+
 impl SandboxStoreBinding {
     pub(super) fn verify(
         &self,
         staging: &crate::session::fork_staging::ForkStagingCheck,
     ) -> anyhow::Result<PathBuf> {
-        anyhow::ensure!(self.runtime.local_mounts, "sandbox runtime is not local");
+        anyhow::ensure!(
+            store_proof_candidate(&self.runtime),
+            "sandbox runtime cannot prove local store visibility"
+        );
         let runtime = match self.runtime.kind {
             crate::session::ContainerRuntimeName::Docker => {
                 crate::containers::ContainerRuntime::docker()
@@ -453,7 +475,10 @@ impl SandboxStoreBinding {
         environment: &[String],
     ) -> Option<PathBuf> {
         use crate::containers::container_interface::host_path_for_mounts;
-        if !self.runtime.local_mounts || !inspected.running || inspected.id != self.container_id {
+        if !store_proof_candidate(&self.runtime)
+            || !inspected.running
+            || inspected.id != self.container_id
+        {
             return None;
         }
         let declared = crate::session::capture::store::declared_store(&self.store_agent)?;
@@ -708,6 +733,33 @@ impl StoreRuntimeFixture {
         fixture
     }
 
+    fn use_endpoint(&mut self, kind: crate::session::ContainerRuntimeName, endpoint: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let original = self.root.path().join("docker-original");
+        std::fs::rename(&self.binding.runtime.program, &original).unwrap();
+        let binary = match kind {
+            crate::session::ContainerRuntimeName::Docker => "docker",
+            crate::session::ContainerRuntimeName::Podman => "podman",
+            crate::session::ContainerRuntimeName::AppleContainer => unreachable!(),
+        };
+        let program = self.root.path().join(binary);
+        std::fs::write(&program, format!(
+            "#!/bin/sh\n[ \"${{CONTAINER_HOST:-$DOCKER_HOST}}\" = {} ] || exit 44\ncase \"$1\" in\ninfo) echo true; exit;;\nsystem) echo '[]'; exit;;\ncontext) echo '{{\"Name\":\"default\",\"Endpoints\":{{\"docker\":{{\"Host\":\"\"}}}}}}'; exit;;\nesac\nprintf '%s\\n' \"$*\" >> {}\nDOCKER_HOST=unix:///var/run/docker.sock exec {} \"$@\"\n",
+            crate::session::environment::shell_escape(endpoint),
+            crate::session::environment::shell_escape(&self.root.path().join("store-calls").to_string_lossy()),
+            crate::session::environment::shell_escape(&original.to_string_lossy()),
+        )).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        self.binding.runtime.kind = kind;
+        self.binding.runtime.program = program;
+        self.binding.runtime.endpoint = endpoint.into();
+        self.binding.runtime.local_mounts = false;
+        self.binding.runtime.routing = vec![
+            ("DOCKER_HOST".into(), Some(endpoint.into())),
+            ("CONTAINER_HOST".into(), Some(endpoint.into())),
+        ];
+    }
+
     pub(super) fn launch(&self) -> SandboxArgv {
         self.launch_from(self.root.path(), Vec::new())
     }
@@ -723,8 +775,15 @@ impl StoreRuntimeFixture {
     ) -> Result<SandboxArgv, AcpError> {
         use crate::session::test_support::EnvGuard;
         let _path = crate::session::test_support::path_prepended(self.root.path());
-        let _env = EnvGuard::set(&[("DOCKER_HOST", "unix:///var/run/docker.sock")]);
-        let _clear = EnvGuard::unset(&["DOCKER_CONTEXT", "CLAUDE_CONFIG_DIR"]);
+        let _env = EnvGuard::set(&[
+            ("DOCKER_HOST", self.binding.runtime.endpoint.as_str()),
+            ("CONTAINER_HOST", self.binding.runtime.endpoint.as_str()),
+        ]);
+        let _clear = EnvGuard::unset(&[
+            "DOCKER_CONTEXT",
+            "CONTAINER_CONNECTION",
+            "CLAUDE_CONFIG_DIR",
+        ]);
         let info = SandboxInfo {
             enabled: true,
             provider: None,
@@ -749,7 +808,15 @@ impl StoreRuntimeFixture {
             &config,
             &info,
             "/workspace",
-            crate::containers::ContainerRuntime::docker(),
+            match self.binding.runtime.kind {
+                crate::session::ContainerRuntimeName::Docker => {
+                    crate::containers::ContainerRuntime::docker()
+                }
+                crate::session::ContainerRuntimeName::Podman => {
+                    crate::containers::ContainerRuntime::podman()
+                }
+                crate::session::ContainerRuntimeName::AppleContainer => unreachable!(),
+            },
         )
     }
 
@@ -853,10 +920,94 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn sandbox_fork_proves_colima_and_custom_unix_stores_before_launch_and_final_verify() {
+        use crate::session::ContainerRuntimeName::{Docker, Podman};
+        for (kind, endpoint) in [
+            (Docker, "unix:///Users/fixture/.colima/default/docker.sock"),
+            (Docker, "unix:///custom/docker.sock"),
+            (Podman, "unix:///custom/podman.sock"),
+        ] {
+            let mut fixture = StoreRuntimeFixture::new();
+            fixture.use_endpoint(kind, endpoint);
+            let argv = fixture.launch();
+            let binding = argv.store_binding.unwrap();
+            assert!(!binding.runtime.local_mounts);
+            assert_eq!(binding.runtime.endpoint, endpoint);
+            assert_eq!(argv.docker_args[argv.exec_prefix_len - 1], "selected-id");
+            assert_eq!(Path::new(&argv.docker_binary), binding.runtime.program);
+            assert_eq!(
+                argv.conversation_store.as_ref(),
+                Some(&binding.expected_store)
+            );
+            assert_eq!(
+                binding.verify(&fixture.staging).unwrap(),
+                binding.expected_store
+            );
+            let calls = std::fs::read_to_string(fixture.root.path().join("store-calls")).unwrap();
+            assert!(calls.contains("inspect selected-id"));
+            assert!(calls.contains("volume inspect store-volume"));
+            assert!(calls.contains("aoe-store-proof"));
+            std::fs::write(
+                fixture.root.path().join("visible-directory"),
+                fixture.root.path().join("missing").to_str().unwrap(),
+            )
+            .unwrap();
+            assert!(binding.verify(&fixture.staging).is_err());
+            assert!(matches!(
+                fixture.try_launch_from(fixture.root.path(), Vec::new()),
+                Err(AcpError::ForkRefused(_))
+            ));
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn sandbox_fork_refuses_unresolved_and_remote_endpoints_without_store_probes() {
+        use crate::session::ContainerRuntimeName::{Docker, Podman};
+        for kind in [Docker, Podman] {
+            for endpoint in [
+                "",
+                "unresolved://context",
+                "unix://relative/runtime.sock",
+                "unix://",
+                "tcp://localhost:2375",
+                "ssh://localhost/run/podman.sock",
+            ] {
+                let mut fixture = StoreRuntimeFixture::new();
+                fixture.use_endpoint(kind, endpoint);
+                // The runtime would return the nonce correctly if admission let it run.
+                fixture
+                    .binding
+                    .prove_visible_transcripts(&fixture.actual, &fixture.staging)
+                    .unwrap();
+                let calls = fixture.root.path().join("store-calls");
+                std::fs::remove_file(&calls).unwrap();
+                assert!(
+                    matches!(
+                        fixture.try_launch_from(fixture.root.path(), Vec::new()),
+                        Err(AcpError::ForkRefused(_))
+                    ),
+                    "{kind:?}: {endpoint}"
+                );
+                for local_mounts in [false, true] {
+                    fixture.binding.runtime.local_mounts = local_mounts;
+                    assert!(
+                        fixture.binding.verify(&fixture.staging).is_err(),
+                        "{kind:?}: {endpoint}"
+                    );
+                }
+                assert!(!calls.exists(), "{kind:?}: {endpoint}");
+            }
+        }
+    }
+
+    #[test]
     fn apple_fork_store_uses_inspected_initial_process_environment() {
         let fixture = StoreRuntimeFixture::new();
         let mut apple = fixture.binding.clone();
         apple.runtime.kind = crate::session::ContainerRuntimeName::AppleContainer;
+        apple.runtime.endpoint = "local://apple-container".into();
         let payload = |home| {
             serde_json::json!([{
                 "id": "selected-id", "status": "running",
@@ -1047,6 +1198,7 @@ mod tests {
         }
         fixture.set_mounts(vec![], vec!["HOME=/root"]);
         let mut remote = fixture.binding.clone();
+        remote.runtime.endpoint = "ssh://remote/run/podman.sock".into();
         remote.runtime.local_mounts = false;
         assert!(remote.verify(&fixture.staging).is_err());
         std::fs::remove_file(fixture.root.path().join("container.json")).unwrap();
