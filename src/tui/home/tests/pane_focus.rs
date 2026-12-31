@@ -376,6 +376,78 @@ fn runtime_confirmation_waits_for_clicked_and_opened_native_panes() {
 
 #[test]
 #[serial]
+fn runtime_confirmation_waits_for_tab_attachment_but_not_background_preview() {
+    use crate::daemon::SessionMutation;
+    for attach in [true, false] {
+        let (mut env, _cache) = running_split(ViewMode::Terminal);
+        let view = &mut env.view;
+        let mut sent = view.session_feed.capture_request_driver_for_test();
+        let id = view.selected_session.clone().unwrap();
+        let other = "unrelated-session";
+        view.session_feed
+            .submit(other.into(), SessionMutation::Stop)
+            .unwrap();
+        let lost = sent().unwrap();
+        assert_eq!(lost.id, other);
+        drop(lost);
+        view.apply_session_feed_before_input();
+        assert!(view.confirm_dialog.is_none());
+        let intent = if attach {
+            assert!(matches!(view.handle_key(key(KeyCode::Tab), None),
+                Some(Action::AttachTerminal(owner, TerminalMode::Host)) if owner == id));
+            PaneIntent::Attach
+        } else {
+            PaneIntent::Preview
+        };
+        // Same native preparation App admits for AttachTerminal.
+        view.prepare_native_attachment(
+            &id,
+            NativePane::Auxiliary(AuxiliaryTarget::Host { index: 0 }),
+            None,
+            intent,
+        )
+        .unwrap();
+        let preparation = sent().unwrap();
+        assert_eq!(preparation.id, id);
+        view.apply_session_feed();
+        if !attach {
+            assert_eq!(
+                view.pending_indeterminate_resolution.as_deref(),
+                Some(other)
+            );
+            continue;
+        }
+        assert!(view.confirm_dialog.is_none());
+        assert!(view.take_native_attachment().is_none());
+        assert!(view.pending_native_attachment.is_some());
+        let revision = view.session_feed.next_revision_for_test();
+        let snapshot = daemon_snapshot(view, &id, "Idle");
+        preparation.prepared(
+            crate::daemon::RuntimeCursor {
+                epoch: "test".into(),
+                revision,
+            },
+            terminal_receipt(view, &id, 7),
+        );
+        view.session_feed.publish_for_test(snapshot);
+        view.apply_session_feed();
+        assert!(view.confirm_dialog.is_none());
+        let ready = view
+            .take_native_attachment()
+            .expect("Tab's ready attachment survives");
+        assert_eq!(ready.id, id);
+        assert!(ready.lease.is_valid());
+        assert!(matches!(ready.intent, PaneIntent::Attach));
+        view.apply_session_feed();
+        assert_eq!(
+            view.pending_indeterminate_resolution.as_deref(),
+            Some(other)
+        );
+    }
+}
+
+#[test]
+#[serial]
 fn a_click_does_not_drop_a_message_waiting_for_its_pane() {
     let (mut env, _cache) = running_split(ViewMode::Structured);
     let view = &mut env.view;

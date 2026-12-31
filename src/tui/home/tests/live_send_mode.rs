@@ -23,7 +23,13 @@ fn install_live_for_first_session(env: &mut TestEnv) -> String {
             _ => None,
         })
         .expect("test env has no sessions; use install_live_orphan instead");
-    let inst = env.view.get_instance(&id).unwrap().clone();
+    install_live_for_session(env, &id);
+    id
+}
+
+/// The canonical snapshot may reorder visible rows; use the intended session identity.
+fn install_live_for_session(env: &mut TestEnv, id: &str) {
+    let inst = env.view.get_instance(id).unwrap().clone();
     let tmux_name = crate::tmux::Session::generate_name(&inst.id, &inst.title);
     // CI runs the e2e suite in the same `cargo test` invocation, which populates the global
     // tmux session cache, so the drift check would see this fake name as not in tmux and
@@ -40,7 +46,6 @@ fn install_live_for_first_session(env: &mut TestEnv) -> String {
         ),
         leader: None,
     });
-    id
 }
 
 /// Install live-send state pointing at a session id the env does
@@ -1138,6 +1143,18 @@ fn a_refused_send_keeps_its_text() {
         }
         if !matches!(refused, Refused::SessionGone | Refused::Daemon) {
             env.view.add_instance(inst);
+            // These cases model a refusal from the selected row, not navigation
+            // to another row. Adding a fixture instance does not select it.
+            if !matches!(refused, Refused::Prepare) {
+                env.view.archived_section_collapsed = false;
+                env.view.flat_items = env.view.build_flat_items();
+                env.view.select_session_by_id(&id);
+                assert_eq!(
+                    env.view.selected_session.as_deref(),
+                    Some(id.as_str()),
+                    "{case}"
+                );
+            }
         }
         let lease = match refused {
             Refused::RevokedAtReceipt => {
@@ -1453,7 +1470,15 @@ fn dismissing_a_refusal_does_not_offer_an_unseen_confirmation_in_a_live_burst() 
     env.view.session_feed.publish_for_test(snapshot);
     env.view.apply_session_feed();
     env.view.select_session_by_id(&live);
-    assert_eq!(install_live_for_first_session(&mut env), live);
+    assert_eq!(env.view.selected_session.as_deref(), Some(live.as_str()));
+    install_live_for_session(&mut env, &live);
+    assert_eq!(
+        env.view
+            .live_send
+            .as_ref()
+            .and_then(|state| state.session_id.as_deref()),
+        Some(live.as_str())
+    );
     env.view.refuse_send(
         &owner,
         LiveSendTarget::Agent,

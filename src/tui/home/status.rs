@@ -515,6 +515,7 @@ impl HomeView {
                     panes::PaneIntent::Send { .. }
                         | panes::PaneIntent::LiveSend(_)
                         | panes::PaneIntent::Focus(_)
+                        | panes::PaneIntent::Attach
                 )
             })
             || (self.view_mode == ViewMode::Structured && self.structured_preview_pending)
@@ -640,8 +641,7 @@ impl HomeView {
     }
 
     /// A title alone cannot identify the row when several Sessions share it.
-    /// Keep diagnostic labels concise elsewhere; resolution needs the Project path.
-    fn runtime_quarantine_label(&self, id: &str) -> String {
+    fn runtime_quarantine_base(&self, id: &str) -> String {
         let title = self.runtime_error_title(id);
         let path = self
             .get_instance(id)
@@ -657,16 +657,61 @@ impl HomeView {
         }
     }
 
-    fn open_indeterminate_dialog(&mut self, id: &str, operation: &str) {
-        self.runtime_command_prompts.retain(|queued| queued != id);
-        self.pending_indeterminate_resolution = Some(id.to_string());
-        let title = self.runtime_quarantine_label(id);
-        let others: Vec<_> = self
+    /// Identify ambiguous or missing rows in a separate detail, not the
+    /// human-readable main sentence. Count each canonical/queued identity once.
+    pub(super) fn runtime_quarantine_labels(&self, id: &str) -> (String, Vec<String>, String) {
+        use std::collections::{HashMap, HashSet};
+        let mut ids: HashSet<String> = self.instances().map(|row| row.id.clone()).collect();
+        if let Some(snapshot) = self.session_feed.applied_snapshot() {
+            ids.extend(snapshot.contents.sessions.iter().map(|row| row.id.clone()));
+        }
+        ids.extend(
+            self.pending_indeterminate_queue
+                .iter()
+                .map(|(id, _)| id.clone()),
+        );
+        ids.insert(id.to_owned());
+        let mut counts = HashMap::new();
+        let labels: HashMap<_, _> = ids
+            .into_iter()
+            .map(|id| {
+                let label = self.runtime_quarantine_base(&id);
+                *counts.entry(label.clone()).or_insert(0usize) += 1;
+                (id, label)
+            })
+            .collect();
+        let ambiguous = |id: &str| {
+            (self.get_instance(id).is_none() && self.session_feed.applied_session(id).is_none())
+                || counts[&labels[id]] > 1
+        };
+        let mut details = Vec::new();
+        if ambiguous(id) {
+            details.push(format!("Target Session ID: {id}"));
+        }
+        let others = self
             .pending_indeterminate_queue
             .iter()
             .filter(|(queued, _)| queued != id)
-            .map(|(queued, _)| self.runtime_quarantine_label(queued))
+            .enumerate()
+            .map(|(index, (queued, _))| {
+                if ambiguous(queued) {
+                    details.push(format!("Other blocked Session {} ID: {queued}", index + 1));
+                }
+                labels[queued].clone()
+            })
             .collect();
+        let details = if details.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n{}", details.join("\n"))
+        };
+        (labels[id].clone(), others, details)
+    }
+
+    fn open_indeterminate_dialog(&mut self, id: &str, operation: &str) {
+        self.runtime_command_prompts.retain(|queued| queued != id);
+        self.pending_indeterminate_resolution = Some(id.to_string());
+        let (title, others, details) = self.runtime_quarantine_labels(id);
         let other_sessions = if others.is_empty() {
             String::new()
         } else {
@@ -676,7 +721,7 @@ impl HomeView {
             ConfirmDialog::new(
                 "Resolve Unknown Outcome",
                 &format!(
-                    "The previous change to {title} has an unknown outcome: {operation}.{other_sessions}\n\nVerify the current canonical state, then unlock this row for a new action. Resolution submits no mutation. To reopen after Keep Blocked, use Ctrl+K: Resolve unknown runtime change."
+                    "The previous change to {title} has an unknown outcome: {operation}.{other_sessions}{details}\n\nVerify the current canonical state, then unlock this row for a new action. Resolution submits no mutation. To reopen after Keep Blocked, use Ctrl+K: Resolve unknown runtime change."
                 ),
                 "resolve_indeterminate",
             )

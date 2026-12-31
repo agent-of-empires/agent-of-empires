@@ -112,6 +112,79 @@ fn cancelled_or_failed_resolution_keeps_the_real_quarantine_recoverable() {
 
 #[test]
 #[serial]
+fn quarantine_labels_distinguish_same_project_and_missing_rows() {
+    let mut env = create_test_env_with_sessions(2);
+    let ids = [
+        env.view.instance_at(0).id.clone(),
+        env.view.instance_at(1).id.clone(),
+    ];
+    for id in &ids {
+        env.view.mutate_instance(id, |row| {
+            row.title = "same title".into();
+            row.project_path = "/tmp/same".into();
+        });
+    }
+    let mut sent = env.view.session_feed.capture_request_driver_for_test();
+    let snapshot = super::session_feed_tests::daemon_snapshot(&env.view, &ids[0], "Idle");
+    env.view.session_feed.publish_for_test(snapshot);
+    env.view.apply_session_feed();
+    for id in &ids {
+        env.view
+            .session_feed
+            .submit(id.clone(), SessionMutation::Stop)
+            .unwrap();
+        let lost = sent().unwrap();
+        assert_eq!(lost.id, *id);
+        drop(lost);
+        env.view.apply_session_feed_before_input();
+    }
+    for (i, id) in ids.iter().enumerate() {
+        let (title, others, details) = env.view.runtime_quarantine_labels(id);
+        assert_eq!(title, "same title (/tmp/same)");
+        assert_eq!(others, vec!["same title (/tmp/same)".to_owned()]);
+        assert!(details.contains(&format!("Target Session ID: {id}")));
+        assert!(details.contains(&format!("Other blocked Session 1 ID: {}", ids[1 - i])));
+        assert!(ids.iter().all(|id| !title.contains(id)));
+    }
+    env.view.apply_session_feed();
+    let rendered = render_home_to_string(&mut env.view, 140, 50);
+    assert!(rendered.contains("Target Session ID:"));
+
+    // Canonical metadata disappears without resolving either lost command.
+    env.view.handle_key(key(KeyCode::Esc), None);
+    assert!(env.view.pending_indeterminate_resolution.is_none());
+    let revision = env.view.session_feed.next_revision_for_test();
+    let empty = fixture_snapshot(Vec::new(), "test", "test", revision);
+    env.view
+        .session_feed
+        .publish_for_test(crate::tui::session_feed::SessionFeedResult::Snapshot(
+            std::sync::Arc::new(empty),
+        ));
+    env.view.apply_session_feed();
+    assert!(env.view.confirm_dialog.is_some());
+    assert!(env.view.instances().next().is_none());
+    for id in &ids {
+        let (title, others, details) = env.view.runtime_quarantine_labels(id);
+        assert_eq!(title, "the Session");
+        assert_eq!(others, vec!["the Session".to_owned()]);
+        assert!(details.contains(&format!("Target Session ID: {id}")));
+        assert!(!env.view.session_feed.can_submit(id));
+    }
+    let resolving = env.view.pending_indeterminate_resolution.clone().unwrap();
+    let other = ids
+        .iter()
+        .find(|id| id.as_str() != resolving.as_str())
+        .unwrap();
+    env.view.handle_key(key(KeyCode::Left), None);
+    env.view.handle_key(key(KeyCode::Enter), None);
+    assert!(env.view.session_feed.can_submit(&resolving));
+    assert!(!env.view.session_feed.can_submit(other));
+    let (_, _, details) = env.view.runtime_quarantine_labels(other);
+    assert!(details.contains(&format!("Target Session ID: {other}")));
+}
+
+#[test]
+#[serial]
 fn command_error_does_not_promote_confirmation_before_input() {
     let mut env = create_test_env_empty();
     let lost = env.view.session_feed.command_driver_for_test();
