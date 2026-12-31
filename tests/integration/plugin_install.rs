@@ -1118,6 +1118,21 @@ async fn featured_update_fallback_refuses_tag_pointing_to_older_pinned_version()
     );
     fallback_server.abort();
 
+    // The same tag and commit now come from latest, with no fallback version
+    // constraint. The periodic refresh must not reuse the fallback refusal.
+    let cache_path = agent_of_empires::session::get_app_dir()
+        .unwrap()
+        .join("plugin_update_cache.json");
+    let mut cache: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+    cache["entries"][id]["checked_at"] = "2000-01-01T00:00:00Z".into();
+    std::fs::write(cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+    let v30_server = fixture.serve("v0.30.0", &[]).await;
+    update_check::refresh_stale(&CancellationToken::new()).await;
+    let status = &update_check::snapshot().unwrap().updates[0];
+    assert_eq!(status.available.as_deref(), Some("0.28.0"), "{status:?}");
+    v30_server.abort();
+
     // Update to 0.29.0 via normal latest release, then verify fallback refuses
     // downgrading 0.29.0 to 0.28.0 when v0.30.0 points to 0.28.0.
     let v29_server = fixture.serve("v0.29.0", &[]).await;
@@ -1817,6 +1832,57 @@ async fn shutdown_settles_git_in_read_only_manual_plugin_update_check() {
         install::begin_operation().is_ok(),
         "manual check must release its staging lease before responding"
     );
+}
+
+#[tokio::test]
+#[serial]
+async fn shutdown_awaits_featured_fallback_git_before_returning() {
+    use agent_of_empires::plugin::{fetch::test_gate, plugins_dir};
+    use std::time::Duration;
+
+    let _home = isolate();
+    let mut fixture = PluginReleaseRepo::new("aoe.settle", "acme", "settle", "Settle");
+    let v1 = fixture.commit_tag("1.0.0", "v1.0.0");
+    let v2 = fixture.commit_tag("2.0.0", "v2.0.0");
+    fixture.pin(&[("1.0.0", &v1), ("2.0.0", &v2)]);
+    let installed = fixture.serve("v1.0.0", &[]).await;
+    install::install(&fixture.source(), true, false)
+        .await
+        .unwrap();
+    installed.abort();
+    let releases = fixture
+        .serve("v3.0.0", &[ReleaseSpec::published("v2.0.0")])
+        .await;
+
+    let mut git = test_gate::install(&plugins_dir().unwrap(), "command-observe");
+    let shutdown = CancellationToken::new();
+    let check = update_check::check_now(&shutdown, false);
+    tokio::pin!(check);
+    tokio::time::timeout(Duration::from_secs(90), async {
+        tokio::select! {
+            result = &mut check => panic!("check returned before fallback Git started: {result:?}"),
+            entered = &mut git.entered => entered.unwrap(),
+        }
+    })
+    .await
+    .expect("fallback Git must reach the settlement gate");
+
+    shutdown.cancel();
+    assert!(
+        futures_util::poll!(&mut check).is_pending(),
+        "check must await the Git worker after cancellation"
+    );
+    git.release();
+    let (updates, saved) = tokio::time::timeout(Duration::from_secs(15), check)
+        .await
+        .expect("fallback Git must settle after shutdown")
+        .unwrap();
+    assert!(updates.is_empty() && !saved);
+    assert!(
+        install::begin_operation().is_ok(),
+        "Git must release its lease"
+    );
+    releases.abort();
 }
 
 #[tokio::test]

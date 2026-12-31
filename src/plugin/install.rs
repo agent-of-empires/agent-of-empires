@@ -2704,12 +2704,16 @@ pub(super) async fn resolve_featured_update_tag(
             expected_version: None,
         });
     };
-    let matched_tags = tokio::task::spawn_blocking(move || {
+    // Git owns a staging lease until it settles. Await the worker even when
+    // its budget is cancelled or expires; only the HTTP transfers may be dropped.
+    let (matched_tags, budget) = tokio::task::spawn_blocking(move || {
         fetch::ls_remote_matching_tags(&url, &candidates, operation, &budget)
+            .map(|tags| (tags, budget))
     })
     .await
     .context("ls-remote task failed")??;
-    let matched = fetch::first_published_release_tag(owner, repo, matched_tags).await?;
+    budget.check_shutdown()?;
+    let matched = fetch::first_published_release_tag(owner, repo, matched_tags, &budget).await?;
     match matched {
         Some(matched) => Ok(FeaturedReleaseResolution::UseTag {
             tag: matched.tag,

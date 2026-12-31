@@ -82,6 +82,17 @@ impl Budget {
         }
     }
 
+    /// Race a single network transfer against shutdown and the shared deadline.
+    pub(super) async fn network_within<T>(&self, request: impl Future<Output = T>) -> Result<T> {
+        self.network(async {
+            self.check()?;
+            tokio::time::timeout_at(self.deadline.into(), request)
+                .await
+                .map_err(|_| Exhausted.into())
+        })
+        .await
+    }
+
     fn check(&self) -> Result<()> {
         self.check_shutdown()?;
         if Instant::now() >= self.deadline {

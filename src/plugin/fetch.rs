@@ -862,13 +862,17 @@ pub(super) async fn first_published_release_tag(
     owner: &str,
     repo: &str,
     candidates: Vec<MatchedReleaseTag>,
+    budget: &super::execution::Budget,
 ) -> Result<Option<MatchedReleaseTag>> {
     if candidates.is_empty() {
         return Ok(None);
     }
     let client = github_client()?;
     for candidate in candidates {
-        match client.release_by_tag(owner, repo, &candidate.tag).await {
+        match budget
+            .network_within(client.release_by_tag(owner, repo, &candidate.tag))
+            .await?
+        {
             Ok(release) if !release.draft && !release.prerelease => {
                 return Ok(Some(candidate));
             }

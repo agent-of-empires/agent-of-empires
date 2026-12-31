@@ -51,9 +51,26 @@ struct Entry {
     checked_at: crate::time::Timestamp,
     /// The installed publication the verdict was judged against.
     installed: String,
-    /// The candidate commit probed, so it is staged once and not at every check.
-    remote: Option<String>,
+    /// Legacy commit-only entries keep their verdict and age, but cannot skip a fetch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    candidate: Option<CandidateKey>,
     status: UpdateStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CandidateKey {
+    commit: String,
+    /// A release asset is looked up under the selected tag, not the commit.
+    reference: String,
+    /// Fallback requires this exact manifest version; ordinary latest does not.
+    expected_version: Option<String>,
+}
+
+/// Reaching a verdict controls check cadence, even if it cannot be reused.
+enum CandidateReview {
+    Unreached,
+    Judged,
+    Reusable(CandidateKey),
 }
 
 impl Entry {
@@ -154,12 +171,12 @@ async fn check_all(
                     // under the same tag.
                     !force && e.status.error.is_none() && e.status.available.is_none()
                 });
-                let Some((status, remote)) =
+                let Some((status, review)) =
                     check_one(&target, lock.as_ref(), known, force, shutdown).await
                 else {
                     return Ok((Vec::new(), false));
                 };
-                if let Some(entry) = settle(previous, &status, remote, installed, now) {
+                if let Some(entry) = settle(previous, &status, review, installed, now) {
                     entries.insert(target.id.to_owned(), entry);
                 }
                 status
@@ -235,17 +252,24 @@ fn lock_cache() -> anyhow::Result<std::fs::File> {
 fn settle(
     previous: Option<Entry>,
     status: &UpdateStatus,
-    remote: Option<String>,
+    review: CandidateReview,
     installed: Option<String>,
     now: crate::time::Timestamp,
 ) -> Option<Entry> {
     match installed {
-        Some(installed) if status.error.is_none() || remote.is_some() => Some(Entry {
-            checked_at: now,
-            installed,
-            remote,
-            status: status.clone(),
-        }),
+        Some(installed)
+            if status.error.is_none() || !matches!(review, CandidateReview::Unreached) =>
+        {
+            Some(Entry {
+                checked_at: now,
+                installed,
+                candidate: match review {
+                    CandidateReview::Reusable(key) => Some(key),
+                    _ => None,
+                },
+                status: status.clone(),
+            })
+        }
         _ => previous,
     }
 }
@@ -420,7 +444,7 @@ async fn check_one(
     known: Option<&Entry>,
     with_binary: bool,
     shutdown: &CancellationToken,
-) -> Option<(UpdateStatus, Option<String>)> {
+) -> Option<(UpdateStatus, CandidateReview)> {
     if shutdown.is_cancelled() {
         return None;
     }
@@ -429,7 +453,7 @@ async fn check_one(
         Err(e) => {
             return Some((
                 failure(target, None, format!("reading plugins.lock: {e:#}")),
-                None,
+                CandidateReview::Unreached,
             ));
         }
     };
@@ -438,7 +462,7 @@ async fn check_one(
             "no lockfile entry for {}; reinstall to record one",
             target.id
         );
-        return Some((failure(target, None, message), None));
+        return Some((failure(target, None, message), CandidateReview::Unreached));
     };
 
     let source = PluginSource::parse(target.source);
@@ -453,8 +477,7 @@ async fn check_one(
             .map_or_else(|| locked.version.clone(), short),
         _ => locked.version.clone(),
     };
-    // The candidate commit, once there is one to judge.
-    let mut probed = None;
+    let mut review = CandidateReview::Unreached;
     let available = match source {
         Ok(source @ PluginSource::Github { .. }) => {
             github_available(
@@ -463,7 +486,7 @@ async fn check_one(
                 locked,
                 known,
                 with_binary,
-                &mut probed,
+                &mut review,
                 shutdown,
             )
             .await
@@ -487,7 +510,7 @@ async fn check_one(
         },
         Err(msg) => failure(target, Some(locked), msg),
     };
-    Some((status, probed))
+    Some((status, review))
 }
 
 fn failure(target: &Target<'_>, locked: Option<&LockedPlugin>, msg: String) -> UpdateStatus {
@@ -510,7 +533,7 @@ async fn github_available(
     locked: &LockedPlugin,
     known: Option<&Entry>,
     with_binary: bool,
-    probed: &mut Option<String>,
+    review: &mut CandidateReview,
     shutdown: &CancellationToken,
 ) -> Result<Option<String>, String> {
     let PluginSource::Github {
@@ -539,18 +562,17 @@ async fn github_available(
             else {
                 return Ok(None);
             };
-            match step_budget(shutdown)
-                .network(super::install::resolve_featured_update_tag(
-                    target.id,
-                    source,
-                    &latest_tag,
-                    Some(&locked.version),
-                    false,
-                    None,
-                    step_budget(shutdown),
-                ))
-                .await
-                .map_err(|e| format!("{e:#}"))?
+            match super::install::resolve_featured_update_tag(
+                target.id,
+                source,
+                &latest_tag,
+                Some(&locked.version),
+                false,
+                None,
+                step_budget(shutdown),
+            )
+            .await
+            .map_err(|e| format!("{e:#}"))?
             {
                 FeaturedReleaseResolution::NoNewerPinned => return Ok(None),
                 FeaturedReleaseResolution::UseTag {
@@ -578,15 +600,20 @@ async fn github_available(
     if remote.eq_ignore_ascii_case(&current_commit) {
         return Ok(None);
     }
-    if let Some(entry) = known.filter(|e| e.remote.as_deref() == Some(remote.as_str())) {
-        *probed = Some(remote);
-        return Ok(entry.status.available.clone());
+    let mut key = CandidateKey {
+        commit: remote,
+        reference: target_ref,
+        expected_version,
+    };
+    if known.and_then(|entry| entry.candidate.as_ref()) == Some(&key) {
+        *review = CandidateReview::Reusable(key);
+        return Ok(None);
     }
 
     let candidate = PluginSource::Github {
         owner: owner.clone(),
         repo: repo.clone(),
-        reference: Some(target_ref),
+        reference: Some(key.reference.clone()),
     };
     let budget = step_budget(shutdown);
     budget.check_shutdown().map_err(|e| format!("{e:#}"))?;
@@ -596,10 +623,10 @@ async fn github_available(
     } else {
         super::fetch::fetch_source(&candidate, Some(operation), budget).await
     };
-    let fetched = fetched.map_err(|e| {
-        // A refused candidate is judged; only an unreached one is retried.
-        if e.downcast_ref::<super::fetch::Rejected>().is_some() {
-            *probed = Some(remote.clone());
+    let mut fetched = fetched.map_err(|e| {
+        // A refusal advances the check timestamp but gives us no verified commit.
+        if e.is::<super::fetch::Rejected>() {
+            *review = CandidateReview::Judged;
         }
         format!("{e:#}")
     })?;
@@ -607,13 +634,16 @@ async fn github_available(
         fetched.cleanup().await.map_err(|e| format!("{e:#}"))?;
         return Err(super::execution::Cancelled.to_string());
     }
-    // The ref may have moved since the probe, so report the commit the reviewed
-    // candidate actually resolved to.
-    let reported_commit = fetched.resolved_commit.clone().unwrap_or(remote);
-    let version = candidate_version(target, &fetched, expected_version.as_deref());
+    let version = candidate_version(target, &fetched, key.expected_version.as_deref());
     let asset = (!with_binary)
         .then(|| super::fetch::ReleaseAsset::of(&fetched))
         .flatten();
+    // The ref may have moved since the probe. Report and cache only the commit
+    // that was actually fetched under this ref and checked against this pin.
+    key.commit = fetched
+        .resolved_commit
+        .take()
+        .expect("GitHub checkout commit");
     fetched.cleanup().await.map_err(|e| format!("{e:#}"))?;
     let downloadable = match asset {
         Some(asset) => step_budget(shutdown)
@@ -622,19 +652,21 @@ async fn github_available(
             .map_err(|e| format!("{e:#}"))?,
         None => true,
     };
-    *probed = Some(reported_commit.clone());
+    *review = CandidateReview::Judged;
     // An error, so the verdict is not reused: assets can arrive after the tag.
     if !downloadable {
         return Err("the release has no asset for this platform yet".to_string());
     }
-    let Some(version) = version.map_err(|e| format!("{e:#}"))? else {
-        return Ok(None);
-    };
-    let moved = !reported_commit.eq_ignore_ascii_case(&current_commit);
-    let available = match reference {
-        Some(_) => moved.then(|| short(&reported_commit)),
-        None => release_is_newer(&version, &locked.version, moved).then_some(version),
-    };
+    let available = version.map_err(|e| format!("{e:#}"))?.and_then(|version| {
+        let moved = !key.commit.eq_ignore_ascii_case(&current_commit);
+        match reference {
+            Some(_) => moved.then(|| short(&key.commit)),
+            None => release_is_newer(&version, &locked.version, moved).then_some(version),
+        }
+    });
+    if available.is_none() {
+        *review = CandidateReview::Reusable(key);
+    }
     Ok(available)
 }
 
@@ -793,12 +825,18 @@ mod tests {
 
     #[test]
     fn a_cached_verdict_is_void_once_the_install_changes() {
-        let entry = Entry {
-            checked_at: crate::time::Timestamp::now(),
-            installed: "commit-a tree-a".into(),
-            remote: None,
-            status: status("p", "gh:o/r", Some("1.1.0")),
-        };
+        let now = crate::time::Timestamp::now();
+        let entry: Entry = serde_json::from_value(serde_json::json!({
+            "checked_at": now,
+            "installed": "commit-a tree-a",
+            "remote": "commit-b",
+            "status": status("p", "gh:o/r", Some("1.1.0")),
+        }))
+        .unwrap();
+        // A legacy entry keeps its verdict and age, not its commit-only reuse key.
+        assert_eq!(entry.status.available.as_deref(), Some("1.1.0"));
+        assert_eq!(entry.checked_at, now);
+        assert!(entry.candidate.is_none());
         assert!(entry.matches("gh:o/r", Some("commit-a tree-a")));
         assert!(!entry.matches("gh:o/r", Some("commit-b tree-b")));
         assert!(!entry.matches("gh:other/r", Some("commit-a tree-a")));
@@ -810,17 +848,14 @@ mod tests {
         let now = crate::time::Timestamp::now();
         let mut failed = status("p", "gh:o/r", None);
         failed.error = Some("requires a newer aoe".into());
-        let settled = |remote: Option<&str>| {
-            settle(
-                None,
-                &failed,
-                remote.map(Into::into),
-                Some("commit-a tree-a".into()),
-                now,
-            )
-        };
-        assert!(settled(Some("commit-b")).is_some(), "judged: not refetched");
-        assert!(settled(None).is_none(), "never reached: retried");
+        let settled = |review| settle(None, &failed, review, Some("commit-a tree-a".into()), now);
+        let entry = settled(CandidateReview::Judged).expect("judged: not refetched immediately");
+        assert_eq!(entry.checked_at, now);
+        assert!(entry.candidate.is_none(), "judged does not mean reusable");
+        assert!(
+            settled(CandidateReview::Unreached).is_none(),
+            "never reached: retried"
+        );
     }
 
     #[test]
@@ -865,7 +900,7 @@ mod tests {
             let entry = Entry {
                 checked_at: crate::time::Timestamp::now(),
                 installed: identity.clone(),
-                remote: None,
+                candidate: None,
                 status,
             };
             assert!(merge_and_save(
