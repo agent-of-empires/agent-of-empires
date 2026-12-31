@@ -106,6 +106,69 @@ test("Enter sends a multi-line message that keeps its line breaks and renders th
   await expect(userBubble).toContainText("line c");
 });
 
+test("starter chip sends its exact prompt and renders the reply", async ({ page }) => {
+  const mock = await mockAcpSession(page, {
+    onPrompt: () => [agentMessageChunk("Here is the codebase overview."), stopped()],
+  });
+  await openStructuredSession(page, mock);
+  await waitForComposerConnected(page);
+
+  await page.getByRole("button", { name: "Explain this codebase", exact: true }).click();
+
+  await expect(page.getByText("Here is the codebase overview.", { exact: true })).toBeVisible();
+  expect(mock.promptBodies).toEqual([
+    { text: "Explain this codebase", prompt_id: expect.stringMatching(/\S+/), attachments: [] },
+  ]);
+  await expect(page.getByText("Explain this codebase", { exact: true })).toBeVisible();
+});
+
+test("Compact now sends the compact command and renders the reply", async ({ page }) => {
+  const mock = await mockAcpSession(page, {
+    about: { acp_compaction_reminder: true },
+    reducedState: { available_commands: [{ name: "compact", description: "Compact the context" }] },
+    initialEvents: [usageUpdated({ used: 80, size: 100, cost: null })],
+    onPrompt: () => [agentMessageChunk("Context compacted successfully."), stopped()],
+  });
+  await openStructuredSession(page, mock);
+  await waitForComposerConnected(page);
+
+  await page.getByRole("button", { name: "Compact now", exact: true }).click();
+
+  await expect(page.getByText("Context compacted successfully.", { exact: true })).toBeVisible();
+  expect(mock.promptBodies).toEqual([{ text: "/compact", prompt_id: expect.stringMatching(/\S+/), attachments: [] }]);
+});
+
+test("earlier cleared turns expand and collapse without sending a prompt", async ({ page }) => {
+  const mock = await mockAcpSession(page, {
+    initialEvents: [
+      { UserPromptSent: { text: "The old question", prompt_id: "old-prompt" } },
+      agentMessageChunk("The old answer"),
+      "SessionCleared",
+      agentMessageChunk("The fresh answer"),
+      stopped(),
+    ],
+  });
+  await openStructuredSession(page, mock);
+  await waitForComposerConnected(page);
+  const oldQuestion = page.getByText("The old question", { exact: true });
+  const oldAnswer = page.getByText("The old answer", { exact: true });
+  await expect(page.getByText("The fresh answer", { exact: true })).toBeVisible();
+  await expect(oldQuestion).toBeHidden();
+  await expect(oldAnswer).toBeHidden();
+
+  await page.getByRole("button", { name: /^Show \d+ earlier turns/ }).click();
+  await expect(oldQuestion).toBeVisible();
+  await expect(oldAnswer).toBeVisible();
+  await page.getByRole("button", { name: /^Hide \d+ earlier turns/ }).click();
+  await expect(oldQuestion).toBeHidden();
+  await expect(oldAnswer).toBeHidden();
+  await expect(page.getByText("The fresh answer", { exact: true })).toBeVisible();
+  await observeFor(page, 500, async () => {
+    expect(await publishedRequests(page, `/api/sessions/${mock.sessionId}/acp/prompt`, "POST")).toEqual([]);
+    expect(mock.promptBodies).toEqual([]);
+  });
+});
+
 // ─────────────────────────── composer ────────────────────────────
 // Narrow viewport: the populated left cluster is wider than the row.
 test.use({ viewport: { width: 360, height: 740 } });

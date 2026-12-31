@@ -323,7 +323,7 @@ describe("toolbar and send", () => {
     expect(update([])).toEqual([{ kind: "image", mimeType: "image/png", name: "shot.png", dataB64: "AQID" }]);
   });
 
-  it("applies each plugin draft operation id once", async () => {
+  it("applies plugin draft operations once and sends the live text and selection to actions", async () => {
     const entry = (op: Record<string, unknown>): PluginUiEntry => ({
       plugin_id: "acme.voice",
       slot: "composer-action",
@@ -335,10 +335,43 @@ describe("toolbar and send", () => {
     const { textarea, rerender } = mount();
     await waitFor(() => expect(textarea().value).toBe("hello"));
     rerender(<Harness />);
-    await waitFor(() => expect(textarea().value).toBe("hello"));
+    await flush();
+    expect(textarea().value).toBe("hello");
     entriesRef.current = [entry({ kind: "insert-text", id: "op-2", text: " world" })];
     rerender(<Harness />);
     await waitFor(() => expect(textarea().value).toBe("hello world"));
+
+    entriesRef.current = [entry({ kind: "set-text", id: "op-3", text: "draft text" })];
+    rerender(<Harness />);
+    await waitFor(() =>
+      expect([textarea().value, textarea().selectionStart, textarea().selectionEnd]).toEqual(["draft text", 10, 10]),
+    );
+    // set-text restores the caret on the next frame, after its controlled write.
+    await act(async () => {
+      const frame = Promise.withResolvers<void>();
+      requestAnimationFrame(() => frame.resolve());
+      await frame.promise;
+    });
+    textarea().setSelectionRange(0, 5);
+    entriesRef.current = [entry({ kind: "replace-selection", id: "op-4", text: "new" })];
+    rerender(<Harness />);
+    await waitFor(() => expect(textarea().value).toBe("new text"));
+
+    textarea().setSelectionRange(1, 6);
+    fireEvent.click(screen.getByRole("button", { name: "Voice" }));
+    await waitFor(() =>
+      expect(fetch).toHaveBeenCalledWith(
+        "/api/plugins/acme.voice/action",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({
+            method: "voice.start",
+            params: { composer: { text: "new text", selection_start: 1, selection_end: 6 } },
+            session_id: "sess",
+          }),
+        }),
+      ),
+    );
   });
 });
 

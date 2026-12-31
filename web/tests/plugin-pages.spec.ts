@@ -964,6 +964,7 @@ test.describe("Plugin pages (#4460)", () => {
       r.fulfill({ contentType: "text/html", headers: { "content-security-policy": PAGE_CSP }, body: BRIDGE_FIXTURE }),
     );
     await page.goto("/plugins/acme.kit/board?session=sess-a");
+    await expect(page).toHaveURL("/plugins/acme.kit/board?session=sess-a");
 
     // Half of 800px has no room for the panels' column, so they cover the session until closed.
     const pane = page.getByTestId("plugin-page-split-session");
