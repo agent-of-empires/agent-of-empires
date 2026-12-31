@@ -374,7 +374,7 @@ impl Instance {
             .as_ref()
             .ok_or(LifecycleReservationError::Superseded)?;
         anyhow::ensure!(
-            self.view == View::Terminal
+            self.runtime == View::Terminal
                 && self.lifecycle_generation == key.generation
                 && intent.id == key.id
                 && intent.generation == key.generation
@@ -1098,7 +1098,7 @@ impl Instance {
             }
             if let Some((_, transactions)) = prepared.sandbox_context_reset.as_ref() {
                 crate::migrations::v033_isolate_sandbox_content::acknowledge_context_reset(
-                    profile,
+                    storage.storage(),
                     &self.id,
                     crate::migrations::v033_isolate_sandbox_content::NativeContextView::Terminal,
                     self.lifecycle_generation,
@@ -3654,7 +3654,6 @@ preassign = true
         assert!(!command.contains(r#""--fork""#), "{command}");
         assert!(!command.contains(PARENT), "{command}");
     }
-
     #[cfg(unix)]
     use crate::session::instance::test_helpers::frozen_test_helper;
 

@@ -545,6 +545,7 @@ impl AppState {
         if *profile == old_name {
             new_name.clone_into(&mut *profile);
         }
+        crate::server::voice::session::VoiceRegistry::instance().rename_profile(old_name, new_name);
     }
 
     /// Invalidates disk reads taken before an in-memory row change, so a reload can't

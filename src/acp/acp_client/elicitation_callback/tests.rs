@@ -51,6 +51,7 @@ async fn parked(
                 resolver: tx,
                 callback_in_flight: Arc::default(),
             },
+            publication: None,
         },
     );
     (client, nonce, rx)
@@ -204,7 +205,8 @@ async fn callback_timeout_keeps_pending_and_blocks_competing_resolutions() {
             .unwrap();
     });
     let callback_url = callback(&redirect);
-    let mut send = Box::pin(client.forward_callback_with_timeout(
+    let mut send = Box::pin(forward_callback_with_timeout(
+        &client.pending_responders,
         nonce.clone(),
         &callback_url,
         &[],

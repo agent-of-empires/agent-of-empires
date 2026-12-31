@@ -7,6 +7,7 @@ import type { ElicitationResolution, UrlElicitation } from "../../lib/acpTypes";
 import { OFFLINE_TITLE, useServerDown } from "../../lib/connectionState";
 import { openWebTab } from "../../lib/openInNewTab";
 import { INPUT } from "../../lib/surfaces";
+import { isNativeApp } from "../../lib/platform";
 import { useRequestState, type RequestPhase } from "./requestState";
 import {
   PROMPT_CARD,
@@ -55,11 +56,14 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
   const cardRef = useRef<HTMLDivElement>(null);
   const callbackRef = useRef<HTMLInputElement>(null);
   const callbackId = useId();
+  const instructionId = useId();
   const [callbackUrl, setCallbackUrl] = useRequestState(elicitation.nonce, "callback-url", () => "");
   const [error, setError] = useRequestState<string | null>(elicitation.nonce, "callback-error", () => null);
   const [opened, setOpened] = useRequestState(elicitation.nonce, "opened", () => false);
   const [blocked, setBlocked] = useState(false);
   const [invalid, setInvalid] = useState(false);
+  const nativeSameOrigin = !!url && isNativeApp() && url.origin === window.location.origin;
+  const manualConfirmation = nativeSameOrigin || blocked;
   const remote = !isLoopback(window.location.hostname);
   const pasteBack = remote && hasLoopbackCallback(url);
 
@@ -136,11 +140,12 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
           {elicitation.message}
         </p>
         {url && <p className="break-all text-sm font-medium text-text-primary">{url.host}</p>}
-        {blocked && url && !stale ? (
+        {manualConfirmation && url && !stale ? (
           <a
             href={url.href}
             target="_blank"
             rel="noopener noreferrer"
+            aria-describedby={instructionId}
             className="select-text break-all font-mono text-[12px] md:text-meta text-text-secondary underline"
           >
             {url.href}
@@ -208,9 +213,11 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
           Waiting for the session state before the link can open.
         </p>
       )}
-      {blocked && !stale && (
-        <p className="px-3 pb-1 text-meta text-text-secondary">
-          Your browser blocked the popup. Open the link above, then confirm.
+      {manualConfirmation && !stale && (
+        <p id={instructionId} className="px-3 pb-1 text-meta text-text-secondary">
+          {nativeSameOrigin
+            ? "This link opens over the dashboard in the phone app. Open it, then return here to confirm."
+            : "Your browser blocked the popup. Open the link above, then confirm."}
         </p>
       )}
       {offline && <p className={`${PROMPT_ERROR} pb-1`}>{OFFLINE_TITLE}</p>}
@@ -220,13 +227,13 @@ export function UrlElicitationCard({ elicitation, stale, onResolve }: Props) {
           type="button"
           className={`${PROMPT_PRIMARY} flex-1 ${phase === "submitting" ? "opacity-70 cursor-wait" : disabled || !url || stale ? "opacity-60" : ""}`}
           disabled={disabled || !url || stale}
-          onClick={blocked || (pasteBack && opened) ? confirmOpened : open}
+          onClick={manualConfirmation || (pasteBack && opened) ? confirmOpened : open}
         >
           {phase === "submitting"
             ? "Submitting…"
-            : pasteBack && (opened || blocked)
+            : pasteBack && (opened || manualConfirmation)
               ? "Continue without pasting"
-              : blocked
+              : manualConfirmation
                 ? "I opened the link"
                 : "Open link"}
         </button>

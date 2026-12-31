@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use reqwest::Url;
 
-use super::pending::PendingResolver;
+use super::pending::{self, PendingResolver, PendingResponders};
 use super::{AcpClient, AcpError};
 use crate::acp::approvals::Nonce;
 use crate::acp::elicitations::{ElicitationKind, ElicitationResolution};
@@ -172,57 +172,74 @@ impl AcpClient {
         callback_url: &str,
         blocked_ports: &[u16],
     ) -> Result<(), AcpError> {
-        self.forward_callback_with_timeout(nonce, callback_url, blocked_ports, CALLBACK_TIMEOUT)
+        self.ensure_available()?;
+        forward_elicitation_callback(&self.pending_responders, nonce, callback_url, blocked_ports)
             .await
     }
+}
 
-    async fn forward_callback_with_timeout(
-        &self,
-        nonce: Nonce,
-        callback_url: &str,
-        blocked_ports: &[u16],
-        timeout: Duration,
-    ) -> Result<(), AcpError> {
-        let (url, address, forwarding) = {
-            let map = self.pending_responders.lock().await;
-            let Some(PendingResolver::Elicitation {
-                elicitation,
-                resolver,
-                callback_in_flight,
-            }) = map.get(&nonce).map(|pending| &pending.resolver)
-            else {
-                return Err(AcpError::UnknownNonce);
-            };
-            if resolver.is_closed() || self.connection_shutdown.is_cancelled() {
-                return Err(AcpError::UnknownNonce);
-            }
-            let ElicitationKind::Url { url, .. } = &elicitation.kind else {
-                return Err(ElicitationCallbackError::Unsupported.into());
-            };
-            let (url, address) = validate_callback(url, callback_url, blocked_ports)?;
-            callback_in_flight
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .map_err(|_| ElicitationCallbackError::Busy)?;
-            (url, address, Forwarding(callback_in_flight.clone()))
-        };
-        tokio::select! {
-            biased;
-            _ = self.connection_shutdown.cancelled() => return Err(AcpError::UnknownNonce),
-            result = deliver_callback(url, address, timeout) => result?,
-        }
-        let mut map = self.pending_responders.lock().await;
+/// Deliver only for the exact live, published request, including an Original
+/// constructor callback that does not yet have Current session authority.
+pub async fn forward_elicitation_callback(
+    pending: &PendingResponders,
+    nonce: Nonce,
+    callback_url: &str,
+    blocked_ports: &[u16],
+) -> Result<(), AcpError> {
+    forward_callback_with_timeout(
+        pending,
+        nonce,
+        callback_url,
+        blocked_ports,
+        CALLBACK_TIMEOUT,
+    )
+    .await
+}
+
+async fn forward_callback_with_timeout(
+    pending: &PendingResponders,
+    nonce: Nonce,
+    callback_url: &str,
+    blocked_ports: &[u16],
+    timeout: Duration,
+) -> Result<(), AcpError> {
+    let (url, address, forwarding) = {
+        let map = pending.lock().await;
         let Some(PendingResolver::Elicitation {
-            callback_in_flight, ..
+            elicitation,
+            resolver,
+            callback_in_flight,
         }) = map.get(&nonce).map(|pending| &pending.resolver)
         else {
             return Err(AcpError::UnknownNonce);
         };
-        if !Arc::ptr_eq(callback_in_flight, &forwarding.0) {
+        if resolver.is_closed() {
             return Err(AcpError::UnknownNonce);
         }
-        forwarding.0.store(false, Ordering::Release);
-        Self::resolve_pending_elicitation(&mut map, nonce, ElicitationResolution::Open)
-    }
+        let _guard = map
+            .get(&nonce)
+            .unwrap()
+            .publication
+            .as_ref()
+            .map(|publication| publication.callback_guard())
+            .transpose()?;
+        let ElicitationKind::Url { url, .. } = &elicitation.kind else {
+            return Err(ElicitationCallbackError::Unsupported.into());
+        };
+        let (url, address) = validate_callback(url, callback_url, blocked_ports)?;
+        callback_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| ElicitationCallbackError::Busy)?;
+        (url, address, Forwarding(callback_in_flight.clone()))
+    };
+    deliver_callback(url, address, timeout).await?;
+    pending::resolve_elicitation_with_callback(
+        pending,
+        &nonce,
+        ElicitationResolution::Open,
+        Some(&forwarding.0),
+    )
+    .await
 }
 
 #[cfg(test)]

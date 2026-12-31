@@ -58,12 +58,22 @@ pub enum AcpError {
     Transport(String),
     #[error("runner attach handshake timed out")]
     AttachTimedOut,
+    #[error("runner attach handshake was interrupted")]
+    AttachInterrupted,
+    #[error("The session is busy. Try again in a moment.")]
+    RegistryBusy,
     #[error("protocol violation: {0}")]
     Protocol(String),
     #[error("agent process exited unexpectedly")]
     AgentExited,
     #[error("client task is not running")]
     NotRunning,
+    #[error("The agent is not ready. Try again when it is ready.")]
+    ConnectionUnavailable(crate::acp::state::AcpConnectionUnavailability),
+    #[error(transparent)]
+    Establishment(#[from] crate::acp::establishment::EstablishmentRefusal),
+    #[error("{0}")]
+    RetainedRuntimeUnavailable(Box<crate::process::worker_registry::ControlAdmissionRefusal>),
     #[error("no pending approval with that nonce")]
     UnknownNonce,
     #[error("agent did not offer a {0:?} option")]
@@ -74,12 +84,13 @@ pub enum AcpError {
     InvalidAnswer(String),
     #[error("{0}")]
     ElicitationCallback(#[from] super::elicitation_callback::ElicitationCallbackError),
-    /// A driven `session/new` reset failed (#2979); the conversation keeps
-    /// its prior context.
+    /// The reset did not establish a durably confirmed replacement.
     #[error("conversation reset failed: {0}")]
     ResetFailed(String),
-    #[error("conversation reset outcome is unknown: {0}")]
-    ResetOutcomeUnknown(String),
+    #[error(
+        "The agent may have started a new conversation. Your saved messages are still available."
+    )]
+    ResetOutcomeUnknown,
     /// The adapter refused the mode or does not advertise it, or the host does not admit it.
     /// A connection lost before the answer is `AgentExited`, not a refusal.
     #[error("mode not applied: {0}")]
@@ -291,7 +302,7 @@ fn configured_path_source(config: &super::SpawnConfig) -> Option<&'static str> {
     )
 }
 
-/// Build a crate error for a control v3 handshake failure.
+/// Build a crate error for a control handshake failure.
 pub(super) fn acp_internal_error(message: String) -> agent_client_protocol::Error {
     let mut err = agent_client_protocol::Error::internal_error();
     err.message = message;
@@ -357,20 +368,10 @@ pub(super) fn prompt_runtime_error(
     crate::acp::state::Event::PromptRuntimeError {
         message: public_error_message(error),
         evidence: Some(evidence),
+        native_subject: None,
     }
 }
 
-pub(super) fn control_transport_closed_error() -> agent_client_protocol::Error {
-    acp_internal_error("runner control channel closed during prompt".into()).data(
-        serde_json::json!({
-            "reason": agent_client_protocol::INCOMING_TRANSPORT_CLOSED_REASON,
-            "method": "session/prompt",
-        }),
-    )
-}
-
-/// Preserve private code/data for the existing structured classifiers.
-/// Public diagnostics use the bounded message and allowlisted human supplement.
 pub(super) fn acp_error_from_value(error: serde_json::Value) -> agent_client_protocol::Error {
     serde_json::from_value(error).unwrap_or_else(|cause| {
         tracing::warn!(target: "acp.protocol", ?cause, "invalid runner error envelope");
@@ -427,7 +428,6 @@ mod tests {
         let hint = cause.hint().unwrap();
         assert_eq!(hint, format!("Run `{qualified}`, then Retry"));
     }
-
     #[test]
     fn public_prompt_error_does_not_dump_unapproved_data_shapes() {
         for data in [
