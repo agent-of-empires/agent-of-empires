@@ -24,6 +24,7 @@ import {
   cacheGet,
   cacheSet,
   clearAcpCache,
+  dropPendingRow,
   evictOldestPersistedAcpState,
   flushPersist,
   isQueuedReplayBlocked,
@@ -434,6 +435,18 @@ describe("pending queued rows", () => {
     expect(loadedPending("pr-tabs")).toEqual([{ id: "a", text: "wait" }]);
   });
 
+  it("lets no other tab send or bring back a removed row whose mark has no room", async () => {
+    cacheSet("pr-emptied", withRows(row("a", { text: "deploy" })));
+    vi.resetModules();
+    const otherTab = await import("./stateCache");
+    const loaded = otherTab.loadPersistedState("pr-emptied")!;
+    leaveRoom(0);
+    dropPendingRow("pr-emptied", "a");
+    expect(otherTab.isQueuedReplayBlocked("pr-emptied", "a")).toBe(true);
+    otherTab.cacheSet("pr-emptied", { ...loaded, queuedPrompts: [row("a", { text: "go" })] });
+    expect(loadedIds("pr-emptied") ?? []).toEqual([]);
+  });
+
   it("keeps a waiting row in its transcript once the row's own entry is too old to load", async () => {
     cacheSet("pr-week", withRows(row("a"), row("b")));
     // Another tab edited this one, so its text here is outdated.
@@ -693,6 +706,14 @@ describe("Not sent and Not confirmed rows", () => {
       ]);
     },
   );
+
+  it("stores a Not sent row in place of saved transcripts when storage is full", async () => {
+    for (const id of ["old-1", "old-2"]) persistState(id, emptyAcpState());
+    leaveRoom(0);
+    const text = "x".repeat(localStorage.getItem(key("old-1"))!.length);
+    cacheSet("labelled-full", withOptimistic([labelled("p1", "notSent", { text })]));
+    expect((await reload()).loadPersistedState("labelled-full")?.optimisticRows).toMatchObject([{ id: "p1", text }]);
+  });
 
   it("drops a dismissed row's copy, so a reload doesn't bring it back", async () => {
     cacheSet("labelled-dismissed", withOptimistic([labelled("p1", "notSent"), labelled("p2", "unconfirmed")]));

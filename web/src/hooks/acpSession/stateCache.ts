@@ -257,12 +257,19 @@ function hasStored(key: string): boolean {
   }
 }
 
+/** Removed or answered: its mark is stored, or its entry is empty because the mark had no room. */
+function isFinished(sessionId: string, id: string): boolean {
+  if (hasStored(donePrefix(sessionId) + id)) return true;
+  const entry = parseEntry<Partial<PendingEntry>>(safeGetItem(pendingPrefix(sessionId) + id));
+  return entry !== null && !entry.row;
+}
+
 /** Whether a row's own entry or mark decides what a load shows. A load ignores an entry past its age, so that one counts
  *  only when it says something else than the row: an edit or a removal by another tab. */
 function isDurable(sessionId: string, { id, text }: QueuedPrompt): boolean {
-  if (hasStored(donePrefix(sessionId) + id)) return true;
+  if (isFinished(sessionId, id)) return true;
   const entry = parseEntry<PendingEntry>(safeGetItem(pendingPrefix(sessionId) + id));
-  return entry !== null && (Date.now() - entry.savedAt <= STATE_TTL_MS || entry.row?.text !== text);
+  return entry !== null && (Date.now() - entry.savedAt <= STATE_TTL_MS || entry.row.text !== text);
 }
 
 function readPendingRows(sessionId: string): QueuedPrompt[] {
@@ -279,7 +286,7 @@ function readPendingRows(sessionId: string): QueuedPrompt[] {
 }
 
 export function isQueuedReplayBlocked(sessionId: string, id: string): boolean {
-  if (hasStored(donePrefix(sessionId) + id)) return true;
+  if (isFinished(sessionId, id)) return true;
   for (const pause of queueClearPauses(sessionId)?.values() ?? []) {
     if (pause.ids.includes(id)) return true;
   }
@@ -362,7 +369,8 @@ function syncPendingRows(sessionId: string, state: AcpState): void {
       const stored = written?.get(row.id);
       if (stored === row.text) continue;
       // An edit must not recreate a row another tab already confirmed or removed.
-      if (stored !== undefined && !hasStored(pendingPrefix(sessionId) + row.id)) continue;
+      if (stored !== undefined && (!hasStored(pendingPrefix(sessionId) + row.id) || isFinished(sessionId, row.id)))
+        continue;
       // A row sent and then queued again under its id is unfinished again.
       if (stored === undefined) window.localStorage.removeItem(donePrefix(sessionId) + row.id);
       writePendingRow(sessionId, row);
@@ -385,7 +393,7 @@ function withStoredPendingRows(sessionId: string, state: AcpState): AcpState {
 
 // Rows an older bundle left only in the transcript get their own entry; one another tab already finished is dropped.
 function adoptPendingRows(sessionId: string, state: AcpState): AcpState {
-  const finished = (q: QueuedPrompt) => q.pending === true && hasStored(donePrefix(sessionId) + q.id);
+  const finished = (q: QueuedPrompt) => q.pending === true && isFinished(sessionId, q.id);
   const live = state.queuedPrompts.some(finished)
     ? { ...state, queuedPrompts: state.queuedPrompts.filter((q) => !finished(q)) }
     : state;
@@ -492,10 +500,7 @@ function syncLabelledRows(sessionId: string, state: AcpState): void {
         const savedAt = old?.savedAt ?? Date.now();
         const body = JSON.stringify({ savedAt, row: storedLabelledRow(row) } satisfies LabelledEntry);
         // Not tracked as stored when the write fails, so the next sync retries it.
-        if (!(
-          safeSetItem(key, body) ||
-          (evictOldestPersistedAcpState(storageKey(sessionId)) && safeSetItem(key, body))
-        )) {
+        if (!storeWithEviction(key, body)) {
           if (before) labels.set(row.id, before);
           continue;
         }

@@ -2623,6 +2623,7 @@ describe("server queue", () => {
       const shown = () => reloaded.result.current.state.queuedPrompts.map((q) => q.text);
       if (how === "not ready" || how === "network") return expect(shown()).toEqual(["second"]);
       act(() => lastSocket().open());
+      act(() => lastSocket().message(currentControlSnapshot(reloaded.result.current.state, { ready: true })));
       // The list follows the replay of stored rows.
       await waitFor(() => expect(lists()).toBeGreaterThan(listed));
       expect(shown()).not.toContain("second");
