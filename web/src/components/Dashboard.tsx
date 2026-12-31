@@ -213,9 +213,6 @@ export function Dashboard({
           <button type="button" onClick={onNewSession} data-testid="dashboard-new-session" className={BUTTON_PRIMARY}>
             New session
           </button>
-          <span className="hidden md:inline text-meta text-text-dim">
-            or press <kbd className="px-1 py-0.5 rounded bg-surface-800 border border-surface-700/40">n</kbd>
-          </span>
         </div>
       ) : !showsCards ? null : (
         <div
@@ -247,14 +244,6 @@ export function Dashboard({
       {/* Plugin-contributed dashboard cards (#2366). Renders nothing (and adds
           no spacing) until a plugin pushes a card. */}
       <PluginCards />
-
-      {/* Keyboard hint (desktop only); the empty state carries its own. */}
-      {!readOnly && sessionsLoaded && stats.total > 0 && (
-        <p className="mt-4 text-meta text-text-dim hidden md:block">
-          press <kbd className="px-1 py-0.5 rounded bg-surface-800 border border-surface-700/40">n</kbd> to create a
-          session
-        </p>
-      )}
     </div>
   );
 }

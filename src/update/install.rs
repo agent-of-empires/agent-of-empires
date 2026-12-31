@@ -259,17 +259,38 @@ fn release_tarball_url(version: &str, platform: &str) -> String {
     format!("{base}/{tag}/aoe-{platform}.tar.gz")
 }
 
+/// The hex digest from the `<hex>  <file name>` line published beside the tarball.
+async fn fetch_published_sha256(client: &reqwest::Client, tarball_url: &str) -> Result<String> {
+    let url = format!("{tarball_url}.sha256");
+    let body = async {
+        let response = client.get(&url).send().await?.error_for_status()?;
+        response.text().await
+    }
+    .await
+    .map_err(|error: reqwest::Error| {
+        tracing::warn!(target: "update", %url, ?error, "update checksum download failed");
+        anyhow::anyhow!(
+            "Could not download the checksum for this update, so nothing was installed. \
+             Your current aoe is unchanged. Try the update again later."
+        )
+    })?;
+    Ok(body
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_string())
+}
+
+/// Returns the lowercase hex SHA-256 of the downloaded bytes.
 async fn download_tarball(
+    client: &reqwest::Client,
     url: &str,
     dest: &Path,
     mut on_progress: Option<&mut dyn FnMut(u64, Option<u64>)>,
-) -> Result<()> {
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
     use tokio::io::AsyncWriteExt;
 
-    let client = reqwest::Client::builder()
-        .user_agent("agent-of-empires")
-        .timeout(std::time::Duration::from_secs(300))
-        .build()?;
     let response = client.get(url).send().await?;
     if !response.status().is_success() {
         anyhow::bail!("download failed: HTTP {} from {}", response.status(), url);
@@ -280,17 +301,23 @@ async fn download_tarball(
         .await
         .with_context(|| format!("creating download file at {}", dest.display()))?;
     let mut downloaded: u64 = 0;
+    let mut hasher = Sha256::new();
     use futures_util::StreamExt;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
         file.write_all(&chunk).await?;
+        hasher.update(&chunk);
         downloaded += chunk.len() as u64;
         if let Some(cb) = on_progress.as_deref_mut() {
             cb(downloaded, total);
         }
     }
     file.sync_all().await?;
-    Ok(())
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 fn extract_tarball(tarball: &Path, dest_dir: &Path, platform: &str) -> Result<PathBuf> {
@@ -398,7 +425,19 @@ pub async fn update_via_tarball(
 
     let tarball_path = workdir.path().join(format!("aoe-{platform}.tar.gz"));
     let url = release_tarball_url(version, platform);
-    download_tarball(&url, &tarball_path, on_progress).await?;
+    let client = reqwest::Client::builder()
+        .user_agent("agent-of-empires")
+        .timeout(std::time::Duration::from_secs(300))
+        .build()?;
+    let expected = fetch_published_sha256(&client, &url).await?;
+    let actual = download_tarball(&client, &url, &tarball_path, on_progress).await?;
+    if actual != expected {
+        tracing::warn!(target: "update", %url, %expected, %actual, "update checksum mismatch");
+        anyhow::bail!(
+            "The downloaded update does not match its published checksum, so it was not \
+             installed. Your current aoe is unchanged. Try the update again later."
+        );
+    }
 
     let extracted = extract_tarball(&tarball_path, workdir.path(), platform)?;
     sanity_check_binary(&extracted, version)?;

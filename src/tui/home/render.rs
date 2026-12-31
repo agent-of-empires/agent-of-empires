@@ -28,6 +28,7 @@ use crate::tui::components::{
     set_prefixed_input_cursor_position, truncate_to_width, HelpOverlay, Preview,
 };
 use crate::tui::responsive;
+use crate::tui::session_state::StatusColor;
 use crate::tui::styles::{has_min_contrast, Theme};
 
 /// The working subagents to list (the daemon sends the newest, oldest first) and how many are left out.
@@ -2261,24 +2262,10 @@ impl HomeView {
                                 }
                             };
                             let unread_resting = inst.shows_unread();
-                            let color = if is_shown_dormant && !unread_resting {
-                                theme.dormant()
+                            let color = if unread_resting {
+                                theme.unread
                             } else {
-                                match inst.status {
-                                    Status::Running => theme.running,
-                                    Status::Waiting => theme.waiting,
-                                    Status::Idle if unread_resting => theme.unread,
-                                    Status::Idle => {
-                                        theme.idle_color_at_age(idle_age, self.idle_decay_window)
-                                    }
-                                    Status::Unknown if unread_resting => theme.unread,
-                                    Status::Unknown => theme.waiting,
-                                    Status::Stopped => theme.dimmed,
-                                    Status::Error => theme.error,
-                                    Status::Starting => theme.dimmed,
-                                    Status::Deleting => theme.waiting,
-                                    Status::Creating => theme.accent,
-                                }
+                                StatusColor::of(inst, self.idle_decay_window).on(theme)
                             };
                             let mut modifier = ratatui::style::Modifier::empty();
                             if unread_resting {
@@ -3580,6 +3567,7 @@ impl HomeView {
     ) -> Line<'static> {
         let idle_age = inst.idle_age();
         let is_fresh_idle = matches!(idle_age, Some(age) if age < self.idle_decay_window);
+        let status_color = StatusColor::of(inst, self.idle_decay_window).on(theme);
         // An archived/trashed row is parked and its body renders the
         // placeholder, so force the title icon to the stopped glyph:
         // a stale pre-poll status could otherwise show a live spinner.
@@ -3589,28 +3577,23 @@ impl HomeView {
         {
             (ICON_STOPPED, theme.dimmed)
         } else if inst.is_shown_dormant() {
-            // Dormant (idle-reaped, resumable) structured worker;
-            // distinct glyph + dim amber. See #2250.
-            (ICON_DORMANT, theme.dormant())
+            (ICON_DORMANT, status_color)
         } else {
-            match inst.status {
-                Status::Running => (spinner_running(&inst.created_at), theme.running),
-                Status::Waiting => (spinner_waiting(&inst.created_at), theme.waiting),
-                Status::Idle if is_fresh_idle => (
-                    spinner_idle_fresh(&inst.created_at, inst.idle_entered_at),
-                    theme.idle_color_at_age(idle_age, self.idle_decay_window),
-                ),
-                Status::Idle => (
-                    ICON_IDLE,
-                    theme.idle_color_at_age(idle_age, self.idle_decay_window),
-                ),
-                Status::Unknown => (ICON_UNKNOWN, theme.waiting),
-                Status::Stopped => (ICON_STOPPED, theme.dimmed),
-                Status::Error => (ICON_ERROR, theme.error),
-                Status::Starting => (spinner_starting(&inst.created_at), theme.dimmed),
-                Status::Deleting => (ICON_DELETING, theme.waiting),
-                Status::Creating => (spinner_starting(&inst.created_at), theme.accent),
-            }
+            let icon = match inst.status {
+                Status::Running => spinner_running(&inst.created_at),
+                Status::Waiting => spinner_waiting(&inst.created_at),
+                Status::Idle if is_fresh_idle => {
+                    spinner_idle_fresh(&inst.created_at, inst.idle_entered_at)
+                }
+                Status::Idle => ICON_IDLE,
+                Status::Unknown => ICON_UNKNOWN,
+                Status::Stopped => ICON_STOPPED,
+                Status::Error => ICON_ERROR,
+                Status::Starting => spinner_starting(&inst.created_at),
+                Status::Deleting => ICON_DELETING,
+                Status::Creating => spinner_starting(&inst.created_at),
+            };
+            (icon, status_color)
         };
         let mut spans = vec![
             Span::raw(" "),

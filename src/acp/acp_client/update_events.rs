@@ -20,9 +20,8 @@ use super::config_options::map_acp_config_option;
 use super::lifecycle::{detect_off_protocol_work_completed, OffProtocolWorkKind};
 use super::plan::{map_plan_status, plan_from_markdown, plan_status_to_str};
 use super::raw_input::{
-    background_agent_launched_from_value, background_command_launched_from_value,
-    background_task_started_from_value, background_task_stopped_from_value, monitor_event_from_raw,
-    monitor_task_started_from_value, wakeup_event_from_raw,
+    background_resource_from_parts, background_task_stopped_from_value, monitor_event_from_raw,
+    monitor_task_started_from_value, wakeup_event_from_raw, BackgroundResourceCue,
 };
 use super::tool_output::{
     extract_diffs_from_content, extract_memory_recall, extract_tool_content_text,
@@ -122,6 +121,27 @@ pub(super) fn is_compact_failure(text: &str) -> bool {
     text.contains("Compacting failed")
 }
 
+/// Selects sparse compaction observations for the runner's existing capability checks.
+pub(crate) fn native_compaction_cue(update: &serde_json::Value) -> bool {
+    match update
+        .get("sessionUpdate")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("compaction_update") => true,
+        Some("agent_message_chunk") => update
+            .get("content")
+            .filter(|content| {
+                content.get("type").and_then(serde_json::Value::as_str) == Some("text")
+            })
+            .and_then(|content| content.get("text"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| {
+                is_compact_start(text) || is_compact_completion(text) || is_compact_failure(text)
+            }),
+        _ => false,
+    }
+}
+
 /// The model forgot its plan, so a finished compaction clears the plan strip.
 fn cleared_plan() -> Event {
     Event::PlanUpdated {
@@ -193,22 +213,138 @@ pub(super) enum CompactionFold {
     Patch(Box<Event>),
 }
 
-/// Folds a compaction's update stream before anything classifies it. A
-/// summary streamed only as `compaction_summary_chunk`s is moved onto the
-/// completion that lacks one.
+enum ActiveCompaction {
+    Structured(CompactionId),
+    Text,
+}
+
+/// Folds typed and text compaction lifecycles before their consumers.
+/// Streamed summaries move onto completions that lack one.
 #[derive(Default)]
 pub(super) struct CompactionTracker {
-    active: Option<CompactionId>,
+    active: Option<ActiveCompaction>,
+    /// Keep the last stamp after settlement so delayed older cues cannot replace its fold.
+    current_scope: Option<std::sync::Arc<crate::acp::establishment::NativeRequestContext>>,
+    /// A contended cue is folded, but cannot grant current runtime authority.
+    current_pending: bool,
+    current_original: Option<(
+        crate::acp::runner_lifecycle::RunnerIdentity,
+        crate::acp::establishment::AttemptId,
+    )>,
     chunks: String,
     /// Finished ids, so a late patch for an earlier compaction is still a patch.
     terminal: std::collections::HashSet<CompactionId>,
 }
 
 impl CompactionTracker {
+    pub(super) fn begin_original(
+        &mut self,
+        owner: crate::acp::runner_lifecycle::RunnerIdentity,
+        attempt: crate::acp::establishment::AttemptId,
+    ) {
+        *self = Self::default();
+        self.current_original = Some((owner, attempt));
+    }
+
+    pub(super) fn is_active(&mut self) -> bool {
+        if self.active.is_none() && !self.current_pending {
+            return false;
+        }
+        let Some(scope) = self.current_scope.as_ref() else {
+            return self.active.is_some();
+        };
+        match scope.try_effect_guard() {
+            Ok(_guard) => {
+                self.current_pending = false;
+                self.active.is_some()
+            }
+            Err(error) if error.is::<crate::process::worker_registry::RegistryBusy>() => {
+                // A retained terminal is not permission to steer while qualification is unknown.
+                true
+            }
+            Err(_) => {
+                // Only this captured scope retires; it is never rebased onto a replacement.
+                self.active = None;
+                self.current_pending = false;
+                false
+            }
+        }
+    }
+
+    /// Retain a contended lifecycle fold, then requalify it at the runtime consumer.
+    /// The ingress reader never waits for the lifecycle or registry exclusion.
+    pub(super) fn observe_current(
+        &mut self,
+        update: &mut SessionUpdate,
+        scope: std::sync::Arc<crate::acp::establishment::NativeRequestContext>,
+    ) -> bool {
+        let crate::acp::establishment::NativeRequestScope::Session { permission } = &scope.scope
+        else {
+            return false;
+        };
+        let original = (permission.owner, permission.postimage.attempt_id);
+        if self
+            .current_original
+            .is_some_and(|expected| expected != original)
+        {
+            return false;
+        }
+        let qualification = scope.try_effect_guard();
+        let pending = match &qualification {
+            Ok(_) => false,
+            Err(error) if error.is::<crate::process::worker_registry::RegistryBusy>() => true,
+            Err(_) => return false,
+        };
+        if let Some(current) = &self.current_scope {
+            if current.scope != scope.scope {
+                if pending {
+                    let (
+                        crate::acp::establishment::NativeRequestScope::Session {
+                            permission: known,
+                        },
+                        crate::acp::establishment::NativeRequestScope::Session {
+                            permission: incoming,
+                        },
+                    ) = (&current.scope, &scope.scope)
+                    else {
+                        return false;
+                    };
+                    if known.owner != incoming.owner || known.generation >= incoming.generation {
+                        return false;
+                    }
+                }
+                *self = Self::default();
+            }
+        }
+        self.observe(update);
+        self.current_pending = pending;
+        self.current_original = Some(original);
+        drop(qualification);
+        self.current_scope = Some(scope);
+        pending
+    }
+
+    fn has_id(&self, id: &CompactionId) -> bool {
+        matches!(&self.active, Some(ActiveCompaction::Structured(active)) if active == id)
+    }
+
     pub(super) fn observe(&mut self, update: &mut SessionUpdate) -> CompactionFold {
         match update {
+            SessionUpdate::AgentMessageChunk(chunk) => {
+                if let ContentBlock::Text(text) = &chunk.content {
+                    if is_compact_start(&text.text) {
+                        self.active.get_or_insert(ActiveCompaction::Text);
+                    }
+                    if (is_compact_completion(&text.text) || is_compact_failure(&text.text))
+                        && matches!(self.active, Some(ActiveCompaction::Text))
+                    {
+                        self.active = None;
+                    }
+                }
+                CompactionFold::Pass
+            }
             SessionUpdate::CompactionSummaryChunk(chunk) => {
-                if self.active.as_ref() != Some(&chunk.compaction_id) {
+                if !self.has_id(&chunk.compaction_id) {
                     return CompactionFold::Skip;
                 }
                 if let ContentBlock::Text(t) = &chunk.content {
@@ -217,8 +353,8 @@ impl CompactionTracker {
                 CompactionFold::Pass
             }
             SessionUpdate::CompactionUpdate(u) if u.status == CompactionStatus::InProgress => {
-                if self.active.as_ref() != Some(&u.compaction_id) {
-                    self.active = Some(u.compaction_id.clone());
+                if !self.has_id(&u.compaction_id) {
+                    self.active = Some(ActiveCompaction::Structured(u.compaction_id.clone()));
                     self.chunks.clear();
                 }
                 CompactionFold::Pass
@@ -244,7 +380,7 @@ impl CompactionTracker {
                     return patch
                         .map_or(CompactionFold::Skip, |e| CompactionFold::Patch(Box::new(e)));
                 }
-                let streamed = if self.active.as_ref() == Some(&u.compaction_id) {
+                let streamed = if self.has_id(&u.compaction_id) {
                     self.active = None;
                     std::mem::take(&mut self.chunks)
                 } else {
@@ -467,8 +603,18 @@ fn checklist_events(entries: Vec<PlanEntry>, plan_id: Option<String>) -> Vec<Eve
             output: Vec::new(),
             completed_at: now,
             async_subagent: false,
+            output_redacted: false,
         },
     ]
+}
+
+/// Whether this frame completes its call with an output the client never received. A
+/// failed call keeps its error text.
+fn output_redacted(
+    meta: &Option<agent_client_protocol::v1::schema::Meta>,
+    completed: bool,
+) -> bool {
+    completed && aoe_meta::envelope_of(meta).is_some_and(|e| e.output_redacted == Some(true))
 }
 
 /// Unmapped variants pass through as `RawAgentUpdate`. `profile` gates the
@@ -544,16 +690,22 @@ pub(super) fn map_update_to_events(
                     "subagent child tool_call linked to parent via _meta.claudeCode.parentToolUseId"
                 );
             }
+            let output_redacted = output_redacted(&tc.meta, tc.status == ToolCallStatus::Completed);
+            let shared_content = if output_redacted {
+                &[][..]
+            } else {
+                &tc.content[..]
+            };
             let memory_recall = match aoe.as_ref().and_then(|e| e.memory_recall.clone()) {
                 Some(m) => Some(MemoryRecall {
                     mode: m.mode,
                     paths: m.paths,
-                    synthesized_text: m.synthesized_text,
+                    synthesized_text: m.synthesized_text.filter(|_| !output_redacted),
                 }),
                 None if profile.supports_memory_recall_tool()
                     && !handled.contains(Primitive::MemoryRecall) =>
                 {
-                    extract_memory_recall(&tc.meta, &tc.locations, &tc.content)
+                    extract_memory_recall(&tc.meta, &tc.locations, shared_content)
                 }
                 None => None,
             };
@@ -589,14 +741,15 @@ pub(super) fn map_update_to_events(
                 events.push(Event::ToolCallCompleted {
                     tool_call_id: tc.tool_call_id.0.to_string(),
                     is_error: matches!(tc.status, ToolCallStatus::Failed),
-                    content: extract_tool_content_text(&tc.content),
-                    output: extract_tool_output_blocks(&tc.content),
+                    content: extract_tool_content_text(shared_content),
+                    output: extract_tool_output_blocks(shared_content),
                     completed_at: crate::time::Timestamp::now(),
                     async_subagent: tc.status == ToolCallStatus::Completed
                         && matches!(
                             detect_off_protocol_work_completed(&tc.content),
                             Some(OffProtocolWorkKind::AsyncAgent)
                         ),
+                    output_redacted,
                 });
             }
             if is_destructive(
@@ -637,10 +790,12 @@ pub(super) fn map_update_to_events(
                 Some(ToolCallStatus::InProgress) => (false, false, true),
                 _ => (false, false, false),
             };
+            let output_redacted = output_redacted(&update.meta, completed && !is_error);
             let content_text = update
                 .fields
                 .content
                 .as_ref()
+                .filter(|_| !output_redacted)
                 .map(|blocks| extract_tool_content_text(blocks))
                 .unwrap_or_default();
             // `Some` replaces the card's diffs, so frames without diff blocks
@@ -666,7 +821,7 @@ pub(super) fn map_update_to_events(
                 .as_ref()
                 .filter(|value| !value.is_null())
                 .map(preview_args);
-            let output_blocks = completed
+            let output_blocks = (completed && !output_redacted)
                 .then(|| {
                     update
                         .fields
@@ -714,6 +869,7 @@ pub(super) fn map_update_to_events(
                     output: output_blocks,
                     completed_at: crate::time::Timestamp::now(),
                     async_subagent,
+                    output_redacted,
                 });
             } else if !content_text.is_empty() {
                 events.push(Event::ToolCallContent {
@@ -722,15 +878,32 @@ pub(super) fn map_update_to_events(
                 });
             } else if events.is_empty() {
                 // A metadata-only update may be an async sub-agent launch.
-                let payload = serde_json::to_value(&update).unwrap_or(serde_json::Value::Null);
-                match background_agent_launched_from_value(&payload) {
-                    Some(event) => events.push(event),
-                    None => {
+                let cue = background_resource_from_parts(
+                    Some(id.as_str()),
+                    update.meta.as_ref().and_then(|meta| meta.get("claudeCode")),
+                );
+                match cue {
+                    Some(cue @ BackgroundResourceCue::Agent { .. }) => {
+                        events.extend(cue.into_agent_event());
+                    }
+                    other => {
+                        let payload =
+                            serde_json::to_value(&update).unwrap_or(serde_json::Value::Null);
                         if profile.supports_wakeup_tools {
-                            if !handled.contains(Primitive::BackgroundTask) {
-                                events.extend(background_command_launched_from_value(&payload));
+                            match other {
+                                Some(cue @ BackgroundResourceCue::Bash { .. })
+                                    if !handled.contains(Primitive::BackgroundTask) =>
+                                {
+                                    events.extend(cue.into_monitor_event());
+                                    events.extend(cue.into_task_event());
+                                }
+                                Some(cue @ BackgroundResourceCue::Workflow { .. })
+                                    if !handled.contains(Primitive::WorkflowRun) =>
+                                {
+                                    events.extend(cue.into_task_event());
+                                }
+                                _ => {}
                             }
-                            events.extend(background_task_started_from_value(&payload, handled));
                         }
                         events.push(Event::RawAgentUpdate { payload });
                     }
@@ -933,6 +1106,44 @@ mod tests {
         )
     }
 
+    #[test]
+    fn a_withheld_recall_keeps_its_paths_but_not_its_text() {
+        let explicit = serde_json::json!({"mode": "synthesize", "paths": ["/m.md"], "synthesized_text": "text"});
+        for (primitive, marked) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut aoe = serde_json::json!({"v": 5, "key": "k", "output_redacted": marked});
+            if primitive {
+                aoe["memory_recall"] = explicit.clone();
+            }
+            let update = serde_json::from_value(serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "t", "title": "T", "status": "completed",
+                "locations": [{"path": "/m.md"}],
+                "content": [{"type": "content", "content": {"type": "text", "text": "text"}}],
+                "_meta": {"aoe": aoe, "claudeCode": {
+                    "toolName": "memory_recall", "toolResponse": {"mode": "synthesize"}
+                }},
+            }))
+            .unwrap();
+            let events = claude(update);
+            let Some(Event::ToolCallStarted { tool_call }) = events.first() else {
+                panic!("no start");
+            };
+            let recall = tool_call.memory_recall.as_ref().unwrap();
+            assert_eq!(
+                (
+                    recall.mode.as_str(),
+                    recall.paths.as_slice(),
+                    recall.synthesized_text.as_deref()
+                ),
+                (
+                    "synthesize",
+                    &["/m.md".to_string()][..],
+                    (!marked).then_some("text")
+                ),
+                "primitive={primitive} marked={marked}"
+            );
+        }
+    }
+
     /// Claude's own parsing yields the event once; a proxy that claims the
     /// primitive removes it from core, with the Claude metadata still present.
     #[test]
@@ -1098,12 +1309,18 @@ mod tests {
         )));
         let removed = |id| SessionUpdate::PlanRemoved(PlanRemoved::new(id));
         let tmp = tempfile::TempDir::new().unwrap();
-        let store = EventStore::open(&tmp.path().join("acp.db"), 1000).unwrap();
+        let store = EventStore::open(&tmp.path().join("acp.db"), 1000, Default::default()).unwrap();
         let mut seq = 0;
         let mut record = |events: Vec<Event>| {
             for event in events {
                 seq += 1;
-                store.record("s", seq, &event).unwrap();
+                let metadata = match &event {
+                    Event::SessionCleared | Event::AgentSwitched { .. } => {
+                        crate::acp::event_sender::EventMetadata::host(&event)
+                    }
+                    _ => crate::acp::event_sender::EventMetadata::history(),
+                };
+                store.record("s", seq, &event, &metadata).unwrap();
             }
         };
         let mapped = |updates: Vec<SessionUpdate>| updates.into_iter().flat_map(claude).collect();
@@ -1111,8 +1328,10 @@ mod tests {
         let shown = |store: &EventStore| {
             let mut state =
                 AcpState::new(AcpSessionId("s".into()), AgentName("claude".into()), None);
-            for (seq, event) in store.replay_from("s", 0) {
-                state.apply_event(seq, event).unwrap();
+            for stored in store.replay_from("s", 0).unwrap() {
+                state
+                    .apply_scoped_event(stored.seq, &stored.event, &stored.metadata)
+                    .unwrap();
             }
             let steps = |plan: crate::acp::state::Plan| -> Vec<(String, String)> {
                 plan.steps
@@ -1455,7 +1674,11 @@ mod tests {
                     };
                     for event in events {
                         seq += 1;
-                        model.apply_event(seq, &event);
+                        model.apply_scoped_event(
+                            seq,
+                            &event,
+                            &crate::acp::event_sender::EventMetadata::history(),
+                        );
                     }
                 };
             let (mut one, mut two) = (CompactionTracker::default(), CompactionTracker::default());
@@ -1584,6 +1807,43 @@ mod tests {
                 ..
             }]
         ));
+
+        for (kind, status, marked, redacted, content, blocks) in [
+            ("tool_call_update", "completed", true, true, "", 0),
+            ("tool_call", "completed", true, true, "", 0),
+            ("tool_call_update", "completed", false, false, "text", 2),
+            ("tool_call_update", "failed", true, false, "text", 0),
+        ] {
+            let mut frame = serde_json::json!({
+                "sessionUpdate": kind, "toolCallId": "t", "title": "T", "status": status,
+                "content": [{"type": "content", "content": {"type": "text", "text": "text"}}],
+            });
+            if marked {
+                frame["_meta"] =
+                    serde_json::json!({"aoe": {"v": 5, "key": "k", "output_redacted": true}});
+            }
+            // Text alone lives in `content`; media makes the mapper retain both blocks.
+            if status == "completed" {
+                frame["content"].as_array_mut().unwrap().push(serde_json::json!({
+                    "type": "content", "content": {"type": "image", "mimeType": "image/png", "data": "AQ=="}
+                }));
+            }
+            let update = serde_json::from_value(frame).unwrap();
+            let Some(Event::ToolCallCompleted {
+                content: got,
+                output,
+                output_redacted,
+                ..
+            }) = claude(update).pop()
+            else {
+                panic!("{kind} {status}: no completion");
+            };
+            assert_eq!(
+                (output_redacted, got.as_str(), output.len()),
+                (redacted, content, blocks),
+                "{kind} {status} marked={marked}"
+            );
+        }
 
         // Launch metadata on an update becomes only a background-agent event.
         let mut meta = serde_json::Map::new();
@@ -1785,14 +2045,25 @@ mod tests {
             [(false, false), (true, false), (false, true), (true, true)]
         {
             let tmp = tempfile::tempdir().unwrap();
-            let store = crate::acp::event_store::EventStore::open(&tmp.path().join("acp.db"), 1000)
-                .unwrap();
+            let store = crate::acp::event_store::EventStore::open(
+                &tmp.path().join("acp.db"),
+                1000,
+                Default::default(),
+            )
+            .unwrap();
             let mut seq = 0;
             let mut waits_after = |updates: Vec<ToolCallUpdate>| {
                 for update in updates {
                     for event in claude(SessionUpdate::ToolCallUpdate(update)) {
                         seq += 1;
-                        store.record("s", seq, &event).unwrap();
+                        store
+                            .record(
+                                "s",
+                                seq,
+                                &event,
+                                &crate::acp::event_sender::EventMetadata::history(),
+                            )
+                            .unwrap();
                     }
                 }
                 store.awaits_background_wake("s", 0)

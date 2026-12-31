@@ -927,6 +927,7 @@ impl ToolSession {
 
         let target = format!("={}:", self.name);
         append_session_setup_args(&mut args, &target, &config, None);
+        super::theme_background::append_launch_args(&mut args, &target);
         args.extend([
             ";".into(),
             "set-option".into(),

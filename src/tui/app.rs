@@ -1474,6 +1474,7 @@ impl App {
             // Drag scrolling uses diffed repaint, not a full terminal clear.
             needs_full_refresh |= self.home.tick_preview_autoscroll();
             needs_full_refresh |= self.home.tick_hover_preview(std::time::Instant::now());
+            needs_full_refresh |= self.home.tick_palette_search(std::time::Instant::now());
             if self.home.tick_unread_dwell(std::time::Instant::now()) {
                 refresh_needed = true;
             }
@@ -2998,8 +2999,17 @@ impl App {
     /// Deliver paste buffered for the row whose in-flight mount just took the
     /// screen for Enter; `poll_structured_mount` names that row.
     async fn drain_structured_paste(&mut self) {
-        if let Some(sid) = self.structured_paste_drain.take() {
-            self.drain_pending_paste_for_structured_view(&sid).await;
+        let Some(sid) = self.structured_paste_drain.as_deref() else {
+            return;
+        };
+        match self.home.structured_preview.as_ref() {
+            Some(view) if view.session_id() == sid && !view.can_submit_prompt_intent() => {}
+            Some(view) if view.session_id() == sid => {
+                if let Some(sid) = self.structured_paste_drain.take() {
+                    self.drain_pending_paste_for_structured_view(&sid).await;
+                }
+            }
+            _ => self.structured_paste_drain = None,
         }
     }
 
@@ -4261,7 +4271,7 @@ mod tests {
         for title in ["first", "second"] {
             let cwd = std::env::temp_dir().join(title);
             let mut inst = Instance::new(title, &cwd.to_string_lossy());
-            inst.view = View::Structured;
+            inst.runtime = View::Structured;
             inst.source_profile = "test".into();
             rows.push(inst);
         }
@@ -6710,6 +6720,7 @@ mod tests {
                     text: "OLD-RETAINED\n\n".repeat(80),
                     message_id: None,
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         let router = Router::new()
@@ -6868,6 +6879,7 @@ mod tests {
                     text: "NEW-RETAINED".into(),
                     message_id: Some("next".into()),
                 },
+                &crate::acp::event_sender::EventMetadata::history(),
             )
             .unwrap();
         tokio::time::timeout(Duration::from_secs(8), async {

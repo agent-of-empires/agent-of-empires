@@ -1,7 +1,21 @@
 import type { ReactNode } from "react";
 import type { SessionStatus } from "../../lib/types";
 
-export type CommandActionGroup = "Actions" | "Sessions" | "Conversations" | "Pages" | "Settings";
+export type PluginGroupId = `plugin:${string}`;
+export type CommandActionGroup = "Actions" | "Sessions" | "Conversations" | "Pages" | "Settings" | PluginGroupId;
+
+/** What the plugin of one page found for the typed text. */
+export interface PluginSearchGroup {
+  id: PluginGroupId;
+  title: string;
+  pluginId: string;
+  /** How many the plugin has, which can be more than `actions`. */
+  total: number;
+  failed: boolean;
+  /** The results are for an earlier text: shown so that the list keeps its place, but not to be chosen. */
+  stale: boolean;
+  actions: CommandAction[];
+}
 
 export interface CommandAction {
   id: string;

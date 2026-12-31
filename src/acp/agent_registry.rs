@@ -7,6 +7,10 @@ use super::resolved_agent::{AcpAgentSource, Provenance, ResolvedAcpAgent};
 /// The bundled adapter retired in v086. Existing sessions and commands that
 /// name it get an explicit refusal instead of a silent fallback.
 pub const RETIRED_BUNDLED_AGENT: &str = "aoe-agent";
+
+/// A legacy agent name and the tool it stands for.
+pub(super) const LEGACY_AGENT: (&str, &str) = ("claude-code", "claude");
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -434,15 +438,15 @@ impl AgentRegistry {
     }
 
     /// The agent `name` addresses: by id, by alias, else the agent paired to the tool `name`
-    /// (`claude-code` is the legacy name of tool `claude`), so a takeover that removed the
-    /// built-in rows still answers to their persisted names.
+    /// (`LEGACY_AGENT` included), so a takeover that removed the built-in rows still
+    /// answers to their persisted names.
     pub fn resolved(&self, name: &str) -> Option<&ResolvedAcpAgent> {
         self.agents
             .get(name)
             .or_else(|| self.agents.values().find(|agent| agent.answers_to(name)))
             .or_else(|| {
-                self.paired_agent(if name == "claude-code" {
-                    "claude"
+                self.paired_agent(if name == LEGACY_AGENT.0 {
+                    LEGACY_AGENT.1
                 } else {
                     name
                 })
@@ -556,31 +560,27 @@ pub fn inherited_acp_base(tool: &str, agent_detect_as: &HashMap<String, String>)
     AgentRegistry::with_defaults().inherited_base(tool, agent_detect_as)
 }
 
-/// Whether `agent` always runs in Yolo mode in `view`: a built-in that does, or a custom agent
-/// whose base does. A terminal session runs the `agent_detect_as` base CLI; a structured one
-/// runs the agent's own valid adapter when it has one, else the base's.
+/// Whether `agent` always runs in Yolo mode in `view`, judged by what that view launches. A
+/// terminal session runs a known agent's own CLI, else its `agent_detect_as` base's; a
+/// structured one runs the agent's built-in or own valid adapter, else the base's.
 pub fn runs_always_yolo(
     agent: &str,
     view: crate::session::View,
     agent_acp_cmd: &HashMap<String, String>,
     agent_detect_as: &HashMap<String, String>,
 ) -> bool {
-    if crate::agents::get_agent(agent).is_some() {
-        return crate::agents::is_always_yolo(agent);
-    }
-    match view {
-        crate::session::View::Terminal => agent_detect_as
-            .get(agent)
-            .is_some_and(|base| crate::agents::is_always_yolo(base)),
+    let base = agent_detect_as.get(agent).filter(|base| match view {
+        crate::session::View::Terminal => crate::agents::get_agent(agent).is_none(),
         crate::session::View::Structured => {
-            let own_adapter = agent_acp_cmd
-                .get(agent)
-                .is_some_and(|cmd| AgentSpec::from_acp_cmd(agent, cmd).is_ok());
-            !own_adapter
-                && inherited_acp_base(agent, agent_detect_as)
-                    .is_some_and(|base| crate::agents::is_always_yolo(&base))
+            let registry = AgentRegistry::with_defaults();
+            registry.builtin_row(agent).is_none()
+                && registry.get(base).is_some()
+                && !agent_acp_cmd
+                    .get(agent)
+                    .is_some_and(|cmd| AgentSpec::from_acp_cmd(agent, cmd).is_ok())
         }
-    }
+    });
+    crate::agents::is_always_yolo(base.map_or(agent, String::as_str))
 }
 
 /// The name users know a registry agent by, for headlines such as
@@ -1030,8 +1030,18 @@ mod tests {
                 filesystem: "host".into(),
                 exported_default_store: None,
             };
+            let mut choice = row.conversation_state();
+            choice.establish_acp_identity(
+                "adapter",
+                Some(&observed),
+                false,
+                false,
+                Some(crate::agents::acp_transcript_cli_resumable(
+                    &registry, tool, tool,
+                )),
+            );
             assert_eq!(
-                row.record_observed_acp_store(&registry, "adapter", Some(&observed)),
+                choice.binding.is_some(),
                 want && tool == "claude",
                 "{plugin} {declared:?}"
             );
@@ -1394,6 +1404,45 @@ mod tests {
                 ),
                 want,
                 "{tool} / {explicit:?}"
+            );
+        }
+
+        // Copilot has a Terminal definition but no adapter of its own, so it launches Pi's.
+        let copilot_as_pi = HashMap::from([
+            ("copilot".to_string(), "pi".to_string()),
+            ("claude".to_string(), "pi".to_string()),
+        ]);
+        let own_copilot_acp = HashMap::from([("copilot".to_string(), "copilot-acp".to_string())]);
+        for (agent, view, acp_cmd, always) in [
+            (
+                "copilot",
+                crate::session::View::Structured,
+                &HashMap::new(),
+                true,
+            ),
+            (
+                "copilot",
+                crate::session::View::Terminal,
+                &HashMap::new(),
+                false,
+            ),
+            (
+                "copilot",
+                crate::session::View::Structured,
+                &own_copilot_acp,
+                false,
+            ),
+            (
+                "claude",
+                crate::session::View::Structured,
+                &HashMap::new(),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                runs_always_yolo(agent, view, acp_cmd, &copilot_as_pi),
+                always,
+                "{agent} / {view:?}"
             );
         }
 

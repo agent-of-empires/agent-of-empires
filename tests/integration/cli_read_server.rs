@@ -580,7 +580,7 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
             false,
             1,
         ),
-        ("structured", "ok", "cannot `aoe session restart`", false, 0),
+        ("structured", "ok", "Restarted session", true, 1),
     ] {
         let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
         let requests = captured.clone();
@@ -689,7 +689,11 @@ async fn terminal_restart_uses_the_selected_daemon_once() -> anyhow::Result<()> 
         if let Some((id, epoch, body)) = requests.first() {
             assert_eq!(id, "selected");
             assert_eq!(epoch, "epoch");
-            assert_eq!(body["expected_terminal_profile"], "work");
+            assert_eq!(
+                body["expected_terminal_profile"].as_str(),
+                (view == "terminal").then_some("work"),
+                "{view}: {mode}"
+            );
             assert!(body["tool"].is_null() && body["profile"].is_null());
         }
         assert_eq!(std::fs::read(&store)?, decoy);
