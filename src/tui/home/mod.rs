@@ -1,5 +1,7 @@
 //! Home view - main session list and navigation
 
+pub(in crate::tui) const PREVIEW_WHEEL_MAX_BATCH: usize = 8;
+
 mod ask;
 pub(crate) mod bindings;
 mod config_refresh;
@@ -335,10 +337,6 @@ pub struct HomeView {
     pub(super) storages: HashMap<String, Storage>,
     pub(super) active_profile: Option<String>,
     instances: indexmap::IndexMap<String, Instance>,
-    /// The persisted manual workspace order as this view last observed it.
-    /// The runtime publishes a merged view of it (unknown workspaces
-    /// appended), so this is what detects a peer's reorder.
-    observed_workspace_ordering: Vec<String>,
     /// Repository paths in the shared Custom order of the Repository headers.
     repository_order: Vec<String>,
     /// The Daemon's grouping and sort as of the last applied snapshot. Cleared on reconnect,
