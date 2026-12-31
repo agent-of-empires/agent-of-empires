@@ -16802,7 +16802,8 @@ async fn check_repaired_idle_quota_continues_once_after_an_account_switch() {
                     crate::acp::state::RateLimitInfo::undated(),
                     None,
                     fixture.head,
-                ));
+                    None,
+                ).await);
                 assert!(sup.publish_stopped_if_seq(id, "rate_limited", fixture.head + 1));
                 let head = fixture.head + 2;
                 let mut events = state.acp_events_tx.subscribe();

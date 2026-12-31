@@ -143,6 +143,14 @@ impl<S: BroadcastSink> Supervisor<S> {
             .expect("admit")
     }
 
+    pub fn test_abandon_attach(&self, session_id: &str) {
+        let mut lifecycle = lock_recover(&self.lifecycle);
+        let lease = lifecycle
+            .admit(session_id, ResumeKind::Attach)
+            .expect("admit attach");
+        assert!(lifecycle.abandon(&lease));
+    }
+
     pub fn test_set_max_concurrent_workers(&mut self, limit: u32) {
         self.max_concurrent_workers = limit;
     }

@@ -506,6 +506,14 @@ impl super::Supervisor<ChannelSink> {
         Ok(())
     }
 
+    pub fn session_publication_pending(&self, id: &str) -> bool {
+        super::try_lock_recover(&self.lifecycle).is_none_or(|lifecycle| {
+            lifecycle
+                .current_lease(id)
+                .is_some_and(|lease| lease.retirement().publication_pending())
+        })
+    }
+
     /// Wait until every earlier writer job has completed. This does not wait
     /// for SDK items that are still acquiring authority to publish.
     pub fn flush_events(&self) {
