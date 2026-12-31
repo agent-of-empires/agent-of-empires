@@ -128,7 +128,7 @@ sha2 = "0.11"
 hmac = "0.13"
 
 # Image dimensions, read from the header
-imagesize = { version = "0.15", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+imagesize = { version = "0.15", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 
 # Locking
 fs2 = "0.4"

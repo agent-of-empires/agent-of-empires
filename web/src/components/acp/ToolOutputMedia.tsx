@@ -61,7 +61,7 @@ function StoredMediaView({
   mimeType,
   icon,
   label,
-  className,
+  reserve,
   size,
   children,
 }: {
@@ -69,7 +69,7 @@ function StoredMediaView({
   mimeType: string;
   icon: ReactNode;
   label: string;
-  className: string;
+  reserve: string;
   size?: [width: number, height: number];
   children: (src: string) => ReactNode;
 }) {
@@ -111,32 +111,36 @@ function StoredMediaView({
     };
   }, [near, loaded, url, mimeType]);
 
-  if (loaded === "failed") {
-    return (
-      <button type="button" onClick={() => setLoaded(null)} className="block min-h-11 cursor-pointer md:min-h-8">
-        <MediaPlaceholder
-          icon={icon}
-          label={
-            <span>
-              {label} couldn't load. <span className="text-accent-500 underline">Try again</span>
-            </span>
-          }
-        />
-      </button>
-    );
-  }
-  if (loaded === "missing") return <MediaPlaceholder icon={icon} label={label} />;
+  const style = size && boxStyle(size);
+  if (typeof loaded === "object" && loaded) return <div style={style}>{children(loaded.src)}</div>;
   return (
-    <div ref={box} className={className} style={size && boxStyle(size)}>
-      {loaded ? children(loaded.src) : <MediaPlaceholder icon={icon} label={label} />}
+    <div ref={box} className="grid">
+      <div className={`[grid-area:1/1] ${size ? "" : reserve}`} style={style} />
+      <div className="[grid-area:1/1]">
+        {loaded === "failed" ? (
+          <button type="button" onClick={() => setLoaded(null)} className="block min-h-11 cursor-pointer md:min-h-8">
+            <MediaPlaceholder
+              icon={icon}
+              label={
+                <span>
+                  {label} couldn't load. <span className="text-accent-500 underline">Try again</span>
+                </span>
+              }
+            />
+          </button>
+        ) : (
+          <MediaPlaceholder icon={icon} label={label} />
+        )}
+      </div>
     </div>
   );
 }
 
-/** The space `max-h-80 max-w-full` leaves an image of this size, held before and after it loads. */
+/** The space `max-h-80 max-w-full` leaves an image of this size with its border, held before and after it loads. */
 const boxStyle = ([width, height]: [number, number]) => ({
-  width: `min(100%, ${width}px, ${(20 * width) / height}rem)`,
-  aspectRatio: `${width} / ${height}`,
+  width: `min(100%, ${width + 2}px, ${(20 * width) / height}rem)`,
+  aspectRatio: `${width + 2} / ${height + 2}`,
+  maxHeight: "20rem",
 });
 
 function StoredFile({ url, name }: { url: string; name: string }) {
@@ -176,17 +180,17 @@ function ToolOutputBlockView({ block }: { block: ToolOutputBlock }) {
       return <TextPre text={block.text} />;
     case "image": {
       const label = `image (${block.mime_type})`;
-      const alt = `tool output ${label}`;
+      const size = block.stored?.size;
       const icon = <ImageIcon className={ICON} />;
       const image = (src: string) => (
         <ExpandableImage
           src={src}
-          alt={alt}
-          className="max-h-80 max-w-full rounded border border-surface-700 object-contain"
+          alt={`tool output ${label}`}
+          wrapperClassName={size && "size-full"}
+          className={`${size ? "size-full" : "max-h-80 max-w-full"} rounded border border-surface-700 object-contain`}
         />
       );
       if (!block.data && block.url) {
-        const size = block.stored?.size;
         return (
           <StoredMediaView
             key={block.url}
@@ -195,20 +199,9 @@ function ToolOutputBlockView({ block }: { block: ToolOutputBlock }) {
             icon={icon}
             label={label}
             size={size}
-            className={size ? "overflow-hidden rounded border border-surface-700" : "min-h-40"}
+            reserve="min-h-40"
           >
-            {(src) =>
-              size ? (
-                <ExpandableImage
-                  src={src}
-                  alt={alt}
-                  wrapperClassName="h-full w-full"
-                  className="h-full w-full object-contain"
-                />
-              ) : (
-                image(src)
-              )
-            }
+            {image}
           </StoredMediaView>
         );
       }
@@ -232,7 +225,7 @@ function ToolOutputBlockView({ block }: { block: ToolOutputBlock }) {
           mimeType={block.mime_type}
           icon={icon}
           label={label}
-          className="min-h-14"
+          reserve="min-h-14"
         >
           {audio}
         </StoredMediaView>

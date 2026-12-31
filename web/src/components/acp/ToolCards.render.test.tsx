@@ -671,11 +671,10 @@ describe("structured output media", () => {
         stored: { seq: 7, index: 0, hash: "0", size: [1000, 700] },
       } as ToolOutputBlock,
     ]);
-    const box = container.querySelector<HTMLElement>('[style*="aspect-ratio: 1000 / 700"]');
-    expect(box).not.toBeNull();
-    expect(box!.querySelector("img")).toBeNull();
-    await waitFor(() => expect(box!.querySelector("img")).not.toBeNull());
-    expect(box!.isConnected && box!.style.aspectRatio).toBe("1000 / 700");
+    const box = () => container.querySelector('[style*="aspect-ratio: 1002 / 702"]');
+    expect(box()).not.toBeNull();
+    expect(container.querySelector("img")).toBeNull();
+    await waitFor(() => expect(box()?.querySelector("img")).toBeTruthy());
   });
 
   it("keeps a placeholder with no retry after a 404", async () => {

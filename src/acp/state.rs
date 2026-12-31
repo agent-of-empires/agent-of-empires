@@ -212,7 +212,9 @@ fn image_size(data: &str) -> Option<(usize, usize)> {
         .take(HEAD)
         .collect();
     let size = imagesize::blob_size(&decode_media(&head)?).ok()?;
-    (size.width > 0 && size.height > 0).then_some((size.width, size.height))
+    let sides = 1..=usize::from(u16::MAX);
+    (sides.contains(&size.width) && sides.contains(&size.height))
+        .then_some((size.width, size.height))
 }
 
 impl ToolOutputBlock {
