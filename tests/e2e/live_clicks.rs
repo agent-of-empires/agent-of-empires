@@ -70,6 +70,8 @@ fn resting_on_a_row_previews_its_pane_until_a_key() {
     require_tmux!();
     const STARTUP: Duration = Duration::from_secs(30);
     let mut h = TuiTestHarness::new("hover_preview");
+    // Keep the optional Terminal row out of this session-hover fixture.
+    h.append_config("[session]\nshow_terminal_row = false");
     let bin = h.install_path_command("fake-agent");
     write_executable(
         &bin.join("fake-agent"),

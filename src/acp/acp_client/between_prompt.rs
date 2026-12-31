@@ -1,7 +1,7 @@
 //! Between-prompt idle detection: ending agent-initiated turns (a Monitor
 //! or scheduled wake resuming the agent) that no aoe prompt owns (#2325).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -66,7 +66,10 @@ impl BetweenPromptWorkState {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The predicate takes timing and work inputs independently of tracker state"
+)]
 pub(super) fn between_prompt_should_fire(
     active: bool,
     now_ms: i64,
@@ -118,12 +121,16 @@ struct TrackerState {
 }
 
 impl TrackerState {
-    /// Clears everything except the timestamp, which only matters once armed.
+    fn reset_idle_signals(&mut self) {
+        self.active = false;
+        self.cost_seen = false;
+        self.wake_at = 0;
+        self.off_protocol = false;
+    }
+
     fn reset(&mut self) {
-        *self = Self {
-            last_lifecycle_at: self.last_lifecycle_at,
-            ..Self::default()
-        };
+        self.reset_idle_signals();
+        self.tools.clear();
     }
 }
 
@@ -134,7 +141,7 @@ pub(super) struct BetweenPromptTracker {
     state: Mutex<TrackerState>,
     /// Async background agents with a live tailer, which removes its id on
     /// completion. Tracked precisely, so they never latch the floor.
-    pub(super) bg_agents: Arc<Mutex<HashSet<String>>>,
+    pub(super) bg_agents: Arc<crate::acp::background_agent::ActiveAgents>,
 }
 
 impl BetweenPromptTracker {
@@ -207,14 +214,22 @@ impl BetweenPromptTracker {
         true
     }
 
+    /// Native tool activity blocks Fresh without arming idle recovery.
+    pub(super) fn record_native_tool(&self, id: &str, in_flight: bool) {
+        let mut state = self.state();
+        if in_flight {
+            if !state.tools.contains_key(id) {
+                state.tools.insert(id.to_owned(), false);
+            }
+        } else {
+            state.tools.remove(id);
+        }
+    }
+
     pub(super) fn work_state(&self) -> BetweenPromptWorkState {
         BetweenPromptWorkState {
             tool_calls: !self.state().tools.is_empty(),
-            background_agents: !self
-                .bg_agents
-                .lock()
-                .expect("between-prompt bg-agents mutex poisoned")
-                .is_empty(),
+            background_agents: !self.bg_agents.is_empty(),
         }
     }
 
@@ -226,9 +241,21 @@ impl BetweenPromptTracker {
         self.state().active = false;
     }
 
-    /// A real prompt supersedes any tracked agent-initiated turn.
-    pub(super) fn reset_for_prompt(&self) {
-        self.state().reset();
+    pub(super) fn deactivate_unsuccessful_turn(&self, terminal: &TerminalClaim, turn: u64) {
+        let mut state = self.state();
+        if terminal.failed() && terminal.claimed_turn() == Some(turn) {
+            state.active = false;
+        }
+    }
+
+    /// A new prompt supersedes inferred signals, not Native custody of open tools.
+    pub(super) fn reset_for_prompt(&self, native: bool) {
+        let mut state = self.state();
+        if native {
+            state.reset_idle_signals();
+        } else {
+            state.reset();
+        }
     }
 
     /// When the idle watchdog should fire, clear all tracking (so a stale wake
@@ -240,8 +267,8 @@ impl BetweenPromptTracker {
         leased: bool,
         subagents_active: bool,
     ) -> Option<bool> {
-        let busy = self.work_state().is_busy() || leased;
         let mut state = self.state();
+        let busy = !state.tools.is_empty() || !self.bg_agents.is_empty() || leased;
         let fire = between_prompt_should_fire(
             state.active,
             now_ms,
@@ -259,10 +286,7 @@ impl BetweenPromptTracker {
         let cost_seen = state.cost_seen;
         state.reset();
         drop(state);
-        self.bg_agents
-            .lock()
-            .expect("between-prompt bg-agents mutex poisoned")
-            .clear();
+        self.bg_agents.clear();
         Some(cost_seen)
     }
 }
@@ -404,7 +428,7 @@ mod tests {
             assert_eq!(claim.current_turn(), failed_turn);
             if explicit_prompt {
                 claim.begin_turn();
-                tracker.reset_for_prompt();
+                tracker.reset_for_prompt(false);
             } else {
                 claim.clear_failed_outcome();
             }
