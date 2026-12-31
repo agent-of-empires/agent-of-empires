@@ -206,15 +206,14 @@ final class AppModel: ObservableObject {
         let tailnet = tailnetAvailable
         let markerURL = markerURL
         perform { controller in
-            try controller.stop()
-            let start = try controller.startOrAttach(tailnet: tailnet)
+            let status = try controller.restart(tailnet: tailnet)
             let version = try? controller.version()
-            if start.ownedByApp, let pid = start.status.pid {
+            if let pid = status.pid {
                 DaemonMarker.save(OwnedDaemon(pid: pid, version: version), to: markerURL)
             } else {
                 DaemonMarker.clear(at: markerURL)
             }
-            return (start.status, version, start.ownedByApp)
+            return (status, version, true)
         }
     }
 
