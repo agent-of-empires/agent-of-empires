@@ -6017,6 +6017,7 @@ async fn wait_until_left_starting_resolves_on_broadcast() {
             old: Status::Starting,
             new: Status::Waiting,
             at: crate::time::Timestamp::now(),
+            publication_fence: crate::session::status_change::PublicationFence::capture(),
             restores_prior: false,
             boot_seed: false,
         })
