@@ -38,6 +38,7 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
                 .post(api::create_session)
                 .layer(read_only.clone()),
         )
+        .route("/api/sessions/summary", get(api::get_sessions_summary))
         .route(
             "/api/sessions/creation-trust",
             post(api::review_creation_trust).layer(read_only.clone()),
@@ -794,6 +795,32 @@ pub(super) fn build_router(state: Arc<AppState>) -> Router {
                     super::speech::MAX_WAV_BYTES,
                 ))
                 .layer(read_only.clone()),
+        )
+        // Voice configuration and session lifecycle.
+        .route(
+            "/api/voice",
+            get(api::get_voice)
+                .put(api::put_voice)
+                .delete(api::delete_voice)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/voice/sessions",
+            get(api::get_voice_session)
+                .post(api::post_voice_session)
+                .layer(read_only.clone()),
+        )
+        .route(
+            "/api/voice/sessions/{id}/sdp",
+            post(api::post_voice_sdp).layer(read_only.clone()),
+        )
+        .route(
+            "/api/voice/sessions/{id}/end",
+            post(api::post_voice_end).layer(read_only.clone()),
+        )
+        .route(
+            "/api/voice/sessions/{id}/ws",
+            get(api::voice_call_ws).layer(read_only.clone()),
         )
         // Telemetry consent (browser manages opt-in via the daemon; it never
         // posts to the telemetry backend directly).

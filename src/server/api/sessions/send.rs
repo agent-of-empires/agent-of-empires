@@ -679,11 +679,10 @@ impl IntoResponse for TerminalSendError {
                 })),
             )
                 .into_response(),
-            SendKeysError::StructuredView => (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "acp_mode_unsupported"})),
-            )
-                .into_response(),
+            SendKeysError::StructuredView => crate::server::api::api_error_with_code_header(
+                crate::daemon::ApiErrorCode::SurfaceUnavailable,
+                "This Session runs in Structured view only and has no terminal, so the message was not sent.",
+            ),
             SendKeysError::Ignored => crate::server::api::api_error(
                 StatusCode::CONFLICT,
                 "ignored",

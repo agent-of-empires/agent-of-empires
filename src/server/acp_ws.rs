@@ -6545,11 +6545,14 @@ mod tests {
         let current = RUNTIME_PROTOCOL_VERSION;
         let cases = [
             ("since=0&frames=0", false),
-            ("since=0&protocol=9", false),
+            (&format!("since=0&protocol={}", current - 1), false),
             (&format!("since=0&protocol={}", current + 1), false),
             (&format!("since=0&protocol={current}"), true),
             ("since=0&projection=web", false),
-            ("since=0&projection=web&protocol=9", false),
+            (
+                &format!("since=0&projection=web&protocol={}", current - 1),
+                false,
+            ),
             (&format!("since=0&projection=web&protocol={current}"), true),
         ];
         for (query, upgrades) in cases {
