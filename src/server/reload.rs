@@ -1894,6 +1894,7 @@ pub(super) fn merge_loaded_rows(
                     old: prior.status,
                     new: row.status,
                     at: now,
+                    publication_fence: crate::session::status_change::PublicationFence::capture(),
                     restores_prior: false,
                     boot_seed: false,
                 });

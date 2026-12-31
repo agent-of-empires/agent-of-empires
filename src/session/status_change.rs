@@ -3,6 +3,17 @@
 use super::Status;
 use crate::time::Timestamp;
 
+/// Process-local ordering shared by committed changes and publication starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PublicationFence(u64);
+
+impl PublicationFence {
+    pub fn capture() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 /// Committed status transitions consumed by push, callbacks and plugin workers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StatusChange {
@@ -14,6 +25,8 @@ pub struct StatusChange {
     pub old: Status,
     pub new: Status,
     pub at: Timestamp,
+    /// Commit fence used to share publications across status consumers.
+    pub publication_fence: PublicationFence,
     /// Puts back the status a failed Retry's `Starting` replaced, rather than reporting a new one.
     pub restores_prior: bool,
     /// Corrects a status persisted before this daemon booted rather than reporting a live move,
