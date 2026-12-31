@@ -1030,27 +1030,52 @@ pub(crate) async fn publish_loop(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
+
+    type TestSocket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    async fn start_test_streams(
+        state: &Arc<AppState>,
+        login_id: String,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let router = axum::Router::new()
+            .route(
+                "/status",
+                axum::routing::get(crate::server::session_status_ws::session_status_ws),
+            )
+            .route("/runtime", axum::routing::get(runtime_ws))
+            .layer(Extension(crate::server::auth::AuthenticatedBrowserSession(
+                login_id,
+            )))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (address, server)
+    }
+
+    async fn next_status_frame(socket: &mut TestSocket) -> serde_json::Value {
+        loop {
+            let message = socket.next().await.unwrap().unwrap();
+            if let Ok(text) = message.into_text() {
+                // Ignore pings, but a resync or other text frame must not pass as status.
+                return serde_json::from_str(&text).unwrap();
+            }
+        }
+    }
 
     #[tokio::test]
     #[serial_test::serial]
     async fn a_login_that_ends_closes_a_stream_but_not_the_publication_it_waits_for() {
-        use futures_util::StreamExt;
         let _home = crate::session::test_support::isolate_app_dir();
         let limit = Duration::from_secs(10);
         for path in ["/status", "/runtime"] {
             let state = crate::server::test_support::build_test_app_state(Vec::new());
             let logins = &state.login_manager;
             let id = logins.create_session(&[7; 32], "127.0.0.1", "").await;
-            let login = crate::server::auth::AuthenticatedBrowserSession(id.clone());
-            let status_ws = crate::server::session_status_ws::session_status_ws;
-            let router = axum::Router::new()
-                .route("/status", axum::routing::get(status_ws))
-                .route("/runtime", axum::routing::get(runtime_ws))
-                .layer(Extension(login))
-                .with_state(state.clone());
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move { axum::serve(listener, router).await });
+            let (address, server) = start_test_streams(&state, id.clone()).await;
 
             let mut snapshots = state.runtime.snapshots.subscribe();
             let publication = state.publication.write().await;
@@ -1091,12 +1116,12 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn three_status_sockets_and_a_delayed_wake_share_one_projection() {
-        use futures_util::StreamExt;
+        use crate::session::Status;
 
         let _home = crate::session::test_support::isolate_app_dir();
         let limit = Duration::from_secs(10);
         let mut row = crate::session::Instance::new("shared", "/repo");
-        row.status = crate::session::Status::Stopped;
+        row.status = Status::Stopped;
         let id = row.id.clone();
         let state = crate::server::test_support::build_test_app_state(vec![row]);
         state.runtime.publish(&state).await.unwrap();
@@ -1105,81 +1130,58 @@ mod tests {
             .login_manager
             .create_session(&[7; 32], "127.0.0.1", "")
             .await;
-        let router = axum::Router::new()
-            .route(
-                "/status",
-                axum::routing::get(crate::server::session_status_ws::session_status_ws),
-            )
-            .layer(Extension(crate::server::auth::AuthenticatedBrowserSession(
-                login_id,
-            )))
-            .with_state(state.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let (address, server) = start_test_streams(&state, login_id).await;
         let mut sockets = Vec::new();
         for _ in 0..3 {
             let (mut socket, _) =
                 tokio_tungstenite::connect_async(format!("ws://{address}/status"))
                     .await
                     .unwrap();
-            let ready = tokio::time::timeout(limit, socket.next())
+            let ready = tokio::time::timeout(limit, next_status_frame(&mut socket))
                 .await
-                .unwrap()
-                .unwrap()
                 .unwrap();
-            let ready: serde_json::Value =
-                serde_json::from_str(&ready.into_text().unwrap()).unwrap();
             assert_eq!(ready["kind"], "ready");
             sockets.push(socket);
         }
-
-        let publication = state.publication.write().await;
-        state.instances.write().await[0].status = crate::session::Status::Waiting;
-        let change = crate::server::push::StatusChange {
-            instance_id: id.clone(),
-            instance_title: "shared".into(),
-            effective_profile: "default".into(),
-            old: crate::session::Status::Stopped,
-            new: crate::session::Status::Waiting,
-            at: crate::time::Timestamp::now(),
-            publication_fence: PublicationFence::capture(),
-            restores_prior: false,
-            boot_seed: false,
+        let change = {
+            let mut rows = state.instances.write().await;
+            rows[0].status = Status::Waiting;
+            crate::server::push::StatusChange {
+                instance_id: id.clone(),
+                instance_title: "shared".into(),
+                effective_profile: "default".into(),
+                old: Status::Stopped,
+                new: Status::Waiting,
+                at: crate::time::Timestamp::now(),
+                publication_fence: PublicationFence::capture(),
+                restores_prior: false,
+                boot_seed: false,
+            }
         };
-        drop(publication);
         let fence = change.publication_fence;
         let mut publisher = Box::pin(publish_loop(state.clone()));
-        let mut frames = Vec::new();
+        let mut cursor = None;
         // Replay the same committed move only after all sockets received it once.
         // A fresh per-connection fence must then re-project, regardless of how the
         // first three handlers happened to be scheduled.
         for delivery in [change.clone(), change] {
             assert_eq!(state.status_tx.send(delivery).unwrap(), 3);
             state.runtime.request_publish_after(fence);
-            let delivered = tokio::time::timeout(limit, async {
-                tokio::select! {
-                    _ = &mut publisher => panic!("publisher stopped before status delivery"),
-                    frames = async {
-                        let mut frames = Vec::new();
-                        for socket in &mut sockets {
-                            loop {
-                                let message = socket.next().await.unwrap().unwrap();
-                                let Ok(text) = message.into_text() else { continue };
-                                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-                                if frame["kind"] == "status" {
-                                    frames.push(frame);
-                                    break;
-                                }
-                            }
-                        }
-                        frames
-                    } => frames,
-                }
-            })
-            .await
-            .expect("all three status sockets must observe the move");
-            frames.extend(delivered);
+            for socket in &mut sockets {
+                let frame = tokio::time::timeout(limit, async {
+                    tokio::select! {
+                        _ = &mut publisher => panic!("publisher stopped before status delivery"),
+                        frame = next_status_frame(socket) => frame,
+                    }
+                })
+                .await
+                .expect("status delivery");
+                assert_eq!(frame["kind"], "status");
+                assert_eq!(frame["id"], id);
+                assert_eq!(frame["status"], "Waiting");
+                let actual = (frame["epoch"].clone(), frame["revision"].clone());
+                assert_eq!(*cursor.get_or_insert_with(|| actual.clone()), actual);
+            }
         }
 
         // A listener can wake only after the sockets already projected its move. The publisher
@@ -1191,15 +1193,9 @@ mod tests {
         publisher.await;
 
         let published = state.runtime.snapshot(&state).await.unwrap();
-        for frame in &frames {
-            assert_eq!(frame["id"], id);
-            assert_eq!(frame["status"], "Waiting");
-            assert_eq!(frame["epoch"], published.value.cursor.epoch);
-            assert_eq!(
-                frame["revision"],
-                published.value.cursor.revision.to_string()
-            );
-        }
+        let (epoch, revision) = cursor.unwrap();
+        assert_eq!(epoch, published.value.cursor.epoch);
+        assert_eq!(revision, published.value.cursor.revision.to_string());
         assert_eq!(published.value.contents.sessions[0].status, "Waiting");
         assert_eq!(
             state.runtime.projection_runs.load(Ordering::Relaxed) - before,
@@ -1241,22 +1237,34 @@ mod tests {
         let mut row = crate::session::Instance::new("before", "/repo");
         row.status = crate::session::Status::Stopped;
         let state = crate::server::test_support::build_test_app_state(vec![row]);
-        // Stall the projection after it takes publication, then queue a real writer behind it.
-        let health = state.canonical_health.write().await;
+        // The row projection is captured before metadata. ACP can commit under instances alone.
+        let metadata = state.canonical_metadata.write().await;
         let mut publishing = Box::pin(state.runtime.publish(&state));
-        assert!(futures_util::poll!(&mut publishing).is_pending());
-        assert!(state.publication.try_write().is_err());
-        let mut writer = Box::pin(state.publication.write());
-        assert!(futures_util::poll!(&mut writer).is_pending());
-        drop(health);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                _ = &mut publishing => panic!("publication finished while metadata was locked"),
+                _ = async {
+                    while state.runtime.projection_runs.load(Ordering::Relaxed) == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+        })
+        .await
+        .unwrap();
+        let since = {
+            let mut rows = state.instances.write().await;
+            rows[0].status = crate::session::Status::Waiting;
+            PublicationFence::capture()
+        };
+        drop(metadata);
         let before = publishing.await.unwrap();
-        let publication = writer.await;
-        state.instances.write().await[0].title = "after".into();
-        let since = PublicationFence::capture();
-        drop(publication);
         let after = state.runtime.publish_after(&state, since).await.unwrap();
-        assert_eq!(before.value.contents.sessions[0].title, "before");
-        assert_eq!(after.value.contents.sessions[0].title, "after");
+        assert_eq!(before.value.contents.sessions[0].status, "Stopped");
+        assert_eq!(
+            after.value.contents.sessions[0].status, "Waiting",
+            "the later status must be reprojected"
+        );
         assert_eq!(
             after.value.cursor.revision,
             before.value.cursor.revision + 1
